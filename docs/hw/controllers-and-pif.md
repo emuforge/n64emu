@@ -10,7 +10,7 @@ that the SI itself takes is the console's.
 | Source | Used for |
 |---|---|
 | n64brew.dev's PIF-NUS and CIC-NUS, saved on 2026-12-01 | frames, commands, the start, the reset, seeds and checksums. **These two pages rest in part on the chips' own programs.** The project's owner allowed facts from the pages. No listing was read, and none of their links to programs was followed |
-| n64brew.dev's Joybus Protocol, with the pictures of a bit and of two replies | commands, bits and times, devices, and checksums. Its references are for other consoles, and for the address checksum |
+| n64brew.dev's Joybus Protocol, with its picture of a controller's reply (only for the order of the buttons) | commands, bits and times, devices, and checksums. Its references are for other consoles, and for the address checksum |
 | n64brew.dev's Serial Interface, Parallel Interface, Controller Pak and Rumble Pak | reads of the RAM, the bus settings, and the paks' hardware |
 | libdragon's own boot code (IPL3), Unlicense, commit `f26e1c16145e4d6ad7e391e1306513d684083c02` | [where its boot code starts, and which registers have the flags and the seed](#what-the-boot-code-finds). No code of it is used |
 | 1,189 of the owner's files | [which letter goes with which region](#the-region) |
