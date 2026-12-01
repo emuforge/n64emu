@@ -1,38 +1,100 @@
 //! The RDP, and the VI's filters, on Vulkan.
 //!
-//! **The interface is emuforge's, and what is behind it is a port of paraLLEl-RDP** (MIT; `ATTRIBUTION.md`).
+//! **The interface is emuforge's, and what is behind it is a port of paraLLEl-RDP** (MIT, by Themaister; `ATTRIBUTION.md`).
 //! It knows no time, no registers of the command interface and no console: it gets commands, RDRAM and the VI's registers,
-//! and gives back RDRAM and a picture. **How long the GPU takes is never seen.** The console decides from its own
-//! time when a command's results are there, and calls `Rdp::finish` before anything can see them.
+//! and gives back RDRAM and a picture. **How long the GPU takes is never seen,** and neither is when a shader was compiled. The console
+//! decides from its own time when a command's results are there, and calls [`Rdp::finish`] before anything can see them.
 //!
-//! **What its type `Rdp` has** (the names are fixed, and the port writes them):
-//! - `new(gpu, rdram_size) -> Result<Rdp, String>`. `gpu` is a Vulkan device that the front end has (handles and queue), or one that
-//!   this crate makes itself. It needs no window. Nothing is opened before that call.
-//! - `length(first: u64) -> usize` (a free function): how many 64-bit words the command that starts with `first` has.
-//! - `commands(&mut self, words: &[u64], memory: &mut Rdram)`: whole commands only. The console cuts them, with `length`.
-//! - `Rdram`: the type of this crate that has the memory and implements [`Memory`]. `Rdp` makes it.
-//! - `finish(&mut self, memory: &mut Rdram)`: all of them are done, and `memory` is as the RDP left it.
-//! - `pending(&self) -> &[Range<u32>]`: what the commands since the last `finish` could read or write in RDRAM. **It may be too
-//!   much, and never too little.** The console calls `finish` before anything else reads there, and before anything writes there.
-//! - `picture(&mut self, registers: &ViRegisters, memory: &mut Rdram, rgba: &mut Vec<u8>) -> (u32, u32)`: the VI's picture with its filters. Later,
-//!   a GPU image too, so that nothing has to be copied.
-//! - Its state (the ninth bits of RDRAM, TMEM, and every register that commands set), saved with `forge-state` after a `finish`.
-//!   A state from one GPU works on another.
-//! - Reset, and a fresh start after the GPU is lost: an error that the console can report, and never a panic.
+//! # Memory
+//! [`Rdram`] owns ordinary bytes, and the GPU has its own copy. Only changed pages are copied, at fixed points of the list of commands and in
+//! [`Rdp::finish`]. So a call to `finish` that is missing gives old or wrong bytes, the same each time, and never undefined behavior.
 //!
-//! **The same commands give the same bytes on every driver.** A test compares two drivers where there are two.
+//! # Errors
+//! After an [`Error`], nothing here panics and [`Memory::bytes`] can still be read, but RDRAM is **not** what the RDP would have left. The console
+//! stops and says so, or goes on with a new [`Rdp`] and a whole state. It never goes on from that memory.
 #![deny(unsafe_code)]
 
-/// The main memory as the RDP and the console share it. Who owns the bytes, and how the GPU reaches them, is
-/// this crate's to decide. The console only has these calls, and they are safe.
-pub trait Memory {
-    /// Its bytes, in the N64's order. The console calls `finish` first, where `pending` says so.
-    fn bytes(&mut self) -> &mut [u8];
+mod memory;
+mod rdp;
 
-    /// The processor or a DMA wrote here. It also changes the ninth bits: see the port's documentation for how.
-    fn wrote(&mut self, range: std::ops::Range<u32>);
-}
+pub use memory::{Memory, PAGE, Rdram};
+pub use rdp::Rdp;
 
 /// The VI's registers, in their order from 04400000.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViRegisters(pub [u32; 14]);
+
+/// Which rows of the whole interlaced picture a field has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parity {
+    /// Rows 0, 2, 4 and so on.
+    Even,
+    /// Rows 1, 3, 5 and so on.
+    Odd,
+}
+
+/// What [`Rdp::picture`] made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Picture {
+    /// Pixels in a row.
+    pub width: u32,
+    /// Rows in the picture. Interlaced, these are only the rows of this field.
+    pub height: u32,
+    /// The field, if the picture is interlaced. The console weaves the fields, and nothing here keeps the last one.
+    pub field: Option<Parity>,
+}
+
+/// What went wrong with Vulkan, or with how a function was called.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    /// The device was lost (`VK_ERROR_DEVICE_LOST`). It cannot be used again: a new one has to be opened.
+    pub device_lost: bool,
+    /// What failed, in words for a log.
+    pub message: String,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// How many 64-bit words the command that starts with `first` has: 1, 2, or 4 to 22 for a triangle.
+///
+/// From the command formats: a triangle has 4 words for its edges, 8 more for color, 8 more for texture coordinates and 2 more for depth.
+/// A texture rectangle has 2. All others have 1, and so do numbers that are no command.
+#[must_use]
+pub const fn length(first: u64) -> usize {
+    let command = (first >> 56) & 0x3F;
+    match command {
+        0x08..=0x0F => {
+            (4 + (command >> 2 & 1) * 8 + (command >> 1 & 1) * 8 + (command & 1) * 2) as usize
+        }
+        0x24 | 0x25 => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::length;
+
+    #[test]
+    fn each_kind_of_triangle_has_the_length_of_its_parts() {
+        let lengths: Vec<usize> = (0x08..0x10).map(|command: u64| length(command << 56)).collect();
+        assert_eq!(lengths, [4, 6, 12, 14, 12, 14, 20, 22]);
+    }
+
+    #[test]
+    fn all_other_commands_have_one_word_and_texture_rectangles_have_two() {
+        for command in (0..0x40u64).filter(|c| !(0x08..0x10).contains(c)) {
+            let expected = if matches!(command, 0x24 | 0x25) { 2 } else { 1 };
+            // The two highest bits are not part of the command.
+            for high in 0..4 {
+                assert_eq!(length((high << 6 | command) << 56), expected, "{command:#x}");
+            }
+        }
+    }
+}
