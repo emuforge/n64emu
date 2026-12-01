@@ -242,7 +242,21 @@ impl Renderer {
         Ok(made)
     }
 
-    fn recorder(&mut self) -> Result<Recorder, Error> {
+    pub(crate) fn gpu(&self) -> &Gpu {
+        &self.gpu
+    }
+
+    /// How much RDRAM there is.
+    pub(crate) fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// What was recorded, to add to it. [`Renderer::give_back`] takes it again.
+    pub(crate) fn give_back(&mut self, recorder: Recorder) {
+        self.recorder = Some(recorder);
+    }
+
+    pub(crate) fn recorder(&mut self) -> Result<Recorder, Error> {
         match self.recorder.take() {
             Some(recorder) => Ok(recorder),
             None => Recorder::new(&self.gpu),

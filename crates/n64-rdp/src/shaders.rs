@@ -1,4 +1,4 @@
-//! The compiled shaders. Those of the VI's filters are beside them, and not used yet. `shaders/build.sh` makes them from the sources beside them, and `tests/shaders.rs` checks that they belong together.
+//! The compiled shaders. `shaders/build.sh` makes them from the sources beside them, and `tests/shaders.rs` checks that they belong together.
 
 macro_rules! shader {
     ($name:ident, $file:literal) => {
@@ -15,3 +15,9 @@ shader!(RASTERIZER_0, "rasterizer_0");
 shader!(RASTERIZER_1, "rasterizer_1");
 shader!(DEPTH_BLEND_0, "depth_blend_0");
 shader!(DEPTH_BLEND_1, "depth_blend_1");
+shader!(EXTRACT_VRAM, "extract_vram");
+shader!(VI_FETCH_0, "vi_fetch_0");
+shader!(VI_FETCH_1, "vi_fetch_1");
+shader!(VI_DIVOT_0, "vi_divot_0");
+shader!(VI_DIVOT_1, "vi_divot_1");
+shader!(VI_SCALE, "vi_scale");

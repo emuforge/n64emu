@@ -6,8 +6,14 @@ mod lists;
 use lists::{List, Modes, Scene, Step, checksum};
 use n64_rdp::{Gpu, Memory, Rdp};
 
-/// The devices that tests may use, with their names. A note is printed for each that they may not, and when there is none.
-fn gpus() -> Vec<(String, Gpu)> {
+/// The devices that tests may use, with their names and kinds. A note is printed for each that they may not, and when there is none.
+fn gpus() -> Vec<(String, device::Kind, Gpu)> {
+    if let Err(why) =
+        device::own_shader_cache(std::env::var("MESA_SHADER_CACHE_DIR").ok().as_deref())
+    {
+        println!("{why}");
+        return Vec::new();
+    }
     let choice = std::env::var(device::CHOICE).ok();
     let found = match n64_rdp::Device::all() {
         Ok(found) => found,
@@ -24,7 +30,7 @@ fn gpus() -> Vec<(String, Gpu)> {
                 // One that may be used but cannot be is a fault, and not a reason to pass.
                 let gpu = candidate.open().unwrap_or_else(|e| panic!("{}: {e}", candidate.name()));
                 println!("testing on {:?}", candidate.name());
-                out.push((candidate.name().to_string(), gpu));
+                out.push((candidate.name().to_string(), kind, gpu));
             }
             Err(why) => println!("{why}"),
         }
@@ -38,7 +44,7 @@ fn gpus() -> Vec<(String, Gpu)> {
 #[test]
 #[allow(clippy::single_range_in_vec_init)]
 fn one_filled_rectangle_is_in_memory_after_finish_and_nothing_else_changed() {
-    for (name, gpu) in gpus() {
+    for (name, _, gpu) in gpus() {
         let (mut rdp, mut memory) = Rdp::new(&gpu, 0x40_0000).unwrap();
         memory.write(0x1000..0x9000).fill(0x11);
         let before = memory.bytes().to_vec();
@@ -103,7 +109,14 @@ fn each_scene_gives_the_same_when_only_the_pending_pages_are_copied() {
             println!("{} was not run: N64_RDP_MANY is not set", scene.name);
             continue;
         }
-        for (name, gpu) in &gpus {
+        for (name, kind, gpu) in &gpus {
+            if scene.name.starts_with("wild") && !device::random_allowed(*kind) {
+                println!(
+                    "{} was not run on {name}: random commands are for a CPU device only",
+                    scene.name
+                );
+                continue;
+            }
             let sums = run(gpu, &scene, false);
             assert_eq!(
                 sums,

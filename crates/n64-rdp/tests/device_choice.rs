@@ -2,7 +2,7 @@
 
 mod device;
 
-use device::{Kind, allowed};
+use device::{Kind, allowed, own_shader_cache, random_allowed};
 
 const REAL: &str = "A real GPU (with a name)";
 
@@ -50,4 +50,19 @@ fn a_refused_device_is_named_with_the_reason() {
         reason.contains(REAL) && reason.contains("Discrete") && reason.contains(device::CHOICE),
         "{reason}"
     );
+}
+
+#[test]
+fn random_commands_are_for_a_cpu_device_only() {
+    for number in -2..10 {
+        assert_eq!(random_allowed(Kind::from_vulkan(number)), number == 4, "type {number}");
+    }
+}
+
+#[test]
+fn a_run_without_a_shader_cache_of_its_own_uses_no_device() {
+    for folder in [None, Some(""), Some("  ")] {
+        assert!(own_shader_cache(folder).is_err());
+    }
+    assert!(own_shader_cache(Some("somewhere")).is_ok());
 }

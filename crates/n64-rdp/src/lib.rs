@@ -19,6 +19,7 @@ mod memory;
 mod rdp;
 mod renderer;
 mod shaders;
+mod vi;
 mod vulkan;
 
 pub use batch::Overlaps;

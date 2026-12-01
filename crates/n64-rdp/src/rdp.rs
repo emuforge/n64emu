@@ -8,6 +8,7 @@ use forge_state::{StateIo, Stateful};
 use crate::batch::{Batch, Overlaps, Registers, Taken, take};
 use crate::memory::Rdram;
 use crate::renderer::{Renderer, TMEM, pages, ranges};
+use crate::vi::Vi;
 use crate::{Error, Gpu, Memory, Picture, ViRegisters, length};
 
 /// The two sizes of RDRAM that a console can have.
@@ -61,6 +62,7 @@ pub struct Rdp {
     /// What commands asked for, and the GPU was not given yet.
     batch: Batch,
     renderer: Renderer,
+    vi: Vi,
     /// Pages that batches since the last `finish` could use, and those that they could write. The batch above is not in them.
     used: Vec<usize>,
     written: Vec<usize>,
@@ -109,6 +111,7 @@ impl Rdp {
             registers: Registers::default(),
             batch: Batch::default(),
             renderer: Renderer::new(gpu, rdram_size)?,
+            vi: Vi::default(),
             used: Vec::new(),
             written: Vec::new(),
             pending: Vec::new(),
@@ -255,7 +258,7 @@ impl Rdp {
     /// earlier calls. Leaving out calls changes nothing later. When the VI shows nothing, the picture has no pixels and no field.
     ///
     /// # Errors
-    /// **The VI's filters are not ported yet,** so this is always an error. It does not stop anything else.
+    /// Vulkan failed, now or before, or `memory` belongs to another [`Rdp`]. Then `rgba` is empty.
     pub fn picture(
         &mut self,
         registers: &ViRegisters,
@@ -263,10 +266,10 @@ impl Rdp {
         memory: &mut Rdram,
         rgba: &mut Vec<u8>,
     ) -> Result<Picture, Error> {
-        let _ = (registers, field);
         rgba.clear();
         self.finish(memory)?;
-        Err(Error { device_lost: false, message: "the VI's filters are not ported yet".into() })
+        let result = self.vi.picture(&mut self.renderer, registers, field, memory, rgba);
+        self.keep(result)
     }
 
     /// Everything that the RDP keeps, after a [`Rdp::finish`] of its own.
