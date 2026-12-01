@@ -483,7 +483,7 @@ fn an_integer_becomes_the_number_that_its_exact_value_rounds_to() {
 }
 
 #[test]
-#[ignore = "the four tests above with other and many more numbers, which takes minutes in a release build"]
+#[ignore = "the four tests above with other and many more numbers: run it in a release build"]
 fn all_of_this_is_so_for_many_more_numbers() {
     std::thread::scope(|scope| {
         scope.spawn(|| check_single(5, 500_000));
