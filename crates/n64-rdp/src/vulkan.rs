@@ -109,6 +109,16 @@ impl Device {
     /// # Errors
     /// The device lacks what the RDP needs (the message says what), or Vulkan failed.
     pub fn open(&self) -> Result<Gpu, Error> {
+        self.open_with(true)
+    }
+
+    /// For measuring: the same, with or without robust buffer access. With it, a shader that used a wrong index would stay inside of the buffer's
+    /// range or memory. **No result may depend on it:** what such an access gives is not the same on each driver. It is only a second safety net.
+    ///
+    /// # Errors
+    /// As [`Device::open`].
+    #[doc(hidden)]
+    pub fn open_with(&self, robust: bool) -> Result<Gpu, Error> {
         let instance = &self.instance.instance;
         // SAFETY: all of these only ask about this instance's own device. The structures that are linked live until each call is over.
         let (version, extensions, families) = unsafe {
@@ -139,6 +149,7 @@ impl Device {
         // SAFETY: as above. Each structure that is linked is of Vulkan 1.1 or of an extension that the device has.
         unsafe { instance.get_physical_device_features2(self.physical, &mut can) };
         let int16 = can.features.shader_int16 == vk::TRUE;
+        let robust = robust && can.features.robust_buffer_access == vk::TRUE;
         if can16.storage_buffer16_bit_access == vk::FALSE
             || can8.storage_buffer8_bit_access == vk::FALSE
         {
@@ -166,7 +177,11 @@ impl Device {
         let mut want_small =
             vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_int8(true);
         let mut want = vk::PhysicalDeviceFeatures2::default()
-            .features(vk::PhysicalDeviceFeatures::default().shader_int16(small_types))
+            .features(
+                vk::PhysicalDeviceFeatures::default()
+                    .shader_int16(small_types)
+                    .robust_buffer_access(robust),
+            )
             .push_next(&mut want16)
             .push_next(&mut want8);
         if small_types {

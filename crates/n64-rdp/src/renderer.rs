@@ -1,4 +1,40 @@
 //! Runs batches on the GPU, and copies RDRAM there and back.
+//!
+//! # What keeps every index inside of its buffer
+//! Commands come from games, and can hold anything. "Test" means that a test checks the limit, and "read" that somebody went through the shader and
+//! found it, which can miss something. **The list is not complete:** what was not gone through is at its end. Robust buffer access is on where a
+//! device has it, as a second safety net. It is not what these limits rest on.
+//!
+//! | What is indexed | What limits it | Known from | At the limit |
+//! |---|---|---|---|
+//! | RDRAM, when drawing | each index is cut to RDRAM's size, in units of 1, 2 or 4 bytes | read | it goes on at the start |
+//! | the ninth bits, when drawing | they come from that index, after it was cut | read | the same |
+//! | RDRAM, in a load | each address is cut to RDRAM's size, and no texel before the first one is read | read | it goes on at the start: **a guess** |
+//! | TMEM, in a load | each invocation has its own word | read | |
+//! | TMEM after each load | a batch has up to 1,024 loads, and one command up to 512 | test, for random commands | a new batch |
+//! | squares of the picture | a color image has up to 1,024 pixels in a row, and the scissor box ends by line 1,024 | test, for random commands | |
+//! | room for what is drawn in squares | the estimate of `batch.rs`, and a limit in the shader | test, against a copy of the shader's rule; the shader's limit itself, with less room | [`crate::Error`], and no result |
+//! | the list of work of one state | it has one entry for each square above, and as much room | read | |
+//! | spans | up to 1,024 lines for each primitive, and 32,768 lines in a batch. One mode looks at the line after the last one, so there is room for more | test, for random commands; the shader's use of them: read | a new batch |
+//! | primitives, and their shared states and tiles | up to 256 primitives, 64 states and 256 tiles in a batch. The binning shader skips what is past the last primitive | test, for random commands; the shader: read | a new batch |
+//! | TMEM, for a texel | masks of 4 KiB or 2 KiB, or the half with palettes | read for 4-bit texels, color indexes, palettes, YUV and the copy mode | it goes on at the start |
+//! | the blender's divider | a divisor up to 15, and a dividend of 11 bits | read | |
+//! | the tables for dither and perspective | their indexes have as many bits as the tables need | read | |
+//! | the VI's images | a check before each read and write, and RDRAM as above | read. The sizes: test, for random registers. **The VI has not run on a GPU** | 0 |
+//! | the VI's lines and gamma table | 288 rows, and 14 bits of color with 256 more | read | |
+//!
+//! Other things that are not defined:
+//! - **Values that nothing set:** `tests/shaders.rs` looks for them, and says what it does not see.
+//! - **Division:** the only one that is not by a constant is in a load, and its divisor is never 0 (read).
+//! - **Shifts:** in range in what the table says was read. Those of the depth test and the combiner were not gone through.
+//! - **Loops:** they go over the bits of a number, or over the lines that one load can write to (read).
+//! - **Order:** a full barrier is between two passes where the second one uses what the first one wrote. Those without one between them write to different
+//!   buffers. Memory of a workgroup is set before a barrier and then used (read).
+//! - **Two invocations that write the same byte:** color and depth images that overlap at different addresses. **This is not fixed.**
+//!   [`crate::Rdp::overlaps`] counts it.
+//!
+//! **Not gone through:** 8-bit and 16-bit texels of the other formats and 32-bit ones, the combiner, the rest of the depth test, conversions between numbers of different
+//! sizes, and all shaders with random commands on a device.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -123,13 +159,33 @@ pub(crate) struct Renderer {
     pub(crate) copy_all: bool,
 }
 
+/// The shader that finds the squares of the primitives. `limit` is how many squares it can take.
+fn binning(gpu: &Gpu, limit: u32) -> Result<Arc<Pipeline>, Error> {
+    let code = if gpu.small_types() { shaders::TILE_BINNING_1 } else { shaders::TILE_BINNING_0 };
+    let constants = [
+        (1, TILE as u32),
+        (2, TILE as u32),
+        (3, PRIMITIVES as u32),
+        (4, SIZE as u32),
+        (5, TILE_INSTANCES as u32),
+        (6, 1),
+        (7, limit.min(TILE_INSTANCES as u32)),
+        (8, STATIC_STATES as u32),
+    ];
+    Pipeline::new(gpu, code, &[8], 12, &constants)
+}
+
 impl Renderer {
+    /// For tests: makes the limit of [`binning`] less.
+    pub(crate) fn limit_squares(&mut self, limit: u32) -> Result<(), Error> {
+        self.binning = binning(&self.gpu, limit)?;
+        Ok(())
+    }
+
     pub(crate) fn new(gpu: &Gpu, size: u32) -> Result<Renderer, Error> {
         let local = |bytes: usize| gpu.buffer(bytes, false);
         let squares = (SIZE / TILE) * (SIZE / TILE);
         let pixels = TILE_INSTANCES * TILE * TILE;
-        let small = gpu.small_types();
-        let binning = if small { shaders::TILE_BINNING_1 } else { shaders::TILE_BINNING_0 };
         let group = [(0, GROUP as u32)];
         let mut renderer = Renderer {
             gpu: gpu.clone(),
@@ -144,7 +200,8 @@ impl Renderer {
             bins_coarse: local(squares * 4)?,
             offsets: local(PRIMITIVES / 32 * squares * 4)?,
             work: local(STATIC_STATES * TILE_INSTANCES * 16)?,
-            counts: local(STATIC_STATES * 16)?,
+            // The last one is the mark that a batch had no room.
+            counts: local((STATIC_STATES + 1) * 16)?,
             color: local(pixels * 4)?,
             depth: local(pixels * 4)?,
             alpha: local(pixels)?,
@@ -166,20 +223,7 @@ impl Renderer {
                 0,
                 &[(0, GROUP as u32), (1, 0)],
             )?,
-            binning: Pipeline::new(
-                gpu,
-                binning,
-                &[8],
-                12,
-                &[
-                    (1, TILE as u32),
-                    (2, TILE as u32),
-                    (3, PRIMITIVES as u32),
-                    (4, SIZE as u32),
-                    (5, TILE_INSTANCES as u32),
-                    (6, 1),
-                ],
-            )?,
+            binning: binning(gpu, TILE_INSTANCES as u32)?,
             clear_counts: Pipeline::new(gpu, shaders::CLEAR_INDIRECT, &[1], 0, &group)?,
             rasterizers: BTreeMap::new(),
             blenders: BTreeMap::new(),
@@ -607,8 +651,10 @@ impl Renderer {
             self.recorder = Some(recorder);
         }
         let mut recorder = self.recorder()?;
-        let host = self.host(written.len() * (PAGE_BYTES + PAGE_PAIRS))?;
+        let host = self.host(written.len() * (PAGE_BYTES + PAGE_PAIRS) + 4)?;
         let pairs = written.len() * PAGE_BYTES;
+        let mark = pairs + written.len() * PAGE_PAIRS;
+        recorder.copy(&self.counts, STATIC_STATES * 16, &host, mark, 4)?;
         let mut done = 0;
         for (first, count) in runs(written) {
             recorder.copy(
@@ -631,6 +677,12 @@ impl Renderer {
         self.recorder = Some(recorder);
         self.submit()?;
         self.wait()?;
+        if host.with(mark..mark + 4, |bytes| bytes.iter().any(|byte| *byte != 0))? {
+            // Nothing of this reaches `memory`.
+            let message =
+                "a batch had more to draw than there is room for, so its result is not known";
+            return Err(Error { device_lost: false, message: message.into() });
+        }
         host.with(0..pairs + written.len() * PAGE_PAIRS, |bytes| {
             let (words, hidden) = bytes.split_at(pairs);
             for (i, page) in written.iter().enumerate() {

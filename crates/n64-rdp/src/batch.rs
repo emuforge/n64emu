@@ -1330,4 +1330,77 @@ mod tests {
             assert!(ran > 100, "this hardly ran any batch: {ran}");
         }
     }
+
+    /// The bytes of RDRAM that one pixel has in an image, as the shaders find them.
+    fn pixel_bytes(start: u32, bytes: u32, index: u32, size: u32) -> impl Iterator<Item = u32> {
+        let unit = (start / bytes + index) & (size / bytes - 1);
+        (0..bytes).map(move |byte| unit * bytes + byte)
+    }
+
+    #[test]
+    fn overlaps_are_never_fewer_than_what_each_byte_shows() {
+        let size = 0x40_0000;
+        let mut r = Random(7);
+        let (mut slow, mut fast, mut wrapping) = (0, 0, 0);
+        for _ in 0..4000 {
+            let width = 1 + r.below(40) as u32;
+            let (first, last) = (r.below(20) as u32, r.below(30) as u32);
+            // Near the start, near the end (so that it goes on at the start), or past the end.
+            let base = [0x1000, size - 300, 2 * size - 200, 3 * size][r.below(4) as usize];
+            let color = (base + r.below(600) as u32) & 0xFF_FFFF;
+            let depth = match r.below(4) {
+                0 => color,
+                1 => (color + size) & 0xFF_FFFF,
+                _ => (color + r.below(6000) as u32).wrapping_sub(3000) & 0xFF_FFFF,
+            };
+            let (format, bits) = [(0, 1), (0, 2), (3, 2), (0, 3), (0, 0)][r.below(5) as usize];
+            let mut list = vec![
+                0x3F << 56
+                    | format << 53
+                    | bits << 51
+                    | u64::from(width - 1) << 32
+                    | u64::from(color),
+                0x3E << 56 | u64::from(depth),
+                0x2D << 56 | u64::from(width * 4) << 12 | u64::from(last * 4),
+                0x2F << 56 | (r.below(4) as u64) << 52,
+            ];
+            list.push(0x36 << 56 | u64::from(width * 4) << 44 | 120 << 32 | u64::from(first * 4));
+            let (mut registers, mut batch, mut overlaps) =
+                (Registers::default(), Batch::default(), Overlaps::default());
+            for word in &list {
+                assert_eq!(
+                    take(&[*word], &mut registers, &mut batch, &mut overlaps, size),
+                    Taken::Yes
+                );
+            }
+
+            let target = registers.target();
+            let bytes = match target.format {
+                Format::I4 | Format::I8 => 1,
+                Format::Rgba5551 | Format::Ia88 => 2,
+                Format::Rgba8888 => 4,
+            };
+            let pixels = || (first..last).flat_map(move |y| (0..width).map(move |x| y * width + x));
+            let colors: std::collections::HashSet<u32> =
+                pixels().flat_map(|i| pixel_bytes(color, bytes, i, size)).collect();
+            let meet = pixels()
+                .flat_map(|i| pixel_bytes(depth, 2, i, size))
+                .any(|byte| colors.contains(&byte));
+            if color == depth {
+                assert!(!meet || overlaps == Overlaps { same_address: 1, different_address: 0 });
+            } else {
+                assert!(
+                    !meet || overlaps == Overlaps { same_address: 0, different_address: 1 },
+                    "{target:x?}, lines {first} to {last}"
+                );
+                slow += u32::from(meet);
+                fast += u32::from(overlaps.different_address != 0);
+                wrapping += u32::from(meet && color & !(size - 1) != depth & !(size - 1));
+            }
+        }
+        assert!(
+            slow > 300 && wrapping > 50 && fast < 2900,
+            "this hardly tested anything: {slow}, {fast}, {wrapping}"
+        );
+    }
 }

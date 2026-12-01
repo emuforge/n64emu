@@ -45,6 +45,10 @@ layout(constant_id = 3) const int MAX_PRIMITIVES = 256;
 layout(constant_id = 4) const int MAX_WIDTH = 1024;
 layout(constant_id = 5) const int TILE_INSTANCE_STRIDE = 0x8000;
 layout(constant_id = 6) const int SCALE_FACTOR = 1;
+// How many squares there is room for. A test can make it less.
+layout(constant_id = 7) const int TILE_INSTANCE_LIMIT = 0x8000;
+// The first number after those that count work. It becomes 1 when there was no room, and nothing sets it back.
+layout(constant_id = 8) const int OVERFLOW_INDEX = 64;
 
 const int TILE_BINNING_STRIDE = MAX_PRIMITIVES / 32;
 const int MAX_TILES_X = MAX_WIDTH / TILE_WIDTH;
@@ -240,9 +244,11 @@ void main()
     if (bit_count != 0u)
     {
         instance_offset = atomicAdd(indirect_counts.elems[0].w, bit_count);
-        // The CPU makes batches so that this never happens. If it did, nothing is drawn here, and nothing is written outside of a buffer.
-        if (instance_offset + bit_count > uint(TILE_INSTANCE_STRIDE))
+        // The CPU makes batches so that this never happens. If it does, nothing is drawn here, nothing is written outside of a buffer, and
+        // the CPU finds out: which squares have no room depends on the order in which they ask, so no result may be used.
+        if (instance_offset + bit_count > uint(TILE_INSTANCE_LIMIT))
         {
+            atomicOr(indirect_counts.elems[OVERFLOW_INDEX].x, 1u);
             binned_mask = 0u;
             bit_count = 0u;
             binned_bitmask[linear_tile * TILE_BINNING_STRIDE + group_index] = 0u;

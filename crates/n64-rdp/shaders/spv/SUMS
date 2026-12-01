@@ -4,7 +4,7 @@ shaderc 2025.2-1;spirv-tools 2025.1~rc1-1;glslang 15.1.0+1.4.309.0-1;;Target: SP
 1031183062 3572 extract_vram.comp
 258615841 6599 rasterizer.comp
 3696952630 8506 span_setup.comp
-1613004124 9522 tile_binning_combined.comp
+1404587303 10007 tile_binning_combined.comp
 270924786 20191 tmem_update.comp
 1436491092 3558 vi_divot.comp
 1590989157 6796 vi_fetch.comp
@@ -48,8 +48,8 @@ shaderc 2025.2-1;spirv-tools 2025.1~rc1-1;glslang 15.1.0+1.4.309.0-1;;Target: SP
 3822112186 183004 spv/rasterizer_0.spv
 130255186 194424 spv/rasterizer_1.spv
 3197632262 9360 spv/span_setup.spv
-3193843835 14576 spv/tile_binning_0.spv
-3648498109 14128 spv/tile_binning_1.spv
+4242747244 14696 spv/tile_binning_0.spv
+57720673 14248 spv/tile_binning_1.spv
 1794045465 17172 spv/tmem_update.spv
 2100417174 4740 spv/vi_divot_0.spv
 3543970292 8112 spv/vi_divot_1.spv

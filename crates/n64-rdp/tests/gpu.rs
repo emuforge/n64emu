@@ -3,8 +3,9 @@
 mod device;
 mod lists;
 
+use forge_state::{StateIo, Stateful};
 use lists::{List, Modes, Scene, Step, checksum};
-use n64_rdp::{Gpu, Memory, Rdp};
+use n64_rdp::{Gpu, Memory, Rdp, RdpState};
 
 /// The devices that tests may use, with their names and kinds. A note is printed for each that they may not, and when there is none.
 fn gpus() -> Vec<(String, device::Kind, Gpu)> {
@@ -131,5 +132,299 @@ fn each_scene_gives_the_same_when_only_the_pending_pages_are_copied() {
     if let Ok(file) = std::env::var("N64_RDP_RESULTS") {
         assert_eq!(gpus.len(), 1, "results are for one device");
         std::fs::write(file, lines).unwrap();
+    }
+}
+
+#[test]
+fn a_batch_without_enough_room_is_an_error_and_changes_no_memory() {
+    for (name, _, gpu) in gpus() {
+        let mut list = List::default();
+        list.color_image(0, 2, 64, 0x2000).scissor(0, 0, 64 * 4, 64 * 4, 0, 0);
+        list.modes(&Modes { cycle: 3, ..Modes::default() }).fill_color(0x1234_5678);
+        // It covers 8 by 8 squares.
+        list.fill_rectangle(0, 0, 63 * 4, 63 * 4).sync_full();
+        for (limit, fits) in [(64, true), (63, false), (1, false), (0, false)] {
+            let (mut rdp, mut memory) = Rdp::new(&gpu, 0x40_0000).unwrap();
+            rdp.limit_squares(limit).unwrap();
+            memory.write(0..0x1_0000).fill(0x5A);
+            let before = (memory.bytes().to_vec(), memory.ninth().to_vec());
+            rdp.commands(&list.words, &mut memory).unwrap();
+            let result = rdp.finish(&mut memory);
+            if fits {
+                result.unwrap();
+                assert_ne!(memory.bytes(), before.0, "{name}: limit {limit}");
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert!(!error.device_lost, "{name}: {error}");
+            assert!(
+                memory.bytes() == before.0 && memory.ninth() == before.1,
+                "{name}: limit {limit}"
+            );
+            // Nothing goes on after that.
+            assert_eq!(rdp.commands(&list.words, &mut memory), Err(error.clone()));
+            assert_eq!(rdp.finish(&mut memory), Err(error.clone()));
+            assert_eq!(rdp.save(&mut memory), Err(error));
+            assert!(memory.bytes() == before.0, "{name}: limit {limit}");
+        }
+    }
+}
+
+/// A 16-bit image of 32 by 32 pixels at `address`, filled with one color.
+fn filled(address: u32, color: u32) -> Vec<u64> {
+    let mut list = List::default();
+    list.color_image(0, 2, 32, address).scissor(0, 0, 32 * 4, 32 * 4, 0, 0);
+    list.modes(&Modes { cycle: 3, ..Modes::default() }).fill_color(color).fill_rectangle(
+        0,
+        0,
+        31 * 4,
+        31 * 4,
+    );
+    list.words
+}
+
+#[test]
+fn a_state_can_be_loaded_before_or_after_the_console_s_bytes_with_commands_still_pending() {
+    for (name, _, gpu) in gpus() {
+        for (submitted, state_first) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let what = format!("{name}: submitted {submitted}, state first {state_first}");
+            let (mut rdp, mut memory) = Rdp::new(&gpu, 0x40_0000).unwrap();
+            rdp.commands(&filled(0x2000, 0x1111_2222), &mut memory).unwrap();
+            let state = rdp.save(&mut memory).unwrap();
+            let bytes = memory.bytes().to_vec();
+            assert_eq!(bytes[0x2000..0x2004], [0x11, 0x11, 0x22, 0x22], "{what}");
+
+            // Work that must not reach memory any more, in the same pages and in others.
+            let mut later = filled(0x2000, 0xAAAA_AAAA);
+            later.extend(filled(0x8000, 0xBBBB_BBBB));
+            if submitted {
+                later.push(0x29 << 56);
+            }
+            rdp.commands(&later, &mut memory).unwrap();
+            assert!(!rdp.pending().is_empty());
+            let mut loaded = bytes.clone();
+            loaded[0x2000..0x2800].fill(0x77);
+            loaded[0x9000..0x9010].fill(0x99);
+            if state_first {
+                rdp.load(&state, &mut memory).unwrap();
+            }
+            memory.write(0..0x40_0000).copy_from_slice(&loaded);
+            if !state_first {
+                rdp.load(&state, &mut memory).unwrap();
+            }
+            assert!(rdp.pending().is_empty() && rdp.pending_writes().is_empty(), "{what}");
+            rdp.finish(&mut memory).unwrap();
+            assert!(memory.bytes() == loaded, "{what}: the console's bytes changed");
+            assert_eq!(rdp.save(&mut memory).unwrap(), state, "{what}");
+
+            // The GPU has the loaded bytes too: this draws only a part of a page, and the rest of it stays.
+            let mut part = List::default();
+            part.color_image(0, 2, 32, 0x2000).scissor(0, 0, 32 * 4, 32 * 4, 0, 0);
+            part.modes(&Modes { cycle: 3, ..Modes::default() })
+                .fill_color(0x3333_3333)
+                .fill_rectangle(0, 0, 31 * 4, 0);
+            rdp.commands(&part.words, &mut memory).unwrap();
+            rdp.finish(&mut memory).unwrap();
+            loaded[0x2000..0x2040].fill(0x33);
+            assert!(memory.bytes() == loaded, "{what}: the GPU had other bytes");
+        }
+    }
+}
+
+#[test]
+fn a_list_goes_on_from_a_state_in_its_middle_as_if_nothing_had_happened() {
+    let scenes = lists::all(1);
+    for (name, _, gpu) in gpus() {
+        for scene in scenes.iter().filter(|s| {
+            ["loads-0", "reused-0", "triangles7-0", "noise7-0"].contains(&s.name.as_str())
+        }) {
+            let expected = run(&gpu, scene, false);
+            let words: Vec<u64> = scene
+                .steps
+                .iter()
+                .flat_map(
+                    |s| if let Step::Commands(words) = s { words.clone() } else { Vec::new() },
+                )
+                .collect();
+            let mut cuts = vec![0];
+            while let Some(first) = words.get(*cuts.last().unwrap()) {
+                cuts.push(cuts.last().unwrap() + n64_rdp::length(*first));
+            }
+            let middle = cuts[cuts.len() / 2];
+            let (mut rdp, mut memory) = Rdp::new(&gpu, scene.size).unwrap();
+            for step in &scene.steps {
+                if let Step::Write(address, bytes) = step {
+                    memory.write(*address..address + bytes.len() as u32).copy_from_slice(bytes);
+                }
+            }
+            rdp.commands(&words[..middle], &mut memory).unwrap();
+            let state = rdp.save(&mut memory).unwrap();
+            // Through a stream, into a new RDP.
+            let mut io = StateIo::save();
+            state.clone().state(&mut io);
+            let mut read = RdpState::default();
+            let mut io = StateIo::load(io.into_bytes());
+            read.state(&mut io);
+            assert_eq!(io.failed(), None);
+            assert_eq!(read, state);
+            let (mut second, mut copy) = Rdp::new(&gpu, scene.size).unwrap();
+            copy.write(0..scene.size).copy_from_slice(memory.bytes());
+            second.load(&read, &mut copy).unwrap();
+            assert_eq!(second.save(&mut copy).unwrap(), state, "{} on {name}", scene.name);
+            second.commands(&words[middle..], &mut copy).unwrap();
+            let end = second.save(&mut copy).unwrap();
+            let sums = [checksum(copy.bytes()), checksum(copy.ninth()), checksum(end.tmem())];
+            assert_eq!(sums, expected, "{} on {name}", scene.name);
+
+            // Another size refuses it, and nothing changes.
+            let other = if scene.size == 0x40_0000 { 0x80_0000 } else { 0x40_0000 };
+            let (mut third, mut memory) = Rdp::new(&gpu, other).unwrap();
+            let before = third.save(&mut memory).unwrap();
+            assert!(third.load(&state, &mut memory).is_err());
+            assert_eq!(third.save(&mut memory).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn after_a_reset_only_memory_is_left_and_another_rdp_s_memory_is_refused() {
+    for (name, _, gpu) in gpus() {
+        let (mut rdp, mut memory) = Rdp::new(&gpu, 0x40_0000).unwrap();
+        let new = rdp.save(&mut memory).unwrap();
+        let mut list = filled(0x2000, 0x1234_1234);
+        list.extend(
+            &lists::all(1)[0]
+                .steps
+                .iter()
+                .find_map(|s| if let Step::Commands(w) = s { Some(w.clone()) } else { None })
+                .unwrap(),
+        );
+        rdp.commands(&list, &mut memory).unwrap();
+        rdp.reset(&mut memory).unwrap();
+        assert_eq!(memory.bytes()[0x2000..0x2004], [0x12, 0x34, 0x12, 0x34], "{name}");
+        memory.write_ninth(0..0x40_0000 / 8).fill(0xFF);
+        assert_eq!(rdp.save(&mut memory).unwrap(), new, "{name}");
+
+        let (mut other, mut its_memory) = Rdp::new(&gpu, 0x40_0000).unwrap();
+        assert!(
+            rdp.finish(&mut its_memory).is_err() && rdp.commands(&list, &mut its_memory).is_err()
+        );
+        assert!(other.save(&mut memory).is_err());
+        // That was a wrong call, and both go on with their own memory.
+        rdp.finish(&mut memory).unwrap();
+        other.finish(&mut its_memory).unwrap();
+        assert!(Rdp::new(&gpu, 0x20_0000).is_err() && Rdp::new(&gpu, 0).is_err());
+    }
+}
+
+/// One frame as games draw it: 320 by 240 with 16 bits, cleared color and depth, and 1,600 triangles with shade, a perspective texture,
+/// depth and antialiasing, with a new texture after each 50 of them. Most are about 20 pixels wide.
+fn typical_frame(seed: u64) -> Vec<u64> {
+    let mut r = lists::Random(seed);
+    let mut list = List::default();
+    let fill = Modes { cycle: 3, ..Modes::default() };
+    for (address, color) in [(0x20_0000, 0xFFFC_FFFC), (0x10_0000, 0x0001_0001)] {
+        list.color_image(0, 2, 320, address).scissor(0, 0, 320 * 4, 240 * 4, 0, 0);
+        list.modes(&fill).fill_color(color).fill_rectangle(0, 0, 319 * 4, 239 * 4).pipe_sync();
+    }
+    list.depth_image(0x20_0000);
+    for group in 0..32u64 {
+        list.texture_image(0, 2, 32, 0x30_0000 + group as u32 * 0x800);
+        list.tile(7, [0, 2], 8, 0, 0, [0; 4], [0; 4]).tile_area(0x34, 7, [0, 0, 31 * 4, 31 * 4]);
+        list.tile(0, [0, 2], 8, 0, 0, [0, 0, 5, 0], [0, 0, 5, 0]).tile_area(
+            0x32,
+            0,
+            [0, 0, 31 * 4, 31 * 4],
+        );
+        // Opaque, and for each fourth group blended with what is there.
+        let clear = group % 4 == 3;
+        list.modes(&Modes {
+            cycle: group % 2,
+            perspective: 1,
+            sample: 1,
+            bilerp0: 1,
+            bilerp1: 1,
+            dither_alpha: 3,
+            blend: 0x0050,
+            aa: 1,
+            read: 1,
+            z_compare: 1,
+            z_update: u64::from(!clear),
+            z_mode: if clear { 2 } else { 0 },
+            force_blend: u64::from(clear),
+            ..Modes::default()
+        });
+        list.combine_as([1, 8, 4, 7], [7, 7, 7, 4]);
+        for _ in 0..50 {
+            let (x, y) = (r.range(0, 320) as f64, r.range(0, 240) as f64);
+            let mut corner = || {
+                let mut values = [0.0; 8];
+                for value in &mut values[..4] {
+                    *value = r.below(256) as f64;
+                }
+                values[4] = r.below(1024) as f64;
+                values[5] = r.below(1024) as f64;
+                values[6] = r.range(0x2000, 0x7000) as f64;
+                values[7] = r.below(0x7000) as f64;
+                lists::Corner {
+                    x: x + r.range(-10, 11) as f64,
+                    y: y + r.range(-10, 11) as f64,
+                    values,
+                }
+            };
+            let corners = [corner(), corner(), corner()];
+            list.triangle(7, 0, 0, corners);
+        }
+        list.pipe_sync();
+    }
+    list.sync_full();
+    list.words
+}
+
+/// `cargo test --release -p n64-rdp --test gpu typical -- --ignored --nocapture`. It checks nothing but that all frames work.
+/// **The times are those of one machine,** and other programs that use the GPU change them.
+#[test]
+#[ignore = "it only measures"]
+fn how_long_a_typical_frame_takes() {
+    let choice = std::env::var(device::CHOICE).ok();
+    if gpus().is_empty() {
+        return;
+    }
+    for found in n64_rdp::Device::all().unwrap() {
+        if device::allowed(device::Kind::from_vulkan(found.kind()), found.name(), choice.as_deref())
+            .is_err()
+        {
+            continue;
+        }
+        // Off, on, on, off.
+        for robust in [false, true, true, false] {
+            let gpu = found.open_with(robust).unwrap();
+            let (mut rdp, mut memory) = Rdp::new(&gpu, 0x80_0000).unwrap();
+            let textures = lists::Random(5).bytes(0x1_0000);
+            memory.write(0x30_0000..0x31_0000).copy_from_slice(&textures);
+            let mut times = Vec::new();
+            for frame in 0..200 {
+                let list = typical_frame(frame);
+                // The game changes one texture in each frame.
+                memory.write(0x30_0000..0x30_0800).copy_from_slice(&textures[..0x800]);
+                let start = std::time::Instant::now();
+                rdp.commands(&list, &mut memory).unwrap();
+                let given = start.elapsed();
+                rdp.finish(&mut memory).unwrap();
+                times.push((start.elapsed(), given));
+            }
+            let first = times[0].0;
+            times.drain(..20);
+            times.sort();
+            let (middle, given) = times[times.len() / 2];
+            let (best, worst) = (times[0].0, times[times.len() - 1].0);
+            println!(
+                "{}: robust access {robust}: first frame {first:.1?}; frames 21 to 200: middle {middle:.2?} (of that, commands() took {given:.2?}), \
+                 from {best:.2?} to {worst:.2?}; overlaps {:?}",
+                found.name(),
+                rdp.overlaps()
+            );
+        }
     }
 }

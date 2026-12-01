@@ -329,6 +329,15 @@ impl Rdp {
         self.overlaps
     }
 
+    /// For tests: gives the binning shader room for fewer squares, so that a batch can have too many.
+    ///
+    /// # Errors
+    /// Vulkan failed.
+    #[doc(hidden)]
+    pub fn limit_squares(&mut self, limit: u32) -> Result<(), Error> {
+        self.renderer.limit_squares(limit)
+    }
+
     /// For tests: copies all of RDRAM there and back, so that a page that [`Rdp::pending`] forgot is found.
     #[doc(hidden)]
     pub fn copy_all(&mut self, all: bool) {
