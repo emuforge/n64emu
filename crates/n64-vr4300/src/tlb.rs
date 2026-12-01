@@ -65,7 +65,7 @@ pub struct Tlb {
 }
 
 impl Default for Tlb {
-    /// What the TLB has when the console is turned on is undefined (5.4.3). **Here, each entry is for an address of its own in kseg0.**
+    /// What the TLB has when the console is turned on is undefined (9.2.2). **Here, each entry is for an address of its own in kseg0.**
     /// These are never looked for, so no address finds one, or more than one.
     fn default() -> Self {
         let mut entries = [Entry::default(); 32];

@@ -61,10 +61,10 @@ pub const NO_ANSWER: u32 = u32::MAX;
 /// of EX, less time than that passes before the next one, or the bus is used.
 pub const BEHIND: u64 = 67;
 
-/// How many cycles after the last answer before the stop [`Vr4300::now`] can be, besides what the answer said. It is 13 for a store that misses
-/// the data cache, whose answer came 1 cycle before the stop: 3 for the rest of the line and 1 to the cache, 1 for
-/// the instruction's own cycle, 3 if the next address is not in the micro-TLB, and 6 until the turn of the fetch that comes then.
-/// This last time is when the processor next does something, so it is its time while the fetch waits.
+/// How far past the stop [`Vr4300::now`] can be, besides the longest answer. It is 13 for a store that misses the data
+/// cache, if its access began 1 cycle before the stop. After its answer, there are 3 for the rest of the line and 1 to the cache,
+/// 1 for the instruction's own cycle, 3 if the next address is not in the micro-TLB, and 6 until the turn of the fetch that
+/// comes then. That turn is when the processor next does something, so it is its time while the fetch waits.
 pub const AFTER_ANSWER: u64 = 13;
 
 /// How many bytes an access that goes around the caches has. Its address is a multiple of that, but for the
