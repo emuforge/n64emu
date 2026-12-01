@@ -13,5 +13,6 @@
 # Hardware and formats
 
 - [The hardware](hw/README.md)
+  - [The processor](hw/cpu.md)
   - [Floating point arithmetic](hw/fpu.md)
   - [The RSP](hw/rsp.md)
