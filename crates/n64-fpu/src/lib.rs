@@ -19,7 +19,7 @@
 //!   register's.
 //! - MOV.S and MOV.D have no function. They copy the bits, raise nothing, and leave the Cause and Flag
 //!   fields as they were (NEC's manual, 7.2.4, "Cause, Flag, and Enable Fields").
-//! - An instruction with a format that it does not have (such as CVT.S.S) gives [`unimplemented`].
+//! - An instruction with a format that it does not have (such as CVT.S.S) gives [`unimplemented()`].
 #![forbid(unsafe_code)]
 
 mod arithmetic;

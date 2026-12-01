@@ -173,6 +173,9 @@ impl Exact {
     }
 }
 
+/// An operation with two operands, as bits of either format.
+type Run<'a> = dyn Fn(u64, u64, Mode) -> (u64, Flags) + 'a;
+
 /// What happened in a run, to see that it had all of it.
 #[derive(Default, Debug)]
 struct Seen {
@@ -294,13 +297,7 @@ fn binary(shape: Shape, name: &str, a: u64, b: u64) -> Option<Exact> {
 }
 
 /// Checks one operation on two normal numbers.
-fn check_binary(
-    shape: Shape,
-    name: &str,
-    (a, b): (u64, u64),
-    seen: &mut Seen,
-    run: &dyn Fn(u64, u64, Mode) -> (u64, Flags),
-) {
+fn check_binary(shape: Shape, name: &str, (a, b): (u64, u64), seen: &mut Seen, run: &Run<'_>) {
     match binary(shape, name, a, b) {
         Some(exact) => {
             check(shape, &exact, seen, &|| format!("{name} {a:x} {b:x}"), &|mode| run(a, b, mode))
@@ -319,7 +316,7 @@ fn check_arithmetic(
     shape: Shape,
     seed: u64,
     count: u32,
-    operations: &[(&str, &dyn Fn(u64, u64, Mode) -> (u64, Flags))],
+    operations: &[(&str, &Run<'_>)],
     sqrt: &dyn Fn(u64, Mode) -> (u64, Flags),
 ) {
     let mut random = Random(seed);
@@ -367,10 +364,8 @@ fn check_single(seed: u64, count: u32) {
         };
         (name, run)
     });
-    let operations: Vec<(&str, &dyn Fn(u64, u64, Mode) -> (u64, Flags))> = functions
-        .iter()
-        .map(|(name, run)| (*name, run as &dyn Fn(u64, u64, Mode) -> (u64, Flags)))
-        .collect();
+    let operations: Vec<(&str, &Run<'_>)> =
+        functions.iter().map(|(name, run)| (*name, run as &Run<'_>)).collect();
     check_arithmetic(S, seed, count, &operations, &|a, mode| {
         let outcome = n64_fpu::sqrt_s(a as u32, mode);
         (u64::from(outcome.bits), outcome.flags)
@@ -385,10 +380,8 @@ fn check_double(seed: u64, count: u32) {
         };
         (name, run)
     });
-    let operations: Vec<(&str, &dyn Fn(u64, u64, Mode) -> (u64, Flags))> = functions
-        .iter()
-        .map(|(name, run)| (*name, run as &dyn Fn(u64, u64, Mode) -> (u64, Flags)))
-        .collect();
+    let operations: Vec<(&str, &Run<'_>)> =
+        functions.iter().map(|(name, run)| (*name, run as &Run<'_>)).collect();
     check_arithmetic(D, seed, count, &operations, &|a, mode| {
         let outcome = n64_fpu::sqrt_d(a, mode);
         (outcome.bits, outcome.flags)

@@ -169,7 +169,7 @@ fn overflow<F: Format>(negative: bool, rounding: Rounding) -> Outcome<u64> {
 ///
 /// With FS set and neither the underflow nor the inexact exception enabled, it is flushed, and raises
 /// both. Otherwise the processor leaves it to software (8.2.6, and note 2 of table 8-2, which
-/// stands at another row). 7.2.4 says "illegal" where these say "inexact".
+/// stands at another row). 7.2.4 and 8.2.2 say "illegal" where these say "inexact".
 ///
 /// **A result that a denormal number could hold exactly is no exception to this.** 7.2.4 and 8.2.7 speak of any
 /// denormal result.
