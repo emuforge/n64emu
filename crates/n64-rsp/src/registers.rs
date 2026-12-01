@@ -108,20 +108,14 @@ impl Rsp {
     }
 
     /// Writes a word there. It runs up to this time first, and what the write starts comes after `at`:
-    /// the first step is at `at + 1` at the earliest.
+    /// the first step is at `at + 1` at the earliest, and so is the end of a DMA's first row.
     ///
-    /// `value` is all that is on the 32 lines of the bus. **All of it is written, whatever `mask` says,**
-    /// also for a store of one or two bytes. So the console has to put on the other lines
-    /// what the processor does.
-    pub fn write<B: Bus + ?Sized>(
-        &mut self,
-        at: u64,
-        address: u32,
-        value: u32,
-        mask: u32,
-        bus: &mut B,
-    ) {
-        let _ = mask;
+    /// **`value` is all 32 lines of the bus, as the processor drove them, and all of it is written,** also for a
+    /// store of one or two bytes. The console makes it from the size and the address of the access. n64brew's page
+    /// `Memory_map` says that the RCP ignores the size, and the base's RSP writes whole words too.
+    ///
+    /// Writes to the program counter while the RSP runs take effect at its next step, as in the base.
+    pub fn write<B: Bus + ?Sized>(&mut self, at: u64, address: u32, value: u32, bus: &mut B) {
         self.run_to(at, bus);
         let index = (address & 0xffc) as usize;
         match address >> 18 & 3 {

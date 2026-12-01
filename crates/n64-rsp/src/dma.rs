@@ -16,8 +16,7 @@
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //
 // What emuforge changed is under MPL-2.0 (COPYING): it is in Rust. Each row starts at the exact
-// time at which the one before it ended, RDRAM is used at a row's start, and the console says how
-// long it takes.
+// time at which the one before it ended, and the console says how long it takes.
 
 //! The DMA between RDRAM and the RSP's memories. A transfer has rows, with a gap in RDRAM after
 //! each. A second one can wait until the first has ended.
@@ -55,6 +54,13 @@ pub struct Transfer {
     pub count: u8,
 }
 
+impl Transfer {
+    /// The bytes in a row: 8 to 4096.
+    fn bytes(&self) -> usize {
+        usize::from(self.length & 0xff8) + 8
+    }
+}
+
 /// What the length registers say after a transfer.
 const LENGTH_AFTER: u16 = 0xff8;
 /// RDRAM addresses have 24 bits.
@@ -71,10 +77,9 @@ pub struct Dma {
     pub busy: Direction,
     /// Which way the one that waits goes.
     pub full: Direction,
-    /// When its row ends, or `u64::MAX`.
+    /// When its row ends, or `u64::MAX`. This has the time that [`Bus::dma_time`] gave when the row
+    /// started, which is when [`Dma::busy`] was set or the row before it ended. `current` has what the row started with until it ends.
     pub due: u64,
-    /// What a row brings from RDRAM. It is in its memory when the row ends.
-    pub row: Box<[u8; 4096]>,
 }
 
 impl Default for Dma {
@@ -85,14 +90,13 @@ impl Default for Dma {
             busy: Direction::None,
             full: Direction::None,
             due: u64::MAX,
-            row: Box::new([0; 4096]),
         }
     }
 }
 
 state_enum!(Direction { None, Read, Write });
 state_struct!(Transfer { imem, address, ram_address, length, skip, count });
-state_struct!(Dma { pending, current, busy, full, due, row });
+state_struct!(Dma { pending, current, busy, full, due });
 
 impl Dma {
     /// Whether a transfer runs.
@@ -106,8 +110,11 @@ impl Dma {
     }
 }
 
-/// How many RCP cycles a row of this many bytes takes when nothing else uses RDRAM: 8 bytes in each
-/// cycle, as in the base. [`Bus::dma_read`] and [`Bus::dma_write`] can use it.
+/// How many RCP cycles a row of this many bytes takes when nothing else uses RDRAM, as in the base:
+/// 8 bytes in each cycle. [`Bus::dma_time`] can use it.
+///
+/// **This is all of the time of a row.** The base has no more time for starting a transfer, or between
+/// two rows or transfers, and neither the RSP nor this function adds any. Whether the console has such a gap is not known.
 #[must_use]
 pub const fn row_cycles(bytes: usize) -> u32 {
     (bytes as u32).div_ceil(8)
@@ -143,43 +150,48 @@ impl Rsp {
         }
     }
 
-    /// Starts a row. RDRAM is read or written now, and the RSP's memory is read now or written at
-    /// the row's end.
+    /// Starts a row, which only finds out when it ends. It takes one cycle at least.
     fn start_row<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
-        let Dma { current, busy, row, due, .. } = &mut self.dma;
-        let bytes = usize::from(current.length & 0xff8) + 8;
-        let ram = current.ram_address % RAM_END;
-        // A row can go past the last address that its register can have, and goes on at 0.
-        let split = bytes.min((RAM_END - ram) as usize);
-        let (before, after) = row[..bytes].split_at_mut(split);
-        let cycles = if *busy == Direction::Write {
-            let memory = if current.imem { &self.imem } else { &self.dmem };
-            for (n, byte) in before.iter_mut().chain(after.iter_mut()).enumerate() {
-                *byte = memory[(usize::from(current.address) + n) & 0xfff];
-            }
-            let first = bus.dma_write(at, ram, before);
-            first.saturating_add(if after.is_empty() { 0 } else { bus.dma_write(at, 0, after) })
-        } else {
-            let first = bus.dma_read(at, ram, before);
-            first.saturating_add(if after.is_empty() { 0 } else { bus.dma_read(at, 0, after) })
-        };
-        *due = at.saturating_add(u64::from(cycles.max(1)));
+        let Dma { current, busy, due, .. } = &mut self.dma;
+        let write = *busy == Direction::Write;
+        let time = bus.dma_time(at, current.ram_address % RAM_END, current.bytes(), write);
+        *due = at.saturating_add(u64::from(time.max(1)));
     }
 
-    /// The row ends that [`Dma::due`] is for. The next one starts, or the next transfer.
+    /// The row ends that [`Dma::due`] is for, and all of it is copied. The next one starts, or the
+    /// next transfer.
     pub(crate) fn finish_row<B: Bus + ?Sized>(&mut self, bus: &mut B) {
         let at = self.dma.due;
-        let Dma { current, busy, row, .. } = &mut self.dma;
-        let bytes = usize::from(current.length & 0xff8) + 8;
-        if *busy == Direction::Read {
-            let memory = if current.imem { &mut self.imem } else { &mut self.dmem };
-            for (n, &byte) in row[..bytes].iter().enumerate() {
-                memory[(usize::from(current.address) + n) & 0xfff] = byte;
+        let Dma { current, busy, .. } = &mut self.dma;
+        let bytes = current.bytes();
+        let start = usize::from(current.address & 0xfff);
+        let ram = current.ram_address % RAM_END;
+        let memory = if current.imem { &mut self.imem } else { &mut self.dmem };
+        let write = *busy == Direction::Write;
+        if let Some(row) = memory.get_mut(start..start + bytes) {
+            if write {
+                bus.dma_write(at, ram, row);
+            } else {
+                bus.dma_read(at, ram, row);
             }
-            if current.imem {
-                for n in (0..bytes).step_by(4) {
-                    self.cache.changed(usize::from(current.address) + n);
-                }
+        } else {
+            // It goes on at the memory's start.
+            let mut row = [0; 4096];
+            let row = &mut row[..bytes];
+            let split = 4096 - start;
+            if write {
+                row[..split].copy_from_slice(&memory[start..]);
+                row[split..].copy_from_slice(&memory[..bytes - split]);
+                bus.dma_write(at, ram, row);
+            } else {
+                bus.dma_read(at, ram, row);
+                memory[start..].copy_from_slice(&row[..split]);
+                memory[..bytes - split].copy_from_slice(&row[split..]);
+            }
+        }
+        if current.imem && !write {
+            for n in (0..bytes).step_by(4) {
+                self.cache.changed(start + n);
             }
         }
         current.address = current.address.wrapping_add(bytes as u16) & 0xfff;

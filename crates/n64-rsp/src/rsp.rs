@@ -94,7 +94,11 @@ impl Rsp {
         Self::default()
     }
 
-    /// Makes it as it is at power-on, but at this time. It does not tell the bus about the interrupt.
+    /// Makes it as it is at power-on, but at this time. As in the base, a DMA is gone, also in the middle of a row, and nothing
+    /// of that row is copied. It makes no call of the [`Bus`](crate::Bus), so the console has to clear the interrupt and what it knows of
+    /// that row itself. What a reset in the middle of a row does on the console is not known.
+    ///
+    /// **Halting does not stop a DMA,** as in the base.
     pub fn reset(&mut self, at: u64) {
         *self = Self { clock: at, ..Self::default() };
     }

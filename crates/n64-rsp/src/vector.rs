@@ -56,8 +56,8 @@ impl Lanes {
     #[inline(always)]
     pub fn from_bytes(bytes: [u8; 16]) -> Self {
         let mut lanes = [0; 8];
-        for (lane, pair) in lanes.iter_mut().zip(bytes.chunks_exact(2)) {
-            *lane = u16::from_be_bytes([pair[0], pair[1]]);
+        for (lane, pair) in lanes.iter_mut().zip(bytes.as_chunks().0) {
+            *lane = u16::from_be_bytes(*pair);
         }
         Self(lanes)
     }
