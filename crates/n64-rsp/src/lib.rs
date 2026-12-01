@@ -12,7 +12,28 @@
 //! - `next_event(&self) -> Option<u64>`: the first time at which something outside could see it do something by
 //!   itself (an interrupt, a DMA that ends, a change to its status). **Too early is fine, and too late never.**
 //! - Room for a second way to run it that gives the same state (a recompiler, in a crate of its own).
+//!
+//! **How its parts are split,** so that a recompiler can be added later: [`decode`] says what each instruction is and what it uses, [`pipeline`]
+//! how long it takes, and [`vector`], [`transfer`] and [`Rsp::execute`] what it does. Only `run` fetches and pairs them. The
+//! fields of [`Rsp`] are public for that and for tests. **The console only uses its functions.**
 #![forbid(unsafe_code)]
+
+mod cache;
+pub mod decode;
+mod divide;
+mod dma;
+mod execute;
+pub mod pipeline;
+mod registers;
+mod rsp;
+mod run;
+mod state;
+pub mod transfer;
+pub mod vector;
+
+pub use dma::{Direction, Dma, Transfer, row_cycles};
+pub use registers::Status;
+pub use rsp::{Rsp, Scalar};
 
 /// What the RSP is connected to. Each call has `at`, the RCP cycle at which it happens.
 pub trait Bus {
