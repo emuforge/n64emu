@@ -76,12 +76,14 @@ Halting the RSP does not stop a DMA. A reset does, and nothing of the row that r
 - **The core runs the RSP up to a time, in any pieces.** The state is the same as with one cycle at a time, and tests compare that with
   random programs, accesses and loaded states. What happens at that time is included, so **at the same time, the RSP goes first.** What an access
   starts comes after it: a program that is started at cycle 100 has its first step at 101.
-- **It says when it could next be seen from outside.** That is when a row ends, or when the program could reach an instruction that halts, changes
-  the status or the interrupt, starts a DMA, or uses the RDP's registers. It is found with the shortest way through the program in
-  IMEM, with two instructions in each cycle. A jump to an address in a register could go anywhere. The time can be too early, and
-  never too late. It is always later than the last time that the core ran the RSP up to.
+- **It says when it could next use anything outside.** That is never later than its first use of RDRAM, of the RDP's registers, or of its interrupt, and
+  SP_STATUS and the DMA's registers do not change before it either. It is the end of a DMA's row or the next step, whichever is first. The
+  time can be too early, and never too late. It is always later than the last time that the core ran the RSP up to. Tests check this from random states, one
+  cycle at a time.
+- **A bound that looks further ahead is only there to be counted,** with `run_to_counted`. It is the shortest way through the program
+  in IMEM to an instruction that can be seen, and the core does not use it. Only counts in games can show if it would help enough.
 - **A change of DMEM, the semaphore or the program counter is not among these.** Others can only see those with an access, and before each access
-  the RSP first runs up to its time. A program that waits for its own DMA, a signal or the semaphore has no such time of its own.
+  the RSP first runs up to its time.
 - **The state is all that the RSP has,** also in the middle of a row. What it finds ahead from IMEM is not in it.
 
 What an instruction does is kept apart from how it is found and timed, so that a recompiler can be added in a crate of its own. There is none yet.

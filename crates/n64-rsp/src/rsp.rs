@@ -106,34 +106,24 @@ impl Rsp {
     /// Forgets what it knows of IMEM, which was changed by something else.
     pub fn forget_code(&mut self) {
         self.cache.forget();
-        self.look_ahead();
     }
 
-    /// Finds out what [`Rsp::next_event`] needs to know of the program.
-    pub(crate) fn look_ahead(&mut self) {
-        if !self.status.halted {
-            self.cache.look_ahead(&self.imem);
-        }
-    }
-
-    /// The first time at which it could do something by itself that can be seen from outside, or that depends on
-    /// something outside. **Too early is fine, and too late never.** Before it, [`Rsp::run_to`] makes no call of
-    /// the [`Bus`](crate::Bus), and changes nothing of SP_STATUS or the DMA's registers. `None` is never, until something else is written.
-    /// It is always after the time that it was last run up to, so running up to it goes on.
+    /// **`next_event` is never later than the first call to any function of [`Bus`](crate::Bus).** This is so as long as only
+    /// [`Rsp::run_to`] is called. Before it, nothing of SP_STATUS or of what the DMA's registers read as changes either. `None` is
+    /// never, until something is written. It can be too early, and is always later than the last call.
     ///
-    /// - **A DMA's row ends.** Then the next one can start, and IMEM can change.
-    /// - **An instruction can do it:** BREAK, MTC0 to SP_STATUS or a length register, and any use of the RDP's
-    ///   registers. The shortest way to one of them counts, over all ways that the program in IMEM could take, with two
-    ///   instructions in each cycle. A jump to an address in a register can lead to any of them.
+    /// It is the end of the DMA's row or the next step, whichever is first. While a program runs, that is mostly one cycle ahead.
     ///
-    /// **Not among them:** the semaphore, DMEM, and the program counter. They can be seen only with
+    /// **Not among what it finds:** the semaphore, DMEM, and the program counter. They can be seen only with
     /// [`Rsp::read`], which runs up to its time first. The RSP sees what others write there in the same way.
     #[must_use]
     pub fn next_event(&self) -> Option<u64> {
+        self.earlier((!self.status.halted).then_some(self.clock))
+    }
+
+    /// The end of the DMA's row, or the time that a program could do something, whichever is first.
+    pub(crate) fn earlier(&self, program: Option<u64>) -> Option<u64> {
         let dma = self.dma.is_busy().then_some(self.dma.due);
-        let quiet = self.cache.quiet(self.scalar.pc, self.scalar.next_pc);
-        let program = (!self.status.halted && quiet != u16::MAX)
-            .then(|| self.clock.saturating_add(u64::from(quiet / 2)));
         match (dma, program) {
             (Some(dma), Some(program)) => Some(dma.min(program)),
             (dma, program) => dma.or(program),

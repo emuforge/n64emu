@@ -141,7 +141,6 @@ impl Rsp {
             }
             _ => {}
         }
-        self.look_ahead();
     }
 
     /// SP_STATUS, without any effect on it.

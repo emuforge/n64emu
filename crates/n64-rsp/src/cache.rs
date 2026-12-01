@@ -1,5 +1,6 @@
 //! What is found ahead from IMEM: what each instruction is, and how long no instruction can
-//! reach anything outside. It is not in a state, and no result depends on it.
+//! reach anything outside. It is not in a state, and no result depends on it. The second is only
+//! for [`Rsp::run_to_counted`](crate::Rsp::run_to_counted), and is not found otherwise.
 
 use crate::decode::{BRANCH, Instruction, Op, decode};
 use crate::transfer::Memory;
@@ -17,6 +18,8 @@ pub(crate) struct Cache {
     quiet: Box<[u16; COUNT]>,
     /// Whether IMEM changed after `quiet` was found.
     stale: bool,
+    /// How often `quiet` was found.
+    found: u64,
 }
 
 impl Default for Cache {
@@ -25,6 +28,7 @@ impl Default for Cache {
             decoded: Box::new([Instruction::default(); COUNT]),
             quiet: Box::new([0; COUNT]),
             stale: true,
+            found: 0,
         }
     }
 }
@@ -84,6 +88,11 @@ impl Cache {
         self.stale = true;
     }
 
+    /// How often [`Cache::look_ahead`] had something to do.
+    pub(crate) fn times_found(&self) -> u64 {
+        self.found
+    }
+
     /// How many instructions run at least, from this one on, before one that can be seen. [`Cache::look_ahead`]
     /// has to be up to date. When it is not, it is 0.
     ///
@@ -117,6 +126,7 @@ impl Cache {
             return;
         }
         self.stale = false;
+        self.found += 1;
         for index in 0..COUNT {
             self.fetch(imem, (index * 4) as u16);
         }

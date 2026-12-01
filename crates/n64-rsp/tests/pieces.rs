@@ -1,12 +1,12 @@
-//! Random programs. The result is the same in any pieces, and nothing happens before the time that
-//! `next_event` gives.
+//! Random programs. The result is the same in any pieces, and nothing happens before the times that
+//! `next_event` and `far_event` give.
 
 mod common;
 
 use common::*;
 use forge_state::{StateIo, Stateful};
-use n64_rsp::Rsp;
 use n64_rsp::decode::{BRANCH, decode};
+use n64_rsp::{Counts, Rsp};
 
 /// A program of any instructions, with more of those that can be seen from outside, and of
 /// short jumps. Few of them halt. `quiet` is 0 for that, 1 for only a few that can be seen, and 2 for none.
@@ -156,42 +156,154 @@ fn seen(rsp: &Rsp, console: &Console) -> (u32, n64_rsp::Transfer, usize) {
     (rsp.status(), rsp.dma.current, console.calls.len())
 }
 
-#[test]
-fn nothing_can_be_seen_before_the_next_event() {
+/// Steps one cycle at a time up to the time that a bound gives, and checks that nothing can be seen before. It gives the
+/// cycles that were waited for, the bounds, how many of them were exact, and how often there was none.
+fn check(quiet: u32, bound: fn(&mut Rsp) -> Option<u64>) -> [u64; 4] {
     let mut random = Random::new(2);
-    let (mut waited, mut events, mut exact, mut none) = (0, 0, 0, 0);
+    let mut counts = [0; 4];
     for round in 0..400 {
-        let (mut rsp, mut console) = start(&mut random, round % 3);
+        let (mut rsp, mut console) = start(&mut random, quiet);
         let mut at = 10;
         while at < 1500 {
-            let next = rsp.next_event();
+            let next = bound(&mut rsp);
             assert!(next.is_none_or(|next| next > at), "round {round}: {next:?} at {at}");
             let before = seen(&rsp, &console);
             let end = next.unwrap_or(u64::MAX).min(at + 100);
-            waited += end - 1 - at;
-            none += u64::from(next.is_none() && !rsp.status.halted);
+            counts[0] += end - 1 - at;
+            counts[3] += u64::from(next.is_none() && !rsp.status.halted);
             while at + 1 < end {
                 at += 1;
                 rsp.run_to(at, &mut console);
                 assert_eq!(seen(&rsp, &console), before, "round {round}: {next:?}, seen at {at}");
                 // Running ahead never makes the time earlier than what was known.
-                assert!(rsp.next_event().is_none_or(|now| next.is_some_and(|next| now >= next)));
+                assert!(bound(&mut rsp).is_none_or(|now| next.is_some_and(|next| now >= next)));
             }
             at += 1;
             rsp.run_to(at, &mut console);
             if next == Some(at) {
-                events += 1;
-                exact += u64::from(seen(&rsp, &console) != before);
+                counts[1] += 1;
+                counts[2] += u64::from(seen(&rsp, &console) != before);
             }
             if random.below(8) == 0 {
                 access(&mut rsp, &mut console, at, random.next(), random.next());
             }
         }
     }
-    println!(
-        "{waited} cycles before {events} events, of which {exact} could be seen, and {none} times there was none"
-    );
-    assert!(waited > 100_000 && events > 10_000 && exact > 1000 && none > 10);
+    counts
+}
+
+#[test]
+fn nothing_can_be_seen_before_the_next_event() {
+    for quiet in 0..3 {
+        let [waited, bounds, exact, _] = check(quiet, |rsp| rsp.next_event());
+        assert!(waited > 10_000 && bounds > 10_000 && exact > 1000, "{waited} {bounds} {exact}");
+    }
+}
+
+#[test]
+fn nothing_can_be_seen_before_the_far_event() {
+    for quiet in 0..3 {
+        let [waited, bounds, exact, none] = check(quiet, Rsp::far_event);
+        println!("far, {quiet}: {waited} {bounds} {exact} {none}");
+        assert!(waited > 50_000);
+        // Programs in which nothing is seen have a bound only with a DMA, or after their IMEM was changed.
+        let least = if quiet == 2 { [100, 100, 100] } else { [1000, 400, 0] };
+        assert!(bounds > least[0] && exact > least[1] && none >= least[2]);
+    }
+}
+
+/// The words in the documentation of `next_event`, for each function by itself, from random states. The bounds
+/// are asked for once, and not again.
+#[test]
+fn next_event_is_never_later_than_the_first_call_to_any_function_of_bus() {
+    let mut random = Random::new(6);
+    let mut first_calls = [0; 6];
+    let mut exact = [0; 2];
+    for round in 0..3000 {
+        let (mut rsp, mut console) = start(&mut random, round % 2);
+        // A state in the middle of a program, with a DMA or after an access in some.
+        let mut at = 10 + u64::from(random.below(200));
+        rsp.run_to(at, &mut console);
+        for _ in 0..random.below(5) {
+            access(&mut rsp, &mut console, at, random.next(), random.next());
+        }
+        let bounds = [rsp.next_event(), rsp.far_event()];
+        console.calls.clear();
+        let end = at + 300;
+        while at < end {
+            at += 1;
+            rsp.run_to(at, &mut console);
+        }
+        let mut seen = [false; 6];
+        for (time, call) in &console.calls {
+            let function = match call {
+                Call::Time(..) => 0,
+                Call::Read(..) => 1,
+                Call::Write(..) => 2,
+                Call::ReadDpc(..) => 3,
+                Call::WriteDpc(..) => 4,
+                Call::Interrupt(..) => 5,
+            };
+            if !core::mem::replace(&mut seen[function], true) {
+                first_calls[function] += 1;
+                for bound in bounds {
+                    let bound = bound.expect("there is a call, so there has to be an event");
+                    assert!(bound <= *time, "round {round}: {call:?} at {time} before {bound}");
+                }
+            }
+        }
+        if let Some((time, _)) = console.calls.first() {
+            for (exact, bound) in exact.iter_mut().zip(bounds) {
+                *exact += u64::from(bound == Some(*time));
+            }
+        }
+    }
+    println!("first calls of each function: {first_calls:?}; exact bounds: {exact:?}");
+    assert!(first_calls.iter().all(|&count| count > 100), "{first_calls:?}");
+    assert!(exact.iter().all(|&count| count > 100), "{exact:?}");
+}
+
+#[test]
+fn counting_changes_nothing() {
+    let mut random = Random::new(7);
+    for quiet in 0..3 {
+        let mut counts = Counts::default();
+        for _ in 0..100 {
+            let (mut rsp, mut console) = start(&mut random, quiet);
+            let (mut other, mut its_console) = (rsp.clone(), console.clone());
+            let mut at = 10;
+            for _ in 0..20 {
+                at += u64::from(random.below(200));
+                rsp.run_to(at, &mut console);
+                other.run_to_counted(at, &mut its_console, &mut counts);
+                assert!(rsp == other && console == its_console);
+                let (kind, value) = (random.next(), random.next());
+                access(&mut rsp, &mut console, at, kind, value);
+                access(&mut other, &mut its_console, at, kind, value);
+            }
+        }
+        let Counts { cycles, near_stops, far_stops, found } = counts;
+        println!("{quiet}: {counts:?}");
+        assert!(far_stops > 0 && far_stops < near_stops && near_stops < cycles && found > 100);
+    }
+}
+
+#[test]
+fn the_counts_are_the_stops_of_each_bound() {
+    let (mut rsp, mut console) = (Rsp::new(), Console::default());
+    // Eight plain instructions, one in each step, and then one that is seen. Then the same again.
+    let mut part = vec![NOP; 8];
+    part.push(mfc0(1, 11));
+    load(&mut rsp, &mut console, 0, &[part.clone(), part, vec![BREAK]].concat());
+    rsp.write(0, STATUS, 1, &mut console);
+    let mut counts = Counts::default();
+    for at in [3, 3, 7, 1000] {
+        rsp.run_to_counted(at, &mut console, &mut counts);
+    }
+    assert_eq!((counts.cycles, counts.near_stops, counts.found), (19, 19, 1));
+    // The bound is half of the way, again and again, as it expects two instructions in each step.
+    assert!(counts.far_stops >= 3 && counts.far_stops < 19, "{counts:?}");
+    assert_eq!(console.calls, [(9, Call::ReadDpc(3)), (18, Call::ReadDpc(3))]);
 }
 
 #[test]
@@ -230,21 +342,21 @@ fn the_next_event_is_later_than_any_call() {
 }
 
 #[test]
-fn loops_that_wait_for_the_dma_or_the_semaphore_have_no_event_of_their_own() {
+fn loops_that_wait_for_the_dma_or_the_semaphore_have_no_far_event_of_their_own() {
     for register in [4, 5, 6, 7] {
         let (mut rsp, mut console) = (Rsp::new(), Console::default());
         load(&mut rsp, &mut console, 0, &[mfc0(1, register), bne(1, 0, -2), NOP, j(0), NOP]);
         rsp.write(0, STATUS, 1, &mut console);
-        assert_eq!(rsp.next_event(), None);
+        assert_eq!(rsp.far_event(), None);
         rsp.write(100, DMA_READ, 0x7f, &mut console);
-        assert_eq!(rsp.next_event(), Some(116));
+        assert_eq!(rsp.far_event(), Some(116));
     }
     // But one that waits for the RDP has.
     let (mut rsp, mut console) = (Rsp::new(), Console::default());
     load(&mut rsp, &mut console, 0, &[NOP, NOP, NOP, NOP, mfc0(1, 11), BREAK]);
     rsp.write(0, STATUS, 1, &mut console);
     // Two instructions in each cycle is the most, so it can be too early.
-    assert_eq!(rsp.next_event(), Some(3));
+    assert_eq!(rsp.far_event(), Some(3));
     rsp.run_to(100, &mut console);
     assert_eq!(console.calls, [(5, Call::ReadDpc(3))]);
 }
@@ -255,7 +367,7 @@ fn a_jump_to_a_register_can_lead_to_anything() {
     load(&mut rsp, &mut console, 0, &[NOP, NOP, NOP, NOP, jr(1), NOP, j(0x18), NOP, BREAK]);
     rsp.write(0, STATUS, 1, &mut console);
     // Six instructions before the one that it jumps to.
-    assert_eq!(rsp.next_event(), Some(4));
+    assert_eq!(rsp.far_event(), Some(4));
 }
 
 #[test]
@@ -273,5 +385,6 @@ fn no_input_makes_it_panic() {
         }
         rsp.run_to(2000, &mut console);
         assert!(rsp.next_event().is_none_or(|next| next > 2000));
+        assert!(rsp.far_event().is_none_or(|next| next > 2000));
     }
 }
