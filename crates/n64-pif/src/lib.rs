@@ -95,9 +95,10 @@ pub struct Counts {
     pub joybus_flags: u64,
     /// Exchanges that no longer fitted, as the game changed the frame after it was taken apart.
     pub frames_changed: u64,
-    /// Frames and challenges that were written before the game ended the boot. They wait for that.
+    /// Writes before the game ended the boot that had the bit for a frame or a challenge. They are not looked at
+    /// until then, **which is a guess. A game that uses the joybus that early would show that it is wrong.**
     pub commands_before_boot_ended: u64,
-    /// Reads of 64 bytes then, which do not run the joybus (a guess).
+    /// Reads of 64 bytes then, which do not run the joybus. It is the same guess, and shows the same.
     pub reads_before_boot_ended: u64,
     /// **Challenges to a 6105 or 7105.** The answer is not known, so the bytes stay as they are.
     pub unanswered_challenges: u64,
@@ -259,7 +260,7 @@ impl Pif {
     }
 
     /// The SI writes a word. A write to the ROM does nothing. **Commands in the last byte are done at once:** how long they take is not
-    /// known.
+    /// known. Before the game ended the boot, only 08h does something (a guess, as for [`Pif::read_block`]).
     pub fn write_word(&mut self, at: u64, address: u32, value: u32) {
         self.store(at, address, &value.to_be_bytes());
     }
@@ -271,7 +272,8 @@ impl Pif {
     }
 
     /// The SI reads 64 bytes. **The joybus runs first, with each call.** So the console calls it once for each read, when
-    /// the read begins.
+    /// the read begins. Before the game ended the boot (08h), it does not run, and frames are not taken apart. **That is a
+    /// guess.** A game that uses the joybus before that would get no answers ([`Counts::reads_before_boot_ended`]).
     pub fn read_block(&mut self, at: u64, address: u32, outside: &mut impl Outside) -> Block {
         let wait = if self.booting {
             self.counts.reads_before_boot_ended += 1;
@@ -302,6 +304,11 @@ impl Pif {
 
     /// Does what the command byte says, and takes its bits away. The PIF looks at it all the time, so it does not matter which
     /// write set them.
+    ///
+    /// **It is a guess that frames and challenges are not looked at before the game ended the boot with 08h.** n64brew's PIF-NUS
+    /// page has one table of commands for the time of the boot, without them, and another for the time after it. If this is
+    /// wrong, a game that asks for its controllers or its EEPROM that early finds its own frame unchanged
+    /// here, with the bit still set, and no answers. It could wait for the bit, or think that nothing is plugged in.
     fn run_commands(&mut self, _at: u64) {
         let command = self.ram[RAM - 1];
         if self.booting {

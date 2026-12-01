@@ -442,6 +442,41 @@ fn power_on_turns_flashram_back_to_its_memory_and_keeps_what_is_in_it() {
     assert_eq!(read::<8>(&mut cart, 0, SAVES), [0xFF; 8]);
 }
 
+/// What one value is saved as.
+fn saved<T: Stateful>(mut value: T) -> Vec<u8> {
+    let mut io = StateIo::save();
+    io.io(&mut value);
+    io.into_bytes()
+}
+
+/// `n64-pif` has a test like this for its own kinds. A new kind goes last, and no number changes.
+#[test]
+fn each_kind_is_saved_as_the_recorded_number() {
+    let kinds = [
+        SaveKind::Nothing,
+        SaveKind::Eeprom4k,
+        SaveKind::Eeprom16k,
+        SaveKind::Sram,
+        SaveKind::Flash,
+    ];
+    assert_eq!(kinds.map(saved), [[0], [1], [2], [3], [4]]);
+    assert_eq!([Chip::Sram, Chip::Flash].map(saved), [[0], [1]]);
+    let parallel = [
+        Parallel::Auto,
+        Parallel::Quiet,
+        Parallel::Nothing,
+        Parallel::Fixed(Chip::Sram),
+        Parallel::Fixed(Chip::Flash),
+    ];
+    assert_eq!(parallel.map(saved), [[0], [1], [2], [3], [4]]);
+    let eeprom = [EepromSetup::Auto, EepromSetup::Nothing, EepromSetup::K4, EepromSetup::K16];
+    assert_eq!(eeprom.map(saved), [[0], [1], [2], [3]], "as n64-pif's Eeprom");
+    assert_eq!(CHIPS.map(saved), [[0], [1]]);
+    let found = EepromFound { used: true, large: false, written: true };
+    assert_eq!(saved(found), [1, 0, 1], "used, large, and written, as n64-pif's");
+    assert_eq!(saved(Some(Chip::Flash)), [1, 1]);
+}
+
 /// When this fails, the layout has changed: give the section a new version, go on reading the older one, and
 /// record the new number here.
 #[test]

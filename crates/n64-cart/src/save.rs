@@ -1,6 +1,6 @@
 //! What a cartridge saves to. `docs/hw/cartridges.md` has the whole design.
 
-use forge_state::state_enum;
+use forge_state::{state_enum, state_struct};
 
 use crate::Cart;
 
@@ -86,6 +86,7 @@ pub enum EepromSetup {
     /// One of 16K.
     K16,
 }
+state_enum!(EepromSetup { Auto, Nothing, K4, K16 });
 
 /// What `n64-pif` found out about the EEPROM (its `Pif::eeprom_found`). The default is that the game never used one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,6 +98,7 @@ pub struct EepromFound {
     /// It wrote a block.
     pub written: bool,
 }
+state_struct!(EepromFound { used, large, written });
 
 /// What is on both buses when the console is turned on.
 ///

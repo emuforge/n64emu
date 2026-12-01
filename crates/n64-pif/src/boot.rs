@@ -32,8 +32,9 @@ impl Cic {
     /// What [`choose`] tries, in this order.
     ///
     /// Each of the four seeds is there once, as chips with the same one cannot be told apart this way. 6102 is first, as
-    /// n64brew says that about 88% of the commercial games have it (or 7101). **The others are in the order of
-    /// their numbers, and nothing else speaks for it.**
+    /// n64brew's CIC-NUS page says that about 88% of the commercial games have it (or 7101). That makes the search
+    /// faster. **The others are in the order of their numbers, and nothing else speaks for it.** Where more than one
+    /// passes, this order also decides which one it is.
     pub const CANDIDATES: [Self; 4] = [Self::C6102, Self::C6103, Self::C6105, Self::C6106];
 
     /// The seed for the checksums of IPL2 and IPL3. All known chips have the same one for both (n64brew, PIF-NUS).
@@ -179,7 +180,9 @@ pub enum Known {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Begin {
     /// The processor's address. **A guess:** n64brew says that the boot code is copied to DMEM from 40h of the ROM, and
-    /// not where to. This is the same place in DMEM. libdragon's IPL3 expects it too (`ipl3_prod.ld`, lines 8 and 15 to 19).
+    /// not where to. This is the same place in DMEM. It fits libdragon's IPL3, which is made for DMEM at A4000000h with the
+    /// 64-byte header first (`ipl3_prod.ld`, lines 8 and 15 to 19, and `ipl3.c`, line 105). But that does not prove it: the
+    /// word at 40h there is not needed to start, so a start at 44h would work for it too.
     pub pc: u64,
     /// Its registers. s6 (22) has the seed. That its other bits are 0 is a guess.
     pub registers: [u64; 32],
