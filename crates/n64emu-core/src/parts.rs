@@ -1,0 +1,202 @@
+//! **What the console needs of the parts in other crates,** in its own words. Each of them meets the console
+//! here and nowhere else, so a change to its interface ends here too. Tests use simple parts in their place.
+//!
+//! Times are in cycles of the RCP, and in the processor's own for the processor.
+
+use std::ops::Range;
+
+use forge_state::{StateIo, Stateful};
+
+use crate::{Counter, LocalTime, Pad, Pak, Picture, bus::Bus, pi::Domain, rcp::Rcp};
+
+/// Which parts a console is made of.
+pub(crate) trait Parts: Sized {
+    type Processor: Processor<Self>;
+    type Rsp: Rsp<Self>;
+    type Rdp: Rdp;
+    type Cartridge: Cartridge;
+    type Pif: Pif;
+}
+
+/// **A state is read into something of its own first,** and checked. Only when all of them are right do
+/// they take the place of what was there.
+pub(crate) trait Kept {
+    /// What was read.
+    type Read;
+    /// What cannot be saved fails the stream.
+    fn save(&mut self, io: &mut StateIo);
+    /// Reads it, and changes nothing here. What cannot be right fails the stream.
+    fn read_state(&self, io: &mut StateIo) -> Self::Read;
+    /// # Errors
+    /// Why the part cannot go on. Only a part that uses something outside of the console has a reason.
+    fn replace(&mut self, read: Self::Read) -> Result<(), String>;
+}
+
+/// A part that is only data is read into a copy of it.
+impl<T: Stateful + Clone> Kept for T {
+    type Read = T;
+    fn save(&mut self, io: &mut StateIo) {
+        self.state(io);
+    }
+    fn read_state(&self, io: &mut StateIo) -> T {
+        let mut copy = self.clone();
+        copy.state(io);
+        copy
+    }
+    fn replace(&mut self, read: T) -> Result<(), String> {
+        *self = read;
+        Ok(())
+    }
+}
+
+/// What the processor starts with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Start {
+    pub(crate) pc: u64,
+    pub(crate) registers: [u64; 32],
+}
+
+/// **The state in which a game's own boot code begins,** after power-on or a reset. It comes from `n64-pif`, which
+/// says what is known of it. The PIF has its own part of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Boot {
+    pub(crate) start: Start,
+    /// What DMEM and then IMEM have, 4 KiB each.
+    pub(crate) rsp: Box<[u8; 0x2000]>,
+    /// The PI's settings for domain 1.
+    pub(crate) domain: Domain,
+}
+
+/// The processor. **It leads:** it calls [`Bus`] for each access that leaves its caches.
+pub(crate) trait Processor<P: Parts>: Kept {
+    /// Starts at this cycle, when the console is turned on or gets an NMI.
+    fn start(&mut self, at: u64, start: &Start, nmi: bool);
+    /// Runs until its time is [`Bus::stop_at`] or later, which each call to the bus can make earlier. **It uses the bus only
+    /// at times before that,** which never go back, and what it has to do later waits for the next call. Its own time can
+    /// be past the stop, also when a write that waited makes the stop earlier. One that has stopped for good returns at once.
+    fn run(&mut self, bus: &mut Bus<P>);
+    /// It stops until the console is turned off.
+    fn freeze(&mut self);
+    /// The time of a state that was read.
+    fn cycle(read: &Self::Read) -> u64;
+}
+
+/// The RSP, with its memories, registers and DMA. It uses [`RspBus`], which [`Rcp`] is.
+pub(crate) trait Rsp<P: Parts>: Kept {
+    /// Runs up to this time and at it.
+    fn run_to(&mut self, at: u64, bus: &mut Rcp<P>);
+    /// The first time at which it can be seen, or **use anything of the bus.** It can be too early, and never too
+    /// late. It is after the last [`Rsp::run_to`], and every call here can change it.
+    fn next_event(&self) -> u64;
+    /// What the processor reads from 04000000 to 040BFFFF.
+    fn read(&mut self, at: u64, address: u32, bus: &mut Rcp<P>) -> u32;
+    /// What it writes there, with all 32 bits as they are on SysAD.
+    fn write(&mut self, at: u64, address: u32, value: u32, bus: &mut Rcp<P>);
+    /// Its data memory, for when the processor starts the RDP on commands in it.
+    fn dmem(&self) -> &[u8; 4096];
+    /// How long a row of a DMA takes when nothing else uses the memory.
+    fn row_cycles(bytes: usize) -> u32;
+    /// Whether a state that was read can be from this time.
+    fn fits(read: &Self::Read, at: u64) -> bool;
+}
+
+/// What the RSP is connected to.
+pub(crate) trait RspBus {
+    /// How long a row of a DMA takes that starts now. It only records who uses the memory.
+    fn dma_time(&mut self, at: u64, address: u32, bytes: usize, write: bool) -> u32;
+    /// Moves a row from RDRAM, when it ends.
+    fn dma_read(&mut self, at: u64, address: u32, data: &mut [u8]);
+    /// Moves a row to RDRAM, when it ends.
+    fn dma_write(&mut self, at: u64, address: u32, data: &[u8]);
+    fn read_dpc(&mut self, at: u64, register: u8) -> u32;
+    fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]);
+    fn set_interrupt(&mut self, at: u64, on: bool);
+}
+
+/// The RDP, with the main memory that it shares with the console, and the VI's picture. **It knows no time,** and the
+/// console decides when something is done.
+pub(crate) trait Rdp: Kept {
+    /// How many 64-bit words the command has that starts with this one. It is at least 1 and at most 22.
+    fn length(first: u64) -> usize;
+    /// The memory's bytes. Where [`Rdp::pending_writes`] has them, [`Rdp::finish`] comes first.
+    fn bytes(&mut self) -> &[u8];
+    /// The same, to write to this part. Where [`Rdp::pending`] has any of it, [`Rdp::finish`] comes first.
+    fn write(&mut self, range: Range<u32>) -> &mut [u8];
+    /// The ninth bits of the 4 bytes at this address, which is a multiple of 4. The first byte's is bit 3.
+    fn ninth(&mut self, address: u32) -> u8;
+    fn set_ninth(&mut self, address: u32, bits: u8);
+    /// Whole commands.
+    ///
+    /// # Errors
+    /// Why the RDP cannot go on. It is the same for the calls below.
+    fn commands(&mut self, words: &[u64]) -> Result<(), String>;
+    /// All commands are done, and the memory is as they left it.
+    fn finish(&mut self) -> Result<(), String>;
+    /// What the commands since the last [`Rdp::finish`] could read or write. It can be too much.
+    fn pending(&self) -> &[Range<u32>];
+    /// What they could write.
+    fn pending_writes(&self) -> &[Range<u32>];
+    /// The picture of one field, with its filters. It depends on nothing but this, the memory and the state. When it is
+    /// interlaced, it has only the field's own rows. It is empty when the VI shows nothing. `rgba` has nothing else in it after.
+    fn picture(
+        &mut self,
+        registers: &[u32; 14],
+        field: u64,
+        rgba: &mut Vec<u8>,
+    ) -> Result<Picture, String>;
+}
+
+/// What is on the parallel bus.
+pub(crate) trait Cartridge: Kept {
+    /// Reads from the bus. `latched` is the address that was last put on it, and `offset` how many bytes were
+    /// already moved since then. All of `data` is filled, also where nothing answers.
+    fn read(&mut self, at: u64, latched: u32, offset: u32, data: &mut [u8]);
+    /// Writes to it, in the same way.
+    fn write(&mut self, at: u64, latched: u32, offset: u32, data: &[u8]);
+    /// What its battery keeps.
+    fn battery(&self) -> Vec<u8>;
+    /// Takes that back, and is turned on again. It comes before anything runs. When it fails, nothing changed.
+    fn load_battery(&mut self, data: &[u8]) -> Result<(), String>;
+    /// A number that changes with what the battery keeps.
+    fn battery_changes(&self) -> u64;
+    /// How often it was used in ways that have more than one meaning, with what each one is. It is not in states.
+    fn counters(&self) -> Vec<Counter>;
+}
+
+/// What the PIF does to the processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PifEvent {
+    /// The reset button was pressed. [`Pif::warns_of_reset`] has changed.
+    ResetWarning,
+    /// The processor gets an NMI, and the game's boot code starts again.
+    Nmi,
+    /// The processor stops for good.
+    Freeze,
+}
+
+/// The PIF, with all that is on its joybus.
+pub(crate) trait Pif: Kept {
+    fn read_word(&mut self, at: u64, address: u32) -> u32;
+    fn write_word(&mut self, at: u64, address: u32, value: u32);
+    fn write_block(&mut self, at: u64, address: u32, data: &[u8; 64]);
+    /// Runs the joybus, and reads. It also gives how long the PIF takes before it answers. Only a game's own read calls it.
+    fn read_block(&mut self, at: u64, address: u32, pads: &[Pad; 4]) -> ([u8; 64], u64);
+    /// The reset button is pressed or let go.
+    fn reset_button(&mut self, at: u64, pressed: bool);
+    /// When [`Pif::event`] next has something, or [`crate::time::NEVER`]. It can be too early, and never too late.
+    fn next_event(&self) -> u64;
+    /// What happens at or before this time, one at a time.
+    fn event(&mut self, at: u64) -> Option<PifEvent>;
+    /// The interrupt pin for a reset.
+    fn warns_of_reset(&self) -> bool;
+    /// Plugs a controller in or takes it out, and changes its pak. The same again changes nothing.
+    fn plug(&mut self, port: usize, plugged: bool, pak: Pak);
+    /// The motor of this port's pak runs.
+    fn rumbles(&self, port: usize) -> bool;
+    /// What the cartridge keeps on the joybus, and the paks. For the clock, this is the player's time now.
+    fn battery(&self, time: LocalTime) -> Vec<u8>;
+    /// Takes that back, and is turned on again, as for the cartridge.
+    fn load_battery(&mut self, data: &[u8]) -> Result<(), String>;
+    fn battery_changes(&self) -> u64;
+    fn counters(&self) -> Vec<Counter>;
+}

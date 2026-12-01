@@ -1,0 +1,222 @@
+//! The main memory, with the commands of the RDP that could use it.
+//!
+//! **The emulated RDP and the GPU are two things.** A command starts at a time that only the console's model
+//! decides. From then on, what it does to the memory can be seen (a guess, as when each dot is written is not known). The GPU does
+//! it whenever it can. So **before anybody reads what it could still write, or writes what it could still use, it has to finish.**
+//! Every access to the memory goes through here, so that this cannot be forgotten.
+
+use std::ops::Range;
+
+use forge_state::{StateIo, Stateful};
+
+use crate::{
+    parts::Rdp,
+    rdram::{CHIP, Channel, Chips, NO_CHIP, OVER, Ri},
+};
+
+/// How many words are kept before the RDP gets them.
+const KEPT: usize = 1024;
+
+/// The chips, the RI, and who uses the memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Bank {
+    pub(crate) chips: Chips,
+    pub(crate) ri: Ri,
+    pub(crate) channel: Channel,
+}
+
+impl Bank {
+    pub(crate) fn new(size: u32) -> Self {
+        Self { chips: Chips::new(size), ri: Ri::new(), channel: Channel::default() }
+    }
+}
+
+impl Stateful for Bank {
+    fn state(&mut self, io: &mut StateIo) {
+        self.chips.state(io);
+        self.ri.state(io);
+        self.channel.state(io);
+    }
+}
+
+fn overlaps(all: &[Range<u32>], range: &Range<u32>) -> bool {
+    all.iter().any(|other| other.start < range.end && range.start < other.end)
+}
+
+/// The memory's bytes, and the RDP that shares them.
+#[derive(Debug)]
+pub(crate) struct Memory<R> {
+    pub(crate) rdp: R,
+    size: u32,
+    /// Whole commands that have started, and that the RDP does not have yet.
+    started: Vec<u64>,
+    /// The RDP has nothing that is not finished.
+    quiet: bool,
+    /// Why the RDP cannot go on. Then the memory is not what it would have left.
+    error: Option<String>,
+}
+
+impl<R: Rdp> Memory<R> {
+    pub(crate) fn new(rdp: R, size: u32) -> Self {
+        let started = Vec::with_capacity(KEPT + 32);
+        Self { rdp, size, started, quiet: true, error: None }
+    }
+
+    pub(crate) fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Notes why the RDP cannot go on. The first reason stays.
+    pub(crate) fn fail(&mut self, why: String) {
+        self.error.get_or_insert(why);
+    }
+
+    /// All of it was replaced by a state, so that the RDP can go on if it took its part. What was wrong before no longer matters.
+    pub(crate) fn replaced(&mut self, result: Result<(), String>) {
+        self.started.clear();
+        self.quiet = true;
+        self.error = result.err();
+    }
+
+    /// A command has started.
+    pub(crate) fn start(&mut self, words: &[u64]) {
+        self.started.extend_from_slice(words);
+        if self.started.len() >= KEPT {
+            self.hand_over();
+        }
+    }
+
+    /// The RDP gets all commands that have started.
+    fn hand_over(&mut self) {
+        if self.started.is_empty() {
+            return;
+        }
+        if self.error.is_none() {
+            self.quiet = false;
+            if let Err(why) = self.rdp.commands(&self.started) {
+                self.fail(why);
+            }
+        }
+        self.started.clear();
+    }
+
+    /// Everything that has started is done.
+    pub(crate) fn finish(&mut self) {
+        self.hand_over();
+        if !self.quiet && self.error.is_none() {
+            match self.rdp.finish() {
+                Ok(()) => self.quiet = true,
+                Err(why) => self.fail(why),
+            }
+        }
+    }
+
+    /// Comes before this part is read, or written.
+    fn prepare(&mut self, range: &Range<u32>, write: bool) {
+        self.hand_over();
+        if !self.quiet {
+            let all = if write { self.rdp.pending() } else { self.rdp.pending_writes() };
+            if overlaps(all, range) {
+                self.finish();
+            }
+        }
+    }
+
+    /// The range of these bytes in the memory, if they are in it.
+    fn range(&self, place: u32, length: usize) -> Option<Range<u32>> {
+        let end = u64::from(place) + length as u64;
+        (end <= u64::from(self.size)).then_some(place..end as u32)
+    }
+
+    /// Calls `each` for each piece of these bytes that one chip answers, or none: its place in the memory, whether
+    /// it can be read right, and which of the bytes it is.
+    fn pieces(
+        &mut self,
+        bank: &mut Bank,
+        address: u32,
+        length: usize,
+        mut each: impl FnMut(&mut Self, Option<(Range<u32>, bool)>, Range<usize>),
+    ) {
+        if bank.chips.straight()
+            && let Some(range) = self.range(address, length)
+        {
+            return each(self, Some((range, true)), 0..length);
+        }
+        let mut done = 0;
+        while done < length {
+            let at = address.wrapping_add(done as u32);
+            let now = ((CHIP - at % CHIP) as usize).min(length - done);
+            let found = bank
+                .chips
+                .find(at)
+                .and_then(|(place, right)| self.range(place, now).map(|range| (range, right)));
+            if found.is_none() {
+                bank.ri.note(NO_CHIP);
+            }
+            if at >= 8 << 20 {
+                bank.ri.note(OVER);
+            }
+            each(self, found, done..done + now);
+            done += now;
+        }
+    }
+
+    /// Reads. **Where no chip answers, it reads zeros.** n64brew's RDRAM Interface page also shows some other values there
+    /// on a console. How they come about is not known, so they are not here.
+    pub(crate) fn read(&mut self, bank: &mut Bank, address: u32, data: &mut [u8]) {
+        self.pieces(bank, address, data.len(), |memory, found, part| {
+            let data = &mut data[part];
+            match found {
+                Some((range, true)) => {
+                    memory.prepare(&range, false);
+                    let range = range.start as usize..range.end as usize;
+                    match memory.rdp.bytes().get(range) {
+                        Some(bytes) => data.copy_from_slice(bytes),
+                        None => data.fill(0),
+                    }
+                }
+                _ => data.fill(0),
+            }
+        });
+    }
+
+    /// Writes. The ninth bits stay as they are, which is a guess. Where no chip answers, it is lost.
+    pub(crate) fn write(&mut self, bank: &mut Bank, address: u32, data: &[u8]) {
+        self.pieces(bank, address, data.len(), |memory, found, part| {
+            if let Some((range, _)) = found {
+                memory.prepare(&range, true);
+                let bytes = memory.rdp.write(range);
+                if bytes.len() == part.len() {
+                    bytes.copy_from_slice(&data[part]);
+                }
+            }
+        });
+    }
+
+    /// The ninth bits of the 4 bytes at a multiple of 4.
+    pub(crate) fn ninth(&mut self, bank: &mut Bank, address: u32) -> u8 {
+        let mut bits = 0;
+        self.pieces(bank, address, 4, |memory, found, _| {
+            if let Some((range, true)) = found {
+                memory.prepare(&range, false);
+                bits = memory.rdp.ninth(range.start) & 0xF;
+            }
+        });
+        bits
+    }
+
+    /// Changes those of them that are in `mask`.
+    pub(crate) fn set_ninth(&mut self, bank: &mut Bank, address: u32, bits: u8, mask: u8) {
+        self.pieces(bank, address, 4, |memory, found, _| {
+            if let Some((range, _)) = found {
+                memory.prepare(&range, true);
+                let old = memory.rdp.ninth(range.start);
+                memory.rdp.set_ninth(range.start, (old & !mask | bits & mask) & 0xF);
+            }
+        });
+    }
+}

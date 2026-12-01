@@ -5,23 +5,127 @@
 //! The core has no window, sound device, gamepad, clock or file dialog: a mode
 //! gives it input and shows what it makes. The same settings, game and input
 //! give the same output on every machine.
+//!
+//! **What a front end does:**
+//! 1. [`Console::new`] with a game's file and [`Options`], and [`Console::load_battery`] with what was kept.
+//! 2. [`Console::run_frame`] with what is held, for each frame. Then [`Console::picture`] and [`Console::sound`], if they are
+//!    wanted. **Neither changes the console,** so a frame that nobody looks at leaves the same state.
+//! 3. [`Weaver`], to put the fields of interlaced pictures together.
+//! 4. [`Console::battery`], when [`Console::battery_changes`] is another number than before, and at the end.
+//!
+//! `docs/architecture.md` says how it is put together.
 #![forbid(unsafe_code)]
+// Until the processor is joined, only tests call what it uses (`joined.rs`).
+#![cfg_attr(not(test), allow(dead_code))]
 
-/// What has to be the same for two runs to be the same.
+mod ai;
+mod bus;
+mod console;
+mod dpc;
+mod joined;
+mod machine;
+mod memory;
+mod mi;
+mod parts;
+mod pi;
+mod rcp;
+mod rdram;
+mod settings;
+mod si;
+#[cfg(test)]
+mod tests;
+mod time;
+mod timing;
+mod vi;
+mod weaver;
+
+use forge_state::state_enum;
+
+pub use ai::SOUND_RATE;
+pub use bus::Stops;
+pub use console::{Console, Graphics, Loaded, Options};
+pub use settings::{BUTTONS, Button, SETTINGS, STICK, Setting};
+pub use weaver::Weaver;
+
+/// What has to be the same for two runs to be the same, besides the game, the settings and the input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PowerOn {
-    /// What every byte of RAM holds when the console is turned on.
+    /// What every byte of RAM holds when the console is turned on. **What it really holds is not known, so this is a choice.** The ninth
+    /// bits are as the RDP's crate has them.
     pub ram_fill: u8,
     /// What the console's random numbers, if it has any, start from.
     pub seed: u64,
+    /// The player's time when the console is turned on, for a cartridge with a clock. It goes on with the console's
+    /// own time.
+    pub time: LocalTime,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The player's date and time of day: seconds since the start of 1970, **in local time.** The core never asks the computer for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalTime(pub i64);
 
-    #[test]
-    fn two_consoles_are_turned_on_alike_by_default() {
-        assert_eq!(PowerOn::default(), PowerOn { ram_fill: 0, seed: 0 });
-    }
+/// Which console it is. The picture's and the sound's clocks depend on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Region {
+    /// North America, Japan and others.
+    #[default]
+    Ntsc,
+    /// Europe and Australia.
+    Pal,
+    /// Brazil.
+    Mpal,
+}
+state_enum!(Region { Ntsc, Pal, Mpal });
+
+/// What is held on one controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pad {
+    /// A bit for each of [`BUTTONS`], with the first one in bit 0.
+    pub buttons: u16,
+    /// The stick. To the right is positive.
+    pub x: i8,
+    /// Up is positive.
+    pub y: i8,
+}
+
+/// What is plugged into a controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pak {
+    /// Nothing.
+    #[default]
+    None,
+    /// A Controller Pak, which keeps saves.
+    Memory,
+    /// A Rumble Pak.
+    Rumble,
+}
+
+/// Which rows of a whole interlaced picture a field has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parity {
+    /// Rows 0, 2, 4 and so on.
+    Even,
+    /// Rows 1, 3, 5 and so on.
+    Odd,
+}
+
+/// What [`Console::picture`] gave.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Picture {
+    /// Dots in a row.
+    pub width: u32,
+    /// How many rows there are. When it is interlaced, these are only this field's.
+    pub height: u32,
+    /// Which field it is, when it is interlaced.
+    pub field: Option<Parity>,
+}
+
+/// How often something happened whose meaning is not clear, so that it can be counted in games. It is in no state, and
+/// changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counter {
+    /// What it was.
+    pub name: &'static str,
+    /// How often.
+    pub count: u64,
 }
