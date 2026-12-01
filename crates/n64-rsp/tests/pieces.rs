@@ -195,6 +195,41 @@ fn nothing_can_be_seen_before_the_next_event() {
 }
 
 #[test]
+fn the_next_event_is_later_than_any_call() {
+    let mut random = Random::new(4);
+    let mut kinds = [0; 16];
+    for round in 0..300 {
+        let (mut rsp, mut console) = start(&mut random, round % 3);
+        let mut at = 10;
+        for _ in 0..40 {
+            assert!(rsp.next_event().is_none_or(|next| next > at));
+            // Often the time of the event itself.
+            let next = rsp.next_event().filter(|&next| next < at + 100);
+            at = next.filter(|_| random.below(2) == 0).unwrap_or(at + u64::from(random.below(9)));
+            rsp.run_to(at, &mut console);
+            assert!(rsp.next_event().is_none_or(|next| next > at), "run_to {at}");
+            let kind = random.below(16);
+            access(&mut rsp, &mut console, at, kind, random.next());
+            assert!(rsp.next_event().is_none_or(|next| next > at), "access {kind} at {at}");
+            kinds[kind as usize] += usize::from(rsp.next_event().is_some());
+            let mut io = StateIo::save();
+            rsp.state(&mut io);
+            let mut loaded = Rsp::new();
+            loaded.state(&mut StateIo::load(io.into_bytes()));
+            assert_eq!((loaded.next_event(), loaded.fits(at)), (rsp.next_event(), true));
+        }
+        rsp.reset(at);
+        assert!(rsp.next_event().is_none());
+        // It starts later than the write that starts it, also right after a reset.
+        rsp.write(at, STATUS, 1, &mut console);
+        rsp.write(at, DMA_READ, 0, &mut console);
+        assert_eq!((rsp.clock, rsp.dma.due > at), (at + 1, true));
+        assert!(rsp.next_event().is_some_and(|next| next > at));
+    }
+    assert!(kinds.iter().all(|&count| count > 100), "{kinds:?}");
+}
+
+#[test]
 fn loops_that_wait_for_the_dma_or_the_semaphore_have_no_event_of_their_own() {
     for register in [4, 5, 6, 7] {
         let (mut rsp, mut console) = (Rsp::new(), Console::default());

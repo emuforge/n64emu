@@ -23,7 +23,7 @@
 //! What each instruction is, and what it uses. This is all that the timing needs, and the
 //! same for any way to run the instructions.
 
-/// The instructions. [`crate::execute`] says what they do.
+/// The instructions. [`Rsp::execute`](crate::Rsp::execute) says what they do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 #[allow(missing_docs, reason = "they have the names of the instructions")]

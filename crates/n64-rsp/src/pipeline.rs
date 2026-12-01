@@ -72,8 +72,7 @@ impl Pipeline {
         self.stages = [Stage::default(), self.stages[0], self.stages[1]];
     }
 
-    /// How many cycles have to pass, so that the last steps do not write what is read. Those two
-    /// and three steps back are only looked at where the ones after them write nothing of it.
+    /// Lets this many cycles pass without an instruction, and gives their number.
     #[inline(always)]
     fn wait(&mut self, cycles: u32) -> u32 {
         for _ in 0..cycles {
@@ -82,7 +81,9 @@ impl Pipeline {
         cycles
     }
 
-    /// Ends a step, and gives the cycles that it took.
+    /// Ends a step, and gives the cycles that it took. It waits first until the steps before it have
+    /// written the scalar registers that it reads, and then the vector registers. At last, a store waits until
+    /// no load is two steps before it. Each wait moves the older steps back, which can make the next one shorter.
     #[inline(always)]
     pub(crate) fn finish(&mut self, step: &Step) -> u32 {
         let mut cycles = 1;

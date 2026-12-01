@@ -21,7 +21,7 @@
 // of each calculation is here.
 
 //! The vector unit: its registers, and what each of its calculations does. Which instruction
-//! calls what is in [`crate::execute`].
+//! calls what is in [`Rsp::execute`](crate::Rsp::execute).
 //!
 //! **Each calculation is a plain loop over eight lanes without a branch,** so that the compiler
 //! can do several lanes at once. The accumulator of a lane has 48 bits, in three parts of 16.
