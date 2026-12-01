@@ -169,6 +169,9 @@ pub struct Corner {
     pub values: [f64; 8],
 }
 
+/// A value at the start of the long edge, and its steps along x, along that edge, and along y.
+type Plane = (f64, f64, f64, f64);
+
 /// Commands in their order.
 #[derive(Clone, Debug, Default)]
 pub struct List {
@@ -378,7 +381,7 @@ impl List {
         };
         let group = |list: &mut List, indices: [Option<usize>; 4]| {
             let planes = indices.map(|i| i.map(plane).unwrap_or_default());
-            let part = |f: &dyn Fn(&(f64, f64, f64, f64)) -> f64| {
+            let part = |f: &dyn Fn(&Plane) -> f64| {
                 let all = planes.map(|p| fixed(f(&p)));
                 let high = all.iter().fold(0u64, |word, v| word << 16 | u64::from(v >> 16));
                 let low = all.iter().fold(0u64, |word, v| word << 16 | u64::from(v & 0xFFFF));
