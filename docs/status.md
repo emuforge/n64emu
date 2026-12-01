@@ -8,6 +8,9 @@ What works today, and what does not. `ROADMAP.md` says what comes next.
   [named guess](hw/cpu.md), and the multiplication bug of early consoles is missing.
 - **Floating point arithmetic:** agrees with exact calculations. Nine choices are [guesses](hw/fpu.md#what-is-a-guess).
 - **The RSP's interpreter,** a port: it agreed with ares wherever the two were compared. [The RSP](hw/rsp.md) says what was not compared and what is not known. It is not fast yet.
+- **Cartridges and the PIF:** file formats, saves, controllers, the clock and the state in which a game starts. Each is tested by itself, and **no game was started with them.** Not everything about that state is known,
+  the 6105 and 7105 challenge is not answered, SRAM of more than 32 KB cannot be saved in full, and Controller Paks have one bank
+  ([cartridges](hw/cartridges.md), [the PIF](hw/controllers-and-pif.md)).
 
 ## Commandments not kept yet
 

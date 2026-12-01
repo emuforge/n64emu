@@ -8,3 +8,5 @@ is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 - [The processor](cpu.md): the VR4300, with its time, caches, TLB and exceptions
 - [Floating point arithmetic](fpu.md): what the processor's floating point unit gives
 - [The RSP](rsp.md): the processor for sound and geometry, which is a port
+- [Cartridges](cartridges.md): file formats, ROM, SRAM and FlashRAM, and how the kind of save is found
+- [Controllers and the PIF](controllers-and-pif.md): the joybus and its devices, EEPROM, the clock, and how a game starts

@@ -27,4 +27,6 @@ port one of them write no code outside it.
 
 | What | By | Used for |
 |---|---|---|
-| VR4300 User's Manual, U10504EJ7V0UM00 | NEC | the processor |
+| VR4300 User's Manual, U10504EJ7V0UM00 | NEC | the processor, with its floating point unit |
+| [n64brew.dev](https://n64brew.dev), the pages that the [hardware pages](docs/hw/README.md) name (CC BY-SA 4.0). Only facts were taken, and no text, table or code | its contributors | the cartridge, the joybus, the PIF, the security chips and the memory map |
+| libdragon's IPL3 (`boot/`), at `f26e1c16145e4d6ad7e391e1306513d684083c02` (Unlicense) | Giovanni Bajo, and for `cleanup.c` thekovic | facts only: where its boot code starts, and which registers hold the boot flags and the seed. No code is used. libdragon does not say where these facts come from |
