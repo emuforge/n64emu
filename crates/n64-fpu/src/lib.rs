@@ -4,6 +4,22 @@
 //! **It has no state and no time.** The registers, the control register, traps and cycles are
 //! `n64-vr4300`'s. It never uses the host's floating point unit for a result unless a test shows that
 //! the bits and the flags are the same, as rounding modes and NaNs differ between machines.
+//!
+//! # How it is used
+//!
+//! There is a function for each instruction and format, such as [`add_s`] and [`cvt_l_d`]. Operands and
+//! results are the registers' bits: `u32` for S and W, and `u64` for D and L. A function has a [`Mode`],
+//! a [`Rounding`] or neither, whichever its result depends on.
+//!
+//! - [`Outcome::flags`] is what the instruction leaves in the Cause field. The processor does not add to it.
+//! - When [`Outcome::traps`] is true, the instruction writes no result, and the Flag field stays as it was.
+//!   Otherwise the result is written, and `flags` is or-ed into the Flag field.
+//! - ROUND, TRUNC, CEIL and FLOOR are the `cvt_w_` and `cvt_l_` functions with [`Rounding::Nearest`],
+//!   [`Rounding::Zero`], [`Rounding::Up`] and [`Rounding::Down`]. CVT.W and CVT.L have the control
+//!   register's.
+//! - MOV.S and MOV.D have no function. They copy the bits, raise nothing, and leave the Cause and Flag
+//!   fields as they were (NEC's manual, 7.2.4, "Cause, Flag, and Enable Fields").
+//! - An instruction with a format that it does not have (such as CVT.S.S) gives [`unimplemented`].
 #![forbid(unsafe_code)]
 
 /// How a result is rounded, as the control register's RM field has it.
@@ -18,6 +34,19 @@ pub enum Rounding {
     Up,
     /// Towards minus infinity.
     Down,
+}
+
+impl Rounding {
+    /// The mode for the control register's RM field (its lowest two bits). The other bits are ignored.
+    #[must_use]
+    pub const fn from_rm(rm: u32) -> Self {
+        match rm & 3 {
+            0 => Self::Nearest,
+            1 => Self::Zero,
+            2 => Self::Up,
+            _ => Self::Down,
+        }
+    }
 }
 
 /// What an operation depends on, besides its operands.
@@ -48,6 +77,20 @@ impl Flags {
     pub const INVALID: Self = Self(16);
     /// The processor leaves the operation to software. It cannot be turned off.
     pub const UNIMPLEMENTED: Self = Self(32);
+
+    /// Whether any of `other` is here too.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+impl core::ops::BitOr for Flags {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 }
 
 /// A result's bits, and what the operation raised. The bits mean nothing when it traps.
@@ -57,4 +100,233 @@ pub struct Outcome<T> {
     pub bits: T,
     /// What was raised.
     pub flags: Flags,
+}
+
+impl<T> Outcome<T> {
+    /// Whether the instruction takes a floating point exception, with these exceptions enabled:
+    /// something that it raised is enabled, or it is [`Flags::UNIMPLEMENTED`], which always traps.
+    #[must_use]
+    pub const fn traps(&self, enabled: Flags) -> bool {
+        self.flags.0 & (enabled.0 | Flags::UNIMPLEMENTED.0) != 0
+    }
+}
+
+/// What an instruction gives that the unit does not have, such as one with a format that does not exist.
+#[must_use]
+pub const fn unimplemented<T: Copy>(unused: T) -> Outcome<T> {
+    Outcome { bits: unused, flags: Flags::UNIMPLEMENTED }
+}
+
+/// ADD.S: `fs + ft`.
+#[must_use]
+pub fn add_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
+    let _ = fs;
+    let _ = ft;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// SUB.S: `fs - ft`.
+#[must_use]
+pub fn sub_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
+    let _ = fs;
+    let _ = ft;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// MUL.S: `fs * ft`.
+#[must_use]
+pub fn mul_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
+    let _ = fs;
+    let _ = ft;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// DIV.S: `fs / ft`.
+#[must_use]
+pub fn div_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
+    let _ = fs;
+    let _ = ft;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// SQRT.S: the square root of `fs`.
+#[must_use]
+pub fn sqrt_s(fs: u32, mode: Mode) -> Outcome<u32> {
+    let _ = fs;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// ABS.S: `fs` without its sign. It is arithmetic, so it raises what a NaN or a denormal operand does.
+#[must_use]
+pub fn abs_s(fs: u32) -> Outcome<u32> {
+    let _ = fs;
+    unimplemented(0)
+}
+
+/// NEG.S: `fs` with its sign changed. It is arithmetic, so it raises what a NaN or a denormal operand does.
+#[must_use]
+pub fn neg_s(fs: u32) -> Outcome<u32> {
+    let _ = fs;
+    unimplemented(0)
+}
+
+/// C.cond.S: compares `fs` with `ft`. `condition` is the instruction's lowest four bits, and higher bits
+/// are ignored. `bits` is the new C bit, when the instruction does not trap. If it does, the C bit stays as it was.
+#[must_use]
+pub fn compare_s(fs: u32, ft: u32, condition: u32) -> Outcome<bool> {
+    let _ = fs;
+    let _ = ft;
+    let _ = condition;
+    unimplemented(false)
+}
+
+/// ADD.D: `fs + ft`.
+#[must_use]
+pub fn add_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
+    let _ = fs;
+    let _ = ft;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// SUB.D: `fs - ft`.
+#[must_use]
+pub fn sub_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
+    let _ = fs;
+    let _ = ft;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// MUL.D: `fs * ft`.
+#[must_use]
+pub fn mul_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
+    let _ = fs;
+    let _ = ft;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// DIV.D: `fs / ft`.
+#[must_use]
+pub fn div_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
+    let _ = fs;
+    let _ = ft;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// SQRT.D: the square root of `fs`.
+#[must_use]
+pub fn sqrt_d(fs: u64, mode: Mode) -> Outcome<u64> {
+    let _ = fs;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// ABS.D: `fs` without its sign. It is arithmetic, so it raises what a NaN or a denormal operand does.
+#[must_use]
+pub fn abs_d(fs: u64) -> Outcome<u64> {
+    let _ = fs;
+    unimplemented(0)
+}
+
+/// NEG.D: `fs` with its sign changed. It is arithmetic, so it raises what a NaN or a denormal operand does.
+#[must_use]
+pub fn neg_d(fs: u64) -> Outcome<u64> {
+    let _ = fs;
+    unimplemented(0)
+}
+
+/// C.cond.D: compares `fs` with `ft`. `condition` is the instruction's lowest four bits, and higher bits
+/// are ignored. `bits` is the new C bit, when the instruction does not trap. If it does, the C bit stays as it was.
+#[must_use]
+pub fn compare_d(fs: u64, ft: u64, condition: u32) -> Outcome<bool> {
+    let _ = fs;
+    let _ = ft;
+    let _ = condition;
+    unimplemented(false)
+}
+
+/// CVT.S.D.
+#[must_use]
+pub fn cvt_s_d(fs: u64, mode: Mode) -> Outcome<u32> {
+    let _ = fs;
+    let _ = mode;
+    unimplemented(0)
+}
+
+/// CVT.D.S. It is always exact.
+#[must_use]
+pub fn cvt_d_s(fs: u32) -> Outcome<u64> {
+    let _ = fs;
+    unimplemented(0)
+}
+
+/// CVT.S.W.
+#[must_use]
+pub fn cvt_s_w(fs: u32, rounding: Rounding) -> Outcome<u32> {
+    let _ = fs;
+    let _ = rounding;
+    unimplemented(0)
+}
+
+/// CVT.S.L.
+#[must_use]
+pub fn cvt_s_l(fs: u64, rounding: Rounding) -> Outcome<u32> {
+    let _ = fs;
+    let _ = rounding;
+    unimplemented(0)
+}
+
+/// CVT.D.W. It is always exact.
+#[must_use]
+pub fn cvt_d_w(fs: u32) -> Outcome<u64> {
+    let _ = fs;
+    unimplemented(0)
+}
+
+/// CVT.D.L.
+#[must_use]
+pub fn cvt_d_l(fs: u64, rounding: Rounding) -> Outcome<u64> {
+    let _ = fs;
+    let _ = rounding;
+    unimplemented(0)
+}
+
+/// CVT.W.S, ROUND.W.S, TRUNC.W.S, CEIL.W.S and FLOOR.W.S, which differ only in their rounding.
+#[must_use]
+pub fn cvt_w_s(fs: u32, rounding: Rounding) -> Outcome<u32> {
+    let _ = fs;
+    let _ = rounding;
+    unimplemented(0)
+}
+
+/// CVT.L.S, ROUND.L.S, TRUNC.L.S, CEIL.L.S and FLOOR.L.S, which differ only in their rounding.
+#[must_use]
+pub fn cvt_l_s(fs: u32, rounding: Rounding) -> Outcome<u64> {
+    let _ = fs;
+    let _ = rounding;
+    unimplemented(0)
+}
+
+/// CVT.W.D, ROUND.W.D, TRUNC.W.D, CEIL.W.D and FLOOR.W.D, which differ only in their rounding.
+#[must_use]
+pub fn cvt_w_d(fs: u64, rounding: Rounding) -> Outcome<u32> {
+    let _ = fs;
+    let _ = rounding;
+    unimplemented(0)
+}
+
+/// CVT.L.D, ROUND.L.D, TRUNC.L.D, CEIL.L.D and FLOOR.L.D, which differ only in their rounding.
+#[must_use]
+pub fn cvt_l_d(fs: u64, rounding: Rounding) -> Outcome<u64> {
+    let _ = fs;
+    let _ = rounding;
+    unimplemented(0)
 }
