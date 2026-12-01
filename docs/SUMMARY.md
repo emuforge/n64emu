@@ -13,3 +13,4 @@
 # Hardware and formats
 
 - [The hardware](hw/README.md)
+  - [Floating point arithmetic](hw/fpu.md)

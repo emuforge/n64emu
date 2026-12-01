@@ -8,8 +8,22 @@ version = "0.1.0"
 source = "git+https://github.com/emuforge/forge?rev=226274a7f5a54308e66028ca9803d1413347c443#226274a7f5a54308e66028ca9803d1413347c443"
 
 [[package]]
+name = "n64-cart"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "n64-fpu"
 version = "0.1.0"
+
+[[package]]
+name = "n64-pif"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
 
 [[package]]
 name = "n64-rdp"
@@ -38,6 +52,8 @@ name = "n64emu-core"
 version = "0.1.0"
 dependencies = [
  "forge-state",
+ "n64-cart",
+ "n64-pif",
  "n64-rdp",
  "n64-rsp",
  "n64-vr4300",

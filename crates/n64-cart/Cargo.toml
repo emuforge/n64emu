@@ -1,0 +1,16 @@
+[package]
+name = "n64-cart"
+description = "Nintendo 64 cartridges: the formats of their files, and what is on the parallel bus (ROM, SRAM and FlashRAM)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-state.workspace = true

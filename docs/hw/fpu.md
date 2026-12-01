@@ -101,7 +101,7 @@ The manual says nothing about these, or contradicts itself. Each one needs a mea
 
 | What | Here | Why |
 |---|---|---|
-| The bits of the NaN that an invalid operation gives | `7FBFFFFF` and `7FF7FFFFFFFFFFFF` | The manual only says that it is quiet. The value is what a web search's summary said of other MIPS processors with this kind of NaN. Their manuals were not used |
+| The bits of the NaN that an invalid operation gives | `7FBFFFFF` and `7FF7FFFFFFFFFFFF` | The manual only says that it is quiet, which leaves many values. **This one comes from what an agent knew from its training,** and no document was used for it. A web search's summary agreed, but the search had the value in its words, so that is no evidence |
 | An infinity converted between S and D | It stays one, and raises nothing | IEEE 754. Table 8-2 does not name it in its nine causes. **8.2.7, appendix D and the pages of CVT.S and CVT.D list an infinite operand as E.** That list is read as one for conversions to whole numbers |
 | A signalling NaN converted between S and D | V | Table 8-2 and 8.2.3. The same list has NaNs as E |
 | A signalling NaN converted to a whole number | E | That list. Table 8-2 has V for each signalling NaN |

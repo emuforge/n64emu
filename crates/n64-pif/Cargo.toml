@@ -1,0 +1,16 @@
+[package]
+name = "n64-pif"
+description = "The Nintendo 64's PIF: controllers and what is plugged into them, EEPROM, the clock, and how a game is started."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-state.workspace = true

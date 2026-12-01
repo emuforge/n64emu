@@ -11,7 +11,9 @@ this page says what is decided, and what is not yet. The code of each part comes
 | `crates/n64-vr4300` | the processor, with its caches, TLB and timer | a bus for what leaves the caches |
 | `crates/n64-rsp` | the RSP with its memories, registers and DMA. **Its inside is a port** | RDRAM, the RDP's registers and its interrupt |
 | `crates/n64-rdp` | the RDP and the VI's filters, on Vulkan. **Its inside is a port** | commands, RDRAM and the VI's registers |
-| `crates/n64emu-core` | the console: time, the bus, RDRAM's timing, MI, PI, SI, AI, VI, RI, the RDP's command interface, cartridges, controllers, and our own start of a game | a game and the buttons |
+| `crates/n64-cart` | cartridges: file formats, and ROM, SRAM and FlashRAM on the parallel bus | the game's file |
+| `crates/n64-pif` | the PIF: the joybus with controllers, paks, EEPROM and the clock, the CIC, and the state in which a game starts | the buttons, and the player's time |
+| `crates/n64emu-core` | the console: time, the bus, RDRAM's timing, MI, PI, SI, AI, VI, RI, the RDP's command interface, and all that joins the parts | a game and the buttons |
 
 No other crate knows of the core.
 
