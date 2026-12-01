@@ -107,6 +107,15 @@ pub enum Halt {
     Returned,
 }
 
+/// Where a program goes on. It is a value of its own, and no part of the processor, as nothing needs it after the step.
+#[derive(Clone, Copy, Debug)]
+pub struct Flow {
+    /// The address of the instruction after the next one.
+    pub after: u64,
+    /// Whether the current instruction is a branch or a jump.
+    pub branches: bool,
+}
+
 /// What an instruction gives.
 pub type Outcome<T = ()> = Result<T, Halt>;
 
@@ -254,12 +263,10 @@ pub struct Scratch {
     pub fetch_line: u64,
     /// How much of kseg0 loads and stores can use without looking at anything but the cache: all of it or nothing.
     pub direct: u64,
-    /// The address of the instruction after the next one.
-    pub after: u64,
+    /// Where ERET goes.
+    pub target: u64,
     /// How many cycles of its EX the current instruction has had already.
     pub ahead: u64,
-    /// Whether the current instruction is a branch or a jump.
-    pub branches: bool,
     /// Whether 64-bit instructions exist now.
     pub wide: bool,
     /// Whether the instruction may only go as far as DC.
@@ -294,9 +301,8 @@ impl Default for Scratch {
             limit: 0,
             fetch_line: u64::MAX,
             direct: 0,
-            after: 0,
+            target: 0,
             ahead: 0,
-            branches: false,
             wide: true,
             probing: false,
             reversed: false,
@@ -319,10 +325,12 @@ impl Default for Scratch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Vr4300 {
+    // It is not next to `instructions`, as the compiler then reads both at once, also right after only one was written. What
+    // that costs was not measured.
     pub(crate) now: u64,
+    pub(crate) scratch: Scratch,
     /// How many instructions have ended, and 1. It is the current one's number.
     pub(crate) instructions: u64,
-    pub(crate) scratch: Scratch,
     pub(crate) pipe: Pipe,
     pub(crate) registers: Registers,
     pub(crate) cop1: Cop1,
@@ -374,6 +382,13 @@ impl Vr4300 {
     #[must_use]
     pub const fn now(&self) -> u64 {
         self.now
+    }
+
+    /// How many instructions have ended. One that raised an exception has not, and a delay slot that does nothing has.
+    #[inline]
+    #[must_use]
+    pub const fn instructions(&self) -> u64 {
+        self.instructions - 1
     }
 
     /// The address of the current instruction, which is the next one to be run.
@@ -684,7 +699,12 @@ impl Vr4300 {
         self.scratch.probing = true;
         self.refresh();
         // The limit is now 0. So if it needs more cycles in EX, these only pass, and the interrupt is looked at again after them.
-        let outcome = if self.begin() { self.execute(bus) } else { Err(Halt::Paused) };
+        let outcome = if self.begin() {
+            let mut flow = self.flow();
+            self.execute(bus, &mut flow)
+        } else {
+            Err(Halt::Paused)
+        };
         let time = (self.pipe.needed, self.pipe.waited, self.pipe.waited_fetch);
         self.scratch.probing = false;
         self.scratch.ahead = 0;
@@ -819,23 +839,31 @@ impl Vr4300 {
         self.pipe.waited += cycles;
     }
 
+    /// Where the program goes on if the current instruction does not change that.
+    #[inline(always)]
+    pub(crate) const fn flow(&self) -> Flow {
+        Flow { after: self.pipe.next.wrapping_add(4), branches: false }
+    }
+
     /// Runs the current instruction, and fetches the one after the next.
     #[inline(always)]
     fn step<B: Bus>(&mut self, bus: &mut B) {
+        debug_assert!(self.buffer.due() > self.now, "a write has not been made");
         if !self.begin() {
             return;
         }
-        let outcome = self.execute(bus);
+        let mut flow = self.flow();
+        let outcome = self.execute(bus, &mut flow);
         self.scratch.ahead = 0;
         match outcome {
             Ok(()) => {
-                self.pipe.delayed = self.scratch.branches;
+                self.pipe.delayed = flow.branches;
                 self.pipe.pc = self.pipe.next;
-                self.pipe.next = self.scratch.after;
+                self.pipe.next = flow.after;
                 self.pipe.word = self.pipe.next_word;
                 self.now += 1;
                 self.instructions += 1;
-                match self.fetch(bus, self.pipe.next) {
+                match self.fetch(bus, flow.after) {
                     Some(word) => self.pipe.next_word = word,
                     None => self.pipe.stage = Stage::Fetch,
                 }
@@ -851,7 +879,7 @@ impl Vr4300 {
             Halt::Raised(exception) => self.raise(exception),
             Halt::Paused => self.scratch.limit = 0,
             Halt::Returned => {
-                let address = self.scratch.after;
+                let address = self.scratch.target;
                 self.instructions += 1;
                 self.go_to(address, timing::RETURN);
             }
@@ -860,7 +888,7 @@ impl Vr4300 {
 
     /// Goes on with a fetch that has not been done. After a jump out of the pipeline, the current instruction comes first, and the next one
     /// a cycle later.
-    fn resume_fetch<B: Bus>(&mut self, bus: &mut B) {
+    pub(crate) fn resume_fetch<B: Bus>(&mut self, bus: &mut B) {
         if self.pipe.stage == Stage::Refill {
             let Some(word) = self.fetch_current(bus, self.pipe.pc) else { return };
             self.pipe.word = word;

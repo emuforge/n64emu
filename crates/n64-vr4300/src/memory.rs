@@ -596,7 +596,7 @@ impl Vr4300 {
                 self.invalidate(line);
             }
             // Index_Load_Tag: PState is 11 for a valid line, whether it is dirty or not (5.4.8).
-            1 => self.cop0.tag_lo = tag >> 12 << 8 | (tag & cache::VALID) * 0xC0,
+            1 => self.cop0.tag_lo = (tag >> 12 << 8) | ((tag & cache::VALID) * 0xC0),
             // Index_Store_Tag: 11 is dirty, and 10 is clean. 01 is "not guaranteed", and that it is invalid is a guess.
             2 => {
                 self.unlink(line);
@@ -676,8 +676,8 @@ impl Vr4300 {
             return Some(0);
         }
         // The same if the current one raises an exception in EX, as that comes before RF's wait: "no request is issued
-        // to the external memory" (4.7.3). What needs no wait changes nothing.
-        let is_killed = ahead != 0 && self.raises_early().is_some();
+        // to the external memory" (4.7.3). What needs no wait changes nothing, so this is only looked at before one.
+        let is_killed = |this: &Self| ahead != 0 && this.raises_early().is_some();
         let address = self.address(pc, 0);
         if pc & 3 != 0 {
             return self.keep_fault(Fault::Address, ahead);
@@ -688,7 +688,7 @@ impl Vr4300 {
             Segment::Direct(physical, cached) => (physical, cached),
             Segment::Mapped => match self.tlb.find_micro(address) {
                 Some(found) => found,
-                None if is_killed => return self.keep_fault(Fault::Unfetched, ahead),
+                None if is_killed(self) => return self.keep_fault(Fault::Unfetched, ahead),
                 None => {
                     let Some(page) = self.find_page(address) else {
                         return self.keep_fault(Fault::Miss, ahead);
@@ -708,7 +708,7 @@ impl Vr4300 {
         let turned = if self.scratch.reversed { 4 } else { 0 };
         let (from, physical) = (address ^ turned, physical ^ turned as u32);
         if !cached {
-            if is_killed {
+            if is_killed(self) {
                 return self.keep_fault(Fault::Unfetched, ahead);
             }
             return self.fetch_past(bus, physical, ahead);
@@ -718,7 +718,7 @@ impl Vr4300 {
         let traced = self.cop0.status & status::ITS != 0
             && (ahead == 0 || pc != self.pipe.pc.wrapping_add(4));
         if traced || !self.code.has(line, physical) {
-            if is_killed {
+            if is_killed(self) {
                 return self.keep_fault(Fault::Unfetched, ahead);
             }
             self.scratch.fetch_line = u64::MAX;

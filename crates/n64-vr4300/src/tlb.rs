@@ -1,5 +1,7 @@
 //! The TLB, with its 32 entries, and the micro-TLB for instructions (5.1, 5.3, 5.4.9 to 5.4.11, 1.5.1).
 
+use crate::space::KSEG0;
+
 /// The bits of an address that are compared when addresses have 64 bits: the region and the rest of VPN2 (5.4.9).
 const COMPARED_WIDE: u64 = 0xC000_00FF_FFFF_E000;
 /// The same when they have 32 bits.
@@ -54,12 +56,24 @@ pub struct Micro {
 }
 
 /// The TLB and the micro-TLB.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tlb {
     /// The entries.
     pub entries: [Entry; 32],
     /// The micro-TLB. The one that was used last comes first.
     pub micro: [Micro; 2],
+}
+
+impl Default for Tlb {
+    /// What the TLB has when the console is turned on is undefined (5.4.3). **Here, each entry is for an address of its own in kseg0.**
+    /// These are never looked for, so no address finds one, or more than one.
+    fn default() -> Self {
+        let mut entries = [Entry::default(); 32];
+        for (number, entry) in entries.iter_mut().enumerate() {
+            entry.high = (KSEG0 | (number as u64) << 13) & 0xC000_00FF_FFFF_E000;
+        }
+        Self { entries, micro: [Micro::default(); 2] }
+    }
 }
 
 impl Entry {

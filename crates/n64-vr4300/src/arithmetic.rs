@@ -72,14 +72,14 @@ macro_rules! format {
         }
         pub fn $word(fs: $bits, rounding: Rounding) -> Outcome<u32> {
             let value = f64::from(<$float>::from_bits(fs));
-            if !(value.abs() < 2_147_483_647.0) {
+            if value.is_nan() || value.abs() >= 2_147_483_647.0 {
                 return unimplemented(0);
             }
             ok(round(value, rounding) as i32 as u32)
         }
         pub fn $long(fs: $bits, rounding: Rounding) -> Outcome<u64> {
             let value = f64::from(<$float>::from_bits(fs));
-            if !(value.abs() < 9_007_199_254_740_992.0) {
+            if value.is_nan() || value.abs() >= 9_007_199_254_740_992.0 {
                 return unimplemented(0);
             }
             ok(round(value, rounding) as i64 as u64)

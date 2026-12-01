@@ -6,9 +6,18 @@
 
 use crate::cop0::{register, status};
 use crate::instruction::{self, Instruction};
-use crate::processor::{Exception, Halt, Outcome, Vr4300};
+use crate::processor::{Exception, Flow, Halt, Outcome, Vr4300};
 use crate::tlb::Found;
 use crate::{Bus, Size, alu, timing};
+
+impl Flow {
+    /// Goes to an address after the delay slot.
+    #[inline(always)]
+    const fn jump(&mut self, target: u64) {
+        self.branches = true;
+        self.after = target;
+    }
+}
 
 /// An exception, as what an instruction gives.
 const fn raise<T>(exception: Exception) -> Outcome<T> {
@@ -18,29 +27,27 @@ const fn raise<T>(exception: Exception) -> Outcome<T> {
 impl Vr4300 {
     /// Runs the current instruction, but for the cycle that it takes in any case.
     #[inline(always)]
-    pub(crate) fn execute<B: Bus>(&mut self, bus: &mut B) -> Outcome {
-        self.scratch.after = self.pipe.next.wrapping_add(4);
-        self.scratch.branches = false;
+    pub(crate) fn execute<B: Bus>(&mut self, bus: &mut B, flow: &mut Flow) -> Outcome {
         let i = Instruction(self.pipe.word);
         let (rs, rt) = (self.get(i.rs()), self.get(i.rt()));
         match i.opcode() {
-            0x00 => return self.special(i, rs, rt),
-            0x01 => return self.immediate(i, rs),
+            0x00 => return self.special(i, rs, rt, flow),
+            0x01 => return self.immediate(i, rs, flow),
             // J and JAL. The target is in the same 256 MB as the delay slot.
-            0x02 => self.jump(i.jump(self.slot())),
+            0x02 => flow.jump(i.jump(self.slot())),
             0x03 => {
                 self.set(31, self.return_address());
-                self.jump(i.jump(self.slot()));
+                flow.jump(i.jump(self.slot()));
             }
             // BEQ, BNE, BLEZ and BGTZ, and then the ones that are likely.
-            0x04 => self.branch(i, rs == rt),
-            0x05 => self.branch(i, rs != rt),
-            0x06 => self.branch(i, rs as i64 <= 0),
-            0x07 => self.branch(i, rs as i64 > 0),
-            0x14 => self.branch_likely(i, rs == rt),
-            0x15 => self.branch_likely(i, rs != rt),
-            0x16 => self.branch_likely(i, rs as i64 <= 0),
-            0x17 => self.branch_likely(i, rs as i64 > 0),
+            0x04 => self.branch(flow, i, rs == rt),
+            0x05 => self.branch(flow, i, rs != rt),
+            0x06 => self.branch(flow, i, rs as i64 <= 0),
+            0x07 => self.branch(flow, i, rs as i64 > 0),
+            0x14 => self.branch_likely(flow, i, rs == rt),
+            0x15 => self.branch_likely(flow, i, rs != rt),
+            0x16 => self.branch_likely(flow, i, rs as i64 <= 0),
+            0x17 => self.branch_likely(flow, i, rs as i64 > 0),
             // ADDI and ADDIU.
             0x08 => match alu::add(rs, i.signed()) {
                 Some(sum) => self.set(i.rt(), sum),
@@ -55,7 +62,19 @@ impl Vr4300 {
             0x0D => self.set(i.rt(), rs | i.unsigned()),
             0x0E => self.set(i.rt(), rs ^ i.unsigned()),
             0x0F => self.set(i.rt(), i.signed() << 16),
+            // The branches on a coprocessor's condition are here, so that nothing else needs `flow`.
+            0x10 if i.rs() == 8 => {
+                if let Some(exception) = self.raises_early() {
+                    return raise(exception);
+                }
+                // The condition is CH in Status, which only software changes (figure 6-6).
+                return self.branch_on(flow, i, self.cop0.status & status::CH != 0);
+            }
             0x10 => return self.system_instruction(i, rt),
+            0x11 if i.rs() == 8 => {
+                self.need_unit(1)?;
+                return self.branch_on(flow, i, self.cop1.condition());
+            }
             0x11 => return self.float_instruction(i, rt),
             // DADDI and DADDIU.
             0x18 => {
@@ -229,19 +248,12 @@ impl Vr4300 {
         self.pipe.pc.wrapping_add(8)
     }
 
-    /// Goes to an address after the delay slot.
-    #[inline(always)]
-    const fn jump(&mut self, target: u64) {
-        self.scratch.branches = true;
-        self.scratch.after = target;
-    }
-
     /// Branches, if the condition is true. The next instruction is in a delay slot either way.
     #[inline(always)]
-    const fn branch(&mut self, i: Instruction, taken: bool) {
-        self.scratch.branches = true;
+    const fn branch(&self, flow: &mut Flow, i: Instruction, taken: bool) {
+        flow.branches = true;
         if taken {
-            self.scratch.after = i.branch(self.slot());
+            flow.after = i.branch(self.slot());
         }
     }
 
@@ -249,8 +261,8 @@ impl Vr4300 {
     /// pipeline, so **it takes its cycle. The manual does not say so in words.** Nothing that its fetch found matters.
     /// When an interrupt comes in it, the branch is run again.
     #[inline(always)]
-    fn branch_likely(&mut self, i: Instruction, taken: bool) {
-        self.branch(i, taken);
+    fn branch_likely(&mut self, flow: &mut Flow, i: Instruction, taken: bool) {
+        self.branch(flow, i, taken);
         if !taken {
             self.drop_slot();
         }
@@ -291,7 +303,7 @@ impl Vr4300 {
 
     /// The instructions with opcode 0, by their function.
     #[inline(always)]
-    fn special(&mut self, i: Instruction, rs: u64, rt: u64) -> Outcome {
+    fn special(&mut self, i: Instruction, rs: u64, rt: u64, flow: &mut Flow) -> Outcome {
         let rd = i.rd();
         let function = i.function();
         match function {
@@ -303,10 +315,10 @@ impl Vr4300 {
             0x06 => self.set(rd, alu::srl(rt, rs as u32)),
             0x07 => self.set(rd, alu::sra(rt, rs as u32)),
             // JR and JALR. If both registers of JALR are the same, the result is undefined, and here it goes to the old value.
-            0x08 => self.jump(self.address(rs, 0)),
+            0x08 => flow.jump(self.address(rs, 0)),
             0x09 => {
                 self.set(rd, self.return_address());
-                self.jump(self.address(rs, 0));
+                flow.jump(self.address(rs, 0));
             }
             0x0C => return raise(Exception::Syscall),
             0x0D => return raise(Exception::Break),
@@ -425,14 +437,14 @@ impl Vr4300 {
 
     /// The instructions with opcode 1, by their field rt.
     #[inline(always)]
-    fn immediate(&mut self, i: Instruction, rs: u64) -> Outcome {
+    fn immediate(&mut self, i: Instruction, rs: u64, flow: &mut Flow) -> Outcome {
         let value = i.signed();
         match i.rt() {
             // BLTZ and BGEZ, likely or not.
-            0x00 => self.branch(i, (rs as i64) < 0),
-            0x01 => self.branch(i, rs as i64 >= 0),
-            0x02 => self.branch_likely(i, (rs as i64) < 0),
-            0x03 => self.branch_likely(i, rs as i64 >= 0),
+            0x00 => self.branch(flow, i, (rs as i64) < 0),
+            0x01 => self.branch(flow, i, rs as i64 >= 0),
+            0x02 => self.branch_likely(flow, i, (rs as i64) < 0),
+            0x03 => self.branch_likely(flow, i, rs as i64 >= 0),
             // TGEI, TGEIU, TLTI, TLTIU, TEQI and TNEI. All have the immediate's sign (16.6). Table 3-18 says otherwise for two of them.
             0x08 => return Self::trap(rs as i64 >= value as i64),
             0x09 => return Self::trap(rs >= value),
@@ -443,19 +455,19 @@ impl Vr4300 {
             // BLTZAL and BGEZAL, likely or not. They always link.
             0x10 => {
                 self.set(31, self.return_address());
-                self.branch(i, (rs as i64) < 0);
+                self.branch(flow, i, (rs as i64) < 0);
             }
             0x11 => {
                 self.set(31, self.return_address());
-                self.branch(i, rs as i64 >= 0);
+                self.branch(flow, i, rs as i64 >= 0);
             }
             0x12 => {
                 self.set(31, self.return_address());
-                self.branch_likely(i, (rs as i64) < 0);
+                self.branch_likely(flow, i, (rs as i64) < 0);
             }
             0x13 => {
                 self.set(31, self.return_address());
-                self.branch_likely(i, rs as i64 >= 0);
+                self.branch_likely(flow, i, rs as i64 >= 0);
             }
             _ => return raise(Exception::Reserved),
         }
@@ -463,12 +475,13 @@ impl Vr4300 {
     }
 
     /// The branches on a coprocessor's condition, by the field rt.
-    fn branch_on(&mut self, i: Instruction, condition: bool) -> Outcome {
+    #[inline(always)]
+    fn branch_on(&mut self, flow: &mut Flow, i: Instruction, condition: bool) -> Outcome {
         match i.rt() {
-            0 => self.branch(i, !condition),
-            1 => self.branch(i, condition),
-            2 => self.branch_likely(i, !condition),
-            3 => self.branch_likely(i, condition),
+            0 => self.branch(flow, i, !condition),
+            1 => self.branch(flow, i, condition),
+            2 => self.branch_likely(flow, i, !condition),
+            3 => self.branch_likely(flow, i, condition),
             _ => return raise(Exception::Reserved),
         }
         Ok(())
@@ -485,8 +498,6 @@ impl Vr4300 {
             1 => self.set_loaded(i.rt(), self.system(i.rd())),
             4 => self.write_system_later(i.rd(), alu::word(rt)),
             5 => self.write_system_later(i.rd(), rt),
-            // BC0F and so on: the condition is CH in Status, which only software changes (figure 6-6).
-            8 => return self.branch_on(i, self.cop0.status & status::CH != 0),
             _ => return self.tlb_instruction(i),
         }
         Ok(())
@@ -550,7 +561,7 @@ impl Vr4300 {
         };
         self.registers.linked = false;
         self.refresh();
-        self.scratch.after = self.address(target, 0);
+        self.scratch.target = self.address(target, 0);
         Err(Halt::Returned)
     }
 
@@ -572,7 +583,6 @@ impl Vr4300 {
                 self.set_double(i.rd(), rt);
             }
             6 => return self.write_control(i.rd(), rt as u32),
-            8 => return self.branch_on(i, self.cop1.condition()),
             _ => return self.compute(i),
         }
         Ok(())
