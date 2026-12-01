@@ -22,6 +22,12 @@
 //! - An instruction with a format that it does not have (such as CVT.S.S) gives [`unimplemented`].
 #![forbid(unsafe_code)]
 
+mod arithmetic;
+mod convert;
+mod format;
+
+use format::{Double, Format, Single};
+
 /// How a result is rounded, as the control register's RM field has it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rounding {
@@ -120,213 +126,165 @@ pub const fn unimplemented<T: Copy>(unused: T) -> Outcome<T> {
 /// ADD.S: `fs + ft`.
 #[must_use]
 pub fn add_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
-    let _ = fs;
-    let _ = ft;
-    let _ = mode;
-    unimplemented(0)
+    narrow(arithmetic::add::<Single>(u64::from(fs), u64::from(ft), mode))
 }
 
 /// SUB.S: `fs - ft`.
 #[must_use]
 pub fn sub_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
-    let _ = fs;
-    let _ = ft;
-    let _ = mode;
-    unimplemented(0)
+    narrow(arithmetic::sub::<Single>(u64::from(fs), u64::from(ft), mode))
 }
 
 /// MUL.S: `fs * ft`.
 #[must_use]
 pub fn mul_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
-    let _ = fs;
-    let _ = ft;
-    let _ = mode;
-    unimplemented(0)
+    narrow(arithmetic::mul::<Single>(u64::from(fs), u64::from(ft), mode))
 }
 
 /// DIV.S: `fs / ft`.
 #[must_use]
 pub fn div_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
-    let _ = fs;
-    let _ = ft;
-    let _ = mode;
-    unimplemented(0)
+    narrow(arithmetic::div::<Single>(u64::from(fs), u64::from(ft), mode))
 }
 
 /// SQRT.S: the square root of `fs`.
 #[must_use]
 pub fn sqrt_s(fs: u32, mode: Mode) -> Outcome<u32> {
-    let _ = fs;
-    let _ = mode;
-    unimplemented(0)
+    narrow(arithmetic::sqrt::<Single>(u64::from(fs), mode))
 }
 
 /// ABS.S: `fs` without its sign. It is arithmetic, so it raises what a NaN or a denormal operand does.
 #[must_use]
 pub fn abs_s(fs: u32) -> Outcome<u32> {
-    let _ = fs;
-    unimplemented(0)
+    let fs = u64::from(fs);
+    narrow(arithmetic::change_sign::<Single>(fs, fs & !Single::SIGN))
 }
 
 /// NEG.S: `fs` with its sign changed. It is arithmetic, so it raises what a NaN or a denormal operand does.
 #[must_use]
 pub fn neg_s(fs: u32) -> Outcome<u32> {
-    let _ = fs;
-    unimplemented(0)
+    let fs = u64::from(fs);
+    narrow(arithmetic::change_sign::<Single>(fs, fs ^ Single::SIGN))
 }
 
 /// C.cond.S: compares `fs` with `ft`. `condition` is the instruction's lowest four bits, and higher bits
 /// are ignored. `bits` is the new C bit, when the instruction does not trap. If it does, the C bit stays as it was.
 #[must_use]
 pub fn compare_s(fs: u32, ft: u32, condition: u32) -> Outcome<bool> {
-    let _ = fs;
-    let _ = ft;
-    let _ = condition;
-    unimplemented(false)
+    arithmetic::compare::<Single>(u64::from(fs), u64::from(ft), condition)
 }
 
 /// ADD.D: `fs + ft`.
 #[must_use]
 pub fn add_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
-    let _ = fs;
-    let _ = ft;
-    let _ = mode;
-    unimplemented(0)
+    arithmetic::add::<Double>(fs, ft, mode)
 }
 
 /// SUB.D: `fs - ft`.
 #[must_use]
 pub fn sub_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
-    let _ = fs;
-    let _ = ft;
-    let _ = mode;
-    unimplemented(0)
+    arithmetic::sub::<Double>(fs, ft, mode)
 }
 
 /// MUL.D: `fs * ft`.
 #[must_use]
 pub fn mul_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
-    let _ = fs;
-    let _ = ft;
-    let _ = mode;
-    unimplemented(0)
+    arithmetic::mul::<Double>(fs, ft, mode)
 }
 
 /// DIV.D: `fs / ft`.
 #[must_use]
 pub fn div_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
-    let _ = fs;
-    let _ = ft;
-    let _ = mode;
-    unimplemented(0)
+    arithmetic::div::<Double>(fs, ft, mode)
 }
 
 /// SQRT.D: the square root of `fs`.
 #[must_use]
 pub fn sqrt_d(fs: u64, mode: Mode) -> Outcome<u64> {
-    let _ = fs;
-    let _ = mode;
-    unimplemented(0)
+    arithmetic::sqrt::<Double>(fs, mode)
 }
 
 /// ABS.D: `fs` without its sign. It is arithmetic, so it raises what a NaN or a denormal operand does.
 #[must_use]
 pub fn abs_d(fs: u64) -> Outcome<u64> {
-    let _ = fs;
-    unimplemented(0)
+    arithmetic::change_sign::<Double>(fs, fs & !Double::SIGN)
 }
 
 /// NEG.D: `fs` with its sign changed. It is arithmetic, so it raises what a NaN or a denormal operand does.
 #[must_use]
 pub fn neg_d(fs: u64) -> Outcome<u64> {
-    let _ = fs;
-    unimplemented(0)
+    arithmetic::change_sign::<Double>(fs, fs ^ Double::SIGN)
 }
 
 /// C.cond.D: compares `fs` with `ft`. `condition` is the instruction's lowest four bits, and higher bits
 /// are ignored. `bits` is the new C bit, when the instruction does not trap. If it does, the C bit stays as it was.
 #[must_use]
 pub fn compare_d(fs: u64, ft: u64, condition: u32) -> Outcome<bool> {
-    let _ = fs;
-    let _ = ft;
-    let _ = condition;
-    unimplemented(false)
+    arithmetic::compare::<Double>(fs, ft, condition)
 }
 
 /// CVT.S.D.
 #[must_use]
 pub fn cvt_s_d(fs: u64, mode: Mode) -> Outcome<u32> {
-    let _ = fs;
-    let _ = mode;
-    unimplemented(0)
+    narrow(convert::convert::<Double, Single>(fs, mode))
 }
 
 /// CVT.D.S. It is always exact.
 #[must_use]
 pub fn cvt_d_s(fs: u32) -> Outcome<u64> {
-    let _ = fs;
-    unimplemented(0)
+    convert::convert::<Single, Double>(u64::from(fs), Mode::default())
 }
 
 /// CVT.S.W.
 #[must_use]
 pub fn cvt_s_w(fs: u32, rounding: Rounding) -> Outcome<u32> {
-    let _ = fs;
-    let _ = rounding;
-    unimplemented(0)
+    narrow(convert::from_word::<Single>(fs, rounding))
 }
 
 /// CVT.S.L.
 #[must_use]
 pub fn cvt_s_l(fs: u64, rounding: Rounding) -> Outcome<u32> {
-    let _ = fs;
-    let _ = rounding;
-    unimplemented(0)
+    narrow(convert::from_long::<Single>(fs, rounding))
 }
 
 /// CVT.D.W. It is always exact.
 #[must_use]
 pub fn cvt_d_w(fs: u32) -> Outcome<u64> {
-    let _ = fs;
-    unimplemented(0)
+    convert::from_word::<Double>(fs, Rounding::Nearest)
 }
 
 /// CVT.D.L.
 #[must_use]
 pub fn cvt_d_l(fs: u64, rounding: Rounding) -> Outcome<u64> {
-    let _ = fs;
-    let _ = rounding;
-    unimplemented(0)
+    convert::from_long::<Double>(fs, rounding)
 }
 
 /// CVT.W.S, ROUND.W.S, TRUNC.W.S, CEIL.W.S and FLOOR.W.S, which differ only in their rounding.
 #[must_use]
 pub fn cvt_w_s(fs: u32, rounding: Rounding) -> Outcome<u32> {
-    let _ = fs;
-    let _ = rounding;
-    unimplemented(0)
+    narrow(convert::to_integer::<Single>(u64::from(fs), rounding, convert::WORD))
 }
 
 /// CVT.L.S, ROUND.L.S, TRUNC.L.S, CEIL.L.S and FLOOR.L.S, which differ only in their rounding.
 #[must_use]
 pub fn cvt_l_s(fs: u32, rounding: Rounding) -> Outcome<u64> {
-    let _ = fs;
-    let _ = rounding;
-    unimplemented(0)
+    convert::to_integer::<Single>(u64::from(fs), rounding, convert::LONG)
 }
 
 /// CVT.W.D, ROUND.W.D, TRUNC.W.D, CEIL.W.D and FLOOR.W.D, which differ only in their rounding.
 #[must_use]
 pub fn cvt_w_d(fs: u64, rounding: Rounding) -> Outcome<u32> {
-    let _ = fs;
-    let _ = rounding;
-    unimplemented(0)
+    narrow(convert::to_integer::<Double>(fs, rounding, convert::WORD))
 }
 
 /// CVT.L.D, ROUND.L.D, TRUNC.L.D, CEIL.L.D and FLOOR.L.D, which differ only in their rounding.
 #[must_use]
 pub fn cvt_l_d(fs: u64, rounding: Rounding) -> Outcome<u64> {
-    let _ = fs;
-    let _ = rounding;
-    unimplemented(0)
+    convert::to_integer::<Double>(fs, rounding, convert::LONG)
+}
+
+/// A result in the format S or W, which is in the low half.
+#[inline(always)]
+fn narrow(outcome: Outcome<u64>) -> Outcome<u32> {
+    Outcome { bits: outcome.bits as u32, flags: outcome.flags }
 }
