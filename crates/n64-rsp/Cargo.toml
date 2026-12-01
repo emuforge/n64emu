@@ -1,0 +1,16 @@
+[package]
+name = "n64-rsp"
+description = "The Nintendo 64's RSP, with its memories and registers. A port of the RSP of ares."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0 AND ISC"
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-state.workspace = true

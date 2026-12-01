@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# An extra has its own workspace and lock file, so that it cannot change what
+# the standard build is made of.
+exclude = ["extras"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/n64emu"
+homepage = "https://emuforge.org/emulators/n64emu/"
+# Released as binaries from GitHub, not as crates.
+publish = false
+
+[workspace.dependencies]
+# How all state is saved.
+forge-state = { git = "https://github.com/emuforge/forge", rev = "226274a7f5a54308e66028ca9803d1413347c443" }
+n64-fpu = { path = "crates/n64-fpu" }
+n64-vr4300 = { path = "crates/n64-vr4300" }
+n64-rsp = { path = "crates/n64-rsp" }
+n64-rdp = { path = "crates/n64-rdp" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+debug = "line-tables-only"

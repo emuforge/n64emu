@@ -1,0 +1,17 @@
+[package]
+name = "n64-vr4300"
+description = "The VR4300: the Nintendo 64's main processor, with its caches and its TLB."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-state.workspace = true
+n64-fpu.workspace = true

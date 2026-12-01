@@ -1,0 +1,19 @@
+[package]
+name = "n64emu-core"
+description = "The Nintendo 64 as a library: a core that any front end can be built on."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-state.workspace = true
+n64-rdp.workspace = true
+n64-rsp.workspace = true
+n64-vr4300.workspace = true
