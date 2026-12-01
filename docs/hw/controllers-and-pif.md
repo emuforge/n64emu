@@ -1,0 +1,344 @@
+# Controllers and the PIF
+
+The PIF is a small chip that starts the console, and talks to the controllers and to some chips in the cartridge. It has
+64 bytes of RAM, which a game writes to and reads through the serial bus (SI). This page is about that RAM, the joybus, what is connected to it,
+the reset button, and **how a game starts without any of the maker's programs**. The code is `crates/n64-pif`. The time
+that the SI itself takes is the console's.
+
+## What it rests on
+
+| Source | Used for |
+|---|---|
+| n64brew.dev's PIF-NUS and CIC-NUS, saved on 2026-12-01 | frames, commands, the start, the reset, seeds and checksums. **These two pages rest in part on the chips' own programs.** The project's owner allowed facts from the pages. No listing was read, and none of their links to programs was followed |
+| n64brew.dev's Joybus Protocol, with the pictures of a bit and of two replies | commands, bits and times, devices, and checksums. Its references are for other consoles, and for the address checksum |
+| n64brew.dev's Serial Interface, Parallel Interface, Controller Pak and Rumble Pak | reads of the RAM, the bus settings, and the paks' hardware |
+| libdragon's own boot code (IPL3), Unlicense, commit `f26e1c16145e4d6ad7e391e1306513d684083c02` | [where its boot code starts, and which registers have the flags and the seed](#what-the-boot-code-finds). No code of it is used |
+| 1,189 of the owner's files | [which letter goes with which region](#the-region) |
+
+**Nothing here was compared with a console,** and no game was run. What no source says is called a guess below and in the code.
+
+**Not used:** programs and dumps of the PIF, the CIC and the maker's boot code, and what the Controller Pak's page says about the SDK.
+What is used of the paks' pages is about their hardware.
+
+### Each page, fact by fact
+
+| Page | Used | Not used, and why |
+|---|---|---|
+| PIF-NUS | commands, frames, escape codes, error bits, the gaps of 7 and 520 us, seeds, checksums, the order of the start, the 5 seconds, the reset | the checksum calculations of IPL2 and IPL3, which are only links to programs. What checks a game's data (the "magic" values), as the boot code does that itself |
+| CIC-NUS | which chips there are and how common, the seed being the same twice, the answer of chips other than the 6105 | how the 6105 answers: only a link. How its signals look on the wire: no game sees that. How it was read out |
+| Joybus Protocol | commands 00h to 08h and FFh, the times of the bits, the order of the buttons, EEPROM, the clock, both checksums | commands of devices that are not here. Three bytes of 0 for 06h without a clock: they do not fit its general rule |
+| Serial Interface | what each access reaches, the locked ROM, and that a read of 64 bytes runs the joybus first | the SI's registers, which are the console's. The iQue |
+| Parallel Interface | where domain 1's settings come from | the rest is for [cartridges](cartridges.md) |
+| Controller Pak | 32 KB, and nothing from 8000h up, from its pins and chips | **banks:** their map is next to what the SDK does, so their origin is not clear. The file system: what it says of it is from the SDK, and it is not needed |
+| Rumble Pak | its two areas, and the value that unlocks it. It names no origin | Joybus Protocol's address for the motor, which is a different one |
+| RDRAM | nothing | how the boot code sets up RDRAM: it runs as it is, so the crates do not need that. The pseudocode of a libultra function was skipped |
+
+## The RAM and its commands
+
+The PIF's 2 KB of addresses repeat. Up to 7BFh is its ROM, which is locked once a game runs: it reads as 0, and writes do nothing.
+The RAM is from 7C0h on, and **its last byte is for commands.** The PIF always looks at it. It does what a bit says, and
+clears the bit. Here, that happens at once, as no page says how long it takes.
+
+| Bit | Before the game ended the boot | After that |
+|---|---|---|
+| 01h | | take a joybus frame apart |
+| 02h | | [a challenge](#the-security-chip) for the security chip |
+| 04h | | a long wait in each exchange |
+| 08h | **the boot has ended** | with 04h, no stop bit |
+
+The PIF's ROM and the checksum commands (10h, 20h and 40h) are for its own boot program, so they were used before the game's boot
+code begins. Here, they do nothing (a guess).
+
+**A frame or a challenge from before the boot ended is not looked at until the game ends it. That is a guess,** as the page
+has two separate tables of commands. Reads of 64 bytes do not run the joybus before that either. If it is wrong, a game that uses
+the joybus that early gets no answers. It finds its own frame as it was, with the bit still set. It could wait for the bit, or think that nothing is
+plugged in. `Counts` counts both cases, as a game that does this would show that the guess is wrong.
+
+## From a frame to the buttons
+
+A game reads a controller like this:
+
+1. It writes 64 bytes: `01 04 01 00 00 00 00 FE`, then zeros, and 01h as the last byte. That is: send 1 byte, get 4
+   back, send command 01h, room for the answer, and the end of the frame.
+2. **The PIF takes the frame apart,** and remembers where each channel's exchange is. It clears the 01h. Nothing is sent yet.
+3. The game reads 64 bytes by DMA. **Now the PIF runs each channel,** from channel 4 down to channel 0. It sends 01h to the controller, which
+   answers with 4 bytes.
+4. Those 4 bytes are put into the RAM, the PIF answers the SI, and the RAM is copied.
+
+Each further read by DMA does steps 3 and 4 again. A read of a word never does, and it gets only what is in the RAM.
+`read_block` gives the data, and how long the PIF takes for step 3. **The buttons are asked for at the start of the read**
+(a guess: on the console, that is a little later), in the order of the channels. A movie can have an answer for each
+time that it is asked. Its place in that movie is outside of this crate, so a state has to have it as well.
+
+### The frame
+
+Channels 0 to 3 are the controllers, and channel 4 is the cartridge. In place of the first size, a byte can be one of these codes:
+
+| Code | What it does |
+|---|---|
+| 00h | nothing for this channel, and on to the next one |
+| FDh | the reset signal for this channel, for 1 ms |
+| FEh | the end |
+| FFh | nothing. It is skipped, and the channel stays the same |
+
+After that come the two sizes, what is sent, and room for the answer. Only the lower 6 bits are a size. **The PIF looks at the
+others when it runs the frame:** bit 7 of the first skips the exchange, and bit 6 sends the reset signal. In the second,
+it clears both bits and then puts in the errors. **80h is for no device, and 40h for no answer or for too short a one.** An exchange that
+does not fit is left out, with all that follow.
+
+Guesses:
+
+- The frame ends before the command byte, so it has 63 bytes.
+- What a device does at the reset signal is not known, so it does nothing. With both bits set in the first size, it is a reset.
+- If an answer is too short, the bytes that came are there. What is too long is not read. Without room for an answer, there is no error.
+- A command that is too short is not answered, and extra bytes after it are ignored. A device also answers without the
+  console's stop bit.
+- If the game changed the sizes after the frame was taken apart, and they no longer fit, nothing happens.
+- An access to the RAM that is larger than what is left there goes on around the 2 KB.
+
+### How long it takes
+
+A bit takes 4 us, so a byte takes 32 us. The console's stop bit takes 3 us, and the device's 4 us. Between them, the PIF waits about
+7 us, or about 520 us with bit 04h. With both 04h and 08h, the console sends no stop bit. The times of all the channels are added
+up, and then rounded up to whole cycles of 16 ns. So a read of the buttons takes 32 + 3 + 7 + 128 + 4 = 174 us, and then the SI's time.
+
+**How long the PIF waits for a device that does not answer is a guess:** it is 62.5 us here, the time in which a pak has to begin its answer.
+How long it needs to take a frame apart, or to answer a challenge, is not known and is 0.
+
+## Controllers
+
+Commands 00h and FFh ask what is there. The answer is `05 00`, and a status:
+
+- **Its lower 2 bits are 2 without a pak. They are 3 for a new pak, once, and then 1.** A new pak cannot be used until
+  the game asked for this.
+- Bit 2 says that the address of a command for the pak had a bad checksum. **That it is told only once, and that a
+  good address clears it, is a guess.**
+- A pak is new again when it, or its controller, gets power (a guess for the controller).
+
+Command 01h gives the buttons and the stick. The picture on the Joybus Protocol page has this order, from the highest bit:
+
+| 15 | 14 | 13 | 12 | 11 | 10 | 9 | 8 | 7 | 6 | 5 | 4 | 3 | 2 | 1 | 0 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| A | B | Z | Start | up | down | left | right | RST | 0 | L | R | C up | C down | C left | C right |
+
+After them come X and Y, as signed bytes. To the right and up are positive (that direction is a guess). **While L, R and Start are pressed
+together, RST is set, Start is not, and the stick reads 0, 0.** The place where it is becomes its centre. Command FFh also makes the stick's
+place its centre. Here, that is its place from the last time that a game asked for it. So a frame without command 01h asks no one for
+buttons. That is a guess, and so is that its value stops at -128 and 127.
+
+## Paks
+
+Commands 02h and 03h read or write 32 bytes of a pak. The address is a multiple of 32, and its lower 5 bits are a checksum:
+
+- **The address checksum** is the page's value for each bit of the address, added by XOR. These 11 values are what a CRC of 5 bits
+  with x^5 + x^4 + x^2 + 1 gives. The code uses that formula, and a test compares each address with the page's values.
+- **The data checksum** is a CRC of 8 bits with 85h (x^8 + x^7 + x^2 + 1) that starts at 0. A test has values that were worked out
+  by hand. For a read, the controller sends it after the data. For a write, it sends it as its answer.
+
+**With no pak, a pak that is still new, or a bad address checksum,** a read gives 32 zeros and a write does nothing. In the answer, all bits of
+the data checksum are turned around.
+
+### Controller Pak
+
+It has 32 KB. From 8000h up, writes do nothing and reads give 0, as the top address line turns its chip off. A new one is not
+formatted and has only zeros (a guess), and games can offer to format it. Its file system is not needed to emulate it.
+
+**Paks with more banks are missing.** The Controller Pak's page has their map beside what the SDK does, and does not say whether it was measured
+on such a pak. If there were one, a game would see a pak of 32 KB: a write at 8000h or higher would not change the bank. So if it chose bank 1 and
+then used it, it would read and write bank 0. A game that looks for more banks finds only one.
+
+### Rumble Pak
+
+**The pages disagree on the address of the motor.** The Rumble Pak's own page has the identification at 8000h to BFFFh, and the motor at C000h
+to FFFFh. Joybus Protocol has the motor at 8000h to BFFFh. **What its own page says is used here,** as it has more detail. Its chip also has
+both address lines that are needed for that. **It is still a guess, and it has to be checked on a console.** Write 80h to unlock
+it: then the identification reads as 80h. Any other value locks it, and it then reads as 0. For the motor, an odd value is on and an even one
+is off.
+
+These are guesses too: the last of the 32 bytes counts, the motor runs only when it is unlocked and stops when it is locked, its status reads as
+1 or 0, and nothing is below 8000h. `rumbles` tells the app when the motor runs.
+
+**Not emulated:** the Transfer Pak, whose own page was not saved, the Bio Sensor, the mouse, the VRU, the keyboard, and other controllers.
+
+## The cartridge's channel
+
+### EEPROM
+
+Commands 00h and FFh give `00 80` for 4K, or `00 C0` for 16K, and then 80h while it is busy. Commands 04h and 05h read and write a block of
+8 bytes. One of 4K has 64 blocks, which repeat. One of 16K has 256. A write begins when the EEPROM has got it, and takes up to 6 ms. **Here it
+always takes the whole 6 ms.** During that time, the answer to another write is 80h, and that write does nothing.
+
+Guesses: a new one has FFh in it. During a write, a read gives what is being written. Which of the two a cartridge has, if any, is
+found out [together with the other saves](cartridges.md#what-a-game-saves-to).
+
+### The clock
+
+Commands 06h to 08h are for the clock. It does not answer 00h, and it is a guess that it does not answer FFh either. It
+answers `00 10` to 06h, and then a status, where 80h is for stopped. It has four blocks of 8 bytes, and the upper bits of the block's number are ignored:
+
+| Block | What is in it |
+|---|---|
+| 0 | which blocks are protected, whether the clock is stopped, and bits that do nothing |
+| 1 | 8 bytes that the battery keeps |
+| 2 | the time in BCD: second, minute, hour + 80h, day, day of the week (0 is Sunday), month, and the year in two bytes |
+| 3 | 0 |
+
+**The app gives the player's date and time when the console is turned on, in local time.** Nothing here asks the computer's clock. From then
+on, the clock uses the console's own time. So the same input gives the same time again, and **a loaded state goes on
+from its own clock**.
+
+**The battery data keeps how far the clock is ahead of the player's time, and whether it is stopped:**
+
+- It goes on while the console is off. A stopped clock stays at its time, and goes on from there when the game starts it.
+- If the player's time goes back, so does the clock. It is right again when the player's time is.
+- **Without the player's time,** that time goes on from where it was when the battery data was last taken, or from 2000-01-01 if there is none. The offset
+  stays, so the clock is right again once the player's time is there.
+- Any number is accepted. The years go around from 2099 to 1900, so nothing is refused, and nothing is lost.
+
+Guesses: writes take effect at once. The page tells games to wait for 20 ms, and not what happens if they do not. The clock can also be
+set while it runs, and a second then starts again. A new clock is running and protected. Values that are out of their range are brought into it. The crystal and
+battery always work.
+
+**A game that checks that there is no clock could notice one.** By default, the clock answers only when a game asks for it. Other commands on the channel are as
+if it was not there, until a game asked for it once, and that is kept. A homebrew game can declare that it has a clock. Without an EEPROM and a clock,
+the channel gives the "no device" error. **For 06h without a clock, the page says that three bytes of 0 come back. That does not fit its own general rule,**
+that a device never answers a command that it does not have. The general rule is used here, which is a guess.
+
+## The security chip
+
+Each cartridge has a security chip, the CIC. It gives the PIF a region, two seeds, and a checksum for the boot code. **Both seeds are always the
+same.** From n64brew's PIF-NUS and CIC-NUS pages:
+
+| Chip | Seed | Checksum of its boot code |
+|---|---|---|
+| 6101 | 3Fh | 45CC73EE317A |
+| 6102, and 7101 for PAL | 3Fh | A536C0F1D859 |
+| 7102 | 3Fh | 44160EC5D9AF |
+| 6103, 7103 | 78h | 586FD4709867 |
+| 6105, 7105 | 91h | 8618A45BC2D3 |
+| 6106, 7106 | 85h | 2BBAD4E6EB74 |
+
+**The checksum is never calculated here,** as the pages only link to a program for it. The table is complete, but nothing uses these checksums.
+The PIF and the CIC also check each other all the time. Here that always works, so nothing of it is emulated.
+
+**With command 02h, a game sends a challenge of 15 bytes, which are at 30h in the RAM.** A 6105 or 7105 answers with a secret
+calculation. The pages only link to programs for it, so **it is not answered: the bytes stay as they are, and
+`Counts` counts it.** A game that checks the answer will notice. The other chips turn around each bit, and here that answer is there
+at once (a guess). The pages know of no program that uses it.
+
+### How n64emu finds the chip
+
+**No game is recognised, and the boot code is neither read nor compared with anything.** A cartridge's own boot code checks the first
+megabyte after it with the chip's seed. If the seed is wrong, it stops. So the console tries the seeds, and the cartridge itself says which one
+is right. `boot::choose` goes in this order:
+
+1. **The player's setting,** which skips the rest.
+2. **A result that was kept for this game's id.** A result for another game does not count.
+3. **A trial of each of the four seeds, in a fixed order: 6102, 6103, 6105 and 6106.** CIC-NUS says that about 88% of
+   commercial games have a 6102 or 7101, so it is first, which makes the search faster. The others are in the order of their numbers,
+   and nothing else speaks for it.
+4. **If none passes, it is 6102,** and the app should say so. This is not kept.
+
+**Each trial runs on a console of its own,** with empty saves, a fixed time and no controllers. So it is the same each time, and it changes nothing of
+the player's. A trial passes when the game ends the boot (08h). A trial is over when the 5 seconds are over, after which the PIF would stop the game
+anyway. The console can also end it early when the processor can never go on. **The only sure sign of that is a loop that goes back to exactly the same
+state, when nothing from outside can change it.** How the console can find that is not decided yet.
+
+- **This was not tested with a game.** It is not known that a game that has the right seed ends the boot in time. n64brew's page and
+  libdragon's boot code both give those 5 seconds.
+- **More than one can pass,** such as with homebrew that does not check anything. Then the first one wins, so the order decides. That is our choice.
+- Trials cannot tell 6101, 6102, 7101 and 7102 apart, as all four have the same seed. They do not need to: between 6102 and 7101, only the region
+  makes the difference. That it is the region of the console is a guess.
+- The order of the steps, the fixed order of the seeds, and the limit of 5 seconds for each are all the same each time. Three wrong seeds take at most
+  15 emulated seconds before the game starts.
+
+## Starting a game
+
+The console's own boot program copies the cartridge's boot code (IPL3) into the RSP's data memory, and starts it there. **That program is
+not here.** n64emu goes straight to the state in which the cartridge's boot code begins, and that code runs as it is. It sets up the
+memory and starts the game.
+
+### What the boot code finds
+
+| What | Value | From |
+|---|---|---|
+| the boot code | ROM 40h to FFFh, in DMEM at the same offsets | PIF-NUS says that it is copied, but not where to. **The same offsets are a guess** |
+| the start | A4000040h | **a guess.** It fits libdragon's IPL3, which is made for DMEM at A4000000h with its 64-byte header first (`ipl3_prod.ld:8` and `15-19`, and `ipl3.c:105`). The code there could also start at 44h, so it does not prove it |
+| s3 (19) | 0, for a cartridge | **what libdragon's IPL3 expects** (`ipl3.c:84-90`, `README.md:147`) |
+| s4 (20) | the region: 0 is PAL, 1 NTSC, and 2 MPAL | the same (`ipl3.c:84-90`, `README.md:148`) |
+| s5 (21) | 0 after power-on, 1 after a reset | the same (`ipl3.c:84-90`, `README.md:149`) |
+| s6 (22) | the seed. **Its other bits are 0, which is a guess** | the same (`ipl3.c:84-90`) |
+| domain 1's settings | what the ROM's first bytes say | Parallel Interface |
+| RDRAM | not set up after power-on: `RI_SELECT` is 0 | libdragon's IPL3 expects it (`ipl3.c:278`). RDRAM is the console's |
+| the RCP, after a reset | as it was | PIF-NUS |
+| the 5 seconds | from power-on, or the NMI | PIF-NUS, and libdragon's `cleanup.c:27-33` |
+
+**libdragon does not say where any of this is from. It shows what its own IPL3 expects, and not what the console does.** `Begin::known` says for each
+register whether its value is only known from there. Only r0 is certain.
+
+**These are gaps,** and all of them are in one place, `boot::Unknown`. They are fixed values, 0 by default, so that each start is the same and
+other values can be tried:
+
+- s7, which has a version. libdragon's IPL3 uses it, but does not say its value.
+- All other registers.
+- DMEM before 40h, and all of IMEM. On the console, IMEM has the PIF's own boot program, and **none of it is here**. If a cartridge's boot
+  code reads it, the result is different. CIC-NUS says that the 6105's protection uses the RSP at boot.
+- The PIF's RAM. PIF-NUS says that it has the region and the seeds at 24h to 27h, but not in which form.
+
+**These are gaps too,** as the registers of the processor's COP0 and of the RCP, domain 2's settings, and the PIF's RAM after a reset
+are also not known. They are the console's, but for the RAM, which stays as it is here. The plan is to log, from outside, **what a cartridge's boot code
+reads before it writes it**, and to try values. It is a log of reads and writes, with their addresses, values and times, and not of instructions.
+
+### The region
+
+**A console has a region, and a cartridge does not.** A cartridge starts only on a console that fits its chip. `Region::auto` chooses the console for
+a cartridge by the letter at 3Eh of its ROM, and the player's setting always wins. **What the letters mean is not from a table. It is what the
+owner's files show:** in 1,189 files, that byte was compared with the region in the file's name. Only that byte and the first
+four were read:
+
+| Letter | Regions in the files' names | Console |
+|---|---|---|
+| J | 239 Japan | NTSC |
+| E | 429: 417 USA, 4 Europe, 3 World, 2 Brazil, 2 "USA, Europe", 1 unknown | NTSC |
+| G | 31 USA | NTSC |
+| A | 1 "Japan, USA" | NTSC |
+| P | 284: 278 Europe, 4 Australia, 1 "Europe, Australia", 1 World | PAL |
+| D | 40: 35 Germany, 3 Europe, 2 USA | PAL |
+| F | 22 France | PAL |
+| X | 11: 9 Europe, 1 Australia, 1 Asia | PAL |
+| I | 6: 5 Italy, 1 unknown | PAL |
+| S | 5 Spain | PAL |
+| U | 4 Australia | PAL |
+| Y | 3 Europe | PAL |
+| B | 3: 2 Brazil, 1 unknown | MPAL |
+| 00h | 96, mixed | NTSC, the default |
+| eight other values | 1 to 3 each, mixed | NTSC, the default |
+
+**It is no count of what was sold:** the files include prototypes, aftermarket and unlicensed games. Counts of 1 to 3 say little. That the TV standard of
+a country is the console's is a guess, above all for B. Two other files with Brazil in their names have E. No game is recognised by this letter.
+
+### After that
+
+- **A game has about 5 seconds to end the boot with 08h.** If it does not, the PIF stops the processor until the console is turned off.
+- **The reset button does nothing until then.** Once pressed, it sets an interrupt pin (Int2) as a warning, and 500 ms later the NMI comes.
+  If the button is still held then, the NMI waits until it is let go. The boot begins again, and the game has to end it again.
+
+`next_event` and `event` give these to the console. It is a guess that the warning ends with the NMI, that a button that is still
+held when the boot ends does nothing, and that the button also does nothing during a reset. The 5 seconds begin here with the boot code. On the
+console, they began a little earlier.
+
+## States and saves
+
+- A state has the RAM, where the exchanges are, the reset and its times, what is plugged in, the paks with their
+  data, the EEPROM and the clock. **So the app keeps a copy of the saves first, and of each pak's data.**
+- The cartridge's EEPROM and clock are in this crate's battery data. **A pak is the player's, and not the cartridge's, so its data is kept
+  apart.** When a pak is taken out, the app gets it back with its data.
+- Both formats have a version, and a test keeps the first one readable. Data that is damaged, too large or from a newer build is
+  refused, and nothing changes. A state that is damaged never stops the program.
+
+## What is missing
+
+- **A challenge to a 6105 or 7105** is not answered.
+- **The gaps at the start of the boot code** above. Until games run, it is not known which of them they use.
+- **Paks with banks,** and the other paks and controllers listed above.
+- **All guesses on this page.** Most can be checked with a small test program on a console.

@@ -442,6 +442,21 @@ fn power_on_turns_flashram_back_to_its_memory_and_keeps_what_is_in_it() {
     assert_eq!(read::<8>(&mut cart, 0, SAVES), [0xFF; 8]);
 }
 
+#[test]
+fn a_cartridge_for_a_trial_shares_only_the_rom_with_the_player_s() {
+    let mut player = auto();
+    player.write(0, SAVES, 0, b"a save");
+    program(&mut player, 0, 1, &[3; 128]);
+    let before = player.clone();
+    let mut trial = Cart::new(player.rom().clone());
+    trial.power_on(Parallel::Auto, CHIP);
+    assert_eq!((trial.chip(), read::<4>(&mut trial, 0, SAVES)), (None, [0xFF; 4]));
+    trial.write(0, SAVES, 0, b"others");
+    program(&mut trial, 0, 1, &[4; 128]);
+    trial.set_choice(Some(SaveKind::Nothing));
+    assert_eq!((&player, player.battery()), (&before, before.battery()));
+}
+
 /// What one value is saved as.
 fn saved<T: Stateful>(mut value: T) -> Vec<u8> {
     let mut io = StateIo::save();
