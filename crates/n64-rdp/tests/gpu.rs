@@ -1,0 +1,72 @@
+//! What the RDP draws, on a real Vulkan device. [`device`] says which devices these tests may use.
+
+mod device;
+mod lists;
+
+use lists::{List, Modes};
+use n64_rdp::{Gpu, Memory, Rdp};
+
+/// The devices that tests may use, with their names. A note is printed for each that they may not, and when there is none.
+fn gpus() -> Vec<(String, Gpu)> {
+    let choice = std::env::var(device::CHOICE).ok();
+    let found = match n64_rdp::Device::all() {
+        Ok(found) => found,
+        Err(e) => {
+            println!("no Vulkan, so nothing was tested: {e}");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for candidate in found {
+        let kind = device::Kind::from_vulkan(candidate.kind());
+        match device::allowed(kind, candidate.name(), choice.as_deref()) {
+            Ok(()) => {
+                // One that may be used but cannot be is a fault, and not a reason to pass.
+                let gpu = candidate.open().unwrap_or_else(|e| panic!("{}: {e}", candidate.name()));
+                println!("testing on {:?}", candidate.name());
+                out.push((candidate.name().to_string(), gpu));
+            }
+            Err(why) => println!("{why}"),
+        }
+    }
+    if out.is_empty() {
+        println!("there is no device that tests may use, so nothing was tested");
+    }
+    out
+}
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)]
+fn one_filled_rectangle_is_in_memory_after_finish_and_nothing_else_changed() {
+    for (name, gpu) in gpus() {
+        let (mut rdp, mut memory) = Rdp::new(&gpu, 0x40_0000).unwrap();
+        memory.write(0x1000..0x9000).fill(0x11);
+        let before = memory.bytes().to_vec();
+        let mut list = List::default();
+        list.color_image(0, 2, 32, 0x2000).scissor(0, 0, 32 * 4, 32 * 4, 0, 0);
+        list.modes(&Modes { cycle: 3, ..Modes::default() }).fill_color(0xABCD_1234);
+        // From pixel 4 up to and with 11, on lines 2 up to and with 5.
+        list.fill_rectangle(4 * 4, 2 * 4, 11 * 4, 5 * 4).sync_full();
+        rdp.commands(&list.words, &mut memory).unwrap();
+        assert_eq!(rdp.pending_writes(), [0x2000..0x2400], "{name}");
+        assert_eq!(memory.bytes(), before, "{name}: nothing is seen before finish");
+        rdp.finish(&mut memory).unwrap();
+        assert!(rdp.pending().is_empty() && rdp.pending_writes().is_empty());
+
+        let mut expected = before;
+        for y in 2..6 {
+            for x in 4..12 {
+                let color: [u8; 2] = if x % 2 == 0 { [0xAB, 0xCD] } else { [0x12, 0x34] };
+                expected[0x2000 + (y * 32 + x) * 2..][..2].copy_from_slice(&color);
+            }
+        }
+        let wrong: Vec<usize> =
+            (0..expected.len()).filter(|i| expected[*i] != memory.bytes()[*i]).collect();
+        assert!(
+            wrong.is_empty(),
+            "{name}: {} bytes differ, the first at {:#x?}",
+            wrong.len(),
+            wrong.first()
+        );
+    }
+}

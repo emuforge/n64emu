@@ -32,6 +32,22 @@ pub trait Memory {
     fn write_ninth(&mut self, range: Range<u32>) -> &mut [u8];
 }
 
+/// The GPU has two ninth bits in one byte for each 16 bits of RDRAM, as a number from 0 to 3. **This is the one place that says which byte of RDRAM
+/// each bit belongs to.** With `true`, the higher bit is the first byte's. That is a guess: see [`Memory::ninth`].
+const HIGH_BIT_IS_FIRST: bool = true;
+
+/// Four pairs as the GPU has them, as one byte of [`Memory::ninth`].
+pub(crate) fn pack_ninth(pairs: [u8; 4]) -> u8 {
+    let pair = |v: u8| if HIGH_BIT_IS_FIRST { v & 3 } else { (v & 1) << 1 | v >> 1 & 1 };
+    pairs.iter().fold(0, |byte, v| byte << 2 | pair(*v))
+}
+
+/// The other way round.
+pub(crate) fn unpack_ninth(byte: u8) -> [u8; 4] {
+    let pair = |v: u8| if HIGH_BIT_IS_FIRST { v & 3 } else { (v & 1) << 1 | v >> 1 & 1 };
+    [6, 4, 2, 0].map(|shift| pair(byte >> shift))
+}
+
 /// Which pages were changed: one bit for each.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pages(Vec<u64>);
@@ -78,7 +94,7 @@ pub struct Rdram {
 }
 
 impl Rdram {
-    /// Zeros, with ninth bits that are all 1. **That is the base's choice for power-on,** and not a fact about the console.
+    /// Zeros, with ninth bits that are all 1 (one for each byte). **That is the base's choice for power-on,** and not a fact about the console.
     pub(crate) fn new(size: u32, owner: Arc<()>) -> Rdram {
         let (size, pages) = (size as usize, (size / PAGE) as usize);
         Rdram {
@@ -88,6 +104,15 @@ impl Rdram {
             changed_ninth: Pages::new(pages, true),
             owner,
         }
+    }
+}
+
+impl Rdram {
+    /// Marks everything as changed.
+    pub(crate) fn change_all(&mut self) {
+        let pages = self.bytes.len() / PAGE as usize;
+        self.changed = Pages::new(pages, true);
+        self.changed_ninth = Pages::new(pages, true);
     }
 }
 
@@ -149,6 +174,15 @@ mod tests {
 
     fn marked(pages: &mut Pages) -> Vec<usize> {
         (0..(SIZE / PAGE) as usize).filter(|page| pages.take(*page)).collect()
+    }
+
+    #[test]
+    fn ninth_bits_go_to_the_gpu_s_form_and_back_without_loss() {
+        for byte in 0..=255 {
+            let pairs = unpack_ninth(byte);
+            assert!(pairs.iter().all(|pair| *pair < 4));
+            assert_eq!(pack_ninth(pairs), byte);
+        }
     }
 
     #[test]

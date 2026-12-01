@@ -14,11 +14,16 @@
 //! stops and says so, or goes on with a new [`Rdp`] and a whole state. It never goes on from that memory.
 #![deny(unsafe_code)]
 
+mod batch;
 mod memory;
 mod rdp;
+mod renderer;
+mod shaders;
+mod vulkan;
 
 pub use memory::{Memory, PAGE, Rdram};
-pub use rdp::Rdp;
+pub use rdp::{Rdp, RdpState};
+pub use vulkan::{Device, FrontEnd, Gpu};
 
 /// The VI's registers, in their order from 04400000.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

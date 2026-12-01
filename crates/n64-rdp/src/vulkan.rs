@@ -1,0 +1,912 @@
+//! The Vulkan layer: the only module with unsafe code. It is our own, and it is not ported.
+//!
+//! Everything is a compute shader over storage buffers, with one queue. **What makes the functions of this module safe to call:**
+//! - What the GPU uses is kept until it is done. [`Recorder`] keeps every buffer and pipeline that it names, and [`Submitted`] keeps them until its
+//!   fence says so. If that cannot be known after an error, they are leaked and never freed early.
+//! - Memory that this process can reach is only read or written under its buffer's lock, and only while no recorder and no submission
+//!   names that buffer. Otherwise the call gives an error.
+//! - Every range is checked against its buffer.
+//! - **The shaders are trusted.** They are this crate's own, and their indices have to stay inside of what is bound.
+#![allow(unsafe_code)]
+
+use std::ffi::CStr;
+use std::ops::Range;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ash::vk;
+
+use crate::Error;
+
+fn error(what: &str, result: vk::Result) -> Error {
+    Error {
+        device_lost: result == vk::Result::ERROR_DEVICE_LOST,
+        message: format!("{what}: {result:?}"),
+    }
+}
+
+fn misuse(what: &str) -> Error {
+    Error { device_lost: false, message: what.into() }
+}
+
+/// A Vulkan instance that this crate made.
+struct Instance {
+    instance: ash::Instance,
+    /// It keeps the loader open for as long as the instance is there.
+    _entry: ash::Entry,
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: everything made from it keeps an `Arc` of it, so nothing of it is left or in use.
+        unsafe { self.instance.destroy_instance(None) };
+    }
+}
+
+/// A device that is there. No logical device is made for it before [`Device::open`].
+#[derive(Clone)]
+pub struct Device {
+    instance: Arc<Instance>,
+    physical: vk::PhysicalDevice,
+    name: String,
+    kind: i32,
+}
+
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Device")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Device {
+    /// All devices, in the loader's order. This opens the Vulkan loader and makes an instance, and no logical device.
+    ///
+    /// # Errors
+    /// There is no Vulkan 1.1 loader, or it failed.
+    pub fn all() -> Result<Vec<Device>, Error> {
+        // SAFETY: this loads the system's Vulkan loader, which the process trusts. `Instance` keeps it loaded.
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|e| misuse(&format!("there is no Vulkan loader: {e}")))?;
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"n64emu")
+            .api_version(vk::API_VERSION_1_1);
+        let info = vk::InstanceCreateInfo::default().application_info(&app);
+        // SAFETY: `info` and what it points to live until the call is over, and no extension or layer is named.
+        let instance = unsafe { entry.create_instance(&info, None) }
+            .map_err(|e| error("making an instance", e))?;
+        let instance = Arc::new(Instance { instance, _entry: entry });
+        // SAFETY: the instance is valid.
+        let found = unsafe { instance.instance.enumerate_physical_devices() }
+            .map_err(|e| error("listing the devices", e))?;
+        Ok(found
+            .into_iter()
+            .map(|physical| {
+                // SAFETY: `physical` is this instance's.
+                let p = unsafe { instance.instance.get_physical_device_properties(physical) };
+                let name = p.device_name_as_c_str().unwrap_or(c"").to_string_lossy().into_owned();
+                Device { instance: instance.clone(), physical, name, kind: p.device_type.as_raw() }
+            })
+            .collect())
+    }
+
+    /// Its name, as its driver gives it.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Its `VkPhysicalDeviceType`: 1 is integrated, 2 discrete, 3 virtual, 4 a CPU and 0 something else.
+    #[must_use]
+    pub fn kind(&self) -> i32 {
+        self.kind
+    }
+
+    /// Makes a logical device with one queue that only this crate uses.
+    ///
+    /// # Errors
+    /// The device lacks what the RDP needs (the message says what), or Vulkan failed.
+    pub fn open(&self) -> Result<Gpu, Error> {
+        let instance = &self.instance.instance;
+        // SAFETY: all of these only ask about this instance's own device. The structures that are linked live until each call is over.
+        let (version, extensions, families) = unsafe {
+            (
+                instance.get_physical_device_properties(self.physical).api_version,
+                instance
+                    .enumerate_device_extension_properties(self.physical)
+                    .map_err(|e| error("listing the device's extensions", e))?,
+                instance.get_physical_device_queue_family_properties(self.physical),
+            )
+        };
+        if version < vk::API_VERSION_1_1 {
+            return Err(misuse("the device does not have Vulkan 1.1"));
+        }
+        let has = |name: &CStr| extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+        let (bit8, small) = (ash::khr::_8bit_storage::NAME, ash::khr::shader_float16_int8::NAME);
+        if !has(bit8) {
+            return Err(misuse("the device does not have VK_KHR_8bit_storage"));
+        }
+        let mut can16 = vk::PhysicalDevice16BitStorageFeatures::default();
+        let mut can8 = vk::PhysicalDevice8BitStorageFeatures::default();
+        let mut can_small = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+        let mut can =
+            vk::PhysicalDeviceFeatures2::default().push_next(&mut can16).push_next(&mut can8);
+        if has(small) {
+            can = can.push_next(&mut can_small);
+        }
+        // SAFETY: as above. Each structure that is linked is of Vulkan 1.1 or of an extension that the device has.
+        unsafe { instance.get_physical_device_features2(self.physical, &mut can) };
+        let int16 = can.features.shader_int16 == vk::TRUE;
+        if can16.storage_buffer16_bit_access == vk::FALSE
+            || can8.storage_buffer8_bit_access == vk::FALSE
+        {
+            return Err(misuse("the device cannot use 8-bit and 16-bit values in storage buffers"));
+        }
+        let small_types = int16 && can_small.shader_int8 == vk::TRUE;
+        let family = families
+            .iter()
+            .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            .ok_or_else(|| misuse("the device has no queue for compute"))?
+            as u32;
+
+        let mut names = vec![bit8.as_ptr()];
+        if small_types {
+            names.push(small.as_ptr());
+        }
+        let priorities = [1.0];
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&priorities)];
+        let mut want16 =
+            vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
+        let mut want8 =
+            vk::PhysicalDevice8BitStorageFeatures::default().storage_buffer8_bit_access(true);
+        let mut want_small =
+            vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_int8(true);
+        let mut want = vk::PhysicalDeviceFeatures2::default()
+            .features(vk::PhysicalDeviceFeatures::default().shader_int16(small_types))
+            .push_next(&mut want16)
+            .push_next(&mut want8);
+        if small_types {
+            want = want.push_next(&mut want_small);
+        }
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_extension_names(&names)
+            .push_next(&mut want);
+        // SAFETY: the family, the extensions and the features were just found on this device, and all that `info` points to lives until the call is over.
+        let device = unsafe { instance.create_device(self.physical, &info, None) }
+            .map_err(|e| error("making a device", e))?;
+        // SAFETY: one queue of this family was asked for.
+        let queue = unsafe { device.get_device_queue(family, 0) };
+        let parts =
+            Parts { physical: self.physical, queue, family, small_types, lock: Arc::default() };
+        Gpu::new(Some(self.instance.clone()), &self.instance.instance, device, parts)
+    }
+}
+
+/// What a front end gives together with its own device.
+struct Parts {
+    physical: vk::PhysicalDevice,
+    queue: vk::Queue,
+    family: u32,
+    small_types: bool,
+    lock: Arc<Mutex<()>>,
+}
+
+/// A front end's own Vulkan device, for [`Gpu::from_front_end`].
+#[allow(missing_debug_implementations)]
+pub struct FrontEnd {
+    /// Its instance, of Vulkan 1.1 or later.
+    pub instance: ash::Instance,
+    /// The physical device that `device` was made for.
+    pub physical: vk::PhysicalDevice,
+    /// Its device.
+    pub device: ash::Device,
+    /// A queue of `device` for compute, of this family.
+    pub queue: vk::Queue,
+    /// The family of `queue`.
+    pub family: u32,
+    /// Whether `shaderInt16` and `shaderInt8` were both turned on.
+    pub small_types: bool,
+    /// **Whoever uses `queue` holds this lock while they do, the front end too:** for each submission, presentation and wait on
+    /// the queue, and for a wait on the whole device. This crate holds it only during such a call.
+    pub queue_lock: Arc<Mutex<()>>,
+}
+
+struct Inner {
+    device: ash::Device,
+    parts: Parts,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    /// Where a range of a storage buffer can start.
+    alignment: u64,
+    cache: vk::PipelineCache,
+    /// It is there when this crate made the device, and then closes both.
+    owned: Option<Arc<Instance>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // SAFETY: every object made from the device keeps an `Arc` of this, so all of them are gone, and nothing that they were
+        // in is running. Only a device that this crate made is closed.
+        unsafe {
+            self.device.destroy_pipeline_cache(self.cache, None);
+            if self.owned.is_some() {
+                self.device.destroy_device(None);
+            }
+        }
+    }
+}
+
+/// An open Vulkan device. Clones are the same device.
+#[derive(Clone)]
+pub struct Gpu(Arc<Inner>);
+
+impl std::fmt::Debug for Gpu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gpu")
+            .field("small_types", &self.0.parts.small_types)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gpu {
+    /// Uses a front end's device. The front end still closes it.
+    ///
+    /// # Safety
+    /// The front end promises all of this:
+    /// - The handles are valid and belong together, as [`FrontEnd`] says. The device has Vulkan 1.1.
+    /// - They stay valid until every [`Gpu`] of them and every [`crate::Rdp`] that uses one is dropped.
+    /// - `VK_KHR_8bit_storage` (or Vulkan 1.2), `storageBuffer8BitAccess` and `storageBuffer16BitAccess` were turned on, and
+    ///   `shaderInt8` and `shaderInt16` too if `small_types` is true.
+    /// - Nobody uses the queue without holding `queue_lock`, in any thread.
+    ///
+    /// # Errors
+    /// Vulkan failed.
+    pub unsafe fn from_front_end(f: FrontEnd) -> Result<Gpu, Error> {
+        let parts = Parts {
+            physical: f.physical,
+            queue: f.queue,
+            family: f.family,
+            small_types: f.small_types,
+            lock: f.queue_lock,
+        };
+        Gpu::new(None, &f.instance, f.device, parts)
+    }
+
+    fn new(
+        owned: Option<Arc<Instance>>,
+        instance: &ash::Instance,
+        device: ash::Device,
+        parts: Parts,
+    ) -> Result<Gpu, Error> {
+        // SAFETY: the physical device is this instance's, and the device was made for it.
+        let (memory, limits, cache) = unsafe {
+            (
+                instance.get_physical_device_memory_properties(parts.physical),
+                instance.get_physical_device_properties(parts.physical).limits,
+                device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None),
+            )
+        };
+        let cache = match cache {
+            Ok(cache) => cache,
+            Err(e) => {
+                if owned.is_some() {
+                    // SAFETY: this crate made the device, and nothing else was made from it.
+                    unsafe { device.destroy_device(None) };
+                }
+                return Err(error("making a pipeline cache", e));
+            }
+        };
+        if limits.max_per_stage_descriptor_storage_buffers < BUFFERS {
+            // SAFETY: the cache was just made, and nothing uses it. Only a device that this crate made is closed.
+            unsafe {
+                device.destroy_pipeline_cache(cache, None);
+                if owned.is_some() {
+                    device.destroy_device(None);
+                }
+            }
+            return Err(misuse("the device cannot give a shader enough storage buffers"));
+        }
+        let alignment = limits.min_storage_buffer_offset_alignment.max(16);
+        Ok(Gpu(Arc::new(Inner { device, parts, memory, alignment, cache, owned })))
+    }
+
+    /// Whether shaders can calculate with 8-bit and 16-bit numbers.
+    pub(crate) fn small_types(&self) -> bool {
+        self.0.parts.small_types
+    }
+
+    /// Where a range of a storage buffer can start.
+    pub(crate) fn alignment(&self) -> usize {
+        self.0.alignment as usize
+    }
+
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, ()> {
+        // The lock protects no data, so a panic of somebody who held it left nothing half done.
+        self.0.parts.lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes a buffer. One for the host can be read and written by this process.
+    pub(crate) fn buffer(&self, size: usize, host: bool) -> Result<Arc<Buffer>, Error> {
+        let d = &self.0.device;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let info = vk::BufferCreateInfo::default().size(size.max(4) as u64).usage(usage);
+        // SAFETY: the device is valid, and `info` is complete.
+        let buffer =
+            unsafe { d.create_buffer(&info, None) }.map_err(|e| error("making a buffer", e))?;
+        // From here on, dropping `made` frees what is there.
+        let mut made = Buffer {
+            gpu: self.clone(),
+            buffer,
+            memory: vk::DeviceMemory::null(),
+            size,
+            host: Mutex::default(),
+        };
+        // SAFETY: the buffer is this device's.
+        let needs = unsafe { d.get_buffer_memory_requirements(buffer) };
+        type Flags = vk::MemoryPropertyFlags;
+        let coherent = Flags::HOST_VISIBLE | Flags::HOST_COHERENT;
+        let wanted = if host {
+            [coherent | Flags::HOST_CACHED, coherent]
+        } else {
+            [Flags::DEVICE_LOCAL, Flags::empty()]
+        };
+        let kinds = &self.0.memory.memory_types[..self.0.memory.memory_type_count as usize];
+        let kind = wanted
+            .iter()
+            .find_map(|flags| {
+                kinds.iter().enumerate().position(|(i, kind)| {
+                    needs.memory_type_bits >> i & 1 == 1 && kind.property_flags.contains(*flags)
+                })
+            })
+            .ok_or_else(|| misuse("the device has no memory for a buffer"))?;
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(needs.size)
+            .memory_type_index(kind as u32);
+        // SAFETY: the size and the kind of memory are what the buffer needs, and nothing else was bound to either.
+        unsafe {
+            made.memory =
+                d.allocate_memory(&info, None).map_err(|e| error("allocating memory", e))?;
+            d.bind_buffer_memory(buffer, made.memory, 0).map_err(|e| error("binding memory", e))?;
+        }
+        if host {
+            // SAFETY: this kind of memory can be mapped, and it is mapped once. It is unmapped when it is freed.
+            let pointer = unsafe {
+                d.map_memory(made.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            };
+            let pointer = pointer.map_err(|e| error("mapping memory", e))?.cast::<u8>();
+            // SAFETY: at least `size` bytes are mapped there, and no GPU work uses them yet. Zeros make each byte initialized.
+            unsafe { pointer.write_bytes(0, size) };
+            made.host = Mutex::new(Host { pointer: NonNull::new(pointer), users: 0 });
+        }
+        Ok(Arc::new(made))
+    }
+}
+
+/// How this process reaches a buffer.
+#[derive(Default)]
+struct Host {
+    pointer: Option<NonNull<u8>>,
+    /// How many recorders and submissions name the buffer.
+    users: usize,
+}
+
+// SAFETY: the pointer is to memory that belongs to the buffer alone, and any thread can use a mapping. It is only used under the buffer's lock.
+unsafe impl Send for Host {}
+
+/// A buffer with its own memory.
+pub(crate) struct Buffer {
+    gpu: Gpu,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: usize,
+    host: Mutex<Host>,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: recorders and submissions keep an `Arc` of it, so no GPU work uses it. Freeing memory also unmaps it. A null handle is allowed.
+        unsafe {
+            self.gpu.0.device.destroy_buffer(self.buffer, None);
+            self.gpu.0.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+impl Buffer {
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Whether no recorder and no submission names it.
+    pub(crate) fn is_free(&self) -> bool {
+        self.lock().users == 0
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Host> {
+        // Nothing under this lock can stop halfway and leave it wrong.
+        self.host.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `use_bytes` on these bytes, if the buffer is the host's and nothing on the GPU can use it.
+    pub(crate) fn with<T>(
+        &self,
+        range: Range<usize>,
+        use_bytes: impl FnOnce(&mut [u8]) -> T,
+    ) -> Result<T, Error> {
+        let host = self.lock();
+        let pointer = host.pointer.ok_or_else(|| misuse("this buffer is only the GPU's"))?;
+        if host.users != 0 {
+            return Err(misuse("the GPU can still use this buffer"));
+        }
+        if range.start > range.end || range.end > self.size {
+            return Err(misuse("a range is outside of its buffer"));
+        }
+        // SAFETY: the range is inside of the mapped, initialized bytes. The lock keeps everybody else of this process out, also whoever would
+        // name the buffer for the GPU. With no users, no GPU work that names it is recorded or running. The memory is coherent, and
+        // `Recorder::submit` ends with a barrier that makes the GPU's writes visible here.
+        Ok(use_bytes(unsafe {
+            std::slice::from_raw_parts_mut(pointer.as_ptr().add(range.start), range.len())
+        }))
+    }
+}
+
+/// A compute shader with its constants.
+pub(crate) struct Pipeline {
+    gpu: Gpu,
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    sets: Vec<vk::DescriptorSetLayout>,
+    bindings: Vec<u32>,
+    push: usize,
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        // SAFETY: recorders and submissions keep an `Arc` of it, so no GPU work uses it. Null handles are allowed.
+        unsafe {
+            let d = &self.gpu.0.device;
+            d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            for set in &self.sets {
+                d.destroy_descriptor_set_layout(*set, None);
+            }
+        }
+    }
+}
+
+impl Pipeline {
+    /// Compiles a shader, and waits for it. `bindings` says how many storage buffers each set has, from binding 0 on, `push` how many
+    /// bytes of push constants it has, and `constants` are its specialization constants with their numbers.
+    pub(crate) fn new(
+        gpu: &Gpu,
+        spirv: &[u8],
+        bindings: &[u32],
+        push: usize,
+        constants: &[(u32, u32)],
+    ) -> Result<Arc<Pipeline>, Error> {
+        let d = &gpu.0.device;
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
+            .map_err(|e| misuse(&format!("bad SPIR-V: {e}")))?;
+        // From here on, dropping `made` destroys what is there.
+        let mut made = Pipeline {
+            gpu: gpu.clone(),
+            pipeline: vk::Pipeline::null(),
+            layout: vk::PipelineLayout::null(),
+            sets: Vec::new(),
+            bindings: bindings.to_vec(),
+            push,
+        };
+        for count in bindings {
+            let list: Vec<_> = (0..*count)
+                .map(|binding| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
+            let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
+            // SAFETY: `info` and its list live until the call is over.
+            made.sets.push(
+                unsafe { d.create_descriptor_set_layout(&info, None) }
+                    .map_err(|e| error("making a set layout", e))?,
+            );
+        }
+        let ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(push as u32)];
+        let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&made.sets);
+        let info = if push == 0 { info } else { info.push_constant_ranges(&ranges) };
+        // SAFETY: the set layouts are this device's, and what `info` points to lives until the call is over.
+        made.layout = unsafe { d.create_pipeline_layout(&info, None) }
+            .map_err(|e| error("making a pipeline layout", e))?;
+
+        let entries: Vec<_> = constants
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| {
+                vk::SpecializationMapEntry::default().constant_id(*id).offset(i as u32 * 4).size(4)
+            })
+            .collect();
+        let data: Vec<u8> = constants.iter().flat_map(|(_, value)| value.to_ne_bytes()).collect();
+        let special = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+        // SAFETY: the code is this crate's own, which spirv-val accepted (`shaders/build.sh`).
+        let module = unsafe {
+            d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+        }
+        .map_err(|e| error("making a shader module", e))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main")
+            .specialization_info(&special);
+        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(made.layout)];
+        // SAFETY: the module and the layout are this device's, all that `info` points to lives until the call is over, and the cache
+        // is synchronized by Vulkan. The module is not needed after that.
+        let result = unsafe {
+            let result = d.create_compute_pipelines(gpu.0.cache, &info, None);
+            d.destroy_shader_module(module, None);
+            result
+        };
+        match result {
+            Ok(list) => made.pipeline = list[0],
+            Err((list, e)) => {
+                made.pipeline = list.first().copied().unwrap_or_default();
+                return Err(error("compiling a shader", e));
+            }
+        }
+        Ok(Arc::new(made))
+    }
+}
+
+/// A part of a buffer that a shader gets.
+#[derive(Clone)]
+pub(crate) struct Part<'a>(pub &'a Arc<Buffer>, pub Range<usize>);
+
+impl<'a> Part<'a> {
+    pub(crate) fn all(buffer: &'a Arc<Buffer>) -> Part<'a> {
+        Part(buffer, 0..buffer.size())
+    }
+}
+
+/// How a dispatch gets its size.
+pub(crate) enum Groups<'a> {
+    Direct([u32; 3]),
+    /// From three numbers at this place in a buffer.
+    Indirect(&'a Arc<Buffer>, usize),
+}
+
+/// How many storage buffers the shader with the most of them has.
+const BUFFERS: u32 = 22;
+
+/// How many descriptor sets one pool has.
+const SETS: u32 = 256;
+
+/// Everything that one submission names, and what it was recorded with.
+struct Used {
+    gpu: Gpu,
+    pool: vk::CommandPool,
+    fence: vk::Fence,
+    descriptors: Vec<vk::DescriptorPool>,
+    buffers: Vec<Arc<Buffer>>,
+    pipelines: Vec<Arc<Pipeline>>,
+    /// The GPU can still be using them.
+    running: bool,
+}
+
+impl Drop for Used {
+    fn drop(&mut self) {
+        if self.running {
+            // SAFETY: the fence was submitted with this work. It is not changed by anybody else.
+            let waited =
+                unsafe { self.gpu.0.device.wait_for_fences(&[self.fence], true, u64::MAX) };
+            if !matches!(waited, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) {
+                // Nobody can tell if the GPU still uses them, so they are never freed. The buffers stay in use, too.
+                std::mem::forget(std::mem::take(&mut self.buffers));
+                std::mem::forget(std::mem::take(&mut self.pipelines));
+                std::mem::forget(self.gpu.clone());
+                return;
+            }
+        }
+        for buffer in &self.buffers {
+            buffer.lock().users -= 1;
+        }
+        // SAFETY: the work was never submitted, or it is done, or the device is lost, where objects can be destroyed too. Null handles are allowed.
+        unsafe {
+            let d = &self.gpu.0.device;
+            for pool in &self.descriptors {
+                d.destroy_descriptor_pool(*pool, None);
+            }
+            d.destroy_command_pool(self.pool, None);
+            d.destroy_fence(self.fence, None);
+        }
+    }
+}
+
+/// Work for the GPU that is being put together. Nothing runs before [`Recorder::submit`], and dropping it runs nothing.
+pub(crate) struct Recorder {
+    used: Used,
+    commands: vk::CommandBuffer,
+    sets_left: u32,
+}
+
+impl Recorder {
+    pub(crate) fn new(gpu: &Gpu) -> Result<Recorder, Error> {
+        let d = &gpu.0.device;
+        let mut used = Used {
+            gpu: gpu.clone(),
+            pool: vk::CommandPool::null(),
+            fence: vk::Fence::null(),
+            descriptors: Vec::new(),
+            buffers: Vec::new(),
+            pipelines: Vec::new(),
+            running: false,
+        };
+        let info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+            .queue_family_index(gpu.0.parts.family);
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: the family is the queue's. The pool and its one command buffer are only used through this recorder, which
+        // nobody shares. `used` destroys them.
+        let commands = unsafe {
+            used.fence = d
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|e| error("making a fence", e))?;
+            used.pool = d
+                .create_command_pool(&info, None)
+                .map_err(|e| error("making a command pool", e))?;
+            let info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(used.pool)
+                .command_buffer_count(1);
+            let commands = d
+                .allocate_command_buffers(&info)
+                .map_err(|e| error("making a command buffer", e))?[0];
+            d.begin_command_buffer(commands, &begin)
+                .map_err(|e| error("beginning a command buffer", e))?;
+            commands
+        };
+        Ok(Recorder { used, commands, sets_left: 0 })
+    }
+
+    /// Keeps a buffer until the work is done, and keeps this process out of it until then.
+    fn keep(&mut self, buffer: &Arc<Buffer>) -> Result<(), Error> {
+        if !Arc::ptr_eq(&buffer.gpu.0, &self.used.gpu.0) {
+            return Err(misuse("a buffer is another device's"));
+        }
+        if !self.used.buffers.iter().any(|kept| Arc::ptr_eq(kept, buffer)) {
+            buffer.lock().users += 1;
+            self.used.buffers.push(buffer.clone());
+        }
+        Ok(())
+    }
+
+    /// Copies bytes between two buffers. Starts and lengths are multiples of 4.
+    pub(crate) fn copy(
+        &mut self,
+        from: &Arc<Buffer>,
+        from_start: usize,
+        to: &Arc<Buffer>,
+        to_start: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        let fits = |buffer: &Buffer, start: usize| {
+            start.checked_add(length).is_some_and(|end| end <= buffer.size)
+        };
+        if length == 0
+            || !(from_start | to_start | length).is_multiple_of(4)
+            || !fits(from, from_start)
+            || !fits(to, to_start)
+            || Arc::ptr_eq(from, to)
+        {
+            return Err(misuse("a copy is not possible"));
+        }
+        self.keep(from)?;
+        self.keep(to)?;
+        let region = [vk::BufferCopy::default()
+            .src_offset(from_start as u64)
+            .dst_offset(to_start as u64)
+            .size(length as u64)];
+        // SAFETY: both buffers are this device's and are kept, they are not the same, and both ranges are inside of them.
+        unsafe {
+            self.used.gpu.0.device.cmd_copy_buffer(self.commands, from.buffer, to.buffer, &region)
+        };
+        Ok(())
+    }
+
+    /// Fills a whole buffer with zeros.
+    pub(crate) fn clear(&mut self, buffer: &Arc<Buffer>) -> Result<(), Error> {
+        self.keep(buffer)?;
+        // SAFETY: the buffer is this device's and is kept. With its whole size, what is left past a multiple of 4 is not touched.
+        unsafe {
+            self.used.gpu.0.device.cmd_fill_buffer(
+                self.commands,
+                buffer.buffer,
+                0,
+                vk::WHOLE_SIZE,
+                0,
+            )
+        };
+        Ok(())
+    }
+
+    /// Everything before this is done, and can be seen by everything after it.
+    pub(crate) fn barrier(&mut self) {
+        self.barrier_to(
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        );
+    }
+
+    fn barrier_to(&mut self, stage: vk::PipelineStageFlags, access: vk::AccessFlags) {
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(access)];
+        // SAFETY: the command buffer is being recorded, outside of a render pass, and the masks are allowed for these stages.
+        unsafe {
+            let all = vk::PipelineStageFlags::ALL_COMMANDS;
+            self.used.gpu.0.device.cmd_pipeline_barrier(
+                self.commands,
+                all,
+                stage,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Runs a shader. `sets` are its buffers, set by set and from binding 0 on.
+    pub(crate) fn run(
+        &mut self,
+        pipeline: &Arc<Pipeline>,
+        sets: &[&[Part<'_>]],
+        push: &[u8],
+        groups: Groups<'_>,
+    ) -> Result<(), Error> {
+        let gpu = self.used.gpu.clone();
+        let d = &gpu.0.device;
+        let same = pipeline.bindings.len() == sets.len()
+            && pipeline.bindings.iter().zip(sets).all(|(count, set)| *count as usize == set.len());
+        if !same || push.len() != pipeline.push || !Arc::ptr_eq(&pipeline.gpu.0, &gpu.0) {
+            return Err(misuse("a shader was given what it does not take"));
+        }
+        for Part(buffer, range) in sets.iter().copied().flatten() {
+            if range.start >= range.end
+                || range.end > buffer.size
+                || range.start % gpu.alignment() != 0
+            {
+                return Err(misuse(
+                    "a shader was given a range that is outside of its buffer, or that starts at the wrong place",
+                ));
+            }
+            self.keep(buffer)?;
+        }
+        if let Groups::Indirect(buffer, start) = &groups {
+            if start % 4 != 0 || start.checked_add(12).is_none_or(|end| end > buffer.size) {
+                return Err(misuse("the size of a dispatch is outside of its buffer"));
+            }
+            self.keep(buffer)?;
+        }
+        if !self.used.pipelines.iter().any(|kept| Arc::ptr_eq(kept, pipeline)) {
+            self.used.pipelines.push(pipeline.clone());
+        }
+
+        if self.sets_left < sets.len() as u32 {
+            let sizes = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(SETS * 16)];
+            let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
+            // SAFETY: `info` lives until the call is over. `used` destroys the pool.
+            let pool = unsafe { d.create_descriptor_pool(&info, None) }
+                .map_err(|e| error("making a descriptor pool", e))?;
+            self.used.descriptors.push(pool);
+            self.sets_left = SETS;
+        }
+        self.sets_left -= sets.len() as u32;
+        let Some(pool) = self.used.descriptors.last().copied() else {
+            return Err(misuse("there is no descriptor pool"));
+        };
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&pipeline.sets);
+        // SAFETY: the layouts are kept, and the pool is only used here. It has room: `SETS` sets with 16 buffers each, and no set has more.
+        let made = unsafe { d.allocate_descriptor_sets(&info) }
+            .map_err(|e| error("making descriptor sets", e))?;
+        let infos: Vec<Vec<_>> = sets
+            .iter()
+            .map(|set| {
+                let one = |Part(buffer, range): &Part<'_>| {
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(buffer.buffer)
+                        .offset(range.start as u64)
+                        .range(range.len() as u64)]
+                };
+                set.iter().map(one).collect()
+            })
+            .collect();
+        let writes: Vec<_> = infos
+            .iter()
+            .zip(&made)
+            .flat_map(|(set, handle)| {
+                set.iter().enumerate().map(|(binding, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(*handle)
+                        .dst_binding(binding as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(info)
+                })
+            })
+            .collect();
+        // SAFETY: the sets are new, so nothing uses them. All buffers and the pipeline are this device's and are kept. Their ranges were checked, and
+        // each binding is in its layout. The numbers of an indirect dispatch come from this crate's own shaders.
+        unsafe {
+            let compute = vk::PipelineBindPoint::COMPUTE;
+            d.update_descriptor_sets(&writes, &[]);
+            d.cmd_bind_pipeline(self.commands, compute, pipeline.pipeline);
+            d.cmd_bind_descriptor_sets(self.commands, compute, pipeline.layout, 0, &made, &[]);
+            if !push.is_empty() {
+                d.cmd_push_constants(
+                    self.commands,
+                    pipeline.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push,
+                );
+            }
+            match groups {
+                Groups::Direct([x, y, z]) => d.cmd_dispatch(self.commands, x, y, z),
+                Groups::Indirect(buffer, start) => {
+                    d.cmd_dispatch_indirect(self.commands, buffer.buffer, start as u64)
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the work to the GPU.
+    pub(crate) fn submit(mut self) -> Result<Submitted, Error> {
+        self.barrier();
+        self.barrier_to(vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
+        let gpu = self.used.gpu.clone();
+        let commands = [self.commands];
+        let info = [vk::SubmitInfo::default().command_buffers(&commands)];
+        let locked = gpu.lock_queue();
+        // SAFETY: the command buffer is complete, and all that it names is kept in `used`. The fence is new. Everybody who uses
+        // the queue holds its lock.
+        let result = unsafe {
+            gpu.0
+                .device
+                .end_command_buffer(self.commands)
+                .and_then(|()| gpu.0.device.queue_submit(gpu.0.parts.queue, &info, self.used.fence))
+        };
+        drop(locked);
+        // After any error here the work is not running: Vulkan says that such a submission had no effect, or the device is lost.
+        result.map_err(|e| error("submitting", e))?;
+        self.used.running = true;
+        Ok(Submitted(self.used))
+    }
+}
+
+/// Work that the GPU has. Dropping it waits for it.
+pub(crate) struct Submitted(Used);
+
+impl Submitted {
+    /// Waits until it is done. After that, this process can use its buffers again.
+    pub(crate) fn wait(mut self) -> Result<(), Error> {
+        // SAFETY: the fence was submitted with this work, and nobody else changes it.
+        unsafe { self.0.gpu.0.device.wait_for_fences(&[self.0.fence], true, u64::MAX) }
+            .map_err(|e| error("waiting for the GPU", e))?;
+        self.0.running = false;
+        Ok(())
+    }
+}
