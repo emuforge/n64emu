@@ -3,25 +3,96 @@
 //! **The interface is emuforge's, and what is behind it is a port of the RSP of ares** (ISC; `ATTRIBUTION.md`).
 //! It knows the console only as a [`Bus`]. Time is in the RCP's cycles since power-on (62.5 MHz).
 //!
-//! **What its type `Rsp` has** (the names are fixed, and the port writes them):
-//! - `new()`, `reset(at)`, and all state as plain data that is `Clone + Debug + PartialEq` and saved with `forge-state`.
-//! - `run_to(&mut self, at, bus)` runs up to that time, and does nothing while it is halted. **It may not pass `at`,**
-//!   unless one instruction needs it, and then says by how much at most. In any pieces, the result is the same.
-//! - `read(&mut self, at, address, bus) -> u32` and `write(..., value, mask, bus)` for what the processor
-//!   sees at 04000000 to 040BFFFF. The console has run it up to `at` first.
-//! - `next_event(&self) -> Option<u64>`: the first time at which something outside could see it do something by
-//!   itself (an interrupt, a DMA that ends, a change to its status). **Too early is fine, and too late never.**
-//! - Room for a second way to run it that gives the same state (a recompiler, in a crate of its own).
+//! # What its type [`Rsp`] has
+//!
+//! **`new()`** is the RSP at power-on, at time 0: halted, and everything else is 0. **`reset(at)`** makes it the same again, at that time.
+//! It calls nothing of the [`Bus`], so the console clears the interrupt itself. A DMA is gone, also in the middle of a row, so the console
+//! forgets what [`Bus::dma_time`] noted of it. Halting does not stop a DMA.
+//!
+//! **`run_to(at, bus)`** does all that happens up to that time **and at it,** in any pieces with the same result. It does nothing
+//! while the RSP is halted, but for its DMA. What a step does is at its start. So a step that started at `at` or before can last until
+//! `at + 4` ([`Rsp::LONGEST_STEP`] is 5), but nothing happens after `at`. The same time again does nothing.
+//!
+//! **At the same time, first a DMA's row ends, then a step starts, and the access of the processor comes last.**
+//!
+//! **`read(at, address, bus) -> u32`** and **`write(at, address, value, bus)`** are what the processor does at `04000000` to `040BFFFF`.
+//! They run up to `at` first, and what a write starts comes later than `at`: a program's first step, and the end of a
+//! DMA's row, are at `at + 1` at the earliest. A write itself can call [`Bus::dma_time`] and [`Bus::set_interrupt`], at `at`.
+//! - Only bits 2 to 19 of the address count. The memories and registers are there again and again, as n64brew's page `Memory_map` says. Above
+//!   `040BFFFF`, reads are 0, and writes do nothing.
+//! - **`value` is all 32 lines of the bus, as the processor drove them, and all of it is written,** also for a store of one or two bytes. The
+//!   console makes it from the size and the address of the access. Its source is `Memory_map`: the RCP ignores the size of an access.
+//! - **A read can change something:** it takes the semaphore. So a read for a debugger needs a copy, or the fields.
+//! - The program counter can be read while it runs. What the console gives then is not known. A write to it takes effect at the next step.
+//!
+//! **`next_event(&self) -> Option<u64>`: `next_event` is never later than the first call to any function of `Bus`.** This is for
+//! [`Rsp::run_to`] alone, as a `write` can make calls at its own time. Until then, SP_STATUS and the DMA's registers do
+//! not change by themselves. So the processor can use RDRAM up to that time (not at it) without running the RSP first. `None` is never, until something is written.
+//! - **It can be too early, and never too late.** While a program runs, it is the next step, or a DMA row's end before that.
+//! - **It is always later than the last call,** also after `read`, `write`, `reset` and a loaded state. Each of these can change it, so ask again after each.
+//! - DMEM, IMEM, the semaphore and the program counter are not in it. Others can only see those with an access, which runs up to its time first.
+//!   [`Bus::write_dpc`] has DMEM as it is at that time.
+//!
+//! **`run_to_counted(at, bus, &mut counts)`** is for developers. It does the same as `run_to`, and also counts how often the
+//! console would have to stop, with `next_event` and with a bound that looks further ahead (`far_event`), which is not used. [`Counts`] says what is
+//! counted. It is no part of the state, and only costs time where it is called.
+//!
+//! **All state is plain data** that is `Clone + Debug + PartialEq`, and is saved and loaded with `forge_state::Stateful`, in one
+//! section. What is found ahead is not in it, and loading forgets it. **After loading, call `fits(at)`** with the time that the state was saved at, after
+//! `run_to(at)`. If it is false, the state cannot be used. A state from the middle of a DMA's row does not call `dma_time` again.
+//!
+//! [`row_cycles`] is how many cycles a row takes when nothing else uses RDRAM. It is all of its time, and there is none between rows.
+//!
+//! **Times do not go back:** each call has the same `at` as the one before, or a later one. A loaded state goes on from the time that it was saved at.
+//!
+//! # What it is made of
+//!
+//! **How its parts are split,** so that a recompiler can be added later: [`decode`] says what each instruction is and what it uses, [`pipeline`]
+//! how long it takes, and [`vector`], [`transfer`] and [`Rsp::execute`] what it does. Only `run` fetches and pairs them. The
+//! fields of [`Rsp`] are public for that and for tests. **The console only uses its functions.**
 #![forbid(unsafe_code)]
+
+mod cache;
+mod count;
+pub mod decode;
+mod divide;
+mod dma;
+mod execute;
+pub mod pipeline;
+mod registers;
+mod rsp;
+mod run;
+mod state;
+pub mod transfer;
+pub mod vector;
+
+pub use count::Counts;
+pub use dma::{Direction, Dma, Transfer, row_cycles};
+pub use registers::Status;
+pub use rsp::{Rsp, Scalar};
 
 /// What the RSP is connected to. Each call has `at`, the RCP cycle at which it happens.
 pub trait Bus {
-    /// Copies from RDRAM into `data` for one row of a DMA, and returns how many RCP cycles it takes.
-    /// What the RSP adds between rows is its own. Addresses past the memory read as zero.
-    fn dma_read(&mut self, at: u64, address: u32, data: &mut [u8]) -> u32;
+    /// How many RCP cycles a row of a DMA takes that starts now. **It is called once for each row, when the row starts,**
+    /// and the time is fixed from then on: what else uses RDRAM later does not change it. `write` is true when RDRAM
+    /// is written. With 0, the row takes one cycle.
+    ///
+    /// **It may change nothing that others can see,** but for the console's own record of who uses RDRAM. The RSP adds
+    /// nothing between rows, as in the base. Whether the console does is not known.
+    /// [`row_cycles`] gives the time when nothing else uses RDRAM.
+    ///
+    /// The time that it gave is in the state, so a state from the middle of a row does not call it again.
+    fn dma_time(&mut self, at: u64, address: u32, bytes: usize, write: bool) -> u32;
 
-    /// The other way. What goes past the memory is lost.
-    fn dma_write(&mut self, at: u64, address: u32, data: &[u8]) -> u32;
+    /// Copies a whole row of a DMA from RDRAM into `data`. **It is called once for each row, when the row ends,** and the RSP's
+    /// memory has the data from then on. The address has 24 bits, and a row can go past the last one: it goes on at 0.
+    /// Addresses past the memory read as zero.
+    ///
+    /// When the bytes of a row really move on the console is not known. Here, all of them do at its end, as in the base.
+    fn dma_read(&mut self, at: u64, address: u32, data: &mut [u8]);
+
+    /// The other way, also once for each row, when it ends. `data` is what is in the RSP's memory then. What goes past RDRAM is lost.
+    fn dma_write(&mut self, at: u64, address: u32, data: &[u8]);
 
     /// Reads a register of the RDP's command interface (0 to 7, which are COP0's registers 8 to 15).
     fn read_dpc(&mut self, at: u64, register: u8) -> u32;
