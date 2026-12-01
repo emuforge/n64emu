@@ -18,9 +18,10 @@ It rests on the research of many people. They have no part in n64emu: please rep
 | Crate | From | License | Commit | What |
 |---|---|---|---|---|
 | `crates/n64-rdp` | paraLLEl-RDP, by Themaister | MIT | `388d70f5835b352d841d9d9e5a08c5de01470f41` of its standalone version | planned: the RDP, and the VI's filters. Nothing is ported yet |
-| `crates/n64-rsp` | the RSP of ares, by its authors | ISC | `1875ec6ec4942e162b1ac84ed482dc8d960ed69f` | planned: the RSP. Nothing is ported yet |
+| `crates/n64-rsp` | the RSP of [ares](https://github.com/ares-emulator/ares), by Near, Giovanni Bajo, invertego and others | ISC | `1875ec6ec4942e162b1ac84ed482dc8d960ed69f` | the RSP's interpreter, its timing, DMA and registers. [Its credits](crates/n64-rsp/ATTRIBUTION.md) name everyone, the files and the license |
 
-Each crate's own `ATTRIBUTION.md` has its authors, notices and details, once there is code from them.
+Each crate's own `ATTRIBUTION.md` has its authors, notices and details, once there is code from them. Those who
+port one of them write no code outside it.
 
 ## Documents and tests
 
