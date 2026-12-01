@@ -10,7 +10,7 @@ use crate::{
     dpc::{Dpc, Fetch},
     memory::{Bank, Memory},
     mi::{Interrupt, Mi},
-    parts::{Cartridge, Parts, Pif, PifEvent, Rdp, Rsp, RspBus},
+    parts::{Cartridge, Parts, Pif, PifEvent, Rdp, RspBus},
     pi::{BLOCK, Direction, Pi, Stage},
     si::{Job, PIF_BLOCK, Si, WORD},
     time::{Edge, Event, Events, LAST, RCP, Ratio, of_rcp},
@@ -88,6 +88,7 @@ impl Stateful for Devices {
 pub(crate) struct Rcp<P: Parts> {
     pub(crate) devices: Devices,
     pub(crate) events: Events,
+    pub(crate) region: Region,
     pub(crate) clock: Ratio,
     pub(crate) memory: Memory<P::Rdp>,
     pub(crate) cartridge: P::Cartridge,
@@ -156,6 +157,7 @@ impl<P: Parts> Rcp<P> {
         let mut new = Self {
             devices: Devices::new(region, size),
             events: Events::default(),
+            region,
             clock: region.clock(),
             memory: Memory::new(rdp, size),
             cartridge,
@@ -166,7 +168,7 @@ impl<P: Parts> Rcp<P> {
             sound_on: true,
             frame_ended: false,
         };
-        new.begin_frame(0, region);
+        new.begin_frame(0);
         new.find_events();
         new
     }
@@ -191,10 +193,16 @@ impl<P: Parts> Rcp<P> {
         })
     }
 
+    /// **No event is before now.** One that is found for an earlier time is due at once, so that the processor is never
+    /// told to stop before its last access.
+    pub(crate) fn set_event(&mut self, event: Event, time: u64) {
+        self.events.set(event, time.max(self.devices.now));
+    }
+
     /// Looks again when an event is. **Everything that can change it has to call this.**
     pub(crate) fn look_at(&mut self, event: Event) {
         if let Some(time) = self.time_of(event) {
-            self.events.set(event, time);
+            self.set_event(event, time);
         }
     }
 
@@ -209,7 +217,7 @@ impl<P: Parts> Rcp<P> {
     }
 
     /// Does what is due now. [`Rcp::now`] is the event's time.
-    pub(crate) fn happen(&mut self, event: Event, region: Region) {
+    pub(crate) fn happen(&mut self, event: Event) {
         match event {
             Event::Rsp => {}
             Event::Rdp => self.run_rdp(),
@@ -223,30 +231,31 @@ impl<P: Parts> Rcp<P> {
                 self.look_at(Event::Pif);
             }
             Event::Ai => self.run_ai(),
-            Event::Line => self.line_begins(region),
-            Event::Frame => self.end_frame(region),
+            Event::Line => self.line_begins(),
+            Event::Frame => self.end_frame(),
         }
     }
 
     // Frames
 
     /// When the frame ends by itself. With the VI on, it is only a limit.
-    fn begin_frame(&mut self, at: u64, region: Region) {
+    fn begin_frame(&mut self, at: u64) {
         let devices = &mut self.devices;
         devices.frame_began = at;
-        let field = self.clock.after(Edge::default(), region.usual_field()).at;
+        let field = self.clock.after(Edge::default(), self.region.usual_field()).at;
         let length = if devices.vi.on() { LONGEST_FRAME } else { field };
         devices.frame_limit = at + length;
     }
 
-    fn end_frame(&mut self, region: Region) {
+    fn end_frame(&mut self) {
         self.frame_ended = true;
-        self.begin_frame(self.devices.now, region);
+        self.begin_frame(self.devices.now);
         self.look_at(Event::Frame);
     }
 
-    fn line_begins(&mut self, region: Region) {
+    fn line_begins(&mut self) {
         let cycle = self.cycle();
+        self.run_rdp();
         let devices = &mut self.devices;
         let line = devices.vi.begin_line(self.clock);
         if line.interrupt {
@@ -257,7 +266,7 @@ impl<P: Parts> Rcp<P> {
         let (address, bytes) = line.reads.unwrap_or_default();
         channel.picture_line(cycle, devices.vi.line_time() / RCP, address, bytes);
         if line.picture_ends && devices.now - devices.frame_began >= SHORTEST_FRAME {
-            self.end_frame(region);
+            self.end_frame();
         }
         self.look_at(Event::Line);
     }
@@ -269,9 +278,10 @@ impl<P: Parts> Rcp<P> {
         self.devices.bank.channel.picture_to(cycle);
     }
 
-    // The memory. Both of these come before every access, whoever makes it.
+    // The memory
 
-    /// The RDP's command interface comes up to now.
+    /// The RDP's command interface comes up to now. **This comes before every use of the memory, and of its channel,** whoever
+    /// makes it. The interface fetches its commands from there at earlier times, and has to come first.
     pub(crate) fn run_rdp(&mut self) {
         let cycle = self.cycle();
         let devices = &mut self.devices;
@@ -553,6 +563,7 @@ impl<P: Parts> Rcp<P> {
             }
             6 => self.devices.pi.read(cycle, register, self.devices.mi.has(Interrupt::Pi)),
             7 => {
+                self.run_rdp();
                 let Bank { ri, channel, .. } = &mut self.devices.bank;
                 channel.picture_to(cycle);
                 ri.read(register & 7, channel)
@@ -563,18 +574,11 @@ impl<P: Parts> Rcp<P> {
         }
     }
 
-    /// Writes one. `dmem` is the RSP's data memory, where the RDP can have its commands from.
-    pub(crate) fn write_register(
-        &mut self,
-        address: u32,
-        value: u32,
-        dmem: &[u8; 4096],
-        region: Region,
-    ) {
+    /// Writes one, but for the RDP's ([`RspBus::write_dpc`]).
+    pub(crate) fn write_register(&mut self, address: u32, value: u32) {
         let cycle = self.cycle();
         let register = address >> 2 & 0xF;
         match address >> 20 & 0xF {
-            1 => self.write_dpc_register((register & 7) as u8, value, dmem),
             3 => self.devices.mi.write(register & 3, value),
             4 => {
                 if register as usize == CURRENT {
@@ -583,7 +587,7 @@ impl<P: Parts> Rcp<P> {
                 if self.devices.vi.write(register as usize, value) {
                     // It was turned on or off, so the frame has another limit. That is never before now.
                     let (now, began) = (self.devices.now, self.devices.frame_began);
-                    self.begin_frame(began, region);
+                    self.begin_frame(began);
                     let limit = &mut self.devices.frame_limit;
                     *limit = (*limit).max(now + 1);
                     self.look_at(Event::Frame);
@@ -615,6 +619,7 @@ impl<P: Parts> Rcp<P> {
                 _ => self.devices.pi.write(register, value),
             },
             7 => {
+                self.run_rdp();
                 let Bank { ri, channel, .. } = &mut self.devices.bank;
                 channel.picture_to(cycle);
                 ri.write(register & 7, value, channel);
@@ -622,13 +627,6 @@ impl<P: Parts> Rcp<P> {
             8 => self.write_si(register, value),
             _ => {}
         }
-    }
-
-    fn write_dpc_register(&mut self, register: u8, value: u32, dmem: &[u8; 4096]) {
-        self.run_rdp();
-        let cycle = self.cycle();
-        self.devices.dpc.write::<Commands<P::Rdp>>(cycle, register, value, dmem);
-        self.look_at(Event::Rdp);
     }
 
     /// What was counted on both buses.
@@ -640,8 +638,9 @@ impl<P: Parts> Rcp<P> {
 /// **The RSP only calls these at the time of its event,** so that [`Rcp::now`] is `at`, or in a write by the processor.
 impl<P: Parts> RspBus for Rcp<P> {
     fn dma_time(&mut self, at: u64, address: u32, bytes: usize, write: bool) -> u32 {
-        let (address, own) = (address & 0xFF_FFFF, P::Rsp::row_cycles(bytes));
-        self.devices.bank.channel.known(at, address, bytes as u32, write, own)
+        self.run_rdp();
+        let until = self.devices.bank.channel.long(at, address & 0xFF_FFFF, bytes as u32, write);
+        u32::try_from(until - at).unwrap_or(u32::MAX)
     }
 
     fn dma_read(&mut self, _at: u64, address: u32, data: &mut [u8]) {
@@ -658,7 +657,10 @@ impl<P: Parts> RspBus for Rcp<P> {
     }
 
     fn write_dpc(&mut self, _at: u64, register: u8, value: u32, dmem: &[u8; 4096]) {
-        self.write_dpc_register(register, value, dmem);
+        self.run_rdp();
+        let cycle = self.cycle();
+        self.devices.dpc.write::<Commands<P::Rdp>>(cycle, register, value, dmem);
+        self.look_at(Event::Rdp);
     }
 
     fn set_interrupt(&mut self, _at: u64, on: bool) {

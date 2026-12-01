@@ -69,33 +69,31 @@ pub(crate) struct Boot {
 
 /// The processor. **It leads:** it calls [`Bus`] for each access that leaves its caches.
 pub(crate) trait Processor<P: Parts>: Kept {
-    /// Starts at this cycle, when the console is turned on or gets an NMI.
-    fn start(&mut self, at: u64, start: &Start, nmi: bool);
+    /// Starts the game's boot code, when the console is turned on or gets an NMI.
+    fn start(&mut self, start: &Start, nmi: bool);
     /// Runs until its time is [`Bus::stop_at`] or later, which each call to the bus can make earlier. **It uses the bus only
     /// at times before that,** which never go back, and what it has to do later waits for the next call. Its own time can
     /// be past the stop, also when a write that waited makes the stop earlier. One that has stopped for good returns at once.
     fn run(&mut self, bus: &mut Bus<P>);
     /// It stops until the console is turned off.
     fn freeze(&mut self);
-    /// The time of a state that was read.
-    fn cycle(read: &Self::Read) -> u64;
+    /// Whether a state that was read can be from this time, in its own cycles.
+    fn fits(read: &Self::Read, at: u64) -> bool;
 }
 
 /// The RSP, with its memories, registers and DMA. It uses [`RspBus`], which [`Rcp`] is.
 pub(crate) trait Rsp<P: Parts>: Kept {
     /// Runs up to this time and at it.
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>);
-    /// The first time at which it can be seen, or **use anything of the bus.** It can be too early, and never too
-    /// late. It is after the last [`Rsp::run_to`], and every call here can change it.
-    fn next_event(&self) -> u64;
+    /// The first time at which [`Rsp::run_to`] can use anything of the bus, or what can be seen of it changes by itself. It can be
+    /// too early, and never too late. `None` is never. It is after the last call, and every call here can change it.
+    fn next_event(&self) -> Option<u64>;
     /// What the processor reads from 04000000 to 040BFFFF.
     fn read(&mut self, at: u64, address: u32, bus: &mut Rcp<P>) -> u32;
     /// What it writes there, with all 32 bits as they are on SysAD.
     fn write(&mut self, at: u64, address: u32, value: u32, bus: &mut Rcp<P>);
-    /// Its data memory, for when the processor starts the RDP on commands in it.
-    fn dmem(&self) -> &[u8; 4096];
-    /// How long a row of a DMA takes when nothing else uses the memory.
-    fn row_cycles(bytes: usize) -> u32;
+    /// Its data memory, for when the processor starts the RDP on commands in it. It changes nothing.
+    fn dmem(&mut self, at: u64, bus: &mut Rcp<P>) -> [u8; 4096];
     /// Whether a state that was read can be from this time.
     fn fits(read: &Self::Read, at: u64) -> bool;
 }

@@ -7,7 +7,7 @@ use crate::{
     bus::Bus,
     parts::{Boot, Cartridge, Kept, Parts, Pif, PifEvent, Processor, Rdp, Rsp},
     rcp::{Devices, Rcp},
-    time::{PROCESSOR, RCP, of_rcp},
+    time::{PROCESSOR, RCP},
 };
 
 /// The parts of a console, before they are joined.
@@ -49,7 +49,7 @@ impl<P: Parts> Machine<P> {
         let Set { processor, rsp, mut rdp, cartridge, pif, region, size, fill, boot, reset } = set;
         rdp.write(0..size).fill(fill);
         let rcp = Rcp::new(region, size, rdp, cartridge, pif);
-        let mut new = Self { processor, bus: Bus::new(region, rsp, rcp), reset };
+        let mut new = Self { processor, bus: Bus::new(rsp, rcp), reset };
         new.start(&boot, false);
         new
     }
@@ -60,13 +60,12 @@ impl<P: Parts> Machine<P> {
         let Bus { rsp, rcp, .. } = &mut self.bus;
         let cycle = rcp.cycle();
         rsp.run_to(cycle, rcp);
-        for (bytes, address) in boot.rsp.as_chunks::<4>().0.iter().zip((0x0400_0000..).step_by(4)) {
-            rsp.write(cycle, address, u32::from_be_bytes(*bytes), rcp);
+        for (bytes, at) in boot.rsp.as_chunks::<4>().0.iter().zip((0x0400_0000..).step_by(4)) {
+            rsp.write(cycle, at, u32::from_be_bytes(*bytes), rcp);
         }
         rcp.devices.pi.domains[0] = boot.domain;
-        let at = rcp.devices.now.div_ceil(PROCESSOR);
         self.bus.look_at_rsp();
-        self.processor.start(at, &boot.start, nmi);
+        self.processor.start(&boot.start, nmi);
     }
 
     /// Does what the PIF did to the processor.
@@ -262,14 +261,9 @@ impl<P: Parts> Machine<P> {
         if io.failed().is_none() {
             return Err("the state has more than this console".into());
         }
-        // The processor is never before the stop. How far past it it can be depends on its last access, which
-        // can wait for the PIF.
         let now = devices.now;
-        let cycle = P::Processor::cycle(&processor);
-        let together = cycle.checked_mul(PROCESSOR).is_some_and(|time| time >= now)
-            && cycle - now / PROCESSOR <= 1 << 32
-            && P::Rsp::fits(&rsp, now / RCP)
-            && of_rcp(now / RCP) <= now;
+        let together = P::Processor::fits(&processor, now.div_ceil(PROCESSOR))
+            && P::Rsp::fits(&rsp, now / RCP);
         if !devices.is_sane(region.clock()) || !together {
             return Err("the state has values that a console cannot have".into());
         }

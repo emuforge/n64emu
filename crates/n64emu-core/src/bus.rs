@@ -5,9 +5,9 @@
 use crate::{
     Region,
     memory::Bank,
-    parts::{Parts, Pif, Rsp},
+    parts::{Parts, Pif, Rsp, RspBus},
     rcp::Rcp,
-    time::{Event, PROCESSOR, RCP, of_rcp, to_processor},
+    time::{Event, NEVER, PROCESSOR, RCP, of_rcp, to_processor},
     timing::{
         MI_REGISTER, RDP_WAIT, READ_ANSWER, READ_REQUEST, REGISTER, WRITE_REQUEST, WRITE_REST,
     },
@@ -89,21 +89,20 @@ const NAMES: [&str; 8] =
 pub(crate) struct Bus<P: Parts> {
     pub(crate) rsp: P::Rsp,
     pub(crate) rcp: Rcp<P>,
-    region: Region,
     stops: [Stops; NAMES.len()],
     last_stop: u64,
 }
 
 impl<P: Parts> Bus<P> {
-    pub(crate) fn new(region: Region, rsp: P::Rsp, rcp: Rcp<P>) -> Self {
+    pub(crate) fn new(rsp: P::Rsp, rcp: Rcp<P>) -> Self {
         let stops = NAMES.map(|name| Stops { name, ..Stops::default() });
-        let mut new = Self { rsp, rcp, region, stops, last_stop: 0 };
+        let mut new = Self { rsp, rcp, stops, last_stop: 0 };
         new.look_at_rsp();
         new
     }
 
     pub(crate) fn region(&self) -> Region {
-        self.region
+        self.rcp.region
     }
 
     pub(crate) fn stops(&self) -> &[Stops] {
@@ -113,13 +112,13 @@ impl<P: Parts> Bus<P> {
     /// **When the RSP is next due. This is the only place that decides it.** Until then, it uses nothing of the bus, so
     /// nothing else has to wait for it.
     fn rsp_time(&self) -> u64 {
-        of_rcp(self.rsp.next_event())
+        self.rsp.next_event().map_or(NEVER, of_rcp)
     }
 
     /// Every call to the RSP can change that time.
     pub(crate) fn look_at_rsp(&mut self) {
         let time = self.rsp_time();
-        self.rcp.events.set(Event::Rsp, time);
+        self.rcp.set_event(Event::Rsp, time);
     }
 
     /// The RSP comes up to now.
@@ -142,7 +141,7 @@ impl<P: Parts> Bus<P> {
             if event == Event::Rsp {
                 self.run_rsp();
             } else {
-                self.rcp.happen(event, self.region);
+                self.rcp.happen(event);
             }
         }
         let now = &mut self.rcp.devices.now;
@@ -166,9 +165,16 @@ impl<P: Parts> Bus<P> {
     }
 
     /// An access begins at this cycle of the processor. It gives the RCP's cycle: its clock is SysAD's.
+    ///
+    /// **Nothing is ever due here.** The processor only uses the bus at cycles before [`Bus::stop_at`], and such a
+    /// cycle begins before the next event.
     fn arrive(&mut self, at: u64) -> u64 {
-        self.advance(at * PROCESSOR);
-        self.rcp.devices.now.div_ceil(RCP)
+        let time = at * PROCESSOR;
+        debug_assert!(time < self.rcp.events.next(), "an access at or after the stop");
+        let now = &mut self.rcp.devices.now;
+        debug_assert!(time >= *now, "an access before the last event or access");
+        *now = time.max(*now);
+        now.div_ceil(RCP)
     }
 
     /// How many of its cycles the processor waits until a cycle of the RCP.
@@ -179,8 +185,9 @@ impl<P: Parts> Bus<P> {
 
     // How long the memory takes
 
-    /// The memory is asked. What the RDP did until now has been done.
+    /// The memory is asked.
     fn ask(&mut self, at: u64, address: u32, bytes: u32, write: bool) -> u64 {
+        self.rcp.run_rdp();
         let devices = &mut self.rcp.devices;
         let wait = if devices.dpc.busy(at) { RDP_WAIT } else { 0 };
         devices.bank.channel.short(at + wait, address, bytes, write)
@@ -339,16 +346,20 @@ impl<P: Parts> Bus<P> {
                 self.rsp.write(cycle, address, word, &mut self.rcp);
                 self.look_at_rsp();
             }
-            0x041..=0x048 => {
-                if address >> 20 == 0x041 {
-                    // Commands can be in DMEM, as the RSP left it until now
-                    self.run_rsp();
-                }
-                self.rcp.write_register(address, word, self.rsp.dmem(), self.region);
-                if address >> 20 == 0x043 {
-                    return MI_REGISTER;
-                }
+            0x041 => {
+                // Commands can be in DMEM, as the RSP left it until now
+                self.run_rsp();
+                let cycle = self.rcp.cycle();
+                let dmem = self.rsp.dmem(cycle, &mut self.rcp);
+                self.look_at_rsp();
+                let register = (address >> 2 & 7) as u8;
+                self.rcp.write_dpc(cycle, register, word, &dmem);
             }
+            0x043 => {
+                self.rcp.write_register(address, word);
+                return MI_REGISTER;
+            }
+            0x042 | 0x044..=0x048 => self.rcp.write_register(address, word),
             0x1FC => self.rcp.write_pif(address, word),
             0x050..=0x7FF => self.rcp.write_bus(address, word),
             _ => {}

@@ -43,7 +43,8 @@ pub(crate) const MI_REGISTER: u32 = 2;
 
 /// The most bytes that one request moves. n64brew's RDRAM Interface page says so.
 pub(crate) const BURST: u32 = 128;
-/// What is between two bursts of one transfer.
+/// What is between two bursts of one transfer. It was chosen so that n64brew's time for 1 MiB by the RSP's DMA comes out (2.58 ms, on
+/// its MIPS Interface page). The same test compares it.
 pub(crate) const BURST_GAP: u32 = 1;
 /// What an access waits for at the most while the RDP draws: half of a whole burst, as it can come at any time in one.
 /// How often the RDP uses the memory is not known.

@@ -467,25 +467,6 @@ impl Channel {
         end
     }
 
-    /// A transfer whose own time is known. It waits for its turn, and its rows are opened. It gives how long it takes with the wait.
-    pub(crate) fn known(
-        &mut self,
-        at: u64,
-        address: u32,
-        bytes: u32,
-        write: bool,
-        own: u32,
-    ) -> u32 {
-        let start = self.turn(at);
-        let mut row = address & !0x7FF;
-        while row < address.saturating_add(bytes) {
-            self.access(row, 0, write);
-            row = row.saturating_add(0x800);
-        }
-        (self.from, self.until) = (start, start + u64::from(own));
-        u32::try_from(self.until - at).unwrap_or(u32::MAX)
-    }
-
     /// All chips refresh two rows of each bank. The open rows stay, and are no longer ones that were written to (NEC, 8.2.2).
     fn refresh(&mut self, at: u64, clean: u32, dirty: u32) {
         self.picture_to(at);
