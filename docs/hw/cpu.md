@@ -1,0 +1,164 @@
+# The processor
+
+The Nintendo 64's main processor is a VR4300 from NEC, a 64-bit MIPS processor (MIPS III) at 93.75 MHz. It has a
+floating point unit, two caches, a TLB and a timer. n64emu has an **interpreter** for it, in the crate `n64-vr4300`. It is written
+from the manual below. **It has not been compared with a console yet.** What floating point instructions compute is a part of its own (`n64-fpu`).
+
+"The manual" is NEC's *VR4300, VR4305, VR4310 64-Bit Microprocessor User's Manual*, U10504EJ7V0UM00 (7th edition). Numbers in
+brackets are its sections. No test program was used, and no other emulator's source. What the processor sees outside itself, such as RDRAM and the RCP, is the console's part.
+
+## How it meets the console
+
+The processor leads. The console lets it run up to a time, the stop, and it calls the console's bus for what its caches do not have.
+**No call is for a time at or after the stop.** An access whose turn comes later waits, also in the middle of an instruction. So what
+is due at a time always comes before an access at that time. The crate's own documentation has the exact rules.
+
+An example, step by step. A program stores to a register of the RCP at cycle 1000, and the next instruction is a long division:
+
+1. The store goes around the caches, so it goes to the write buffer. It is on the bus at cycle 1004, if nothing else is. The program goes on at once.
+2. The division starts, and needs 69 cycles. It has changed nothing when they have passed.
+3. The write is made before the division's result is there, with its own time. If it makes the RCP raise an interrupt, the division is
+   aborted, and is run again after the interrupt.
+
+## The pipeline
+
+The processor has five stages: IC, RF, EX, DC and WB (4.1). They all move together, or all stand still (4.6). So n64emu has one
+time for the whole pipeline. It goes from instruction to instruction, and adds the cycles in which the pipeline stands still.
+
+- **The next instruction is always fetched before the current one uses memory,** as in the pipeline. A store or CACHE
+  cannot change it any more. Its line is filled first, unless the current instruction raises an exception in EX (4.7.3). It
+  is also the slot after a branch or jump.
+- **EX goes on while RF and DC wait,** and RF starts to wait only after DC (4.6.1, 4.7.3). So of a long division and a cache miss at the same
+  time, only the longer one counts.
+- **An interrupt is taken in DC** (figure 4-12), so after the cycles that an instruction needs in EX. It comes after the
+  instruction's own exceptions (4.7.6).
+- The slot of a "likely" branch that is not taken does nothing, but has been fetched and needs its cycle.
+
+| What | Cycles | From |
+|---|---|---|
+| any instruction | 1 | 1.6 |
+| MULT, DIV, DMULT and DDIV, also unsigned, in EX | 5, 37, 8, 69 | table 3-12 |
+| ADD, MUL, DIV and SQRT of singles; of doubles, in EX | 3, 5, 29, 29; 3, 8, 58, 58 | table 7-14 |
+| conversions to and from integers; CVT.S.D; other floating point instructions, in EX | 5; 2; 1 | table 7-14 |
+| ADD, MUL, DIV, SQRT or an integer conversion that ends early, in EX | 2 | 7.5.6 |
+| the next instruction uses what a load gives, or a floating point result | 1 more | 4.6.5, 7.5.6 |
+| the next instruction uses the data cache after a store | 1 more | 4.6.7 |
+| a page that is not in the micro-TLB, but is in the TLB | 3 more | 4.6.2 |
+| a cache miss, without the bus's time | 6 or 7 more | tables 11-1 and 11-2 |
+| an exception | 5 more: 2 (4.7), and 3 to fill the pipeline | figure 4-1 |
+| ERET | 2 more | note α in chapter 19 |
+
+**A cache miss** needs 1 cycle until it is found, 1 to the write buffer, 1 or 2 to meet the bus's clock, 2 to the bus, and 1 back at the end. Between them is the time of
+the memory, which the bus says. The wait for the bus's clock depends on the absolute time: 3 cycles of the processor are 2 periods of that clock (62.5 MHz).
+Count goes up with every second cycle (6.3.3).
+
+## The caches
+
+Both caches are found by the virtual address and checked with the physical one (11.2). They have their real contents, tags and
+states. **So a game sees old data or instructions where a console would,** such as after a DMA without CACHE, or when a program
+changes its instructions.
+
+- The instruction cache has 512 lines of 32 bytes. The processor waits for a whole line (4.6.3).
+- The data cache has 512 lines of 16 bytes, and writes a line back when it is replaced (11.3). The doubleword with what the program
+  needs comes first (12.12.2). After a load, the pipeline goes on as soon as that is there (11.3.2). A store waits for the whole line (4.6.7). Another access to the line waits until
+  it is complete, and so does the bus.
+- All operations of CACHE in the manual's table (16.6) are there.
+
+**The write buffer** has 4 doublewords (4.9). It takes stores that go around the caches, and lines that are written back. The pipeline only waits
+when it is full. Requests go out in order, so a read comes after all earlier writes (12.4.1). Only the dirty line that a miss replaces goes out
+after the miss's read (12.5.2).
+
+## Addresses and the TLB
+
+Kernel, Supervisor and User mode have the address spaces of 5.2, with 32-bit and 64-bit addresses. The TLB has 32 entries, with pages from 4 KB to 16
+MB. Instructions also use a micro-TLB of the two 4 KB pages that were used last (1.5.1). If two entries match an address, the TLB
+shuts down until a reset (5.1). A miss has the vector for 64-bit addresses when the space that the address is in has them (6.4.8). In User mode, Status can reverse the order of
+bytes (16.1).
+
+## Exceptions, resets and stops
+
+All exceptions of chapter 6 are there, in the order of table 6-5, but for what the next section says. There are cold and soft resets, and the
+NMI. When a read has no answer, the processor does nothing until a cold or a soft reset, and an NMI does not help (14.1). A
+savestate keeps that. What a write without an answer does is not known, and not emulated.
+
+## Where the manual contradicts itself
+
+| What | What it says | Here |
+|---|---|---|
+| table 3-12 | the cycles are "stalled", and also "required" | all of the cycles in EX |
+| interrupts and bus errors | table 6-5 has a data bus error first. 4.7.6 has it after a cache miss, and that after an interrupt | 4.7.6 |
+| clearing IP7 in Cause | 6.4.18 and 14.4: that ends the timer's interrupt. 6.3.6: only IP0 and IP1 can be written | 6.3.6: only writing Compare ends it |
+| Index_Write_Back_Invalidate | 16.6: it writes back a line that is not invalid. 11.3.1 and figure 11-6: only dirty lines are written back | only dirty lines |
+| using what MTC1 wrote | 7.5.1: it has an interlock. 7.5.6: it has none | none |
+| 64-bit floating point instructions in 32-bit User and Supervisor mode | their pages and 6.4.13: reserved. Figure 17-3: "unimplemented operation" | reserved |
+| the immediate of TLTIU and TGEIU | table 3-18: no sign. 16.6: with its sign | with its sign |
+| the vector of a TLB miss | 6.4.8 goes by the space of the address. 5.2.2 to 5.2.4 can be read as the mode | by the address |
+| Random | it is read-only, and its bit 5 can be written (5.4.2) | only bit 5 can be written |
+
+## What is a guess
+
+**Each of these is a named constant, or is marked where it is used, so that a measurement can replace it.** The manual does not say more.
+
+Time:
+
+- **The wait for the bus's clock:** both clocks start together at time 0, also after a reset. An edge at the very start of a cycle is too
+  early. Times are rounded up to whole cycles. Together, this makes the wait 2 cycles if the cycle's number is a multiple of 3, and 1 otherwise.
+- **CACHE:** 1 cycle more, but for reading a data tag, besides its accesses. 4.6.8 has no number.
+- **The write buffer:** a write needs 4 or 5 cycles to the bus, as a read's address does after its first cycle. Each store needs one doubleword of the buffer, also one of a part of
+  a doubleword. A data line needs two, and a line of instructions all four. A place is free when the bus is done with the write.
+- **The second half of a data line** comes 3 cycles after the first one.
+- **Accesses around the caches** have the same 6 or 7 cycles as a miss. Instructions are fetched one word at a time.
+- **The micro-TLB** is not used for addresses that are not mapped. Writing the TLB or changing the address space in EntryHi empties it.
+- **A store makes the next instruction wait** only if both use cached addresses.
+- **What MFC0, DMFC0, SC and SCD give** has the same interlock as a load. With FR = 0, the two halves of
+  a floating point register count as one for the interlock.
+- **Which conversions end early:** those of zero, infinity, NaNs and denormal numbers, and of 64-bit integers that are too large.
+
+CP0 and memory:
+
+- **MTC0 and DMTC0** have an effect from the second instruction after them. It follows from the stages that read and write CP0 (4.6.9), and
+  fits chapter 19, which is meant for programs and also covers other processors. The results of TLB instructions are there at once.
+- **32-bit addresses:** only the low 32 bits of an address count, in all modes. The manual says so for Kernel mode.
+- **LLbit** is cleared when the linked line leaves the data cache. LL works in the same way without the cache.
+- **After a bus error,** the line is not valid, and its old contents are gone. A dirty old line is still written back. Fill in CACHE raises a data bus error.
+- **When Count and Compare are made equal** by writing one of them, the timer's interrupt comes at once. Count goes up with even cycles.
+- **A shut down TLB** finds nothing. TLBP finds nothing if several entries match. PageMask values that are not in table 5-7 are used as they are. Bits of a frame's number that are inside of a
+  page do not count.
+- **MTC0 to a 64-bit register** writes its 32 bits with their sign, and DMFC0 reads a 32-bit one in the same way. Registers
+  that do not exist are 0.
+- **The revisions** in PRId and FCR0 are 0, and KSU = 3 is User mode. When other exceptions come, CE in Cause is 0.
+- **With the order of bytes reversed,** the two instructions of a doubleword change places too.
+- **After turning on and after a reset:** registers and caches are 0 at first. The TLB's entries are for addresses that are never looked for. Resets keep the caches,
+  and lose the writes that wait.
+
+Instructions:
+
+- **32-bit instructions with registers that are not sign-extended** do what the manual's formulas say. It calls the result meaningless.
+- **Divisions by zero,** but for DIV: B.1.6 has values without naming an instruction. The most negative number divided by -1 gives itself.
+- **What the manual calls undefined for floating point registers:** with FR = 0, an odd number in arithmetic or with 64 bits is the even one before it. A 32-bit result leaves the upper half as it was.
+- **A branch in a delay slot** counts its own target and return address from its own address. Neither CP2 nor CFC0 and CTC0 have any instructions. Codes of CACHE that are not in the
+  table do nothing.
+- **Hazards of HI and LO** (MFHI or MFLO right before a multiplication or division) do nothing. A branch right after a comparison waits, and sees its result. A change of FCR31 is seen at once.
+
+## What is missing
+
+- **The multiplication bug** of some of these processors. It is not known what the wrong result is. Its place is marked in the code, and it is off.
+- **Low power mode** (RP in Status) is kept, and does not change the clock.
+- **BE and EP in Config** are kept, and do nothing. The manual only allows a change of them right after a cold reset.
+- **The CP0 bypass interlock** (4.6.9) needs an instruction that has raised an exception, and one right after it. The second one is always
+  aborted, so there is nothing that could wait.
+- **Writes to the processor's interrupt register** from outside (14.5) are not there. The bus gives the pins instead.
+- **A recompiler.** The interpreter stays the reference for one.
+
+## How it is tested
+
+The tests have a small bus and a small assembler. They check each group of instructions, the order of exceptions, the TLB, the caches and the
+times in the table above. What they expect comes from the manual. Where that says nothing, they check what n64emu does, so that a change of a guess is
+seen.
+
+**Random programs are run again and again, cut in different ways:** in as few pieces as possible, one instruction at a time, in random pieces, with a state saved and loaded at each
+cut, and without any shortcuts (`Vr4300::set_careful`, which is for tests and off otherwise). A device changes interrupts, memory and the stop at
+random times. All calls to the bus with their times, and the whole state, have to be the same. Two states are only compared
+after the same last stop.
+
+`cargo run --release --example speed -p n64-vr4300` measures small loops. It shows the shape of the interpreter, and not how fast games are.
