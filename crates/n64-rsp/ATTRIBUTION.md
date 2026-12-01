@@ -24,7 +24,7 @@ it rests on. They have no part in n64emu: please report its problems here, and n
 | `registers.rs` | `io.cpp`, `interpreter-scc.cpp`, `interpreter-ipu.cpp`, `rsp.hpp` |
 | `rsp.rs` | `rsp.hpp`, `rsp.cpp`, `serialization.cpp` |
 
-`lib.rs` (the interface), `cache.rs` (what is found ahead from a program), `state.rs` (savestates) and the tests in `tests/` are our own.
+`lib.rs` (the interface), `cache.rs` (what is found ahead from a program), `count.rs` (counts for developers), `state.rs` (savestates) and the tests in `tests/` are our own.
 
 **Not ported:** the recompiler, the debugger, the disassembler, and emux, which is for debugging in emulators. No other part of ares was read.
 
