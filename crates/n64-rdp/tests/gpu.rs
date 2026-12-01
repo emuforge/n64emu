@@ -3,7 +3,7 @@
 mod device;
 mod lists;
 
-use lists::{List, Modes};
+use lists::{List, Modes, Scene, Step, checksum};
 use n64_rdp::{Gpu, Memory, Rdp};
 
 /// The devices that tests may use, with their names. A note is printed for each that they may not, and when there is none.
@@ -68,5 +68,55 @@ fn one_filled_rectangle_is_in_memory_after_finish_and_nothing_else_changed() {
             wrong.len(),
             wrong.first()
         );
+    }
+}
+
+/// Runs a scene, and gives the checksums of RDRAM, its ninth bits and TMEM.
+fn run(gpu: &Gpu, scene: &Scene, copy_all: bool) -> [u64; 3] {
+    let (mut rdp, mut memory) = Rdp::new(gpu, scene.size).unwrap();
+    rdp.copy_all(copy_all);
+    for step in &scene.steps {
+        match step {
+            Step::Write(address, bytes) => {
+                memory.write(*address..address + bytes.len() as u32).copy_from_slice(bytes)
+            }
+            Step::Commands(words) => rdp.commands(words, &mut memory).unwrap(),
+            Step::Finish => rdp.finish(&mut memory).unwrap(),
+            // The VI's filters are not there yet. A picture changes no memory.
+            Step::Picture(_) => {}
+        }
+    }
+    let state = rdp.save(&mut memory).unwrap();
+    [checksum(memory.bytes()), checksum(memory.ninth()), checksum(state.tmem())]
+}
+
+/// `N64_RDP_MANY`: how many scenes of each kind. When it is not set, there is one of each kind but `long`, and a note says so: llvmpipe needs
+/// many minutes to compile the hundreds of shaders of one such scene. `N64_RDP_RESULTS`: a file for the checksums of each scene, as
+/// the program that runs the original prints them. It needs exactly one device.
+#[test]
+fn each_scene_gives_the_same_when_only_the_pending_pages_are_copied() {
+    let many = std::env::var("N64_RDP_MANY").ok().and_then(|v| v.parse().ok());
+    let gpus = gpus();
+    let mut lines = String::new();
+    for scene in lists::all(many.unwrap_or(1)) {
+        if many.is_none() && scene.name.starts_with("long") {
+            println!("{} was not run: N64_RDP_MANY is not set", scene.name);
+            continue;
+        }
+        for (name, gpu) in &gpus {
+            let sums = run(gpu, &scene, false);
+            assert_eq!(
+                sums,
+                run(gpu, &scene, true),
+                "{} on {name}: a page was forgotten",
+                scene.name
+            );
+            let [rdram, ninth, tmem] = sums;
+            lines += &format!("{} {rdram:016x} {ninth:016x} {tmem:016x}\n", scene.name);
+        }
+    }
+    if let Ok(file) = std::env::var("N64_RDP_RESULTS") {
+        assert_eq!(gpus.len(), 1, "results are for one device");
+        std::fs::write(file, lines).unwrap();
     }
 }

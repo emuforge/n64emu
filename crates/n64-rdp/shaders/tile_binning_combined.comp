@@ -20,6 +20,7 @@
  * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+// Changed for n64emu: it never takes more squares than there is room for.
 // Consumes result from tile_binning_prepass.comp, bins at a finer resolution (8x8 or 16x16 blocks).
 #include "small_types.h"
 
@@ -237,7 +238,17 @@ void main()
     uint bit_count = uint(bitCount(binned_mask));
     uint instance_offset = 0u;
     if (bit_count != 0u)
+    {
         instance_offset = atomicAdd(indirect_counts.elems[0].w, bit_count);
+        // The CPU makes batches so that this never happens. If it did, nothing is drawn here, and nothing is written outside of a buffer.
+        if (instance_offset + bit_count > uint(TILE_INSTANCE_STRIDE))
+        {
+            binned_mask = 0u;
+            bit_count = 0u;
+            binned_bitmask[linear_tile * TILE_BINNING_STRIDE + group_index] = 0u;
+            atomicAnd(binned_bitmask_coarse[linear_tile], ~(1u << group_index));
+        }
+    }
 #endif
 #endif
 

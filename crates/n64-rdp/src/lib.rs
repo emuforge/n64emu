@@ -21,6 +21,7 @@ mod renderer;
 mod shaders;
 mod vulkan;
 
+pub use batch::Overlaps;
 pub use memory::{Memory, PAGE, Rdram};
 pub use rdp::{Rdp, RdpState};
 pub use vulkan::{Device, FrontEnd, Gpu};

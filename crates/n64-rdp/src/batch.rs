@@ -95,6 +95,15 @@ pub(crate) enum Format {
     Rgba8888 = 4,
 }
 
+/// How often color and depth were in the same memory. See [`crate::Rdp::overlaps`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Overlaps {
+    /// Primitives whose color and depth images start at the same address. The base has a rule for that.
+    pub same_address: u64,
+    /// Primitives whose color and depth images overlap and start at different addresses. **What they give is not defined.**
+    pub different_address: u64,
+}
+
 /// Where a batch draws to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -114,6 +123,22 @@ impl Target {
             Format::Rgba8888 => (self.color & !3, pixels * 4),
         };
         start..start + bytes
+    }
+
+    /// Counts one primitive that can touch lines up to `height`, at any X. So it can count too many, and never too few. Drawing in fill
+    /// and copy mode counts too, as the shader reads depth there.
+    fn count(&self, height: u32, size: u32, overlaps: &mut Overlaps) {
+        if height == 0 || self.width == 0 {
+        } else if self.color == self.depth {
+            overlaps.same_address += 1;
+        } else {
+            let (color, depth) = (self.color_bytes(height), self.depth_bytes(height));
+            if wrapped(&color, size)
+                .any(|c| wrapped(&depth, size).any(|d| c.start < d.end && d.start < c.end))
+            {
+                overlaps.different_address += 1;
+            }
+        }
     }
 
     /// The same for depth.
@@ -303,34 +328,57 @@ impl Edges {
         }
     }
 
-    /// The most squares of the picture that it can touch.
+    /// The same as [`Edges::across`], as `interpolate_xs` of `shaders/binning.h` works it out: with numbers of 32 bits, where what is too
+    /// much becomes the largest or smallest one. **It adds where an edge starts as if that had no sign.** So an edge that starts below 0
+    /// and has reached 0 or more also counts as too much, and that happens in ordinary triangles.
+    fn across_in_shader(&self, y: i32) -> (i32, i32) {
+        let add = |steps: i32, step: i32, start: i32| {
+            let sum = i64::from(steps) * i64::from(step) + i64::from(start as u32);
+            match sum >> 32 {
+                1.. => i32::MAX >> 15,
+                ..=-2 => i32::MIN >> 15,
+                _ => sum as i32 >> 15,
+            }
+        };
+        let ([xh, xm, xl], [dxh, dxm, dxl]) = (self.x, self.dx);
+        let (from_top, from_middle) = (y - (self.yh & !3), y - self.ym);
+        let long = add(from_top, dxh, xh);
+        let short = if y < self.ym { add(from_top, dxm, xm) } else { add(from_middle, dxl, xl) };
+        if self.flags & FLIP != 0 { (long, short) } else { (short, long) }
+    }
+
+    /// The most squares of the picture that the binning shader can take for it. **It has to be too much rather than too little:** it decides if
+    /// a batch still fits into the buffers. The shader also has a limit of its own.
+    ///
+    /// Unlike the base, this counts what is wholly beside the scissor box: the shader moves that to the box's edge, and takes squares there.
     fn squares(&self, scissor: [u32; 4]) -> usize {
-        if self.yl <= self.yh {
-            return 0;
-        }
         let [left, top, right, bottom] = scissor.map(|v| v as i32);
-        let first = (self.yh & !3).max(top);
-        let last = ((self.yl - 1) | 3).min(bottom - 1);
+        // Whole lines, as the shader looks at them.
+        let first = self.yh.max(top & !3);
+        let last = (self.yl - 1).min(((bottom + 3) & !3) - 1);
         if last < first {
             return 0;
         }
-        let mut all = vec![self.across(first), self.across(last)];
-        if self.ym > first && self.ym < last {
-            all.extend([self.across(self.ym), self.across(self.ym - 1)]);
+        // Each edge is a straight line, so its extremes are at these lines. Where the shader's own numbers are too much is also from one line on,
+        // or up to one, and so it is at one of these too.
+        let lines = [first, last, (self.ym - 1).clamp(first, last), self.ym.clamp(first, last)];
+        let (mut start, mut end) = (i32::MAX, i32::MIN);
+        for y in lines {
+            for (a, b) in [self.across(y), self.across_in_shader(y)] {
+                start = start.min(a).min(b);
+                end = end.max(a).max(b);
+            }
         }
-        let mut start = all.iter().map(|a| a.0).min().unwrap_or(0);
-        let mut end = all.iter().map(|a| a.1).max().unwrap_or(0);
-        // Past these, the hardware's numbers are too small for it, and it can be anywhere.
-        if start.unsigned_abs().max(end.unsigned_abs()) > 2047 {
-            (start, end) = (0, i32::MAX);
-        }
-        let start = start.max(left >> 2);
-        let end = end.min(((right + 3) >> 2) - 1);
-        if end < start {
-            return 0;
-        }
+        // Past about 2047, the hardware's numbers are too small for it, and it can be anywhere. Everything has a pixel to spare, as the
+        // shader rounds in another way.
+        let anywhere = start < -2040 || end > 2040;
+        let (start, end) = if anywhere { (0, i32::MAX - 1) } else { (start - 2, end + 2) };
+        let (low, high) = (left >> 2, ((right + 4) >> 2) - 1);
+        let edge = |x: i32| x.max(low).min(high).clamp(0, SIZE as i32 - 1);
         let tile = TILE as i32;
-        ((end / tile - start / tile + 1) * (last / (4 * tile) - first / (4 * tile) + 1)) as usize
+        let across = edge(end) / tile - edge(start) / tile + 1;
+        let down = last / (4 * tile) - first.max(0) / (4 * tile) + 1;
+        (across.max(0) * down.max(0)) as usize
     }
 }
 
@@ -380,6 +428,8 @@ pub(crate) struct Batch {
     squares: usize,
     /// How many lines they could touch.
     pub height: u32,
+    /// The same for the last primitive alone.
+    last_height: u32,
     /// Something can write depth.
     depth_written: bool,
 }
@@ -476,7 +526,8 @@ impl Batch {
 
         self.squares += edges.squares(scissor);
         let last_line = (edges.yl - 1).min(scissor[3] as i32 - 1) >> 2;
-        self.height = self.height.max((last_line + 1).max(0) as u32);
+        self.last_height = (last_line + 1).max(0) as u32;
+        self.height = self.height.max(self.last_height);
         let first_line = edges.yh.max(scissor[1] as i32) >> 2;
         if last_line < first_line {
             self.span_offsets.extend([0, 0, u32::MAX, 0]);
@@ -794,7 +845,13 @@ pub(crate) enum Taken {
 }
 
 /// Takes one whole command. `size` is how much RDRAM there is.
-pub(crate) fn take(words: &[u64], r: &mut Registers, batch: &mut Batch, size: u32) -> Taken {
+pub(crate) fn take(
+    words: &[u64],
+    r: &mut Registers,
+    batch: &mut Batch,
+    overlaps: &mut Overlaps,
+    size: u32,
+) -> Taken {
     let Some(&first) = words.first() else { return Taken::Yes };
     let command = bits(first, 56, 6) as usize;
     let draws = matches!(command, 0x08..=0x0F | 0x24 | 0x25 | 0x36);
@@ -898,6 +955,9 @@ pub(crate) fn take(words: &[u64], r: &mut Registers, batch: &mut Batch, size: u3
         0x35 => r.tiles[bits(first, 24, 3) as usize] = first,
         0x2A..=0x2F | 0x37..=0x3F => r.last[command - 0x2A] = first,
         _ => {}
+    }
+    if draws {
+        batch.target.count(batch.last_height, size, overlaps);
     }
     Taken::Yes
 }
@@ -1116,5 +1176,158 @@ mod tests {
         assert_eq!(all(0x2FF0..0x3000), [0xFF0..0x1000]);
         assert_eq!(all(5..5), []);
         assert_eq!(all(8..0x9000), [8..0x1000, 0..8], "everything, once");
+    }
+
+    /// Numbers that are the same each time (SplitMix64).
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, end: u64) -> i32 {
+            (self.next() % end) as i32
+        }
+    }
+
+    /// Whether the binning shader takes a square for a primitive: `bin_primitive` of `shaders/binning.h`, at the original size. `lo` and `hi` are the
+    /// first and last pixel of the square.
+    fn shader_takes(e: &Edges, lo: [i32; 2], hi: [i32; 2], scissor: [u32; 4]) -> bool {
+        let [left, top, right, bottom] = scissor.map(|v| v as i32);
+        let (low_y, high_y) = (lo[1].max(top >> 2), hi[1].min(((bottom + 3) >> 2) - 1));
+        let (start, end) = ((low_y * 4).max(e.yh), (high_y * 4 + 3).min(e.yl - 1));
+        if end < start {
+            return false;
+        }
+        let ys = [start, end, (e.ym - 1).clamp(start, end), e.ym.clamp(start, end)];
+        let sides = ys.map(|y| e.across_in_shader(y));
+        let most = sides.iter().map(|s| s.0.unsigned_abs().max(s.1.unsigned_abs())).max().unwrap();
+        let (mut first, mut last) =
+            (sides.iter().map(|s| s.0).min().unwrap(), sides.iter().map(|s| s.1).max().unwrap());
+        if most > 2047 {
+            (first, last) = (0, i32::MAX);
+        }
+        let bias = if e.flags & FILL_COPY != 0 { 4 } else { 3 };
+        let (low, high) = (left >> 2, ((right + bias) >> 2) - 1);
+        // As GLSL's clamp: the lower limit first, then the upper one.
+        let edge = |x: i32| x.max(low).min(high);
+        edge(first).max(lo[0]) <= edge(last).min(hi[0])
+    }
+
+    #[test]
+    fn the_estimate_of_squares_is_never_less_than_what_the_shader_takes() {
+        let mut r = Random(1);
+        let (mut taken_at_all, mut beside) = (0, 0);
+        for _ in 0..6000 {
+            let wide = r.below(3) == 0;
+            let x = |r: &mut Random| {
+                if wide { r.next() as i32 >> 4 } else { (r.below(1400) - 300) << 15 }
+            };
+            let dx = |r: &mut Random| {
+                if wide { r.next() as i32 >> 6 } else { r.below(1 << 16) - (1 << 15) }
+            };
+            let mut y = [0; 3].map(|_| r.below(4800) - 300);
+            if r.below(4) != 0 {
+                y.sort_unstable();
+            }
+            let edges = Edges {
+                x: [x(&mut r), x(&mut r), x(&mut r)],
+                dx: [dx(&mut r), dx(&mut r), dx(&mut r)],
+                yh: y[0],
+                ym: y[1],
+                yl: y[2],
+                flags: r.next() as u32 & (FLIP | FILL_COPY),
+                tile: 0,
+            };
+            let mut scissor = [0; 4].map(|_| r.below(4096) as u32);
+            if r.below(4) != 0 {
+                scissor = [
+                    scissor[0].min(scissor[2]),
+                    scissor[1].min(scissor[3]),
+                    scissor[0].max(scissor[2]),
+                    scissor[1].max(scissor[3]),
+                ];
+            }
+            let mut taken = 0;
+            for row in 0..(SIZE / TILE) as i32 {
+                for column in 0..(SIZE / TILE) as i32 {
+                    let lo = [column * 8, row * 8];
+                    taken += usize::from(shader_takes(&edges, lo, [lo[0] + 7, lo[1] + 7], scissor));
+                }
+            }
+            assert!(
+                edges.squares(scissor) >= taken,
+                "{} < {taken}: {edges:?}, {scissor:?}",
+                edges.squares(scissor)
+            );
+            taken_at_all += usize::from(taken != 0);
+            let reach = edges.across(edges.yh.max(scissor[1] as i32));
+            beside += usize::from(taken != 0 && reach.0.max(reach.1) < scissor[0] as i32 >> 2);
+        }
+        assert!(
+            taken_at_all > 1000 && beside > 50,
+            "this hardly tested anything: {taken_at_all}, {beside}"
+        );
+    }
+
+    #[test]
+    fn random_commands_never_panic_and_a_batch_stays_inside_of_its_limits() {
+        for size in [0x40_0000, 0x80_0000] {
+            let mut r = Random(u64::from(size));
+            let (mut registers, mut batch, mut overlaps) =
+                (Registers::default(), Batch::default(), Overlaps::default());
+            let mut ran = 0;
+            for _ in 0..300_000 {
+                let mut words = [0; 22].map(|_| r.next());
+                if r.below(2) == 0 {
+                    // Mostly commands that draw or load, and some small numbers.
+                    let command = [
+                        0x08, 0x0F, 0x0B, 0x24, 0x25, 0x36, 0x30, 0x33, 0x34, 0x35, 0x2D, 0x3F,
+                        0x2F,
+                    ][r.below(13) as usize];
+                    words[0] = words[0] & 0x00FF_FFFF_FFFF_FFFF | command << 56;
+                }
+                if r.below(3) == 0 {
+                    words[0] &= 0xFFFF_0FFF_FF00_0FFF;
+                }
+                let words = &words[..crate::length(words[0])];
+                if take(words, &mut registers, &mut batch, &mut overlaps, size) == Taken::RunFirst {
+                    batch = Batch::default();
+                    ran += 1;
+                    let again = take(words, &mut registers, &mut batch, &mut overlaps, size);
+                    assert_ne!(
+                        again,
+                        Taken::RunFirst,
+                        "an empty batch takes every command: {words:x?}"
+                    );
+                }
+                let n = batch.primitives();
+                assert!(
+                    n <= PRIMITIVES && batch.loaded() <= LOADS && batch.squares <= TILE_INSTANCES
+                );
+                assert!(
+                    batch.statics().len() <= STATIC_STATES
+                        && batch.blends.list.len() <= BLEND_STATES
+                );
+                assert!(
+                    batch.tiles.list.len() <= TILE_INFOS
+                        && batch.span_jobs.len() / 2 * GROUP <= SPANS
+                );
+                assert!(batch.height as usize <= SIZE && batch.target.width as usize <= SIZE);
+                let lengths = [
+                    batch.attributes.len() / 32,
+                    batch.derived.len() / 14,
+                    batch.scissors.len() / 4,
+                ];
+                assert_eq!(lengths, [n; 3]);
+                assert_eq!([batch.indices.len() / 4, batch.span_offsets.len() / 4], [n; 2]);
+                assert_eq!(batch.loads.len(), batch.loaded());
+            }
+            assert!(ran > 100, "this hardly ran any batch: {ran}");
+        }
     }
 }

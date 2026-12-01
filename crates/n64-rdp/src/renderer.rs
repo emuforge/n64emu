@@ -138,7 +138,8 @@ impl Renderer {
             hidden: local(size as usize / 2)?,
             tmem: local(TMEM)?,
             tmem_after: local(LOADS * TMEM)?,
-            spans: local(SPANS * 64)?,
+            // One mode looks at the line after the last one, which can be one past the end.
+            spans: local((SPANS + GROUP) * 64)?,
             bins: local(PRIMITIVES / 32 * squares * 4)?,
             bins_coarse: local(squares * 4)?,
             offsets: local(PRIMITIVES / 32 * squares * 4)?,

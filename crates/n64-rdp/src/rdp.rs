@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use forge_state::{StateIo, Stateful};
 
-use crate::batch::{Batch, Registers, Taken, take};
+use crate::batch::{Batch, Overlaps, Registers, Taken, take};
 use crate::memory::Rdram;
 use crate::renderer::{Renderer, TMEM, pages, ranges};
 use crate::{Error, Gpu, Memory, Picture, ViRegisters, length};
@@ -66,6 +66,8 @@ pub struct Rdp {
     written: Vec<usize>,
     pending: Vec<Range<u32>>,
     pending_writes: Vec<Range<u32>>,
+    /// No part of the state.
+    overlaps: Overlaps,
     /// The first error. Nothing is done after it.
     failed: Option<Error>,
 }
@@ -111,6 +113,7 @@ impl Rdp {
             written: Vec::new(),
             pending: Vec::new(),
             pending_writes: Vec::new(),
+            overlaps: Overlaps::default(),
             failed: None,
         };
         Ok((rdp, Rdram::new(rdram_size, owner)))
@@ -187,11 +190,18 @@ impl Rdp {
         while let Some(first) = words.first() {
             let Some((command, rest)) = words.split_at_checked(length(*first)) else { break };
             words = rest;
-            let mut taken = take(command, &mut self.registers, &mut self.batch, self.size);
+            let mut taken =
+                take(command, &mut self.registers, &mut self.batch, &mut self.overlaps, self.size);
             if taken == Taken::RunFirst {
                 // An empty batch takes every command.
                 self.run_batch(memory)?;
-                taken = take(command, &mut self.registers, &mut self.batch, self.size);
+                taken = take(
+                    command,
+                    &mut self.registers,
+                    &mut self.batch,
+                    &mut self.overlaps,
+                    self.size,
+                );
                 debug_assert_ne!(taken, Taken::RunFirst);
             }
             if taken == Taken::SyncFull {
@@ -307,6 +317,13 @@ impl Rdp {
             registers: Registers::default(),
         };
         self.load(&state, memory)
+    }
+
+    /// How often color and depth were in the same memory since this [`Rdp`] was made. It is for development, and is no part of the state. It can
+    /// count too many, and never too few.
+    #[must_use]
+    pub fn overlaps(&self) -> Overlaps {
+        self.overlaps
     }
 
     /// For tests: copies all of RDRAM there and back, so that a page that [`Rdp::pending`] forgot is found.
