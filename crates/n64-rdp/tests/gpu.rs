@@ -428,3 +428,155 @@ fn how_long_a_typical_frame_takes() {
         }
     }
 }
+
+/// Random, broken and extreme commands. Few different modes, as each one is a shader to compile.
+fn broken(seed: u64) -> (u32, Vec<Vec<u64>>) {
+    let mut r = lists::Random(seed);
+    let size = if r.bit() == 0 { 0x40_0000 } else { 0x80_0000 };
+    let modes: Vec<u64> = (0..3).map(|_| 0x2F << 56 | r.next() & 0x00FF_FFFF_FFFF_FFFF).collect();
+    let combines: Vec<u64> =
+        (0..2).map(|_| 0x3C << 56 | r.next() & 0x00FF_FFFF_FFFF_FFFF).collect();
+    // Tiles are in shaders' states too, by their format and size.
+    let formats: Vec<u64> = (0..2).map(|_| r.below(32) << 51).collect();
+    let mut groups = Vec::new();
+    for _ in 0..3 {
+        let mut words = Vec::new();
+        for _ in 0..100 {
+            let mut word = r.next();
+            let command = match r.below(24) {
+                0 => {
+                    words.push(modes[r.below(3) as usize]);
+                    continue;
+                }
+                1 => {
+                    words.push(combines[r.below(2) as usize]);
+                    continue;
+                }
+                2..=8 => 0x08 + r.below(8),
+                9 | 10 => [0x24, 0x25, 0x36][r.below(3) as usize],
+                11..=13 => [0x30, 0x33, 0x34][r.below(3) as usize],
+                14 | 15 => {
+                    words.push(
+                        0x35 << 56
+                            | formats[r.below(2) as usize]
+                            | r.next() & 0x0003_FFFF_FFFF_FFFF,
+                    );
+                    continue;
+                }
+                16 => 0x32,
+                17 => 0x2D,
+                18 => 0x3F,
+                19 => 0x3E,
+                20 => 0x3D,
+                // Registers that no shader is compiled for, and what is no command.
+                21 => [0x2A, 0x2B, 0x2C, 0x2E, 0x37, 0x38, 0x39, 0x3A, 0x3B][r.below(9) as usize],
+                22 => 0x29,
+                _ => [0x00, 0x05, 0x10, 0x23, 0x26, 0x27, 0x28, 0x31][r.below(8) as usize],
+            };
+            if matches!(command, 0x3D..=0x3F) && r.bit() == 0 {
+                // At the end of RDRAM, past it, and at the end of what an address can say.
+                let edge = [u64::from(size), 0x100_0000, 2 * u64::from(size)][r.below(3) as usize];
+                word = word & !0xFF_FFFF | edge.wrapping_sub(r.below(64)) & 0xFF_FFFF;
+            }
+            if r.below(4) == 0 {
+                // All zeros or ones in some of its parts.
+                let part = 0xFFFF << (r.below(4) * 16);
+                word = if r.bit() == 0 { word & !part } else { word | part };
+            }
+            let first = word & 0x00FF_FFFF_FFFF_FFFF | command << 56 | (r.below(4)) << 62;
+            words.push(first);
+            for _ in 1..n64_rdp::length(first) {
+                let word = r.next();
+                words.push(match r.below(6) {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2 => 0x8000_0000_7FFF_FFFF,
+                    3 => word & 0x00FF_FFFF_000F_FFFF,
+                    _ => word,
+                });
+            }
+        }
+        // At times, the last command is not whole.
+        if r.bit() == 0 {
+            words.extend([0x0F << 56 | r.next() >> 8, r.next()]);
+        }
+        groups.push(words);
+    }
+    (size, groups)
+}
+
+/// Runs the commands, and checks after each `finish` that nothing else changed.
+fn run_broken(name: &str, gpu: &Gpu, seed: u64, copy_all: bool) -> [u64; 3] {
+    let (size, groups) = broken(seed);
+    let (mut rdp, mut memory) = Rdp::new(gpu, size).unwrap();
+    rdp.copy_all(copy_all);
+    let mut r = lists::Random(!seed);
+    let bytes = r.bytes(size as usize);
+    memory.write(0..size).copy_from_slice(&bytes);
+    let ninth = r.bytes(size as usize / 8);
+    memory.write_ninth(0..size / 8).copy_from_slice(&ninth);
+    for words in &groups {
+        let before = (memory.bytes().to_vec(), memory.ninth().to_vec());
+        rdp.commands(words, &mut memory).unwrap_or_else(|e| panic!("seed {seed} on {name}: {e}"));
+        let writes = rdp.pending_writes().to_vec();
+        let inside = |list: &[std::ops::Range<u32>], at: u32| list.iter().any(|w| w.contains(&at));
+        for write in &writes {
+            assert!(
+                write.end <= size
+                    && inside(rdp.pending(), write.start)
+                    && inside(rdp.pending(), write.end - 1),
+                "seed {seed}"
+            );
+        }
+        rdp.finish(&mut memory).unwrap_or_else(|e| panic!("seed {seed} on {name}: {e}"));
+        for page in (0..size).step_by(n64_rdp::PAGE as usize).filter(|page| !inside(&writes, *page))
+        {
+            let (at, length) = (page as usize, n64_rdp::PAGE as usize);
+            assert!(
+                memory.bytes()[at..at + length] == before.0[at..at + length],
+                "seed {seed} on {name}: page {page:#x} changed"
+            );
+            let (at, length) = (at / 8, length / 8);
+            assert!(
+                memory.ninth()[at..at + length] == before.1[at..at + length],
+                "seed {seed} on {name}: ninth bits of {page:#x}"
+            );
+        }
+    }
+    let state = rdp.save(&mut memory).unwrap_or_else(|e| panic!("seed {seed} on {name}: {e}"));
+    let overlaps = rdp.overlaps();
+    println!("seed {seed}: {size:#x} bytes, {overlaps:?}");
+    [checksum(memory.bytes()), checksum(memory.ninth()), checksum(state.tmem())]
+}
+
+/// `N64_RDP_SEED=5 cargo test --release -p n64-rdp --test gpu broken -- --ignored --nocapture`: one seed for each process, so that a crash is one seed's.
+/// **It only ever runs on a CPU device.**
+#[test]
+#[ignore = "it needs N64_RDP_SEED, and a process for each seed"]
+fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
+    let seed = std::env::var("N64_RDP_SEED")
+        .expect("N64_RDP_SEED is not set")
+        .parse()
+        .expect("N64_RDP_SEED is a number");
+    let mut ran = 0;
+    for (name, kind, gpu) in gpus() {
+        if !device::random_allowed(kind) {
+            println!("not run on {name}: random commands are for a CPU device only");
+            continue;
+        }
+        let first = run_broken(&name, &gpu, seed, false);
+        assert_eq!(
+            first,
+            run_broken(&name, &gpu, seed, false),
+            "seed {seed} on {name}: two runs differ"
+        );
+        assert_eq!(
+            first,
+            run_broken(&name, &gpu, seed, true),
+            "seed {seed} on {name}: a page was forgotten"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "there was no device that this may run on");
+    println!("seed {seed} passed");
+}
