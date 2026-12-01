@@ -735,7 +735,9 @@ impl Vr4300 {
                 cop0.bad_vaddr = address;
                 cop0.keep_page(address);
             }
+            // EntryHi, Context and XContext are undefined then (6.4.7). Here they stay as they are.
             Exception::Address(_) => cop0.bad_vaddr = address,
+            // A bus error does not name an address (6.3.2).
             _ => {}
         }
         // CE is undefined after other exceptions (6.3.6), and that it is 0 is a guess.

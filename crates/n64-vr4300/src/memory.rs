@@ -12,7 +12,7 @@ use crate::instruction::Instruction;
 use crate::processor::{Cause, Exception, Fault, Halt, Outcome, Remembered, Stage, Vr4300};
 use crate::space::{KSEG0, Segment};
 use crate::tlb::{Found, Page};
-use crate::{Bus, NO_ANSWER, Size, timing};
+use crate::{BEHIND, Bus, NO_ANSWER, Size, timing};
 
 impl Size {
     /// How many bytes it has.
@@ -352,6 +352,7 @@ impl Vr4300 {
 
     /// Makes the oldest write that waits, whose time this is.
     pub(crate) fn issue<B: Bus>(&mut self, bus: &mut B, at: u64) {
+        debug_assert!(at <= self.now && self.now - at <= BEHIND, "{at} at {}", self.now);
         let write = self.buffer.pop();
         let Write { address, data: [value, rest], .. } = write;
         let wait = match write.kind {

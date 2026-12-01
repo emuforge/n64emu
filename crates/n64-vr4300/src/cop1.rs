@@ -128,7 +128,7 @@ impl Vr4300 {
     fn keep<T: Copy>(&mut self, answer: Answer<T>) -> Outcome<T> {
         let Answer { bits, flags } = answer;
         self.cop1.control = self.cop1.control & !CAUSE | u32::from(flags.0) << 12;
-        if fpu::traps(&answer, self.cop1.enabled()) {
+        if self.cop1.has_trap() {
             return Err(Halt::Raised(Exception::Float));
         }
         self.cop1.control |= u32::from(flags.0 & 0x1F) << 2;
@@ -227,6 +227,7 @@ impl Vr4300 {
                 self.spend(timing::add(a, b))?;
                 self.end_single(fd, fpu::sub_s(fs, ft, mode))
             }
+            // MULTIPLICATION BUG: not here, and off (see `multiply_divide` in `execute`).
             2 => {
                 self.spend(timing::multiply(a, b, 5))?;
                 self.end_single(fd, fpu::mul_s(fs, ft, mode))
@@ -281,6 +282,7 @@ impl Vr4300 {
                 self.spend(timing::add(a, b))?;
                 self.end_double(fd, fpu::sub_d(fs, ft, mode))
             }
+            // MULTIPLICATION BUG: not here, and off (see `multiply_divide` in `execute`).
             2 => {
                 self.spend(timing::multiply(a, b, 8))?;
                 self.end_double(fd, fpu::mul_d(fs, ft, mode))

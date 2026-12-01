@@ -20,11 +20,6 @@ pub const fn unimplemented<T: Copy>(unused: T) -> Outcome<T> {
     raised(unused, Flags::UNIMPLEMENTED)
 }
 
-/// Whether the instruction takes an exception.
-pub const fn traps<T>(outcome: &Outcome<T>, enabled: Flags) -> bool {
-    outcome.flags.0 & (enabled.0 | Flags::UNIMPLEMENTED.0) != 0
-}
-
 macro_rules! format {
     ($float:ty, $bits:ty,
      $add:ident $sub:ident $mul:ident $div:ident $sqrt:ident $abs:ident $neg:ident $compare:ident $word:ident $long:ident) => {

@@ -8,8 +8,8 @@ use crate::cache::{DataCache, InstructionCache};
 use crate::cop0::{Cop0, Waiting};
 use crate::cop1::Cop1;
 use crate::processor::{Fault, Pipe, Registers, Vr4300};
-use crate::timing;
 use crate::tlb::{Entry, Micro, Tlb};
+use crate::{BEHIND, timing};
 
 state_struct!(Registers { general, hi, lo, linked });
 state_struct!(Waiting { due, value, register });
@@ -98,6 +98,8 @@ impl Vr4300 {
             && (fault == Fault::None || (0..=1).contains(&fault_at.wrapping_sub(self.instructions)))
             && waited >= waited_fetch
             && since <= self.now
+            && filled_at <= self.now + timing::REST_OF_LINE
+            && (*count == 0 || self.buffer.due() + BEHIND >= self.now)
             && self.registers.general[0] == 0
             && self.cop0.wired < 64
             && *count <= timing::BUFFER

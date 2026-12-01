@@ -412,8 +412,8 @@ impl Vr4300 {
 
     /// MULT to DDIVU. The whole pipeline waits for them (3.2.2).
     ///
-    /// **The multiplication bug of early processors is not here, and this is its place.** Public descriptions say when it
-    /// happens, and not what the wrong result is. So it is off, and nothing is made up for it.
+    /// **MULTIPLICATION BUG: not here, and off.** This is its place, with MUL in `cop1`. Public descriptions say when some
+    /// processors multiply wrongly, but not what the wrong result is. They were not used here, and nothing was made up.
     #[inline(never)]
     fn multiply_divide(&mut self, function: u32, rs: u64, rt: u64) -> Outcome {
         if function & 4 != 0 {
