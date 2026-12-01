@@ -36,7 +36,7 @@ These are its authors' statements. We did not check them. Thank you to everyone 
   after a test on a console.
 - What the opcodes without an instruction among the SPECIAL ones do is from [Sauraen's research](https://github.com/sauraen/rsp_inval_instrs).
 - The timing was tested on a console with random programs.
-- No file or message names another emulator, a dump, a development kit or a manual as a source. The tables for the divisions are made by formulas,
+- None of the ported files, and none of the messages that were searched, names another emulator, a dump, a development kit or a manual as a source. The tables for the divisions are made by formulas,
   and are not data in its source. Nothing says who found these.
 
 ## Not from ares

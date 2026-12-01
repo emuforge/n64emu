@@ -6,3 +6,4 @@ one says what the part does, how n64emu emulates it, where its facts are from, a
 is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 
 - [Floating point arithmetic](fpu.md): what the processor's floating point unit gives
+- [The RSP](rsp.md): the processor for sound and geometry, which is a port

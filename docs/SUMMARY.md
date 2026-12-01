@@ -14,3 +14,4 @@
 
 - [The hardware](hw/README.md)
   - [Floating point arithmetic](hw/fpu.md)
+  - [The RSP](hw/rsp.md)
