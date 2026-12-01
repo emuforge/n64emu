@@ -89,8 +89,8 @@ impl Stateful for Rsp {
             pipeline.state(io);
             scalar.state(io);
             vector.state(io);
-            dmem.state(io);
-            imem.state(io);
+            io.bytes(&mut dmem[..]);
+            io.bytes(&mut imem[..]);
         });
         if io.loading() {
             if io.failed().is_none() && !self.is_sane() {
