@@ -363,8 +363,10 @@ impl Generator {
         // 16-bit images of 1,024 by 1,024 pixels: half of 4 MiB each.
         let half = self.size / 2;
         let (color, depth) = if r.chance(3) { (0, half) } else { (half, 0) };
-        list.color_image(r.below(4) << 1, 2, 1024, color).depth_image(depth);
+        let format = r.below(4) << 1;
         for _ in 0..2 + r.below(3) {
+            // Again for each list, as a reset between them sets them to nothing.
+            list.color_image(format, 2, 1024, color).depth_image(depth);
             self.textures(r, &mut list);
             list.scissor(0, 0, 0xFFF, 0xFFF, 0, 0);
             for _ in 0..10 + r.below(30) {
@@ -430,14 +432,15 @@ impl Generator {
                         }
                     }
                     _ => {
+                        let start = list.words.len();
                         self.command(r, &mut list, false);
-                        // The images stay as they are.
-                        if list
-                            .words
-                            .last()
-                            .is_some_and(|last| matches!(*last >> 56 & 0x3F, 0x3E | 0x3F))
+                        // The images stay as they are: a command that sets one is left out. Each of those has one word.
+                        if list.words[start..]
+                            .iter()
+                            .any(|w| matches!(*w >> 56 & 0x3F, 0x3E | 0x3F))
+                            && list.words.len() - start <= 2
                         {
-                            list.words.pop();
+                            list.words.truncate(start);
                         }
                     }
                 }
