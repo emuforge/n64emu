@@ -229,8 +229,10 @@ static int glyph_of(char c) {
     return -1;
 }
 
-void screen_text(const char *text) {
-    u32 row = 0;
+/* Draws the drawable lines numbered first..first+count-1 (counting only drawable lines) from the top. Returns how
+   many drawable lines there are in all. */
+static u32 draw_lines(const char *text, u32 first, u32 count) {
+    u32 drawable_lines = 0;
     while (*text) {
         const char *end = text;
         int drawable = 1;
@@ -241,16 +243,30 @@ void screen_text(const char *text) {
             end++;
         }
         if (drawable) {
-            for (u32 column = 0; text + column < end; column++) {
-                int glyph = glyph_of(text[column]);
-                if (glyph >= 0) {
-                    draw_glyph(column, row, (u32)glyph);
+            if (drawable_lines >= first && drawable_lines - first < count) {
+                for (u32 column = 0; text + column < end; column++) {
+                    int glyph = glyph_of(text[column]);
+                    if (glyph >= 0) {
+                        draw_glyph(column, drawable_lines - first, (u32)glyph);
+                    }
                 }
             }
-            row++;
+            drawable_lines++;
         }
         text = *end ? end + 1 : end;
     }
+    return drawable_lines;
+}
+
+void screen_text(const char *text) { (void)draw_lines(text, 0, 0xFFFFFFFFu); }
+
+u32 screen_text_page(const char *text, u32 page) {
+    volatile u16 *pixels = (volatile u16 *)UNCACHED(PHYSICAL(framebuffer));
+    for (u32 i = 0; i < WIDTH * HEIGHT; i++) {
+        pixels[i] = 0x0001;
+    }
+    u32 lines = draw_lines(text, page * SCREEN_LINES, SCREEN_LINES);
+    return (lines + SCREEN_LINES - 1) / SCREEN_LINES;
 }
 
 /* --- Output to the computer -------------------------------------------------------------------------------- */

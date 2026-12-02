@@ -14,7 +14,10 @@ words and a CRC-32 (zlib's) of all of them. Other text is ignored, so a log can 
 program sends its record several times, the copies have to agree.
 
 It prints one `name value` line for each word (hexadecimal and decimal), with the names of the program's format,
-and exits 0. A wrong checksum, a missing line or copies that differ give exit 1 and say which line to read again.
+and exits 0. A wrong checksum, a missing line or copies that disagree give exit 1 and say which line to read again.
+A program that sends its record after each part of it (program 2) sends longer and longer copies: each shorter copy
+has to be the start of the longest one, and the longest one is decoded. Lines that start with `derived` are worked
+out from the words (decode.py says how), and are no measurement of their own.
 """
 
 import re
@@ -46,8 +49,111 @@ def names_m1():
     return names
 
 
+A, B, C = 0xA1A1A1A1, 0xB2B2B2B2, 0xC3C3C3C3
+FPU_CASES = [
+    "cvt_d_s_plus_inf", "cvt_d_s_minus_inf", "cvt_s_d_plus_inf", "cvt_s_d_minus_inf", "div_s_0_by_0",
+    "div_d_0_by_0", "cvt_d_s_snan", "cvt_s_d_snan", "cvt_w_s_snan", "abs_s_qnan", "neg_s_qnan", "c_eq_s_snan",
+    "div_s_denormal_by_0", "cvt_l_d_minus_2_53", "mul_s_fs_denormal", "sqrt_s_minus_1", "div_s_1_by_0",
+]
+CACHE_CASES = ["iwbi_clean", "iwbi_dirty", "hwbi_clean", "hwbi_dirty", "hwb_clean", "hinv_dirty"]
+
+
+def names_m2_groups():
+    groups = {
+        0: ["prid", "fcr0", "mi_version", "boot_flags_0", "boot_flags_4", "boot_flags_8", "boot_flags_12",
+            "status_before", "status", "syscall_exceptions", "syscall_cause", "syscall_epc_offset"],
+        1: [f"{case}_{what}" for case in CACHE_CASES
+            for what in ("line_loaded", "memory_before", "memory_after", "cached_after")],
+        3: ["vi_ctrl_at_start", "sw"] + [f"sb_{k}" for k in range(4)] + ["sh_0", "sh_2"]
+           + [f"lb_{k}" for k in range(4)] + ["lh_0", "lh_2"],
+        5: ["sp_status"] + [f"sp_dma_{n}_{w}" for n in (8, 128, 4096) for w in ("least", "most", "failures")]
+           + ["pi_dom1_lat", "pi_dom1_pwd", "pi_dom1_pgs", "pi_dom1_rls"]
+           + [f"pi_dma_{n}_{w}" for n in (128, 512) for w in ("least", "most", "failures")]
+           + ["pi_data_mismatches", "trials"],
+        6: ["dacrate_1", "dacrate_2", "bytes_long", "bytes_short"]
+           + [f"{run}_{w}" for run in ("rate1_long", "rate2_long", "rate1_short", "rate2_short")
+              for w in ("length_zero", "busy_clear")],
+        7: [f"count_after_{k}_nops" for k in range(8)]
+           + ["cause_compare_far", "cause_count_equal", "cause_count_after", "cause_count_before",
+              "cause_after_write_zero", "cause_after_compare_rewrite"],
+        2: [f"{case}_{what}" for case in FPU_CASES for what in ("result_0", "result_1", "fcr31", "exceptions")],
+        4: [f"byte_{j}_only_word_{w}" for j in range(8) for w in (0, 1)]
+           + [f"{kind}_{byte}_word_{w}" for kind in ("sb", "sh", "sw", "sd", "line") for byte in ("7f", "80")
+              for w in range(4)]
+           + [f"{kind}_{byte}_word_{w}" for kind in ("pi_dma", "sp_dma") for byte in ("80", "7f") for w in range(4)]
+           + ["ebus_problems", "mi_mode_after"],
+        8: ["x_scale_after_sd", "y_scale_after_sd", "ld_high", "ld_low", "exceptions"],
+    }
+    return groups
+
+
+GROUP_TITLES = {0: "the console", 1: "CACHE operations", 3: "byte lanes on VI_ORIGIN", 5: "DMA times",
+                6: "the AI's sample period", 7: "Count and Compare", 2: "floating point (could hang)",
+                4: "ninth bits in EBus mode (could hang)", 8: "64-bit accesses to VI_X_SCALE (could hang)"}
+GROUP_ORDER = [0, 1, 3, 5, 6, 7, 2, 4, 8]
+
+
+def derived_m2(group, values):
+    """Lines worked out from a group's words."""
+    lines = []
+    if group == 1:
+        for i, case in enumerate(CACHE_CASES):
+            loaded, before, after, cached = values[4 * i:4 * i + 4]
+            wrote = {A: "the line (clean, A)", C: "the line (dirty, C)", B: "nothing (memory kept B)"}
+            lines.append(f"{case}_memory_after_means {wrote.get(after, 'something else')}")
+    if group == 7:
+        for name, value in zip(names_m2_groups()[7][8:], values[8:]):
+            lines.append(f"{name}_ip7 {(value >> 15) & 1}")
+    if group == 6 and len(values) >= 12:
+        d1, d2 = values[0], values[1]
+        for label, t1, t2 in (("long", values[5], values[7]), ("short", values[9], values[11])):
+            if 0 < t1 < 0xFFFFFFFF and 0 < t2 < 0xFFFFFFFF and t1 != t2:
+                # A sample lasts D + k clocks: t1 / t2 = (d1 + k) / (d2 + k), whatever the clocks' rates
+                k = (t2 * d1 - t1 * d2) / (t1 - t2)
+                lines.append(f"sample_clocks_minus_dacrate_{label} {k:.3f} (1 means DACRATE + 1, 0 means DACRATE)")
+    if group == 2:
+        for i, case in enumerate(FPU_CASES):
+            exceptions = values[4 * i + 3]
+            count, cause = exceptions >> 16, exceptions & 0xFFFF
+            fcr31 = values[4 * i + 2]
+            lines.append(f"{case}_exception_count {count} exccode {(cause >> 2) & 31} "
+                         f"fcr31_cause {(fcr31 >> 12) & 63:06b} (E V Z O U I) flags {(fcr31 >> 2) & 31:05b} (V Z O U I)")
+    return lines
+
+
+def describe_m2(words):
+    names = names_m2_groups()
+    out = []
+    at, seen = 1, []
+    while at < len(words):
+        tag = words[at]
+        if tag >> 24 != 0x47:
+            out.append(f"problem word {at} should start a group, and is {tag:08X}")
+            break
+        group, count = (tag >> 16) & 0xFF, tag & 0xFFFF
+        values = words[at + 1:at + 1 + count]
+        seen.append(group)
+        out.append(f"group {group} {GROUP_TITLES.get(group, '')} ({count} words)")
+        group_names = names.get(group, [])
+        if count != len(group_names):
+            out.append(f"problem group {group} has {count} words, and its names {len(group_names)}")
+        for index, value in enumerate(values):
+            name = group_names[index] if index < len(group_names) else f"word{index}"
+            out.append(f"g{group}.{name} {value:08X} {value}")
+        out += [f"derived g{group}.{line}" for line in derived_m2(group, values)]
+        at += 1 + count
+    missing = [g for g in GROUP_ORDER if g not in seen]
+    if missing:
+        out.append(f"note the record stops before group {missing[0]} ({GROUP_TITLES[missing[0]]}): "
+                   "it may have hung there, or the copy was sent before it ended")
+    return out
+
+
 # Formats by the header word: "N6", program, format
-FORMATS = {0x4E360101: ("program 1 format 1: versions and one load miss", names_m1())}
+FORMATS = {
+    0x4E360101: ("program 1 format 1: versions and one load miss", names_m1()),
+    0x4E360201: ("program 2 format 1: in groups", None),
+}
 
 
 def records(text: str):
@@ -95,14 +201,19 @@ def main(argv) -> int:
     if not good:
         print("problem no complete record was found")
         return 1
-    if any(words != good[0] for words in good):
-        print(f"problem {len(good)} copies of the record differ")
+    words = max(good, key=len)
+    if any(copy != words[:len(copy)] for copy in good):
+        print(f"problem {len(good)} copies of the record disagree")
         return 1
-    words = good[0]
     header = words[0]
     title, names = FORMATS.get(header, (f"unknown format {header:08X}", []))
     print(f"format {title}")
-    print(f"copies {len(good)}")
+    print(f"copies {len(good)}, of which {sum(copy == words for copy in good)} complete")
+    if names is None:
+        print(f"header {header:08X} {header}")
+        for line in describe_m2(words):
+            print(line)
+        return 1 if any(problems for _, problems in found) else 0
     for index, word in enumerate(words):
         name = names[index] if index < len(names) else f"word{index}"
         print(f"{name} {word:08X} {word}")

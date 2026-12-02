@@ -203,8 +203,32 @@ FF 00000022 RRRRRRRR 00000000 CC
 **Program 1 (`m1`):** PRId, FCR0, MI_VERSION and libdragon's boot flags, which name the console and its TV type.
 Then the time of one load, in Count ticks, at three phases (0, 1 or 2 NOPs after Count is read): from the data
 cache, after the line is put out of the cache, and uncached. Each case runs 64 times, with interrupts off, and
-the least, the most and the sum are kept. A hit's time is the baseline to subtract. It was built, and has not run
-anywhere yet.
+the least, the most and the sum are kept. A hit's time is the baseline to subtract. It ran on a console with a SummerCart64
+on 2026-12-01: the record came over USB, and every copy and checksum agreed.
+
+**Program 2 (`m2`)** measures what `CONSOLE-LIST.md` asks first, in groups. Its record is sent again after each
+group, so a group that never ends still leaves the ones before it, and `decode.py` says where a record stops. The
+groups that cannot hang run first, with the VI off so that it does not compete for RDRAM, and every wait in them has
+a time limit:
+
+| Group | What |
+|---|---|
+| 0 | PRId, FCR0, MI_VERSION, libdragon's boot flags, Status, and a check of our exception handler with one SYSCALL |
+| 1 | CACHE Index_Write_Back_Invalidate, Hit_Write_Back_Invalidate, Hit_Write_Back and Hit_Invalidate on clean and dirty lines, after memory was changed uncached: is the line written back? |
+| 3 | SB, SH, LB and LH at each offset of VI_ORIGIN, with the VI off. Its bits 23-0 read back what was written, and with VI_CTRL's type 0 nothing uses it |
+| 5 | SP DMA of 8, 128 and 4096 bytes into DMEM, and PI DMA of 128 and 512 bytes from the cartridge, until each one's busy bits clear, with the PI's settings that the boot left |
+| 6 | The AI playing silence at DACRATE 1103 and 599, each with two lengths. `decode.py` works out whether a sample lasts DACRATE + 1 or DACRATE clocks of the VI from the ratio of the times, without either clock's rate |
+| 7 | Count read 0 to 7 NOPs after a write of 0, and Cause's IP7 when Count is written equal to Compare, one below it and one above it, after a write of 0 to Cause, and after Compare is written again |
+
+**The groups that could hang the console come last,** after the screen is on:
+
+| Group | What | Why it could hang |
+|---|---|---|
+| 2 | 17 floating point cases: infinities and signalling NaNs converted between S and D, 0/0 and sqrt(-1) (the default NaN), quiet NaNs in ABS and NEG, C.EQ.S with a signalling NaN, a denormal number divided by 0, -2^53 to L, a denormal result with FS, and 1/0 as a control. Each case has its result's bits, FCR31, and the exceptions that it took | the unimplemented operation exception cannot be turned off, so our own handler at 80000180h counts each exception and goes on after the instruction |
+| 4 | The ninth bits, read in MI's EBus mode: one byte with bit 7 set at each of 8 offsets (which bit is which byte's), then bytes 7Fh and 80h written as 8, 16, 32 and 64 bits and as a cache line, and by a PI DMA and an SP DMA | the mode changes every access of the processor to RDRAM. The reading sequence is put into the instruction cache first, and waits until MI_MODE shows that the mode is off again |
+| 8 | One SD and one LD on VI_X_SCALE and VI_Y_SCALE | 64-bit accesses to RCP registers are not described |
+
+The screen shows the record 16 lines at a time, and the next 16 every four seconds.
 
 ### What the owner installs
 
