@@ -66,11 +66,17 @@ fn arrive(call: &mut Call<'_, Front>, slot: u64, packed: u64) -> u64 {
     rsp.scalar.next_pc = target;
     rsp.scalar.delay = true;
     rsp.clock = now;
-    rsp.arrive_compiled(limit);
+    // A round that read the RDP's registers: the interpreter does the check with the console, after the run, which ends here.
+    let deferred = rsp.dpc_read_pending();
+    if deferred {
+        rsp.defer_arrive();
+    } else {
+        rsp.arrive_compiled(limit);
+    }
     let reached = rsp.clock;
     rsp.clock = entry;
     call.spend(reached - entry - spent);
-    if reached >= limit {
+    if reached >= limit || deferred {
         call.stop_now();
     }
     0

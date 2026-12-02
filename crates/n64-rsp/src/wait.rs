@@ -65,6 +65,8 @@ pub(crate) struct Wait {
     pub(crate) proven: bool,
     /// Each round runs, for comparing.
     pub(crate) exact: bool,
+    /// A recompiler left the check after a branch back to the interpreter ([`Rsp::defer_arrive`](crate::Rsp::defer_arrive)).
+    pub(crate) deferred: bool,
     /// Rounds that were passed, and their cycles, for developers.
     pub(crate) rounds: u64,
     pub(crate) cycles: u64,
@@ -110,6 +112,11 @@ impl Wait {
         self.forget();
         self.dpc_mask = 0;
         self.dpc_until = 0;
+    }
+
+    /// Whether the RDP's registers were read since the last branch back.
+    pub(crate) fn dpc_read_pending(&self) -> bool {
+        self.dpc_read != 0
     }
 
     /// MFC0 from a register of the RDP, at this time.

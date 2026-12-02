@@ -75,12 +75,15 @@ impl Rsp {
         'run: loop {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
                 let pc = self.scalar.pc;
-                if !self.scalar.delay
-                    && pc & 3 == 0
-                    && self.recompiler.is_some()
-                    && self.run_region(at)
-                {
-                    continue;
+                if !self.scalar.delay && pc & 3 == 0 && self.recompiler.is_some() {
+                    let ran = self.run_region(at);
+                    // The check for loops that wait after a branch that compiled code took, with the console.
+                    if core::mem::take(&mut self.wait.deferred) {
+                        self.arrive::<MODE, B>(at.saturating_add(1).min(self.dma.due), bus);
+                    }
+                    if ran {
+                        continue;
+                    }
                 }
                 if !(self.blocks.plain
                     || pc & 3 != 0
@@ -127,6 +130,7 @@ impl Rsp {
     #[inline(never)]
     fn run_region(&mut self, at: u64) -> bool {
         let Some(mut recompiler) = self.recompiler.take() else { return false };
+        self.wait.deferred = false;
         self.blocks.leave();
         let limit = at.saturating_add(1).min(self.dma.due);
         let ran = recompiler.run(self, limit);

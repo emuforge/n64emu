@@ -330,6 +330,16 @@ impl FrontEnd for Front {
         // Compiled code may have run since the interpreter left a block.
         state.leave_block();
         let (clock, pc) = (state.clock, state.scalar.pc);
+        // A branch after reads of the RDP's registers: its check for loops that wait asks the console, so `n64-rsp` runs it.
+        if state.dpc_read_pending() && !state.scalar.delay {
+            let mut pipeline = state.pipeline;
+            let step = n64_rsp::recompile::plan_step(&state.imem, pc, &mut pipeline);
+            let branch = |i: &n64_rsp::decode::Instruction| i.has(n64_rsp::decode::BRANCH);
+            if branch(&step.first) || step.second.as_ref().is_some_and(branch) {
+                self.stuck = true;
+                return;
+            }
+        }
         let mut refuse = Refuse::default();
         state.run_to_call(state.clock, &mut refuse);
         // A step that halted (BREAK, or MTC0 to SP_STATUS without the interrupt) ends the run too: nothing runs while halted.

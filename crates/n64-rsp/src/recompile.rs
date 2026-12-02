@@ -181,6 +181,21 @@ impl Rsp {
         self.arrive::<{ crate::run::QUIET }, Nothing>(limit, &mut Nothing);
     }
 
+    /// **For a recompiler: the check for loops that wait after a branch back is left to the interpreter,** which does it right after
+    /// [`Recompiler::run`] returns, as [`Rsp::run_to`] would, asking the console about the RDP's registers. The fields have to be as for
+    /// [`Rsp::arrive_compiled`], and the run has to end there. For a round that read the RDP's registers ([`Rsp::dpc_read_pending`]):
+    /// without the console, the check finds nothing, and such loops would not be passed.
+    pub fn defer_arrive(&mut self) {
+        self.wait.deferred = true;
+    }
+
+    /// Whether the program read the RDP's registers since the last branch back that was taken: then the check for loops that wait asks
+    /// the console ([`Rsp::defer_arrive`]).
+    #[must_use]
+    pub fn dpc_read_pending(&self) -> bool {
+        self.wait.dpc_read_pending()
+    }
+
     /// For a recompiler: a store of the program to DMEM at this address follows, which [`Rsp::mark`] has to know of. Only needed when
     /// [`Offsets::copied`] does not have all bits of the store's lines ([`Rsp::store_lines`]).
     pub fn store_follows(&mut self, address: u32) {
