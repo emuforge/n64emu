@@ -31,6 +31,8 @@ pub struct Emit<'a> {
     call_signature: SigRef,
     state_size: usize,
     regions: usize,
+    /// How many calls the front end has ([`FrontEnd::CALL_COUNT`](crate::FrontEnd::CALL_COUNT)).
+    calls: usize,
     lockstep: bool,
     error: Option<Error>,
 }
@@ -44,6 +46,7 @@ impl<'a> Emit<'a> {
         call_signature: Signature,
         state_size: usize,
         regions: usize,
+        calls: usize,
         entries: u32,
         lockstep: bool,
     ) -> Self {
@@ -73,6 +76,7 @@ impl<'a> Emit<'a> {
             call_signature,
             state_size,
             regions,
+            calls,
             lockstep,
             error: None,
         }
@@ -137,6 +141,72 @@ impl<'a> Emit<'a> {
         if let Some(at) = self.in_state(offset, ty.bytes()) {
             self.b.ins().store(MemFlags::trusted(), value, self.state, at);
         }
+    }
+
+    /// **Reads entry `index` of an array in the guest state:** the array starts at byte `offset`, has `count` entries `stride` bytes apart,
+    /// and the value has type `ty` at the start of each. **An index past the last entry reads the last one** (it is clamped when it runs),
+    /// and the whole array has to be inside the state, which is checked when compiling. For tables that the guest's code picks from, such as
+    /// the TLB's entries.
+    pub fn load_state_at(
+        &mut self,
+        ty: Type,
+        offset: usize,
+        index: Value,
+        stride: u32,
+        count: u32,
+    ) -> Value {
+        match self.state_entry(offset, index, stride, count, ty.bytes()) {
+            Some(address) => self.b.ins().load(ty, MemFlags::trusted(), address, 0),
+            None => self.zero(ty),
+        }
+    }
+
+    /// Writes entry `index` of such an array, as [`Emit::load_state_at`] reads it.
+    pub fn store_state_at(
+        &mut self,
+        offset: usize,
+        index: Value,
+        stride: u32,
+        count: u32,
+        value: Value,
+    ) {
+        let bytes = self.b.func.dfg.value_type(value).bytes();
+        if let Some(address) = self.state_entry(offset, index, stride, count, bytes) {
+            self.b.ins().store(MemFlags::trusted(), value, address, 0);
+        }
+    }
+
+    /// The address of `bytes` in entry `index` of an array in the state, with the index clamped to the last entry.
+    fn state_entry(
+        &mut self,
+        offset: usize,
+        index: Value,
+        stride: u32,
+        count: u32,
+        bytes: u32,
+    ) -> Option<Value> {
+        if count == 0 || stride < bytes {
+            self.fault(format!("an array of {count} entries of {stride} bytes for {bytes} bytes"));
+            return None;
+        }
+        let last = (count as usize - 1)
+            .checked_mul(stride as usize)
+            .and_then(|at| at.checked_add(offset))?;
+        // The last entry is inside: then all are
+        self.in_state(last, bytes)?;
+        let index = match self.b.func.dfg.value_type(index) {
+            types::I64 => index,
+            ty if ty.is_int() && ty.bits() < 64 => self.b.ins().uextend(types::I64, index),
+            ty => {
+                self.fault(format!("an index of type {ty} into the state"));
+                return None;
+            }
+        };
+        let last = self.b.ins().iconst(types::I64, i64::from(count - 1));
+        let index = self.b.ins().umin(index, last);
+        let index = self.b.ins().imul_imm(index, i64::from(stride));
+        let base = self.b.ins().iadd_imm(self.state, i64::try_from(offset).ok()?);
+        Some(self.b.ins().iadd(base, index))
     }
 
     /// A zero of any type, for after a fault.
@@ -207,12 +277,19 @@ impl<'a> Emit<'a> {
         self.b.ins().load(types::I64, MemFlags::trusted(), self.frame, offset::LEFT)
     }
 
-    /// **Calls into Rust:** the `call`th function of the front end's [`Calls`](crate::Calls), with two `i64` arguments, and its `i64`
+    /// **Calls into Rust:** the `call`th function of the front end's calls on the host of the run ([`OnHost::call`](crate::OnHost::call)), with two `i64` arguments, and its `i64`
     /// result. Registers that the front end keeps in Cranelift variables are its own to write back before, if the call reads them.
     ///
     /// With `may_stop`, the unit **leaves after the call** with [`Stop::Contact`] at that key, if the call asked it to
     /// ([`Call::stop_now`](crate::Call::stop_now)); the key is where the run goes on after the call.
+    ///
+    /// A number that is not below [`FrontEnd::CALL_COUNT`](crate::FrontEnd::CALL_COUNT) is a fault that [`Engine::compile`](crate::Engine::compile)
+    /// returns.
     pub fn call(&mut self, call: u32, a: Value, b: Value, may_stop: Option<u64>) -> Value {
+        if call as usize >= self.calls {
+            self.fault(format!("call {call} is not one of the front end's {}", self.calls));
+            return self.b.ins().iconst(types::I64, 0);
+        }
         let flags = MemFlags::trusted();
         let calls = self.b.ins().load(self.pointer, flags, self.frame, offset::CALLS);
         let slot = self.b.ins().iadd_imm(calls, i64::from(call) * i64::from(offset::SLOT_SIZE));
@@ -244,6 +321,20 @@ impl<'a> Emit<'a> {
         self.exit(stop, next);
     }
 
+    /// **Spends cycles in the middle of a block,** before an exit there, so that [`Exit::cycles`](crate::Exit::cycles) has them: the
+    /// time left gets less by `cycles` (an `i64`), which is not checked against the limit here.
+    pub fn spend(&mut self, cycles: Value) {
+        let left = self.left();
+        let left = self.b.ins().isub(left, cycles);
+        self.b.ins().store(MemFlags::trusted(), left, self.frame, offset::LEFT);
+    }
+
+    /// **Notes a number for the front end's counters** ([`Exit::note`](crate::Exit::note)), such as why the unit leaves next: an `i32`.
+    /// The last one before the exit is the exit's. It is 0 at each entry.
+    pub fn note(&mut self, note: Value) {
+        self.b.ins().store(MemFlags::trusted(), note, self.frame, offset::NOTE);
+    }
+
     /// **The start of a block of guest code that takes `cycles`, at `key`:** when fewer cycles are left, the unit leaves with
     /// [`Stop::Limit`] at `key` before any of it runs, and the dispatcher runs the rest of the time up to the limit with the interpreter
     /// ([`Counts::limit_steps`](crate::Counts::limit_steps)). **So compiled code never passes a limit that the interpreter would have
@@ -259,6 +350,25 @@ impl<'a> Emit<'a> {
         self.b.switch_to_block(go_on);
     }
 
+    /// **The same as [`Emit::begin_block`], with cycles known only when it runs** (an `i64`) and a key that can be too: when fewer are
+    /// left, `leaving` emits what the front end writes before it leaves (such as the registers that it keeps in variables), and the unit
+    /// leaves with [`Stop::Limit`] at `key`. The builder is in the block where the guest code goes on after it.
+    pub fn begin_block_by(
+        &mut self,
+        cycles: Value,
+        key: Value,
+        leaving: &mut dyn FnMut(&mut Self),
+    ) {
+        let left = self.left();
+        let short = self.b.ins().icmp(IntCC::SignedLessThan, left, cycles);
+        let (stop, go_on) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(short, stop, &[], go_on, &[]);
+        self.b.switch_to_block(stop);
+        leaving(self);
+        self.exit(Stop::Limit, key);
+        self.b.switch_to_block(go_on);
+    }
+
     /// **The end of a block of guest code** that took `cycles` (known when compiling), which goes on at `next`. If no time is left, it leaves
     /// with [`Stop::Limit`]; otherwise it jumps to `then`, a block of this unit that starts at `next`, or leaves with [`Stop::Leave`] when
     /// that is `None` or in lockstep. The current block is ended, and the builder is in no block after it.
@@ -269,21 +379,39 @@ impl<'a> Emit<'a> {
 
     /// The same, at a key known only when it runs (a jump to an address in a register): `then`, if any, has to start at that key.
     pub fn end_block_to(&mut self, cycles: u32, next: Value, then: Option<Block>) {
+        let cycles = self.b.ins().iconst(types::I64, i64::from(cycles));
+        self.end_block_by(cycles, next, then, &mut |_| {});
+    }
+
+    /// **The same, with cycles known only when it runs** (an `i64`), and what the front end writes before the unit leaves: `leaving`
+    /// emits it on the ways out (at the limit, and to a key outside the unit), and not on the way to `then`, so that a front end can keep
+    /// what it writes at a boundary in variables while it goes on.
+    pub fn end_block_by(
+        &mut self,
+        cycles: Value,
+        next: Value,
+        then: Option<Block>,
+        leaving: &mut dyn FnMut(&mut Self),
+    ) {
         let flags = MemFlags::trusted();
         let left = self.left();
-        let left = self.b.ins().iadd_imm(left, -i64::from(cycles));
+        let left = self.b.ins().isub(left, cycles);
         self.b.ins().store(flags, left, self.frame, offset::LEFT);
         let over = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, left, 0);
         let (limit, go_on) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(over, limit, &[], go_on, &[]);
         self.b.switch_to_block(limit);
+        leaving(self);
         self.exit(Stop::Limit, next);
         self.b.switch_to_block(go_on);
         match then.filter(|_| !self.lockstep) {
             Some(then) => {
                 self.b.ins().jump(then, &[]);
             }
-            None => self.exit(Stop::Leave, next),
+            None => {
+                leaving(self);
+                self.exit(Stop::Leave, next);
+            }
         }
     }
 

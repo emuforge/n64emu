@@ -34,6 +34,9 @@ pub struct Counts {
     pub compile_nanos: u64,
     /// Units that were found again by their words, instead of being compiled again.
     pub found_again: u64,
+    /// Keys that were entered again at once after a [`Stop::Changed`](crate::Stop::Changed), as the front end found the words the same
+    /// ([`FrontEnd::recheck`](crate::FrontEnd::recheck)).
+    pub rechecked: u64,
     /// Bytes of machine code.
     pub code_bytes: u64,
     /// Units compared with the interpreter ([`Check::Lockstep`](crate::Check::Lockstep)).

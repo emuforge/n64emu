@@ -19,14 +19,18 @@
 //!
 //! # Front ends
 //! A front end ([`FrontEnd`]) knows one processor: the processor's (`n64-vr4300-jit`, side S) and the RSP's (`n64-rsp-jit`, side R). It
-//! says where a run is ([`FrontEnd::key`]), what a unit is made of ([`FrontEnd::source`]), how its function goes ([`FrontEnd::build`]),
-//! how its interpreter does one step ([`FrontEnd::interpret`]), and what such a step did to the limit ([`FrontEnd::after_step`]). It
-//! needs no `unsafe` code of its own.
+//! says where a run is ([`FrontEnd::key`]), what a unit is made of ([`FrontEnd::source`]), and how its function goes ([`FrontEnd::build`]).
+//! **What depends on the rest of the console is in [`OnHost`],** once for each type of host that the front end runs on (the console's bus,
+//! or a bus that holds the pins while the processor waits): the memories that compiled code reaches ([`OnHost::regions`]), the calls into
+//! Rust ([`OnHost::call`]), the interpreter's step ([`OnHost::interpret`]) and what it did to the limit ([`OnHost::after_step`]). **One
+//! [`Jit`] and its units serve all of them:** a unit's code does not depend on the host, and [`Jit::run`] makes the table of calls for
+//! each. A front end needs no `unsafe` code of its own.
 //!
 //! **Where a run stops is the interpreter's:** a front end whose interpreter stops between instructions begins each block with
-//! [`Emit::begin_block`], so that a unit leaves before a block that would pass the limit, and the dispatcher runs the rest with the
-//! interpreter. `tests/dispatch.rs` has a made-up front end with all of it, and a lockstep check.
-//!
+//! [`Emit::begin_block`] (or [`Emit::begin_block_by`], with cycles known when it runs), so that a unit leaves before a block that would
+//! pass the limit, and the dispatcher runs the rest with the interpreter. `tests/dispatch.rs` has a made-up front end with all of it, on
+//! two types of host, and a lockstep check.
+
 //! # Safety
 //! **All `unsafe` code of the recompilers is in this crate,** each block with why it is sound. Compiled code is only as sound as the IR
 //! that it was made from, so **a front end reaches memory only through [`Emit`]'s helpers:** its guest state by offsets that are checked
@@ -55,13 +59,13 @@ mod hot;
 mod jit;
 
 pub use cache::{CodeCache, Directory, Source, UnitId};
-pub use calls::{Call, CallFn, Calls};
+pub use calls::{Call, CallFn};
 pub use counts::{CallStats, Counts, STOPS};
 pub use emit::{Emit, RegionId};
 pub use engine::{Engine, Error, Settings, Unit};
 pub use frame::{Exit, REGIONS, RawRegion, Stop};
 pub use hot::HotList;
-pub use jit::{Check, FrontEnd, Jit, RunEnd};
+pub use jit::{Check, FrontEnd, Jit, OnHost, RunEnd};
 
 /// Cranelift's IR, for front ends: they build with these and need no dependency of their own on Cranelift.
 pub mod ir {

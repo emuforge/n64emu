@@ -271,7 +271,7 @@ mod tests {
     use super::*;
 
     fn unit() -> Unit {
-        Unit { code: std::ptr::null(), entries: 1, bytes: 0, engine: 0 }
+        Unit { code: std::ptr::null(), entries: 1, bytes: 0, engine: 0, made_for: (0, 0, 0) }
     }
 
     fn source(words: &[u32]) -> Source {
