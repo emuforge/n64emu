@@ -53,6 +53,10 @@ pub trait FrontEnd: Sized {
     const CALL_COUNT: usize;
     /// Its name in a [`HotList`].
     const NAME: [u8; 4];
+    /// **Whether an exit's key is always the key that [`FrontEnd::key`] gives after it** (after [`FrontEnd::place`]): then the dispatcher
+    /// takes it, and does not ask for the key again after an exit. The default, `false`, asks: as for the processor, whose key is a
+    /// place where no unit may start ([`FrontEnd::key`] gives another key there) after some exits.
+    const EXIT_IS_KEY: bool = false;
 
     /// **The key of where the state is now:** an address with the bits of the mode it runs in, so that one key is one place to enter a
     /// unit.
@@ -294,7 +298,7 @@ impl<F: FrontEnd> Jit<F> {
     {
         // A key where a unit was entered again after a recheck, until cycles are spent
         let mut rechecked = None;
-        // The key after an exit, which is where the exit says (the state's key is current after each exit), so that it is not asked again
+        // The key after an exit, for a front end whose exits always give it (`FrontEnd::EXIT_IS_KEY`), so that it is not asked again
         let mut known = None;
         loop {
             let now = F::now(state);
@@ -356,14 +360,14 @@ impl<F: FrontEnd> Jit<F> {
                 }
             }
             match exit.stop {
-                Stop::Leave => known = Some(exit.next),
+                Stop::Leave => known = F::EXIT_IS_KEY.then_some(exit.next),
                 Stop::Contact => return RunEnd::Contact,
                 Stop::Limit => return self.finish(state, host, limit),
                 Stop::Changed
                     if rechecked != Some(exit.next) && self.recheck(id, exit.next, state) =>
                 {
                     rechecked = Some(exit.next);
-                    known = Some(exit.next);
+                    known = F::EXIT_IS_KEY.then_some(exit.next);
                 }
                 Stop::Fallback | Stop::Changed => {
                     if exit.stop == Stop::Changed {

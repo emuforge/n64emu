@@ -357,6 +357,7 @@ impl FrontEnd for Front {
     const REGIONS: usize = 2;
     const CALL_COUNT: usize = 1;
     const NAME: [u8; 4] = *b"TOY ";
+    const EXIT_IS_KEY: bool = true;
 
     fn key(state: &Toy) -> u64 {
         state.pc
