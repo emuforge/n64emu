@@ -218,6 +218,12 @@ pub(crate) struct Bus<P: Parts> {
     lead_skip: u32,
     /// How many leads in a row were short.
     short_leads: u32,
+    /// **The RSP is halted, and nothing of it happens by itself** ([`Rsp::next_event`] is `None`): until something is written to it, a
+    /// run up to a time changes nothing that a later one would not, so the catch-ups at other accesses and events wait for the next run
+    /// that is needed ([`Bus::run_rsp_to`]). Only a call of the RSP can change it, and each is followed by [`Bus::look_at_rsp`].
+    rsp_idle: bool,
+    /// The RSP is not run while it is idle. Nothing may differ but the speed.
+    pub(crate) skips_idle_rsp: bool,
 }
 
 /// **Whether the processor reads a word of IMEM before anything wrote it,** for the trials ([`crate::trial`]). On the console, IMEM then has the
@@ -271,7 +277,8 @@ pub(crate) fn count_rsp<P: Parts, R>(
         let cycles = rsp.clock().saturating_sub(clock);
         calls.add(if halted { Part::RspHalted } else { part }, cycles);
         calls.last_rsp = (halted, cycles);
-        if part == Part::RspRunTo && !halted {
+        if part == Part::RspRunTo {
+            let part = if halted { Part::RspHalted } else { part };
             calls.reason(part, why.name(), false, cycles);
         }
     }
@@ -307,6 +314,8 @@ impl<P: Parts> Bus<P> {
             quantum: 0,
             lead_skip: 0,
             short_leads: 0,
+            rsp_idle: false,
+            skips_idle_rsp: true,
         };
         new.look_at_rsp();
         new
@@ -343,15 +352,28 @@ impl<P: Parts> Bus<P> {
 
     /// Every call to the RSP can change that time.
     pub(crate) fn look_at_rsp(&mut self) {
+        self.rsp_idle = self.rsp.halted() && self.rsp.next_event().is_none();
         let time = self.rsp_time();
         self.rcp.set_event(Event::Rsp, time);
     }
 
     /// **The RSP runs up to a time, and at it.** While it does, [`Rcp::now`](crate::rcp::Devices::now) is the time of each of its calls,
     /// so that what else runs late sees them in their order. It never runs past the time.
+    ///
+    /// **While it is idle** (halted, and nothing of it happens by itself: [`Bus::rsp_idle`]), it is not run for accesses that do not reach
+    /// it or the RDP's registers, nor for events: n64-rsp's `run_to` gives the same in any pieces, and until something is written to it, its
+    /// next run is the one that is needed. That is before the processor uses its memories or registers or writes the RDP's, at the end
+    /// of a frame, and before a state ([`Why::CatchUp`]).
     fn run_rsp_to(&mut self, time: u64, why: Why) {
         let now = &mut self.rcp.devices.now;
-        if time / RCP <= self.rsp_ran && self.rsp_spins.is_none() {
+        let needed = match why {
+            Why::Access(address) => matches!(address >> 20, 0x040 | 0x041),
+            Why::Event(_) | Why::Stop => false,
+            Why::Back(_) | Why::CatchUp | Why::Boot => true,
+        };
+        if time / RCP <= self.rsp_ran && self.rsp_spins.is_none()
+            || self.rsp_idle && self.skips_idle_rsp && !needed
+        {
             *now = time.max(*now);
             return;
         }

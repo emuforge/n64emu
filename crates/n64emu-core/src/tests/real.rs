@@ -380,3 +380,57 @@ fn the_scheduler_s_counters_change_nothing_and_count_each_part_s_calls() {
         }
     }
 }
+
+#[test]
+fn an_idle_rsp_that_is_not_run_until_it_is_needed_does_the_same_as_one_that_is_run_at_each_access()
+{
+    use crate::programs::{rsp_runs_vi_interrupts, rsp_waits_for_dpc};
+    let programs =
+        [rsp_rounds(), rsp_waits_for_dpc(40), rsp_waits_for_dpc(900), rsp_runs_vi_interrupts()];
+    for (number, program) in programs.iter().enumerate() {
+        for (parks, leads) in [(true, true), (false, true), (true, false)] {
+            let mut skips = console(program);
+            let mut runs = console(program);
+            runs.bus.skips_idle_rsp = false;
+            for console in [&mut skips, &mut runs] {
+                (console.bus.parks, console.bus.leads) = (parks, leads);
+                console.bus.rcp.calls = Some(Box::default());
+            }
+            for frame in 0..3 {
+                skips.run_frame(NO_PADS, true).unwrap();
+                runs.run_frame(NO_PADS, true).unwrap();
+                let same = skips.save_state().unwrap() == runs.save_state().unwrap();
+                assert!(same, "{number} {parks} {leads} {frame}");
+                assert_eq!(skips.sound(), runs.sound());
+            }
+            let halted = |console: &Machine<Joined>| {
+                let parts = console.bus.rcp.calls.as_ref().unwrap().parts();
+                parts.iter().find(|part| part.name == "rsp_halted").unwrap().stats.calls
+            };
+            // While it is halted, it is run for accesses that do not reach it and for events only while its DMA goes on
+            let needless = |console: &Machine<Joined>| -> u64 {
+                let ended = console.bus.rcp.calls.as_ref().unwrap().why();
+                let needed = [
+                    "access: the RSP",
+                    "access: the RDP's registers",
+                    "back after",
+                    "catch-up",
+                    "the boot",
+                ];
+                ended
+                    .iter()
+                    .filter(|e| {
+                        e.part == "rsp_halted"
+                            && !needed.iter().any(|why| e.reason.starts_with(why))
+                    })
+                    .map(|e| e.short + e.long)
+                    .sum()
+            };
+            let (fewer, more) = (needless(&skips), needless(&runs));
+            assert!(
+                fewer * 2 < more && halted(&skips) < halted(&runs),
+                "{number} {parks} {leads} {fewer} {more}"
+            );
+        }
+    }
+}
