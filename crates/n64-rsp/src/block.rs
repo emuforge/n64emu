@@ -139,7 +139,7 @@ impl Rsp {
     /// end. The program is not in a delay slot, or goes on in a block that it left there, and its address is a multiple of 4. At least
     /// the first step runs.
     #[inline(never)]
-    pub(crate) fn run_block<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
+    pub(crate) fn run_block<const SIGNAL: bool, B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
         let (start, end) = match self.blocks.resume.take() {
             Some((pc, next, end)) if pc == self.scalar.pc => (next, end),
             _ => {
@@ -193,6 +193,10 @@ impl Rsp {
                     return;
                 }
                 limit = at.saturating_add(1).min(self.dma.due);
+                // It stops right after a signal: as if the time were up.
+                if SIGNAL && self.wait.signal.is_some() {
+                    limit = 0;
+                }
             }
             if self.clock >= limit || n == end {
                 if !delayed {

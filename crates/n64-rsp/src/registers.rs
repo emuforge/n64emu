@@ -203,8 +203,14 @@ impl Rsp {
         change(&mut status.halted, value, 0);
         status.broken &= value & 4 == 0;
         match value >> 3 & 3 {
-            1 => bus.set_interrupt(at, false),
-            2 => bus.set_interrupt(at, true),
+            1 => {
+                bus.set_interrupt(at, false);
+                self.wait.signal = Some(at);
+            }
+            2 => {
+                bus.set_interrupt(at, true);
+                self.wait.signal = Some(at);
+            }
             _ => {}
         }
         change(&mut status.single_step, value, 5);
@@ -239,7 +245,10 @@ impl Rsp {
     ) {
         match register & 15 {
             own @ 0..8 => self.write_register(at, own, value, bus),
-            rdp => bus.write_dpc(at, rdp & 7, value, &self.dmem),
+            rdp => {
+                bus.write_dpc(at, rdp & 7, value, &self.dmem);
+                self.wait.signal = Some(at);
+            }
         }
     }
 
@@ -249,6 +258,7 @@ impl Rsp {
         self.status.broken = true;
         if self.status.interrupt_on_break {
             bus.set_interrupt(at, true);
+            self.wait.signal = Some(at);
         }
     }
 }

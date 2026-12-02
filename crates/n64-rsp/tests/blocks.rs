@@ -5,8 +5,8 @@ mod common;
 
 use common::*;
 use forge_state::{StateIo, Stateful};
-use n64_rsp::Rsp;
 use n64_rsp::decode::{BRANCH, decode};
+use n64_rsp::{Bus, Rsp};
 
 /// A program of any instructions, with more of those that can be seen from outside, and of
 /// short jumps. Few of them halt. `quiet` is 0 for that, 1 for only a few that can be seen, and 2 for none.
@@ -134,4 +134,136 @@ fn blocks_give_the_same_as_plain_steps_in_any_pieces_with_accesses_and_loaded_st
         steps += plain.clock;
     }
     println!("{steps} cycles");
+}
+
+/// `run_to_signal` stops right after each step that sets the interrupt or writes to the RDP, with the state that `run_to` has at that time,
+/// and there is no such call between two stops.
+#[test]
+fn running_to_a_signal_stops_where_run_to_would_be_after_it() {
+    let mut random = Random::new(32);
+    let mut stops = 0;
+    for round in 0..600 {
+        let (mut rsp, mut console) = start(&mut random, round % 3);
+        let (mut exact, mut its_console) = (rsp.clone(), console.clone());
+        exact.set_plain_steps(random.below(2) == 0);
+        let mut at = 10;
+        for _ in 0..40 {
+            let size = 1 << random.below(12);
+            let until = at + u64::from(random.below(size));
+            let reached = rsp.run_to_signal(until, &mut console);
+            assert!(reached > at || reached == until, "round {round}: {reached} after {at}");
+            let calls = its_console.calls.len();
+            exact.run_to(reached, &mut its_console);
+            assert!(rsp == exact, "round {round} at {reached}");
+            assert_eq!(console, its_console, "round {round} at {reached}");
+            let signals: Vec<u64> = its_console.calls[calls..]
+                .iter()
+                .filter(|(_, call)| matches!(call, Call::Interrupt(..) | Call::WriteDpc(..)))
+                .map(|&(time, _)| time)
+                .collect();
+            if reached < until {
+                stops += 1;
+                assert_eq!(
+                    signals.last(),
+                    Some(&reached),
+                    "round {round}: it stopped at {reached} without a signal"
+                );
+            }
+            assert!(
+                signals.iter().all(|&time| time == reached),
+                "round {round}: {signals:?} before {reached}"
+            );
+            at = reached;
+            if random.below(4) == 0 {
+                let (kind, value) = (random.next(), random.next());
+                let read = access(&mut rsp, &mut console, at, kind, value);
+                assert_eq!(access(&mut exact, &mut its_console, at, kind, value), read);
+            }
+        }
+    }
+    println!("{stops} stops at signals");
+    assert!(stops > 500, "{stops}");
+}
+
+/// A console that needs to know of writes to the RDP later, and whose rows of a DMA take at least as long as it says.
+#[derive(Clone)]
+struct Slack {
+    console: Console,
+    dpc: u64,
+    dma: u64,
+}
+
+impl Bus for Slack {
+    fn dma_time(&mut self, at: u64, address: u32, bytes: usize, write: bool) -> u32 {
+        self.console.dma_time(at, address, bytes, write)
+    }
+    fn dma_read(&mut self, at: u64, address: u32, data: &mut [u8]) {
+        self.console.dma_read(at, address, data);
+    }
+    fn dma_write(&mut self, at: u64, address: u32, data: &[u8]) {
+        self.console.dma_write(at, address, data);
+    }
+    fn read_dpc(&mut self, at: u64, register: u8) -> u32 {
+        self.console.read_dpc(at, register)
+    }
+    fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]) {
+        self.console.write_dpc(at, register, value, dmem);
+    }
+    fn set_interrupt(&mut self, at: u64, on: bool) {
+        self.console.set_interrupt(at, on);
+    }
+    fn dpc_write_slack(&self) -> u64 {
+        self.dpc
+    }
+    fn dma_start_slack(&self) -> u64 {
+        self.dma
+    }
+}
+
+/// With slack, `next_signal` is never later than an interrupt, or than a write to the RDP plus its slack. Programs that start DMAs into IMEM
+/// change what comes later, so the exact RSP is stepped one cycle at a time from the bound on.
+#[test]
+fn with_slack_no_interrupt_comes_before_next_signal_and_no_write_to_the_rdp_before_it_less_the_slack()
+ {
+    let mut random = Random::new(33);
+    let mut later = 0;
+    for round in 0..3000 {
+        let (mut rsp, console) = start(&mut random, round % 3);
+        let time = [70, 400][random.below(2) as usize];
+        let mut console = Slack {
+            console: Console { time: Some(time), ..console },
+            dpc: u64::from(random.below(100)),
+            dma: 0,
+        };
+        console.dma = u64::from(random.below(time + 1));
+        let mut at = 10 + u64::from(random.below(2000));
+        rsp.run_to(at, &mut console);
+        let signal = rsp.next_signal();
+        let plain = {
+            let mut plain = rsp.clone();
+            let mut no_slack = Slack { dpc: 0, dma: 0, ..console.clone() };
+            plain.run_to(at, &mut no_slack);
+            plain.next_signal()
+        };
+        later += u32::from(signal > plain);
+        console.console.calls.clear();
+        for _ in 0..2000 {
+            at += 1;
+            rsp.run_to(at, &mut console);
+        }
+        for (time, call) in &console.console.calls {
+            let slack = match call {
+                Call::Interrupt(..) => 0,
+                Call::WriteDpc(..) => console.dpc,
+                _ => continue,
+            };
+            let bound = signal.expect("there is a signal, so there has to be a time");
+            assert!(
+                bound <= time + slack,
+                "round {round}: {call:?} at {time} before {bound} less {slack}"
+            );
+        }
+    }
+    println!("{later} bounds later than without slack");
+    assert!(later > 200, "{later}");
 }

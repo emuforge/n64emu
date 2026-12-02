@@ -146,4 +146,18 @@ pub trait Bus {
 
     /// The SP interrupt is set (`true`) or cleared.
     fn set_interrupt(&mut self, at: u64, on: bool);
+
+    /// **How much later than a write to the RDP's registers the console needs to know of it,** in RCP cycles: [`Rsp::next_signal`] is
+    /// that much later for such writes. The console makes sure that nothing that it does can see such a write earlier. The default, 0,
+    /// is always right. It is asked in each [`Rsp::run_to`], and only changes the time that `next_signal` gives.
+    fn dpc_write_slack(&self) -> u64 {
+        0
+    }
+
+    /// **How much later than the start of a DMA by the RSP the console needs to know of it,** in RCP cycles: no row ends earlier, as
+    /// [`Bus::dma_time`] is never shorter. As a DMA into IMEM changes the program, [`Rsp::next_signal`] is that much later for such
+    /// starts. The default, 0, is always right. It is asked in each [`Rsp::run_to`], and only changes the time that `next_signal` gives.
+    fn dma_start_slack(&self) -> u64 {
+        0
+    }
 }

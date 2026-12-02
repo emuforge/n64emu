@@ -37,21 +37,40 @@ impl Rsp {
     ///
     /// At the same time, a DMA's row ends before a step starts.
     pub fn run_to<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
-        loop {
+        self.run::<false, B>(at, bus);
+    }
+
+    /// **The same as [`Rsp::run_to`], but it stops right after the step in which it called [`Bus::set_interrupt`] or
+    /// [`Bus::write_dpc`],** and gives that step's time: the state is then the same as after `run_to` with that time. Without such a
+    /// call, it gives `at`. So the console can run the RSP far ahead of what [`Rsp::next_signal`] says, as long as nothing else could
+    /// see or change what the RSP does in between, and stop only where it really signals. Our own.
+    pub fn run_to_signal<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) -> u64 {
+        self.wait.signal = None;
+        self.run::<true, B>(at, bus);
+        self.wait.signal.take().unwrap_or(at)
+    }
+
+    /// Both of them. With `SIGNAL`, it stops after a step with a signal.
+    #[inline(always)]
+    fn run<const SIGNAL: bool, B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
+        'run: loop {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
                 let pc = self.scalar.pc;
                 if !(self.blocks.plain
                     || pc & 3 != 0
                     || self.scalar.delay && !self.blocks.resumes(pc))
                 {
-                    self.run_block(at, bus);
-                    continue;
+                    self.run_block::<SIGNAL, B>(at, bus);
+                } else {
+                    self.blocks.leave();
+                    self.step(bus);
+                    // A jump or branch back was taken.
+                    if self.scalar.delay && self.scalar.next_pc < self.scalar.pc {
+                        self.arrive(at.saturating_add(1).min(self.dma.due), bus);
+                    }
                 }
-                self.blocks.leave();
-                self.step(bus);
-                // A jump or branch back was taken.
-                if self.scalar.delay && self.scalar.next_pc < self.scalar.pc {
-                    self.arrive(at.saturating_add(1).min(self.dma.due), bus);
+                if SIGNAL && self.wait.signal.is_some() {
+                    break 'run;
                 }
             }
             if self.dma.due > at || !self.dma.is_busy() {
@@ -59,6 +78,8 @@ impl Rsp {
             }
             self.finish_row(bus);
         }
+        self.cache.dpc_slack = bus.dpc_write_slack();
+        self.cache.dma_slack = bus.dma_start_slack();
         self.look_ahead();
     }
 

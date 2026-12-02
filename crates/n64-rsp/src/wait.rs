@@ -79,6 +79,9 @@ pub(crate) struct Wait {
     pub(crate) steady: u64,
     /// While `proven`: whether the rounds read the RDP's registers.
     pub(crate) reads_dpc: bool,
+    /// The time of the last call of [`Bus::set_interrupt`](crate::Bus::set_interrupt) or [`Bus::write_dpc`](crate::Bus::write_dpc),
+    /// for [`Rsp::run_to_signal`](crate::Rsp::run_to_signal), which clears it.
+    pub(crate) signal: Option<u64>,
 }
 
 /// It says nothing about the state.
