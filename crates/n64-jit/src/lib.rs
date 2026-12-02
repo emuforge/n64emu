@@ -20,7 +20,12 @@
 //! # Front ends
 //! A front end ([`FrontEnd`]) knows one processor: the processor's (`n64-vr4300-jit`, side S) and the RSP's (`n64-rsp-jit`, side R). It
 //! says where a run is ([`FrontEnd::key`]), what a unit is made of ([`FrontEnd::source`]), how its function goes ([`FrontEnd::build`]),
-//! and how its interpreter does one step ([`FrontEnd::interpret`]). It needs no `unsafe` code of its own.
+//! how its interpreter does one step ([`FrontEnd::interpret`]), and what such a step did to the limit ([`FrontEnd::after_step`]). It
+//! needs no `unsafe` code of its own.
+//!
+//! **Where a run stops is the interpreter's:** a front end whose interpreter stops between instructions begins each block with
+//! [`Emit::begin_block`], so that a unit leaves before a block that would pass the limit, and the dispatcher runs the rest with the
+//! interpreter. `tests/dispatch.rs` has a made-up front end with all of it, and a lockstep check.
 //!
 //! # Safety
 //! **All `unsafe` code of the recompilers is in this crate,** each block with why it is sound. Compiled code is only as sound as the IR

@@ -1,0 +1,108 @@
+# The scheduler: who runs when, and for how long
+
+The console runs its parts one after the other, each up to a time ([Architecture](../architecture.md#time) says how). **A part that is
+called for short pieces costs glue at each call, whatever it runs,** and a recompiler only helps a part whose calls run long: the two
+recompilers that were built first lost to their interpreters mostly for that reason (`n64-bench/modern/PLAN.md`). So the scheduler counts
+how long its calls into each part run, and this page has the counts of four games: **the baseline that the speed work is measured
+against.**
+
+The code is in `crates/n64emu-core`: `calls.rs` has the counters, and `machine.rs`, `bus.rs` and `rcp.rs` call the parts.
+
+## The calls
+
+| Part | Called by | Its cycles per call |
+|---|---|---|
+| `processor` | `Machine::step`: it runs up to the next stop (`Bus::stop_at`), and goes on over stops that are only the RSP's (`Bus::pass_stop`) | its own (93.75 MHz), by its clock before and after |
+| `processor_held` | `Machine::parked`: it catches up after it waited in a loop while the RSP ran | the same |
+| `rsp_run_to` | before each access of the processor, each event and each state (`Bus::run_rsp_to`), and back to now after it led too far (`Bus::behind`) | the RCP's (62.5 MHz), by the RSP's clock before and after |
+| `rsp_run_to_call` | it leads: it runs ahead up to just before its next call of the bus (`Bus::lead`) | the same |
+| `rsp_run_to_signal` | the processor is parked: it runs up to its next signal (`Bus::run_rsp_to_signal`) | the same |
+| `rsp_halted` | any of the three while it is halted. It runs no program then, and its clock does not move, so its cycles are 0 | the same |
+| `rdp_commands` | the RDP's command interface comes up to now (`Rcp::run_rdp`), before uses of the memory and at its event | the RCP's since its call before |
+| `pi`, `si`, `ai`, `vi_line`, `frame_limit` | their events, and the AI also where it catches up | the same |
+
+**The counters change nothing that comes out.** They are in no state, read only clocks that the parts have, and decide nothing. Off, each
+costs one test of an `Option` at a call. Checked: a test runs three programs with them on and off, with the processor parked and not, and
+compares the state and sound after each frame; and `modern/hashcmp.sh` gave the same hashes as the reference build `23ec1b7` in all 900
+frames of the four games below, both without `--calls` and with it (with `--hashes`, on build `cbfae03`, on 2026-12-02). User cycles
+(`perf stat -e cycles:u`, 900 frames, two rounds alternating with the reference build, mean): Mario 40.47G before and 40.37G with the
+counters off, GoldenEye 32.72G and 32.72G, Banjo 38.76G and 39.13G, Mario Kart 64 26.29G and 26.25G. The two rounds of one build differ
+by up to 1.3%, as other programs ran at the same time, so no cost of the counters can be seen.
+
+`n64emu-dev --calls` prints them at the end of a run: for each part, its calls, calls per frame and mean cycles per call (`calls ...`), and
+how many calls fell in each power of two of cycles (`calls_by_length ...`). Its histogram is an `n64_jit::CallStats`, the type that the
+recompilers count their runs in too.
+
+## The baseline (2026-12-02)
+
+Build `cbfae03` (the interpreters as they were at `23ec1b7`, with the counters), 900 frames from power-on with no buttons held, the RDP on
+the Arc, `n64emu-dev --frames 900 --gpu Arc --calls`, without `--hashes` (a state after each frame would add calls). Calls per frame ×
+mean cycles per call:
+
+| Part (clock) | Super Mario 64 | GoldenEye 007 | Banjo-Kazooie | Mario Kart 64 |
+|---|---|---|---|---|
+| `processor` (processor) | 1,288.7 × 1,096.6 | 1,497.5 × 883.3 | 860.4 × 1,515.1 | 1,333.5 × 1,018.1 |
+| `processor_held` (processor) | 254.6 × 605.9 | 411.0 × 597.3 | 238.8 × 1,109.2 | 395.3 × 532.5 |
+| `rsp_run_to` (rcp) | 2,267.0 × 1.8 | 2,006.9 × 1.6 | 11,990.6 × 32.9 | 635.4 × 1.9 |
+| `rsp_run_to_call` (rcp) | 2,261.1 × 150.0 | 1,997.3 × 140.6 | 2,187.8 × 60.8 | 641.7 × 351.8 |
+| `rsp_run_to_signal` (rcp) | 394.9 × 261.1 | 449.8 × 364.8 | 697.6 × 253.5 | 561.1 × 250.9 |
+| `rsp_halted` (rcp) | 8,450.6 × 0 | 2,678.3 × 0 | 3,709.2 × 0 | 4,103.5 × 0 |
+| `rdp_commands` (rcp) | 1,355.3 × 771.0 | 1,397.4 × 747.7 | 745.4 × 1,402.7 | 1,079.5 × 967.2 |
+| `pi` (rcp) | 37.2 × 28,033 | 16.7 × 62,398 | 20.5 × 50,763 | 20.3 × 51,364 |
+| `si` (rcp) | 1.1 × 973,745 | 1.6 × 637,717 | 1.0 × 1,057,099 | 1.5 × 677,530 |
+| `ai` (rcp) | 6.7 × 154,887 | 4.3 × 244,783 | 4.2 × 248,823 | 6.8 × 152,713 |
+| `vi_line` (rcp) | 266.2 × 3,924.9 | 267.2 × 3,912.9 | 268.0 × 3,901.7 | 266.6 × 3,921.9 |
+| `frame_limit` (rcp) | 0.02 × 1,044,694 | 0.03 × 1,044,694 | 0.03 × 1,044,694 | 0.02 × 1,044,694 |
+
+The share of calls by their cycles, for the parts that run programs:
+
+| Part | Game | 0 | 1–15 | 16–255 | 256–4095 | 4096+ |
+|---|---|---|---|---|---|---|
+| `processor` | Mario | 0% | 20% | 39% | 28% | 12% |
+| `processor` | GoldenEye | 1% | 27% | 40% | 21% | 11% |
+| `processor` | Banjo | 1% | 29% | 34% | 14% | 22% |
+| `processor` | MK64 | 1% | 30% | 31% | 25% | 13% |
+| `processor_held` | Mario | 0% | 1% | 55% | 41% | 2% |
+| `processor_held` | GoldenEye | 0% | 1% | 82% | 11% | 5% |
+| `processor_held` | Banjo | 0% | 1% | 64% | 20% | 15% |
+| `processor_held` | MK64 | 0% | 1% | 82% | 12% | 5% |
+| `rsp_run_to` | Mario | 14% | 86% | 0% | 0% | 0% |
+| `rsp_run_to` | GoldenEye | 14% | 86% | 0% | 0% | 0% |
+| `rsp_run_to` | Banjo | 2% | 25% | 72% | 1% | 0% |
+| `rsp_run_to` | MK64 | 9% | 91% | 0% | 0% | 0% |
+| `rsp_run_to_call` | Mario | 12% | 13% | 61% | 14% | 0% |
+| `rsp_run_to_call` | GoldenEye | 13% | 13% | 58% | 15% | 0% |
+| `rsp_run_to_call` | Banjo | 24% | 24% | 47% | 5% | 0% |
+| `rsp_run_to_call` | MK64 | 2% | 4% | 42% | 52% | 0% |
+| `rsp_run_to_signal` | Mario | 0% | 2% | 70% | 28% | 0% |
+| `rsp_run_to_signal` | GoldenEye | 0% | 2% | 82% | 16% | 0% |
+| `rsp_run_to_signal` | Banjo | 0% | 1% | 73% | 25% | 0% |
+| `rsp_run_to_signal` | MK64 | 0% | 2% | 83% | 15% | 0% |
+| `rdp_commands` | Mario | 0% | 3% | 70% | 26% | 0% |
+| `rdp_commands` | GoldenEye | 0% | 3% | 77% | 19% | 1% |
+| `rdp_commands` | Banjo | 0% | 4% | 80% | 15% | 1% |
+| `rdp_commands` | MK64 | 0% | 1% | 69% | 29% | 2% |
+
+A frame has about 1.56 million of the processor's cycles and 1.04 million of the RCP's. The command above prints every power of two.
+
+### What it says
+
+- **The RSP runs in short calls.** Its program runs mostly in `rsp_run_to_call` (it leads up to its next call of the bus) and
+  `rsp_run_to_signal`: 60 to 350 cycles a call on average, and in Mario, GoldenEye and Banjo a quarter to a half of the leads run under
+  16 cycles. Each lead ends at the RSP's next access of something outside (its DMA, the RDP's registers, its status), so **a call is as long
+  as the stretch of its program between two such accesses,** not as long as the scheduler would let it run (up to 16,384 cycles).
+  `rsp_run_to` comes up to now before the processor's accesses: about 2,000 calls a frame of 1 or 2 cycles each, and in Banjo 12,000 of
+  about 33. A recompiled RSP whose calls end where the interpreter's do would spend these short pieces in the glue of each call, as
+  `part-rsp-run` did; it has to go on over its own accesses (as calls into Rust) and leave only where the console has to see it.
+- **The RSP is called 2,700 to 8,500 times a frame while it is halted,** which runs nothing (`rsp_halted`). Each such call is cheap, and
+  could be left out by the scheduler; not measured.
+- **The processor's calls run about 900 to 1,500 cycles on average,** but 20 to 30% of them run fewer than 16: stops that come right after
+  another (the RDP's full syncs, a line of the picture, the RSP's signals). The long ones (4096 and up, 11 to 22% of the calls) have at least
+  46 to 59% of its cycles.
+- The RDP's command interface comes up to now about 750 to 1,400 times a frame, mostly 16 to 255 cycles after its call before.
+
+## What is not counted
+
+- How long each call takes on the host, which is for a profiler (`perf`). The counts here do not depend on what else the machine runs.
+- The processor's and the RSP's work inside a call (instructions, waits), which their own counters have (`--rsp-counts`, the `waits` line).
+- Other games and other parts of these four: the runs start at power-on, so the first frames of each are its boot and intro.

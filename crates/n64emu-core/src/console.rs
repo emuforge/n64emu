@@ -507,6 +507,18 @@ impl Console {
         self.machine.bus.lead_counts
     }
 
+    /// **For developers:** counts from now on how long the scheduler's calls into each part run, or stops counting
+    /// (`docs/hw/scheduler.md`). It changes nothing that comes out. Turned on again, it starts from nothing.
+    pub fn count_calls(&mut self, on: bool) {
+        self.machine.bus.rcp.calls = on.then(Box::default);
+    }
+
+    /// What was counted, for each part, while it is on.
+    #[must_use]
+    pub fn calls(&self) -> Option<Vec<crate::PartCalls>> {
+        self.machine.bus.rcp.calls.as_ref().map(|calls| calls.parts())
+    }
+
     /// **For developers:** whether the processor's loops that wait are passed (the default), or each of their steps is run. Nothing may differ
     /// but the speed. It is so that both can be compared.
     pub fn pass_waits(&mut self, passes: bool) {

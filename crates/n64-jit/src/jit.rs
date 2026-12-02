@@ -4,22 +4,40 @@
 //! The scheduler calls [`Jit::run`] once per real event, with the time of the next interaction as the limit. Inside, units are entered and
 //! left without returning to the scheduler: a [`Stop::Leave`] looks the next key up and goes on, a [`Stop::Fallback`] lets the interpreter
 //! do one step and goes on, and only [`Stop::Limit`] and [`Stop::Contact`] return.
+//!
+//! # The flow of a run
+//! At each key, the [`Directory`] says what to do: enter a unit at an entry, let the interpreter do one step (a key without a unit), or
+//! ask the front end for the key's [`Source`]. A source is looked for in the [`CodeCache`] by its words; when no unit has it, one is
+//! compiled (unless compiling during play is off), and when there is no source, the interpreter runs the key. A key that the interpreter
+//! runs is asked about again only after 16 visits, then 32, and so on up to 4096, so that a key without a unit
+//! costs a look in the directory and no more, and words that come later (a unit of the hot list whose microcode was loaded) are still found.
+//!
+//! - **The limit:** a run ends when the state's time is at the limit or past it. A call into Rust can bring the limit earlier
+//!   ([`Call::stop_within`](crate::Call::stop_within)), and that holds for the rest of the run. A unit that stopped with [`Stop::Limit`]
+//!   before the limit (its next block would have passed it: [`Emit::begin_block`]) leaves the rest to the interpreter, step by step. After
+//!   each step of the interpreter, [`FrontEnd::after_step`] can bring the limit earlier or end the run.
+//! - **Lockstep** ([`Check::Lockstep`]): units are made so that each block leaves, the state is copied before each entry, and
+//!   [`FrontEnd::compare`] is called after each exit with that copy. A difference ends the run with [`RunEnd::Differs`].
+//! - **Nothing on the hot path allocates or hashes:** a key that the direct table has costs one multiplication and one comparison, and the
+//!   interpreter's steps at keys without a unit count down a number in that table. Only a key that is new, or asked about again, reaches
+//!   the map, the front end's source, the cache and the compiler.
 
-use crate::cache::{CodeCache, Directory, Source};
+use std::collections::HashMap;
+
+use crate::cache::{CodeCache, Directory, Looked, Source, UnitId};
 use crate::calls::Calls;
 use crate::counts::Counts;
 use crate::emit::Emit;
 use crate::engine::{Engine, Error, Settings};
-#[allow(unused_imports)]
-use crate::frame::Stop;
-use crate::frame::{REGIONS, RawRegion};
+use crate::frame::{REGIONS, RawRegion, Stop};
 use crate::hot::HotList;
 
 /// **One processor that is recompiled:** the VR4300's front end (side S) or the RSP's (side R). See the crate's docs.
 pub trait FrontEnd: Sized {
     /// The guest state that compiled code reads and writes by offsets: the interpreter's own processor type, so that the interpreter and
-    /// compiled code share it.
-    type State;
+    /// compiled code share it. **Its key and time are always current when a unit leaves,** so that [`FrontEnd::key`] is where the unit's
+    /// exit says. It is copied before each entry in lockstep ([`Check::Lockstep`]).
+    type State: Clone;
     /// The rest of the console, which calls into Rust use: the bus.
     type Host;
     /// How many regions it uses (at most 4).
@@ -45,8 +63,9 @@ pub trait FrontEnd: Sized {
     /// cache's lines). `None` keeps that key in the interpreter.
     fn source(&mut self, state: &Self::State, host: &Self::Host, key: u64) -> Option<Source>;
 
-    /// The keys where a unit made from `source` can be entered, in the order of its entries. The unit's function is made with as many
-    /// entries.
+    /// The keys where a unit made from `source` can be entered, in the order of its entries, **with `wanted` among them.** The unit's
+    /// function is made with as many entries. A unit can be made with the keys of several calls together (for several wanted keys, as the
+    /// hot list has them), and [`FrontEnd::build`] has to make each of them.
     fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64>;
 
     /// **Emits a unit's function** for `source`, with an entry at each key of `entries`. It uses only [`Emit`]'s helpers to reach memory.
@@ -61,6 +80,15 @@ pub trait FrontEnd: Sized {
 
     /// The calls into Rust that its units make, by their numbers.
     fn calls(&self) -> &Calls<Self>;
+
+    /// **After each step of the interpreter in a run:** the limit from now on, which the step can have brought earlier (it used the host,
+    /// and something that the scheduler has to see now happens sooner), or `None` when the scheduler has to look now ([`RunEnd::Contact`]).
+    /// It is for the interpreter what [`Call::stop_within`](crate::Call::stop_within) and [`Call::stop_now`](crate::Call::stop_now) are for
+    /// compiled code. The default keeps the limit. It is called after every step, so it should be cheap.
+    fn after_step(&mut self, state: &Self::State, host: &Self::Host, limit: u64) -> Option<u64> {
+        let _ = (state, host);
+        Some(limit)
+    }
 
     /// For [`Check::Lockstep`]: compares what a unit did, from `before`, with what the interpreter does from there for the same cycles.
     /// It returns what differs. The default compares nothing.
@@ -116,6 +144,8 @@ pub struct Jit<F: FrontEnd> {
     check: Check,
     /// Whether units are compiled during play, or only at the start from the hot list (developers: to see the cost of each).
     compile_in_play: bool,
+    /// For each unit, by its number: the keys of its entries that were entered, or that a hot list had, for [`Jit::hot_list`].
+    hot: Vec<Vec<u64>>,
 }
 
 impl<F: FrontEnd> std::fmt::Debug for Jit<F> {
@@ -141,6 +171,7 @@ impl<F: FrontEnd> Jit<F> {
             counts: Counts::default(),
             check,
             compile_in_play: true,
+            hot: Vec::new(),
         })
     }
 
@@ -151,26 +182,235 @@ impl<F: FrontEnd> Jit<F> {
 
     /// **Runs the state up to `limit`** (the guest's time, in its own cycles), or until a call into Rust asks the scheduler to look. It
     /// goes from unit to unit without returning, and uses the interpreter where there is none. **The result is the same as the
-    /// interpreter's for the same limit,** in every state and every call to the host.
+    /// interpreter's for the same limit,** in every state and every call to the host. The module's docs say how it goes.
     pub fn run(&mut self, state: &mut F::State, host: &mut F::Host, limit: u64) -> RunEnd {
-        let _ = (state, host, limit);
-        unimplemented!("part-jit: the dispatcher")
+        self.counts.runs += 1;
+        let began = F::now(state);
+        let end = self.dispatch(state, host, limit);
+        self.counts.run_cycles.add(F::now(state).saturating_sub(began));
+        end
+    }
+
+    /// The loop of [`Jit::run`].
+    fn dispatch(&mut self, state: &mut F::State, host: &mut F::Host, mut limit: u64) -> RunEnd {
+        loop {
+            let now = F::now(state);
+            if now >= limit {
+                return RunEnd::Limit;
+            }
+            let key = F::key(state);
+            let (id, entry) = match self.directory.look(key) {
+                Looked::Unit(id, entry) => (id, entry),
+                Looked::Interpret => {
+                    self.counts.not_compiled += 1;
+                    match self.step(state, host, limit) {
+                        Some(earlier) => limit = earlier,
+                        None => return RunEnd::Contact,
+                    }
+                    continue;
+                }
+                Looked::Unknown => match self.resolve(key, state, host) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => {
+                        self.counts.not_compiled += 1;
+                        match self.step(state, host, limit) {
+                            Some(earlier) => limit = earlier,
+                            None => return RunEnd::Contact,
+                        }
+                        continue;
+                    }
+                    Err(error) => return RunEnd::Failed(error),
+                },
+            };
+            let Some(&(_, unit, _)) = self.cache.units.get(id.0 as usize) else {
+                // The directory only has units of this cache
+                self.directory.remove(key);
+                continue;
+            };
+            self.counts.entries += 1;
+            let before = (self.check == Check::Lockstep).then(|| state.clone());
+            let left = i64::try_from(limit - now).unwrap_or(i64::MAX);
+            let (exit, moved) =
+                self.engine.enter_moved(unit, entry, state, host, self.front.calls(), left);
+            F::spend(state, exit.cycles);
+            self.counts.compiled_cycles += exit.cycles;
+            self.counts.stops[exit.stop as usize] += 1;
+            limit = limit.saturating_sub(moved);
+            if let Some(before) = before {
+                self.counts.compared += 1;
+                if let Err(why) = self.front.compare(&before, state, host, exit.cycles) {
+                    return RunEnd::Differs(why);
+                }
+            }
+            match exit.stop {
+                Stop::Leave => {}
+                Stop::Contact => return RunEnd::Contact,
+                Stop::Limit => return self.finish(state, host, limit),
+                Stop::Fallback | Stop::Changed => {
+                    if exit.stop == Stop::Changed {
+                        // Not entered there again until its words are found again; this step goes on at once
+                        self.directory.remove(exit.next);
+                        self.counts.not_compiled += 1;
+                    } else {
+                        self.counts.fallbacks += 1;
+                    }
+                    match self.step(state, host, limit) {
+                        Some(earlier) => limit = earlier,
+                        None => return RunEnd::Contact,
+                    }
+                }
+            }
+        }
+    }
+
+    /// **One step of the interpreter,** counted, and the limit after it ([`FrontEnd::after_step`]).
+    #[inline]
+    fn step(&mut self, state: &mut F::State, host: &mut F::Host, limit: u64) -> Option<u64> {
+        let before = F::now(state);
+        self.front.interpret(state, host);
+        self.counts.interpreted_cycles += F::now(state).saturating_sub(before);
+        self.front.after_step(state, host, limit).map(|earlier| earlier.min(limit))
+    }
+
+    /// After a unit stopped with [`Stop::Limit`]: the interpreter runs the rest up to the limit, if the unit stopped before it.
+    fn finish(&mut self, state: &mut F::State, host: &mut F::Host, mut limit: u64) -> RunEnd {
+        while F::now(state) < limit {
+            self.counts.limit_steps += 1;
+            match self.step(state, host, limit) {
+                Some(earlier) => limit = earlier,
+                None => return RunEnd::Contact,
+            }
+        }
+        RunEnd::Limit
+    }
+
+    /// **What enters at a key that the directory does not know,** or that it asks about again: the unit of its source, found by its words or
+    /// compiled. `None`: the interpreter runs it, and the directory says so.
+    fn resolve(
+        &mut self,
+        key: u64,
+        state: &F::State,
+        host: &F::Host,
+    ) -> Result<Option<(UnitId, u32)>, Error> {
+        let Some(source) = self.front.source(state, host, key) else {
+            self.directory.interpret(key);
+            return Ok(None);
+        };
+        let mut keys = Vec::new();
+        if let Some(id) = self.cache.find(&source) {
+            let unit_keys = &self.cache.units[id.0 as usize].2;
+            if let Some(entry) = unit_keys.iter().position(|&other| other == key) {
+                self.counts.found_again += 1;
+                return Ok(Some(self.enters(key, id, entry)));
+            }
+            // A unit of the same words without this entry: a new one has its entries and this one's
+            keys.clone_from(unit_keys);
+        }
+        if !self.compile_in_play {
+            self.directory.interpret(key);
+            return Ok(None);
+        }
+        merge(&mut keys, self.front.entries(&source, key));
+        let Some(entry) = keys.iter().position(|&other| other == key) else {
+            self.directory.interpret(key);
+            return Err(Error::FrontEnd(format!("the entries for key {key:#x} do not have it")));
+        };
+        match self.compile(source, keys, false) {
+            Ok(id) => Ok(Some(self.enters(key, id, entry))),
+            Err(error) => {
+                self.directory.interpret(key);
+                Err(error)
+            }
+        }
+    }
+
+    /// The key enters this unit's entry from now on, and it is hot.
+    fn enters(&mut self, key: u64, id: UnitId, entry: usize) -> (UnitId, u32) {
+        let entry = u32::try_from(entry).unwrap_or(u32::MAX);
+        self.directory.set(key, id, entry);
+        if let Some(keys) = self.hot.get_mut(id.0 as usize)
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+        (id, entry)
+    }
+
+    /// **Compiles a unit** with these entries, and keeps it by its source.
+    fn compile(&mut self, source: Source, keys: Vec<u64>, at_start: bool) -> Result<UnitId, Error> {
+        // The host's clock, only for the counters (see the crate's docs)
+        let began = std::time::Instant::now();
+        let entries =
+            u32::try_from(keys.len()).map_err(|_| Error::FrontEnd("too many entries".into()))?;
+        let front = &mut self.front;
+        let unit = self.engine.compile::<F>(entries, self.check == Check::Lockstep, |emit| {
+            front.build(&source, &keys, emit)
+        })?;
+        self.counts.compile_nanos += u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if at_start {
+            self.counts.compiled_at_start += 1;
+        } else {
+            self.counts.compiled_in_play += 1;
+        }
+        let id = self.cache.add(source, unit, keys);
+        self.hot.resize(self.cache.len(), Vec::new());
+        Ok(id)
     }
 
     /// **Compiles the units of a hot list,** at the start, before the game runs. Units whose sources are not what the console has now are
-    /// still made: they are only entered where the words fit.
+    /// still made: they are only entered where the words fit. Each is made with the entries that this build's front end gives for the
+    /// list's keys ([`FrontEnd::entries`]), so a list from another build is only less useful. A unit that the cache has already, with all
+    /// of those keys, is not made again.
     ///
     /// # Errors
-    /// The heap is full, or a front end's fault. Units made before it stay.
+    /// The heap is full, or a front end's fault, or the list is another front end's (then nothing is made). Units made before it stay.
     pub fn prepare(&mut self, hot: &HotList) -> Result<(), Error> {
-        let _ = hot;
-        unimplemented!("part-jit")
+        if hot.front_end != F::NAME {
+            return Err(Error::FrontEnd("a hot list of another front end".into()));
+        }
+        for (source, keys) in &hot.units {
+            let mut entries = Vec::new();
+            for &key in keys {
+                merge(&mut entries, self.front.entries(source, key));
+            }
+            if entries.is_empty() {
+                continue;
+            }
+            let id = match self.cache.find(source) {
+                Some(id)
+                    if keys.iter().all(|key| self.cache.units[id.0 as usize].2.contains(key)) =>
+                {
+                    id
+                }
+                _ => self.compile(source.clone(), entries, true)?,
+            };
+            let hot_keys = &mut self.hot[id.0 as usize];
+            for &key in keys {
+                if !hot_keys.contains(&key) {
+                    hot_keys.push(key);
+                }
+            }
+        }
+        Ok(())
     }
 
-    /// The units that were entered, for the app to keep for this game.
+    /// **The units that were entered,** and those of the hot list that it was prepared with, each with the keys of its entries that were
+    /// used or listed: for the app to keep for this game. Units of the same source are one, with their keys together.
     #[must_use]
     pub fn hot_list(&self) -> HotList {
-        unimplemented!("part-jit")
+        let mut list = HotList { front_end: F::NAME, units: Vec::new() };
+        let mut by_source: HashMap<&Source, usize> = HashMap::new();
+        for ((source, _, _), keys) in self.cache.units.iter().zip(&self.hot) {
+            if keys.is_empty() {
+                continue;
+            }
+            let at = *by_source.entry(source).or_insert_with(|| {
+                list.units.push((source.clone(), Vec::new()));
+                list.units.len() - 1
+            });
+            merge(&mut list.units[at].1, keys.iter().copied());
+        }
+        list
     }
 
     /// Forgets which unit each key enters, as after a state was loaded. Units stay, and are found again by their words.
@@ -193,5 +433,14 @@ impl<F: FrontEnd> Jit<F> {
     #[must_use]
     pub const fn check(&self) -> Check {
         self.check
+    }
+}
+
+/// Adds the keys that `to` does not have yet, in their order.
+fn merge(to: &mut Vec<u64>, keys: impl IntoIterator<Item = u64>) {
+    for key in keys {
+        if !to.contains(&key) {
+            to.push(key);
+        }
     }
 }

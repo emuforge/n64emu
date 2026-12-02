@@ -27,6 +27,7 @@
 //! | `--ninth-bits odd-byte\|own-byte` | what a write that is not the RDP's puts in the ninth bits of the bytes that it stores: bit 0 of the second byte of their 16 bits (`odd-byte`, the default), or each byte's own bit 0, for both bytes of the 16 bits that it touches |
 //! | `--odd-register-writes both\|zeros\|before` | what a write to an RDRAM register at 4 in its 8 bytes gives the chip in the MI's normal mode: the word (`both`, the default), zeros, or what the last such write had in that half |
 //! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
+//! | `--calls` | counts how long the scheduler's calls into each part run, and prints at the end for each part with calls: `calls PART clock CLOCK calls N per_frame F mean_cycles M`, and `calls_by_length PART` with the calls in each power of two of cycles per call (`LOW:COUNT`, for LOW up to 2·LOW−1 cycles; `0:` is for none). CLOCK is `processor` (93.75 MHz) or `rcp` (62.5 MHz). It changes nothing that comes out (`docs/hw/scheduler.md`) |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--rsp-spins` | estimates how many of the RSP's cycles are spent going around a loop with the same scalar registers, and how many of them while its DMA runs (slower) |
 //! | `--exact-waits` | runs each step of the processor's loops that wait, and passes none. Only the speed may differ |
@@ -84,6 +85,7 @@ struct Run {
     accesses: usize,
     registers: bool,
     rsp_counts: bool,
+    calls: bool,
     each_rsp_step: bool,
     exact_waits: bool,
     quantum: u64,
@@ -115,7 +117,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --jit  --jit-lockstep\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --jit  --jit-lockstep\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -138,6 +140,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         accesses: 0,
         registers: false,
         rsp_counts: false,
+        calls: false,
         each_rsp_step: false,
         exact_waits: false,
         quantum: 0,
@@ -181,6 +184,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--gpu" => run.options.graphics.device = Some(value(&mut at, argument)?),
             "--registers" => run.registers = true,
             "--rsp-counts" => run.rsp_counts = true,
+            "--calls" => run.calls = true,
             "--each-rsp-step" => run.each_rsp_step = true,
             "--exact-waits" => run.exact_waits = true,
             "--jit" => run.options.recompiler = n64emu_core::Recompiler::On,
@@ -613,6 +617,7 @@ fn main() -> ExitCode {
         to_entry(&mut console);
     }
     console.count_rsp(run.rsp_counts);
+    console.count_calls(run.calls);
     console.stop_for_each_rsp_step(run.each_rsp_step);
     console.pass_waits(!run.exact_waits);
     console.set_quantum(run.quantum);
@@ -821,8 +826,38 @@ fn main() -> ExitCode {
     for counter in console.counters() {
         println!("counter {} {}", counter.name, counter.count);
     }
+    for part in console.calls().unwrap_or_default() {
+        print_calls(&part, frames);
+    }
     println!("result {result}");
     ExitCode::SUCCESS
+}
+
+/// The lines of `--calls` for one part, if it had calls.
+fn print_calls(part: &n64emu_core::PartCalls, frames: u64) {
+    let stats = &part.stats;
+    if stats.calls == 0 {
+        return;
+    }
+    println!(
+        "calls {} clock {} calls {} per_frame {:.1} mean_cycles {:.1}",
+        part.name,
+        part.clock,
+        stats.calls,
+        stats.calls as f64 / frames.max(1) as f64,
+        stats.mean()
+    );
+    let buckets: Vec<String> = stats
+        .by_length
+        .iter()
+        .enumerate()
+        .filter(|&(_, &count)| count > 0)
+        .map(|(bucket, count)| {
+            let low = if bucket == 0 { 0 } else { 1u64 << (bucket - 1) };
+            format!("{low}:{count}")
+        })
+        .collect();
+    println!("calls_by_length {} {}", part.name, buckets.join(" "));
 }
 
 /// The longest that the boot code may take: the PIF's 5 seconds, and one more (93.75 million cycles each).

@@ -549,6 +549,10 @@ impl<P: Parts> Processor<P> for Cpu {
         self.recompiler.run(&mut self.processor, &mut Waiting { bus, pins, stop }, u64::MAX);
     }
 
+    fn now(&self) -> u64 {
+        self.processor.now()
+    }
+
     /// It is never before the stop, unless it is frozen. How far past it it can be depends on its last access, which can
     /// wait for the PIF.
     fn fits(read: &Self, at: u64) -> bool {
@@ -653,6 +657,9 @@ impl<P: Parts> Rsp<P> for RealRsp {
     }
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
         Self::run_to(self, at, bus);
+    }
+    fn clock(&self) -> u64 {
+        self.clock
     }
     fn run_to_signal(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
         Self::run_to_signal(self, at, bus)

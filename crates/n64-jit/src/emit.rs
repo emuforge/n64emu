@@ -244,6 +244,21 @@ impl<'a> Emit<'a> {
         self.exit(stop, next);
     }
 
+    /// **The start of a block of guest code that takes `cycles`, at `key`:** when fewer cycles are left, the unit leaves with
+    /// [`Stop::Limit`] at `key` before any of it runs, and the dispatcher runs the rest of the time up to the limit with the interpreter
+    /// ([`Counts::limit_steps`](crate::Counts::limit_steps)). **So compiled code never passes a limit that the interpreter would have
+    /// stopped at,** which [`Emit::end_block`] alone does, as it looks at the time only after a block: a front end whose interpreter stops
+    /// between instructions, and whose state there can be seen (an interrupt taken at another instruction), begins each block with this.
+    pub fn begin_block(&mut self, cycles: u32, key: u64) {
+        let left = self.left();
+        let short = self.b.ins().icmp_imm(IntCC::SignedLessThan, left, i64::from(cycles));
+        let (stop, go_on) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(short, stop, &[], go_on, &[]);
+        self.b.switch_to_block(stop);
+        self.exit_at(Stop::Limit, key);
+        self.b.switch_to_block(go_on);
+    }
+
     /// **The end of a block of guest code** that took `cycles` (known when compiling), which goes on at `next`. If no time is left, it leaves
     /// with [`Stop::Limit`]; otherwise it jumps to `then`, a block of this unit that starts at `next`, or leaves with [`Stop::Leave`] when
     /// that is `None` or in lockstep. The current block is ended, and the builder is in no block after it.

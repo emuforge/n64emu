@@ -325,3 +325,47 @@ fn a_parked_processor_sees_an_interrupt_that_came_while_it_was_stopped_however_t
     assert!(word(0x2000) >= 3 && word(0x3000) != 0, "{}", word(0x2000));
     assert!(plain.stops()[0].parked > 100 || each.stops()[0].parked > 100);
 }
+
+#[test]
+fn the_scheduler_s_counters_change_nothing_and_count_each_part_s_calls() {
+    use crate::programs::rsp_waits_for_dpc;
+    let programs = [rsp_rounds(), rsp_waits_for_dpc(40), rsp_waits_for_dpc(900)];
+    for (number, program) in programs.iter().enumerate() {
+        for parks in [true, false] {
+            let mut counted = console(program);
+            let mut plain = console(program);
+            counted.bus.rcp.calls = Some(Box::default());
+            for console in [&mut counted, &mut plain] {
+                console.bus.parks = parks;
+            }
+            for frame in 0..3 {
+                counted.run_frame(NO_PADS, true).unwrap();
+                plain.run_frame(NO_PADS, true).unwrap();
+                let same = counted.save_state().unwrap() == plain.save_state().unwrap();
+                assert!(same, "{number} {parks} {frame}");
+                assert_eq!(counted.sound(), plain.sound());
+            }
+            let parts = counted.bus.rcp.calls.as_ref().unwrap().parts();
+            let part = |name: &str| parts.iter().find(|part| part.name == name).unwrap().stats;
+            let (processor, rsp) = (part("processor"), part("rsp_run_to"));
+            let rsp_ran =
+                rsp.cycles + part("rsp_run_to_call").cycles + part("rsp_run_to_signal").cycles;
+            // The processor ran for most of three frames, and the RSP's programs ran
+            assert!(
+                processor.calls > 0 && processor.cycles > 1_000_000,
+                "{number} {parks} {processor:?}"
+            );
+            assert!(rsp_ran > 100, "{number} {parks} {rsp_ran}");
+            // The VI is off, so each frame ends at its limit
+            assert!(part("frame_limit").calls >= 3, "{number} {parks}");
+            for part in &parts {
+                assert_eq!(
+                    part.stats.by_length.iter().sum::<u64>(),
+                    part.stats.calls,
+                    "{}",
+                    part.name
+                );
+            }
+        }
+    }
+}

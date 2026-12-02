@@ -7,6 +7,7 @@ use forge_state::{StateIo, Stateful};
 use crate::{
     Counter, Pad, Region,
     ai::Ai,
+    calls::{Part, SchedulerCalls},
     dpc::{Dpc, Fetch},
     memory::{Bank, Memory, User},
     mi::{Interrupt, Mi},
@@ -161,6 +162,8 @@ pub(crate) struct Rcp<P: Parts> {
     pub(crate) isviewer: Option<IsViewer>,
     /// **For developers:** a hash of the RSP's calls, the processor's accesses and the events, while this is there. It is in no state.
     pub(crate) trace: Option<Box<Trace>>,
+    /// **For developers:** how long the scheduler's calls into each part run ([`crate::calls`]), while this is there. It is in no state.
+    pub(crate) calls: Option<Box<SchedulerCalls>>,
 }
 
 /// **For developers: what the console did, as a hash,** to find where two runs that should be the same part. Times are the RCP's cycles.
@@ -342,6 +345,7 @@ impl<P: Parts> Rcp<P> {
             activity: Activity::default(),
             isviewer: None,
             trace: None,
+            calls: None,
         };
         new.begin_frame(0);
         new.find_events();
@@ -393,6 +397,20 @@ impl<P: Parts> Rcp<P> {
 
     /// Does what is due now. [`Rcp::now`] is the event's time.
     pub(crate) fn happen(&mut self, event: Event) {
+        if let Some(calls) = &mut self.calls {
+            // The RDP and the AI are counted where they run, as they also run at other times
+            let part = match event {
+                Event::Pi => Some(Part::Pi),
+                Event::Si => Some(Part::Si),
+                Event::Pif => Some(Part::Pif),
+                Event::Line => Some(Part::Line),
+                Event::Frame => Some(Part::Frame),
+                Event::Rsp | Event::Rdp | Event::Ai => None,
+            };
+            if let Some(part) = part {
+                calls.device(part, self.devices.now / RCP);
+            }
+        }
         match event {
             Event::Rsp => {}
             Event::Rdp => self.run_rdp(),
@@ -473,6 +491,9 @@ impl<P: Parts> Rcp<P> {
             synced: false,
             started: 0,
         };
+        if let Some(calls) = &mut self.calls {
+            calls.device(Part::Rdp, cycle);
+        }
         devices.dpc.run_to(cycle, &mut commands);
         let (began, synced) = (commands.buffer_began, commands.synced);
         self.activity.rdp_commands += commands.started;
@@ -491,6 +512,9 @@ impl<P: Parts> Rcp<P> {
     /// The AI comes up to now, after what the RDP did until then.
     fn run_ai(&mut self) {
         self.run_rdp();
+        if let Some(calls) = &mut self.calls {
+            calls.device(Part::Ai, self.devices.now / RCP);
+        }
         let (memory, devices) = (&mut self.memory, &mut self.devices);
         let bank = &mut devices.bank;
         let user = std::mem::replace(&mut memory.user, User::Sound);

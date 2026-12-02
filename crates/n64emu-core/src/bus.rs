@@ -4,6 +4,7 @@
 
 use crate::{
     Region,
+    calls::Part,
     memory::Bank,
     parts::{Parts, Pif, Rsp, RspBus, RspCounts, RspSpins},
     rcp::Rcp,
@@ -251,6 +252,26 @@ impl ImemWatch {
     }
 }
 
+/// **Calls the RSP, and counts the call** ([`crate::calls`]) while the counters are on: its cycles by its own clock, and as
+/// [`Part::RspHalted`] when it began halted.
+pub(crate) fn count_rsp<P: Parts, R>(
+    rsp: &mut P::Rsp,
+    rcp: &mut Rcp<P>,
+    part: Part,
+    call: impl FnOnce(&mut P::Rsp, &mut Rcp<P>) -> R,
+) -> R {
+    if rcp.calls.is_none() {
+        return call(rsp, rcp);
+    }
+    let (halted, clock) = (rsp.halted(), rsp.clock());
+    let result = call(rsp, rcp);
+    if let Some(calls) = &mut rcp.calls {
+        let part = if halted { Part::RspHalted } else { part };
+        calls.add(part, rsp.clock().saturating_sub(clock));
+    }
+    result
+}
+
 /// Folds bytes into a number, for a probe.
 fn fold(words: &[u32]) -> u64 {
     words.iter().fold(0, |all: u64, &word| all.rotate_left(17) ^ u64::from(word))
@@ -333,10 +354,11 @@ impl<P: Parts> Bus<P> {
         if self.lead.take().is_some() {
             self.lead_window = (self.lead_window * 2).min(LEAD);
         }
-        match &mut self.rsp_counts {
-            None => self.rsp.run_to(time / RCP, &mut self.rcp),
-            Some(counts) => self.rsp.run_to_counted(time / RCP, &mut self.rcp, counts),
-        }
+        let counts = &mut self.rsp_counts;
+        count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunTo, |rsp, rcp| match counts {
+            None => rsp.run_to(time / RCP, rcp),
+            Some(counts) => rsp.run_to_counted(time / RCP, rcp, counts),
+        });
         if let Some(spins) = &mut self.rsp_spins
             && let Some(place) = self.rsp.place()
         {
@@ -369,7 +391,10 @@ impl<P: Parts> Bus<P> {
         if !self.rsp.mark() {
             return;
         }
-        let reached = self.rsp.run_to_call(from + self.lead_window, &mut self.rcp);
+        let to = from + self.lead_window;
+        let reached = count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToCall, |rsp, rcp| {
+            rsp.run_to_call(to, rcp)
+        });
         if reached < from + SHORT_LEAD {
             self.short_leads += 1;
             if self.short_leads >= SHORT_IN_A_ROW {
@@ -396,7 +421,9 @@ impl<P: Parts> Bus<P> {
             self.lead_window = (self.lead_window / 4).max(1);
             let rewound = self.rsp.rewind();
             debug_assert!(rewound, "the RSP lost its mark while it led");
-            self.rsp.run_to(cycle.max(from), &mut self.rcp);
+            count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunTo, |rsp, rcp| {
+                rsp.run_to(cycle.max(from), rcp);
+            });
             self.rsp_ran = cycle.max(from);
         }
         self.look_at_rsp();
@@ -409,7 +436,9 @@ impl<P: Parts> Bus<P> {
     pub(crate) fn run_rsp_to_signal(&mut self, bound: u64) -> u64 {
         self.lead = None;
         // At the start of a cycle, so that a signal in the last one is at the time given too
-        let cycle = self.rsp.run_to_signal(bound / RCP, &mut self.rcp);
+        let cycle = count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToSignal, |rsp, rcp| {
+            rsp.run_to_signal(bound / RCP, rcp)
+        });
         let time = of_rcp(cycle);
         let stops = &mut self.stops[Event::Rsp as usize];
         stops.count += 1;

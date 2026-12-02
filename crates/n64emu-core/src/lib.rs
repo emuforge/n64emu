@@ -20,6 +20,7 @@
 
 mod ai;
 mod bus;
+mod calls;
 mod console;
 mod dpc;
 mod joined;
@@ -48,12 +49,14 @@ use forge_state::state_enum;
 
 pub use ai::SOUND_RATE;
 pub use bus::{Access, Chip, Probe, Stops};
+pub use calls::PartCalls;
 pub use console::{
     ChosenBy, Cic, Console, GENERAL, Graphics, Guesses, Loaded, NinthBits, OddRegisterWrites,
     Options, Recompiler, Snapshot, StartError,
 };
 pub use joined::{Exception, Unknown};
 pub use memory::{RdpCounts, USERS, User};
+pub use n64_jit::CallStats;
 pub use n64_vr4300::WaitCounts;
 pub use n64_vr4300_jit::Counts as RecompilerCounts;
 pub use parts::RspCounts;

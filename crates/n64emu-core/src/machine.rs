@@ -4,7 +4,8 @@ use forge_state::{StateIo, Stateful};
 
 use crate::{
     Counter, Pad, Pak, Picture, Region, Stops,
-    bus::Bus,
+    bus::{Bus, count_rsp},
+    calls::Part,
     parts::{Boot, Cartridge, Kept, Parts, Pif, PifEvent, Processor, Rdp, Rsp},
     rcp::{Devices, Rcp},
     time::{Event, PROCESSOR, RCP, to_processor},
@@ -70,7 +71,7 @@ impl<P: Parts> Machine<P> {
         self.bus.behind();
         let Bus { rsp, rcp, rsp_ran, .. } = &mut self.bus;
         let cycle = rcp.cycle();
-        rsp.run_to(cycle, rcp);
+        count_rsp(rsp, rcp, Part::RspRunTo, |rsp, rcp| rsp.run_to(cycle, rcp));
         *rsp_ran = (*rsp_ran).max(cycle);
         for (bytes, at) in boot.rsp.as_chunks::<4>().0.iter().zip((0x0400_0000..).step_by(4)) {
             rsp.write(cycle, at, u32::from_be_bytes(*bytes), rcp);
@@ -102,10 +103,23 @@ impl<P: Parts> Machine<P> {
         self.bus.rcp.memory.error().map_or(Ok(()), |why| Err(why.into()))
     }
 
+    /// The processor runs up to the next stop ([`Processor::run`]), and the call is counted while the counters are on.
+    pub(crate) fn run_processor(&mut self) {
+        if self.bus.rcp.calls.is_none() {
+            return self.processor.run(&mut self.bus);
+        }
+        let before = self.processor.now();
+        self.processor.run(&mut self.bus);
+        let cycles = self.processor.now().saturating_sub(before);
+        if let Some(calls) = &mut self.bus.rcp.calls {
+            calls.add(Part::Processor, cycles);
+        }
+    }
+
     /// **The processor runs up to the next event, and then everything that is due then happens.** Nothing runs up to
     /// the processor's own time, which can be later: it can still have writes to do before that.
     pub(crate) fn step(&mut self) {
-        self.processor.run(&mut self.bus);
+        self.run_processor();
         // A wait holds only for the pins that the processor saw. They can have changed after it returned, as at an event that came at its
         // stop, and it may have returned again without running, at a stop that is not later. Then it is not parked, and sees them next.
         let seen = self.processor.sees_pins(self.bus.interrupts());
@@ -148,7 +162,13 @@ impl<P: Parts> Machine<P> {
             self.bus.stops[Event::Rsp as usize].parked += 1;
         }
         match last {
-            Some((pins, at)) => self.processor.run_held(&mut self.bus, pins, to_processor(at)),
+            Some((pins, at)) => {
+                let before = self.processor.now();
+                self.processor.run_held(&mut self.bus, pins, to_processor(at));
+                if let Some(calls) = &mut self.bus.rcp.calls {
+                    calls.add(Part::ProcessorHeld, self.processor.now().saturating_sub(before));
+                }
+            }
             None => {
                 let next = self.bus.rcp.events.next();
                 self.bus.advance(next);
