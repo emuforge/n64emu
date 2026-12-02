@@ -51,6 +51,8 @@ pub struct UnitId(pub u32);
 #[derive(Debug, Default)]
 pub struct CodeCache {
     pub(crate) units: Vec<(Source, Unit, Vec<u64>)>,
+    /// Each unit's code again, densely, for the dispatcher, which needs only that at each entry.
+    pub(crate) codes: Vec<Unit>,
     pub(crate) by_bucket: HashMap<u64, Vec<UnitId>, BuildKeyHasher>,
 }
 
@@ -84,6 +86,7 @@ impl CodeCache {
         let id = UnitId(u32::try_from(self.units.len()).expect("too many units"));
         self.by_bucket.entry(source.bucket()).or_default().push(id);
         self.units.push((source, unit, keys));
+        self.codes.push(unit);
         id
     }
 

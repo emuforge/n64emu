@@ -313,6 +313,37 @@ kind by then (a read of the RDP's registers at an earlier time, made later, woul
 such a bound, and allows only 225 of the 11,989 a frame. **So the step for Banjo is step 2:** leads that pass that loop are long, and
 are not skipped (as measured above). No other change is planned for it; `far_event` is not used.
 
+## The recompilers' framework: hot lists and the dispatcher (2026-12-02)
+
+Measured with the RSP's recompiler (`--rsp-jit`, `n64-rsp-jit`) on Super Mario 64 (USA), 900 frames, `--gpu Arc`, user cycles
+(`perf stat -e cycles:u`); other agents ran at the same time.
+
+**A hot list compiled at the start as whole units or as pieces** (`n64_jit::Jit::prepare`, `set_prepare_as_pieces`), second runs with the
+same list, three rounds alternating:
+
+| | Compiling at the start | User cycles, 900 frames |
+|---|---|---|
+| One whole unit per source (the default) | 2.47 to 3.86 s | 43.2G, 46.0G, 45.3G |
+| Pieces, as play makes them | 1.26 to 1.37 s | 42.1G, 42.3G, 43.0G |
+
+Pieces are entered three times as often (12.9 M entries against 4.1 M, and 10.9 M leaves against 2.2 M), so without the start they run
+900 frames some 4 G cycles slower; over a longer game, whole units win, and the owner's rule is runtime over load time. So whole units stay
+the default, and pieces are a setting. **The directory now learns the entries of every piece of a source** when one is found or made: after
+each of the 6,028 changes of the microcode, all pieces are found again at once. That took the first run (pieces made in play) from 53.1G and
+54.0G to 39.6G and 42.8G, and found sources again 6,020 times in place of 143,738.
+
+**The dispatcher's fixed cost.** In a profile of the second run (`perf record`), `n64_jit::Jit::run` (the dispatcher, with the directory
+inlined) has 1.9% of the samples and the trampoline of calls into Rust 1.6%; the RSP's front end's own work at each event (its keys,
+`place`, its steps) is apart. Its timing test (`cargo test --release -p n64-jit --test dispatch -- --ignored --nocapture`): a unit's entry and
+exit with a step of the interpreter took 18.2 to 18.5 ns, and 15.2 to 17.2 ns after `899f0b9`: units' code in a dense array, and the engine's
+check of its own units only in debug builds. A front end whose exits always give the next key says so (`FrontEnd::EXIT_IS_KEY`), and then
+the dispatcher does not ask for the key again after an exit. On Mario's second run the difference was within the noise (44.9G before and
+42.7G after, means of three rounds that differ by up to 4.0G).
+
+**Spreading the start's compiling.** A hot list's keys are in the order in which they were first entered. The start could compile only
+the units of the first frames' keys, and the rest between frames, a few each frame, on the core's thread. That needs the frame of each key's
+first entry in the list (a new version of its bytes), and a call between frames. Not built; the first frame waits for all of it now.
+
 ## What is not counted
 
 - How long each call takes on the host, which is for a profiler (`perf`). The counts here do not depend on what else the machine runs.

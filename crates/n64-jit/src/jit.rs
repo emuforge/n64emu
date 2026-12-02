@@ -53,6 +53,10 @@ pub trait FrontEnd: Sized {
     const CALL_COUNT: usize;
     /// Its name in a [`HotList`].
     const NAME: [u8; 4];
+    /// **Whether an exit's key is always the key that [`FrontEnd::key`] gives after it** (after [`FrontEnd::place`]): then the dispatcher
+    /// takes it, and does not ask for the key again after an exit. The default, `false`, asks: as for the processor, whose key is a
+    /// place where no unit may start ([`FrontEnd::key`] gives another key there) after some exits.
+    const EXIT_IS_KEY: bool = false;
 
     /// **The key of where the state is now:** an address with the bits of the mode it runs in, so that one key is one place to enter a
     /// unit.
@@ -208,6 +212,8 @@ pub struct Jit<F: FrontEnd> {
     check: Check,
     /// Whether units are compiled during play, or only at the start from the hot list (developers: to see the cost of each).
     compile_in_play: bool,
+    /// Whether [`Jit::prepare`] makes pieces, as play does, instead of one whole unit for each source.
+    prepare_as_pieces: bool,
     /// For each unit, by its number: the keys of its entries that were entered, or that a hot list had, for [`Jit::hot_list`].
     hot: Vec<Vec<u64>>,
     /// The tables of calls that were made for the hosts that it ran on ([`OnHost::call`]).
@@ -237,9 +243,16 @@ impl<F: FrontEnd> Jit<F> {
             counts: Counts::default(),
             check,
             compile_in_play: true,
+            prepare_as_pieces: false,
             hot: Vec::new(),
             tables: Vec::new(),
         })
+    }
+
+    /// **Whether [`Jit::prepare`] makes pieces,** as play does, in the hot list's order, instead of one whole unit for each source (the
+    /// default). Pieces take less time at the start, and run slower (`docs/hw/scheduler.md`).
+    pub fn set_prepare_as_pieces(&mut self, on: bool) {
+        self.prepare_as_pieces = on;
     }
 
     /// Whether units are made during play when a key has none. Off: only those of the hot list are made, and the interpreter runs the rest.
@@ -285,12 +298,17 @@ impl<F: FrontEnd> Jit<F> {
     {
         // A key where a unit was entered again after a recheck, until cycles are spent
         let mut rechecked = None;
+        // The key after an exit, for a front end whose exits always give it (`FrontEnd::EXIT_IS_KEY`), so that it is not asked again
+        let mut known = None;
         loop {
             let now = F::now(state);
             if now >= limit {
                 return RunEnd::Limit;
             }
-            let key = F::key(state);
+            let key = match known.take() {
+                Some(key) => key,
+                None => F::key(state),
+            };
             let (id, entry) = match self.directory.look(key) {
                 Looked::Unit(id, entry) => (id, entry),
                 Looked::Interpret => {
@@ -314,7 +332,7 @@ impl<F: FrontEnd> Jit<F> {
                     Err(error) => return RunEnd::Failed(error),
                 },
             };
-            let Some(&(_, unit, _)) = self.cache.units.get(id.0 as usize) else {
+            let Some(&unit) = self.cache.codes.get(id.0 as usize) else {
                 // The directory only has units of this cache
                 self.directory.remove(key);
                 continue;
@@ -342,13 +360,14 @@ impl<F: FrontEnd> Jit<F> {
                 }
             }
             match exit.stop {
-                Stop::Leave => {}
+                Stop::Leave => known = F::EXIT_IS_KEY.then_some(exit.next),
                 Stop::Contact => return RunEnd::Contact,
                 Stop::Limit => return self.finish(state, host, limit),
                 Stop::Changed
                     if rechecked != Some(exit.next) && self.recheck(id, exit.next, state) =>
                 {
                     rechecked = Some(exit.next);
+                    known = F::EXIT_IS_KEY.then_some(exit.next);
                 }
                 Stop::Fallback | Stop::Changed => {
                     if exit.stop == Stop::Changed {
@@ -420,7 +439,7 @@ impl<F: FrontEnd> Jit<F> {
             let unit_keys = &self.cache.units[id.0 as usize].2;
             if let Some(entry) = unit_keys.iter().position(|&other| other == key) {
                 self.counts.found_again += 1;
-                self.learn(id);
+                self.learn(&source);
                 return Ok(Some(self.enters(key, id, entry)));
             }
             merge(&mut known, unit_keys.iter().copied());
@@ -445,7 +464,8 @@ impl<F: FrontEnd> Jit<F> {
         }
         match self.compile(source, keys, &known, false) {
             Ok(id) => {
-                self.learn(id);
+                let source = self.cache.units[id.0 as usize].0.clone();
+                self.learn(&source);
                 Ok(Some(self.enters(key, id, entry)))
             }
             Err(error) => {
@@ -455,13 +475,17 @@ impl<F: FrontEnd> Jit<F> {
         }
     }
 
-    /// **The directory learns the unit's entries** at the keys that it does not know, or that the interpreter runs: they are entered there
-    /// without asking the front end for their sources, as each entry checks its words.
-    fn learn(&mut self, id: UnitId) {
-        let Some((_, _, keys)) = self.cache.units.get(id.0 as usize) else { return };
-        for (entry, &key) in keys.iter().enumerate() {
-            if self.directory.find(key).is_none() {
-                self.directory.set(key, id, u32::try_from(entry).unwrap_or(u32::MAX));
+    /// **The directory learns the entries of all units of a source** (all pieces of a unit) at the keys that it does not know, or that the
+    /// interpreter runs: they are entered there without asking the front end for their sources, as each entry checks its words. So code
+    /// that comes back (a microcode loaded again) is found again at once for all of its pieces.
+    fn learn(&mut self, source: &Source) {
+        let ids: Vec<UnitId> = self.cache.all(source).collect();
+        for id in ids {
+            let Some((_, _, keys)) = self.cache.units.get(id.0 as usize) else { continue };
+            for (entry, &key) in keys.iter().enumerate() {
+                if self.directory.find(key).is_none() {
+                    self.directory.set(key, id, u32::try_from(entry).unwrap_or(u32::MAX));
+                }
             }
         }
     }
@@ -509,10 +533,14 @@ impl<F: FrontEnd> Jit<F> {
         Ok(id)
     }
 
-    /// **Compiles the units of a hot list,** at the start, before the game runs. Units whose sources are not what the console has now are
-    /// still made: they are only entered where the words fit. Each is made with the entries that this build's front end gives for the
-    /// list's keys ([`FrontEnd::entries`]), so a list from another build is only less useful. A unit that the cache has already, with all
-    /// of those keys, is not made again.
+    /// **Compiles the units of a hot list,** at the start, before the game runs: **one whole unit for each source** (or pieces, as play
+    /// makes them: [`Jit::set_prepare_as_pieces`]), with the entries that
+    /// this build's front end gives for all of its listed keys ([`FrontEnd::entries`]), so that its code is one function, and the run goes
+    /// from block to block inside it. Play makes pieces instead ([`FrontEnd::entries_beside`]), as it learns the keys one by one: a hot list
+    /// compiled as pieces took less than half the time at the start, and ran 900 frames of Super Mario 64 about 6 G cycles slower, with
+    /// three times as many entries (`docs/hw/scheduler.md`; the owner: runtime over load time). Units whose sources are not what the console
+    /// has now are still made: they are only entered where the words fit. A unit of the source that has all of those keys already is not
+    /// made again.
     ///
     /// # Errors
     /// The heap is full, or a front end's fault, or the list is another front end's (then nothing is made). Units made before it stay.
@@ -521,6 +549,10 @@ impl<F: FrontEnd> Jit<F> {
             return Err(Error::FrontEnd("a hot list of another front end".into()));
         }
         for (source, keys) in &hot.units {
+            if self.prepare_as_pieces {
+                self.prepare_pieces(source, keys)?;
+                continue;
+            }
             let mut entries = Vec::new();
             for &key in keys {
                 merge(&mut entries, self.front.entries(source, key));
@@ -541,6 +573,46 @@ impl<F: FrontEnd> Jit<F> {
                 if !hot_keys.contains(&key) {
                     hot_keys.push(key);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// The pieces of one source of a hot list, for its keys in their order, as play would make them.
+    fn prepare_pieces(&mut self, source: &Source, keys: &[u64]) -> Result<(), Error> {
+        for &key in keys {
+            let mut known = Vec::new();
+            let mut has = None;
+            for id in self.cache.all(source) {
+                let unit_keys = &self.cache.units[id.0 as usize].2;
+                if unit_keys.contains(&key) {
+                    has = Some(id);
+                    break;
+                }
+                merge(&mut known, unit_keys.iter().copied());
+            }
+            let id = match has {
+                Some(id) => id,
+                None => {
+                    let entries = if known.is_empty() {
+                        self.front.entries(source, key)
+                    } else {
+                        self.front.entries_beside(source, key, &known)
+                    };
+                    let mut keys = Vec::new();
+                    merge(&mut keys, entries);
+                    if !keys.contains(&key) {
+                        continue;
+                    }
+                    if !known.is_empty() {
+                        self.counts.pieces += 1;
+                    }
+                    self.compile(source.clone(), keys, &known, true)?
+                }
+            };
+            let hot_keys = &mut self.hot[id.0 as usize];
+            if !hot_keys.contains(&key) {
+                hot_keys.push(key);
             }
         }
         Ok(())

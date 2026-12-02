@@ -240,6 +240,7 @@ impl Engine {
         host: &mut H,
         left: i64,
     ) -> Exit {
+        assert_eq!(unit.engine, self.id, "a unit of another engine");
         assert!(unit.fits::<F>(), "a unit made for another front end");
         let slots = crate::calls::slots::<F, H>();
         self.enter_with::<F, H>(unit, entry, state, host, &slots, left).0
@@ -257,8 +258,8 @@ impl Engine {
         slots: &[Slot],
         left: i64,
     ) -> (Exit, u64) {
-        assert_eq!(unit.engine, self.id, "a unit of another engine");
-        // The dispatcher's units are all made for `F`; `enter` checks those that it is given
+        // The dispatcher's units are all made by this engine for `F`; `enter` checks those that it is given
+        debug_assert_eq!(unit.engine, self.id, "a unit of another engine");
         debug_assert!(unit.fits::<F>(), "a unit made for another front end");
         debug_assert!(crate::calls::are_slots::<F, H>(slots), "a table of calls of another host");
         let regions = F::regions(state, host);
@@ -277,7 +278,8 @@ impl Engine {
             regions,
         };
         // SAFETY: `unit.code` is the start of a function that `compile` copied into this engine's heap, which is never given back while the
-        // engine lives (checked above), and which has the signature `Code`. The frame lives on this stack for the whole call, and so does the
+        // engine lives (`enter` checks the engine of a unit that it is given; the dispatcher's units are all its engine's), and
+        // which has the signature `Code`. The frame lives on this stack for the whole call, and so does the
         // reference to the host that it points to; its state and host come from the `&mut` given here, which are not used until the call
         // returns (only the trampolines of `slots`, which were made
         // for `F` and `H`, make references from them while compiled code waits). Compiled code reaches memory only through the frame, by
