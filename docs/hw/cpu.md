@@ -218,22 +218,31 @@ reference: compiled code does what its steps do, in the same order, and leaves f
   all others, so that `n64-jit` finds it again by its words. A key where one of its blocks starts gets the same source while the cache has that block's lines with the
   same words.
 - **Lines are checked by their words, never by a hash.** Each line's words get a number of this recompiler's own; before compiled code runs on a line, the line is
-  compared with those words and gets that number in the processor (`Vr4300::set_line_owner`). Any write of the line's tag or words sets it to 0, and so does loading a state.
+  compared with those words and gets that number in the processor (`Vr4300::set_line_owner`). A write that changes the line's tag or words sets it to 0, and so does
+  loading a state. What leaves a line (made invalid, or replaced by code at another address that has the same place in the cache) keeps its number aside with its tag and
+  words, two for each line, and gets it back when the line has them again, compared word by word: code that takes turns with other code in the cache keeps its number.
   Each block compares the numbers of the lines that it fetches from when it starts, and the processor's current and next word with its own. (The prototype kept a count of
   writes per line, which after a state load started from a 32-bit hash of the line: that is gone.)
 - **Guest registers stay in the processor's memory,** and the pipeline, the time and the count of instructions are written at the end of each block, so every block starts
   from memory in the same way, from an entry or from another block. What its first instruction waits for (the interlock after a load, 4.6.5, and the wait after a store to
   the data cache, 4.6.7) depends on where the run came from, so it is found when it runs; all other waits are found when compiling.
 - **The limit:** a block runs only if all of its cycles end before the processor's limit, when the interpreter would next look at interrupts, the timer, the write buffer
-  and the bus's stop; otherwise the unit leaves and the interpreter runs to the limit. So compiled code never passes a point where the interpreter would have stopped.
-  The console's run of the processor gives `n64-jit`'s dispatcher the time up to each such limit (`Vr4300::run_with`).
+  and the bus's stop; otherwise the unit leaves and the interpreter goes on. So compiled code never passes a point where the interpreter would have stopped. **One run
+  of `n64-jit`'s dispatcher for each run of the console's:** at the processor's limit, the interpreter's step looks at everything there (`Vr4300::block_attend`) and goes
+  on, as `Vr4300::run` does, and the run ends only where the processor finds that its own run ends.
 - **What is compiled:** integer arithmetic, HI and LO, branches and jumps, and loads and stores of bytes to doublewords when the data cache has their line, as the
   interpreter's quick way does. Branches and delay slots fetch where the program goes from the cache's arrays, as the interpreter's fetch does when the line is there.
-  Anything else leaves **before the instruction changes anything**, at the boundary before it, with the whole state as the interpreter has it there: an overflow, a miss,
-  an access that is not to kseg0's cache, a line still filling, a fetch that the cache does not have. A branch back that is taken calls the interpreter's search for loops
-  that wait, which can pass whole rounds of the loop.
+  **Instructions that are not compiled** (the floating point unit, LWC1 and the like, MULT to DDIVU, CP0, CACHE, LWL and the like, delay slots that are not compiled, and
+  instructions whose next words were not in the cache when the unit was made) **are calls of the interpreter's own step from compiled code:** a block ends with one, and
+  the next block goes on where the step left the processor, or the unit leaves for the dispatcher. A compiled instruction whose quick way cannot be taken leaves
+  **before it changes anything**, at the boundary before it, with the whole state as the interpreter has it there: an overflow, a miss, an access that is not to kseg0's
+  cache, a line still filling, a fetch that the cache does not have. A branch back that is taken calls the interpreter's search for loops that wait, which can pass whole
+  rounds of the loop.
+- **Hot code at the start:** the units that were entered are the processor's list of hot code (`Console::hot_code`, `n64emu-dev --hot FILE`), which the next run
+  compiles before its first instruction; their keys find them again by their words.
 - **Checked as the interpreter is:** the random programs of `n64-vr4300` with the recompiler as one more way to cut a run (whole, cycle by cycle, random cuts, and with a
-  state saved and loaded into a new processor), with and without lockstep; lockstep on games; and the hashes of each frame.
+  state saved and loaded into a new processor), with and without lockstep; lockstep on games; and the hashes of each frame. In lockstep, units leave for the
+  interpreter at the instructions that they step, so that only compiled code is compared.
 
 ### State on 2026-12-02: milestone 1
 
