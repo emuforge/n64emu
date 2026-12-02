@@ -265,3 +265,32 @@ cycles are counted):
   instructions and the instructions around them; runs of under 100 cycles; and lines that are filled again, which send their units back through the dispatcher.
 - **Next, in order:** floating point, LWC1/SWC1, MULT/DIV compiled; fetches of words that the cache did not have when the unit was made done as the branches' are, from
   the cache's arrays; the hot list compiled at the start; then TLB-mapped code (GoldenEye).
+
+### State on 2026-12-02: milestone 2
+
+**Exact, still slower than the interpreter.** Same conditions as above.
+
+- **Exact:** the random-program tests pass in debug and release; lockstep on Mario Kart 64 (USA), 900 frames: 29,657,203 blocks compared, no difference. On
+  `30a9fa2`, all hashes of each of 900 frames are the reference's (`23ec1b7`) in the four games, in a first run and in a second run with the hot list. On `2ede9b5`
+  (after `modern`'s new picture, the VI's own area), memory, sound and state are the reference's in every frame of the four games, and every line, the pictures too,
+  is the same as that build's without the recompiler, in both runs.
+
+- **Why the runs were short:** in Super Mario 64, of 15,856 runs a frame, 11,745 ended where a use of the bus set the processor's limit to 0, 1,855 at a write that
+  was due in the write buffer, 902 at the bus's stop, 608 at other zeros (exceptions, MTC0, changes of mode) and 62 at a write put in the buffer. All of these are the
+  processor's own: now its step looks at everything there and goes on, compiled blocks check the processor's limit themselves, and a run ends only where the processor
+  finds that its own run ends. **582 runs a frame of 1,475 cycles on average** (the console runs the processor 602 times a frame).
+- **Lines that come back to the cache keep their owners** (kept aside, two for each line): the exits for lines with another owner fell from 3.29 M to 1.38 M in 900
+  frames of Mario, and to about 0.9 M with `n64-jit`'s recheck at those exits.
+- **No exits for instructions that are not compiled:** they are steps of the interpreter from compiled code. Exits for the interpreter in Mario fell from 30,508 a frame to
+  about 9,500: 5,300 slow ways (misses and accesses that are not to kseg0's cache: 3,100 loads, 1,100 stores, 1,000 branches whose target the cache did not have),
+  2,700 blocks that did not fit before the processor's limit, and 1,300 words that were not in the cache when their unit was made.
+- **The hot list:** a second run of a game compiles almost nothing during play (Mario 42 units, from 12,057; Banjo 73 from 15,267; Mario Kart 64 36 from 5,678), but
+  compiles all of them at its start: about 12 to 15 s for Mario and Banjo, so a second run is not faster yet. The list of Mario is 42 to 50 MB (4 KB of words for each
+  unit).
+- **User cycles,** 900 frames (`perf stat -e cycles:u`), first run / second run with the hot list, on `30a9fa2`: Mario 139.7 G / 128.2 G, GoldenEye 35.0 G / 35.3 G
+  (its code is mapped by the TLB, so it runs in the interpreter), Banjo 166.8 G / 149.3 G, Mario Kart 64 59.1 G / 59.9 G; the reference build `23ec1b7`: 41.3, 35.4,
+  40.4 and 26.2 G. After `modern`'s n64-jit v2 (the waiting processor on the recompiler too, and the RSP's lead across the RDP's reads), on `2ede9b5`: Mario
+  140.1 / 140.4, GoldenEye 35.4 / 35.0, Banjo 137.3 / 137.5, Mario Kart 64 70.7 / 58.0.
+- **What it costs now, from the counters** (no profile was taken): half of the processor's cycles outside the waits still run in the interpreter, after the slow ways
+  (the interpreter goes on to the next block's start) and at places where no block starts (delay slots, other segments); compiling the hot list at the start;
+  and the glue of short blocks (each writes the pipeline and the time at its end).
