@@ -4,8 +4,9 @@ What works today, and what does not. `ROADMAP.md` says what comes next.
 
 **Games start, and the first pictures are there,** and nobody has played one yet. All parts are joined. Nothing was compared with a console.
 
-- **Starting games:** in a fixed random sample of 40 of a person's own games (seed 20261201), 38 ended their boot, with the CIC found by trial, and ran
-  their RSP, DMAs, sound and RDP.
+- **Starting games:** in a fixed random sample of 40 of a person's own games (seed 20261201), 39 ended their boot and ran their RSP, DMAs, sound and
+  RDP: 38 with their own boot code and the CIC found by trial, and Zelda: Ocarina of Time with our own start. The other one is a Virtual Console
+  dump whose header's checksum does not fit its data, as its own boot code finds.
 - **Games with the 6105 CIC begin with [our own start](hw/controllers-and-pif.md#our-own-start),** as their boot code needs the console's own
   program in IMEM: n64emu does what a boot code leaves, by what the 6102's leaves in n64emu, with three named guesses for the 6105. Of the owner's 43 files with the 6105's boot code, 39 end their boot, and 29 of them
   use the RSP and the RDP for 1,200 frames (Zelda: Ocarina of Time and Majora's Mask, Jet Force Gemini, Mickey's Speedway USA, Star Twins).
