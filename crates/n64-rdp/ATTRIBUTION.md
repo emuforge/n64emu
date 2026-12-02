@@ -59,7 +59,7 @@ each byte.** Another version can give other bytes: then `shaders/build.sh` makes
 
 **`src/blender_divide.bin`** is the array `blender_lut` of paraLLEl-RDP's `parallel-rdp/luts.hpp`, at the commit above: its 32,768 numbers, each
 as one byte, in their order (16 divisors with 2,048 dividends each). Its SHA-256 is
-`8072c219888f51694d2cd13cef8e83db02f0a41c0be3ba039415c79374634a3d`. It is kept as data, as it was found.
+`8072c219888f51694d2cd13cef8e83db02f0a41c0be3ba039415c79374634a3d`. It is kept as data.
 
 ## How it says that it was made
 

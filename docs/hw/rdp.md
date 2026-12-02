@@ -4,14 +4,15 @@ The RDP (Reality Display Processor) draws. It takes commands, loads textures int
 their depth into RDRAM. The VI (Video Interface) reads a finished image from RDRAM, filters it, and shows it. Both use the ninth bits of RDRAM.
 
 **Both are in `crates/n64-rdp`, which is a port of [paraLLEl-RDP](https://github.com/Themaister/parallel-rdp-standalone), by Themaister**
-(MIT), with thanks. [Its credits](../../crates/n64-rdp/ATTRIBUTION.md) name the commit, what was ported and how its author says that it was
-made. The rest of n64emu is written from scratch. The noise, the Vulkan code and the way that memory is shared are n64emu's own.
+(MIT), with thanks, which this page calls the base. [Its credits](../../crates/n64-rdp/ATTRIBUTION.md) name the commit, what was ported and how
+its author says that it was made. The rest of n64emu is written from scratch. The noise, the Vulkan code and the way that memory is shared are n64emu's own.
 
-**What works now:** drawing and loads, saving them in a state, and the VI's picture, on llvmpipe and on an Arc A750.
+**What works now:** drawing and loads, saving them in a state, and the VI's picture, on llvmpipe and on an Arc A750. As extras: a picture at two or
+four times the size, and pictures that a front end reads straight from the GPU's memory.
 
 ## How a list is drawn
 
-1. **The console gives whole commands,** when the emulated RDP takes them. `length` says how long each one is.
+1. **The console gives whole commands** (`Rdp::commands`), when the emulated RDP takes them. `length` says how long each one is.
 2. Commands that set something change a register. **The registers are the last command of each kind,** so a state does not depend on a GPU.
 3. Loads and primitives are put together as a **batch**. All loads of a batch come before all that it draws, and all primitives in it draw to
    one image. So a new batch starts when the image changes, when a load could read what the batch drew, and when there is no more
@@ -19,7 +20,7 @@ made. The rest of n64emu is written from scratch. The noise, the Vulkan code and
 4. The GPU runs a batch as compute shaders. It works out the spans of each line, and cuts the picture into squares of 8 by 8
    pixels to find which primitives each has. Loads write TMEM. Then each primitive is shaded in its squares, and at last each pixel goes
    through its primitives in their order, with depth, blending and coverage.
-5. **Before the console can read its results, it calls `finish`.** That waits for the GPU and copies the changed pages to RDRAM. The picture
+5. **Before the console can read its results, it calls `finish`.** That waits for the GPU and copies what the batches wrote to RDRAM. The picture
    needs no `finish` (below).
 
 ## RDRAM is there twice
@@ -85,7 +86,6 @@ the divot filter takes out single pixels that stand out, and at last it is scale
   The host's user cycles did not change: the waits were sleeps.
 - **Registers that a game changes from line to line are missing.** A whole picture has the registers that it was given. A game that moves or
   scales single lines this way would show them all alike.
-
 - **The GPU's time, measured on 2026-12-02** (Arc A750, 900 frames at 60 a second, late pictures, `n64emu-dev --pace 60 --gpu-times`):
   Super Mario 64 0.83 ms a frame (1.8 submissions and 16 dispatches a frame), GoldenEye 007 1.98 ms (2.5 submissions, 33 dispatches).
   The kernel's own count for the process (`drm-engine-render` in `/proc/PID/fdinfo`, which GPU monitors read) agrees within about 3 %,
@@ -142,7 +142,8 @@ From the base's README:
 
 ## Upscaling, beside the exact picture
 
-**An extra,** as the [commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras) want it, and a prototype for now.
+**An extra,** as the [commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras) want it: the app's menu has it as
+Render scale (1x, 2x or 4x), and `n64emu-dev --scale` too.
 `Rdp::set_render_scale` (2 or 4) has every batch drawn a second time into an upscaled copy of RDRAM on the GPU, which only `Rdp::picture_scaled`
 reads. **RDRAM, the ninth bits, TMEM, states and `Rdp::picture` are the same at every scale:** a test runs every kind of list at 1, 2 and 4 and
 compares all of them, and the hashes of Super Mario 64 (900 frames, memory, sound, state and picture) were those of the exact build at 2 and 4.
@@ -163,7 +164,8 @@ compares all of them, and the hashes of Super Mario 64 (900 frames, memory, soun
 `Rdp::share(true)` and then `Rdp::shared_picture` once a frame, instead of `start_picture` and `take_picture`. **The picture is never copied
 through the host's memory:** the VI's last pass writes it into a buffer whose memory the RDP exports as a file descriptor, and the front end's
 OpenGL imports that memory once (`GL_EXT_memory_object_fd`) and reads it as a texture buffer, RGBA8, rows from the top down. Exported binary
-semaphores (`GL_EXT_semaphore_fd`) say when a picture is done and when the front end no longer reads it. This is n64emu's own code.
+semaphores (`GL_EXT_semaphore_fd`) say when a picture is done and when the front end no longer reads it. This is n64emu's own code. The app
+shares pictures when its OpenGL is on the RDP's GPU, and otherwise takes each picture through the host's memory.
 
 - **Weaving is done there too,** by the same rules as n64emu's `Weaver`: a field is woven with the last one when that is the other field, of the same
   shape, of the frame just before (`follows`), and otherwise each of its rows is there twice. The last pass writes each dot at its row of the whole
@@ -188,7 +190,7 @@ semaphores (`GL_EXT_semaphore_fd`) say when a picture is done and when the front
 - **Tested** ([`tests/shared.rs`](../../crates/n64-rdp/tests/shared.rs)), on 2026-12-02 on the Arc A750, by a front end of the tests' own: a second Vulkan
   instance and device that imports the descriptors, waits for `ready`, takes the buffer, copies the picture to the host and gives the buffer back, as
   OpenGL would. One image in five pictures (not interlaced, two fields that follow each other, one that does not, at scale 1 and from the upscaled
-  copy at 2) gave the bytes of `picture` or `picture_scaled`, woven by `Weaver`'s rules. That is all that was checked, by the owner's choice: not every
+  copy at 2) gave the bytes of `picture` or `picture_scaled`, woven by `Weaver`'s rules. That is all that was checked: not every
   list, not scale 4, not a front end that holds a buffer, and the GPU's time was not measured. For a picture that is not interlaced, the last pass writes
   the same dots as before, into the shared buffer instead of its own, and nothing is copied to the host.
 
@@ -230,4 +232,5 @@ Building the crate needs no shader compiler, as the compiled shaders are in the 
 ## What a device needs
 
 Vulkan 1.1, `VK_KHR_8bit_storage`, 8-bit and 16-bit values in storage buffers, 24 storage buffers for a shader, and a queue for
-compute. Calculating with such values is optional. Shared pictures need more (above), and without it the picture is copied. The base needs host memory import for its fastest way, and n64emu does not.
+compute. Calculating with such values is optional. The RDP opens a device of its own (`Device::open`), or takes a front end's
+(`Gpu::from_front_end`), which turned these on and holds a lock while it uses the queue. Shared pictures need more (above), and without it the picture is copied. The base needs host memory import for its fastest way, and n64emu does not.
