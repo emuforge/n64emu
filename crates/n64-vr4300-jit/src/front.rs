@@ -65,7 +65,7 @@ struct Pending {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrontCounts {
     /// Exits for the interpreter, by [`Reason`] (by its number less 1).
-    pub reasons: [u64; 5],
+    pub reasons: [u64; 6],
     /// Instructions that are not compiled, by [`Kind`], where a unit exited for one (also in a delay slot).
     pub kinds: [u64; 9],
     /// Compiled instructions that took the interpreter's slow way: arithmetic (an overflow), loads, stores and branches (a fetch that the
@@ -87,6 +87,10 @@ pub struct Front<B: Bus> {
     starts: HashMap<u64, Vec<(usize, Vec<usize>)>>,
     /// The keys inside blocks of those units, but for their starts.
     inside: std::collections::HashSet<u64>,
+    /// The `until` of the console's run of the processor.
+    pub until: u64,
+    /// The processor reached the end of its run in the last step.
+    ended: bool,
     /// What it counted.
     pub counts: FrontCounts,
     _bus: PhantomData<fn(&mut B)>,
@@ -107,6 +111,8 @@ impl<B: Bus> Default for Front<B> {
             sources: Vec::new(),
             starts: HashMap::new(),
             inside: std::collections::HashSet::new(),
+            until: u64::MAX,
+            ended: false,
             counts: FrontCounts::default(),
             _bus: PhantomData,
         }
@@ -299,6 +305,9 @@ impl<B: Bus> FrontEnd for Front<B> {
         build::unit(emit, &plan, wide, &owners, &entries)
     }
 
+    /// When the time has reached the processor's limit, it first looks at everything as the interpreter's run does
+    /// ([`Vr4300::block_attend`]); if the processor has reached the end of its run then, the run of `n64-jit` ends after this
+    /// ([`FrontEnd::after_step`]).
     fn interpret(&mut self, state: &mut Vr4300, host: &mut B) {
         if !self.pending.is_empty() {
             for line in std::mem::take(&mut self.pending) {
@@ -328,8 +337,12 @@ impl<B: Bus> FrontEnd for Front<B> {
                     };
                     self.counts.slow[at] += 1;
                 }
-                Reason::Words | Reason::NoBlock => {}
+                Reason::Words | Reason::NoBlock | Reason::NearLimit => {}
             }
+        }
+        if state.now() >= state.limit() && !state.block_attend(host, self.until) {
+            self.ended = true;
+            return;
         }
         state.block_step(host);
     }
@@ -338,8 +351,9 @@ impl<B: Bus> FrontEnd for Front<B> {
         &self.calls
     }
 
-    fn after_step(&mut self, state: &Vr4300, _: &B, limit: u64) -> Option<u64> {
-        Some(limit.min(state.limit()))
+    /// The run ends where the processor's does, which its step finds.
+    fn after_step(&mut self, _: &Vr4300, _: &B, limit: u64) -> Option<u64> {
+        (!std::mem::take(&mut self.ended)).then_some(limit)
     }
 
     /// The interpreter from `before`, step by step until it has run as many instructions as compiled code did, with a bus that only has

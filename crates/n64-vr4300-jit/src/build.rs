@@ -60,12 +60,20 @@ pub enum Reason {
     Slot = 4,
     /// A unit's entry that has no block: its words there are not what it was made for.
     NoBlock = 5,
+    /// The block's cycles do not all end before the processor's limit ([`Vr4300::limit`](n64_vr4300::Vr4300::limit)).
+    NearLimit = 6,
 }
 
 impl Reason {
     /// All of them, by their numbers less 1.
-    pub const ALL: [Self; 5] =
-        [Self::NotCompiled, Self::SlowPath, Self::Words, Self::Slot, Self::NoBlock];
+    pub const ALL: [Self; 6] = [
+        Self::NotCompiled,
+        Self::SlowPath,
+        Self::Words,
+        Self::Slot,
+        Self::NoBlock,
+        Self::NearLimit,
+    ];
 
     /// The reason of a note ([`Vr4300::take_exit_note`](n64_vr4300::Vr4300::take_exit_note)), if it has one.
     #[must_use]
@@ -82,6 +90,7 @@ impl Reason {
             Self::Words => "words",
             Self::Slot => "slot",
             Self::NoBlock => "no_block",
+            Self::NearLimit => "near_limit",
         }
     }
 }
@@ -556,7 +565,12 @@ impl<'a> Compiler<'_, 'a> {
         let need = self.b().ins().iadd_imm(extra, i64::from(cycles.fixed));
         let fits = self.b().ins().icmp(IntCC::SignedGreaterThanOrEqual, left, need);
         self.or_exit_plain(fits, Stop::Limit, here, None);
+        // And before the processor's own limit, where the interpreter looks at interrupts, the timer, the write buffer and the bus.
         let now = self.load(l.now);
+        let limit = self.load(l.limit);
+        let end = self.b().ins().iadd(now, need);
+        let fits = self.b().ins().icmp(IntCC::UnsignedLessThanOrEqual, end, limit);
+        self.or_exit_plain(fits, Stop::Fallback, here, Some(Reason::NearLimit));
         let count = self.load(l.instructions);
         self.set_var(self.now, now);
         self.set_var(self.instructions, count);

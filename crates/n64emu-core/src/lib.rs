@@ -61,6 +61,7 @@ pub use n64_vr4300::WaitCounts;
 pub use n64_vr4300_jit::Counts as RecompilerCounts;
 pub use n64_vr4300_jit::build::Reason as RecompilerReason;
 pub use n64_vr4300_jit::plan::Kind as RecompilerKind;
+pub use n64_vr4300_jit::RUN_ENDS as RECOMPILER_RUN_ENDS;
 pub use parts::RspCounts;
 pub use rdram::ChipState;
 pub use real_rdp::{GraphicsDevice, graphics_devices};

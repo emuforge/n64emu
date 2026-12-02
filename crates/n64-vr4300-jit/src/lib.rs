@@ -34,14 +34,23 @@ pub struct Counts {
     pub jit: n64_jit::Counts,
     /// The front end's own.
     pub front: FrontCounts,
+    /// What ended each of `n64-jit`'s runs, by [`RUN_ENDS`].
+    pub run_ends: [u64; RUN_ENDS.len()],
     /// Whether the recompiler failed (its heap is full, or a fault of its own), so that the interpreter runs alone since.
     pub failed: bool,
 }
+
+/// The names of what ended a run of `n64-jit` ([`Counts::run_ends`]): the `until` of the console's run; or the processor found that its
+/// run ended (the bus's stop), or a call into Rust asked the console to look. **The processor's own limits** (the timer, the write buffer,
+/// a use of the bus) **end no run,** and neither do the bus's stops that it may pass: the interpreter looks at everything there and goes on
+/// ([`Front`]'s step).
+pub const RUN_ENDS: [&str; 2] = ["limit", "stop"];
 
 /// **The recompiler of one processor,** for a bus of type `B`. It is no state: a copy of a console gets a new one.
 pub struct Jit<B: Bus> {
     jit: Option<n64_jit::Jit<Front<B>>>,
     console_runs: u64,
+    run_ends: [u64; RUN_ENDS.len()],
     failed: bool,
 }
 
@@ -60,7 +69,7 @@ impl<B: Bus> Jit<B> {
     pub fn new(check: Check) -> Result<Self, n64_jit::Error> {
         let settings = Settings { verify: check == Check::Lockstep, ..Settings::default() };
         let jit = n64_jit::Jit::new(Front::default(), settings, check)?;
-        Ok(Self { jit: Some(jit), console_runs: 0, failed: false })
+        Ok(Self { jit: Some(jit), console_runs: 0, run_ends: [0; RUN_ENDS.len()], failed: false })
     }
 
     /// **Runs the processor as [`Vr4300::run`] does,** with compiled code where it has some.
@@ -69,7 +78,12 @@ impl<B: Bus> Jit<B> {
     /// In lockstep, when compiled code did not do what the interpreter does.
     pub fn run(&mut self, cpu: &mut Vr4300, bus: &mut B, until: u64) {
         self.console_runs += 1;
-        let mut runner = Runner { jit: &mut self.jit, failed: &mut self.failed };
+        let mut runner = Runner {
+            jit: &mut self.jit,
+            failed: &mut self.failed,
+            run_ends: &mut self.run_ends,
+            until,
+        };
         cpu.run_with(bus, until, &mut runner);
     }
 
@@ -78,7 +92,13 @@ impl<B: Bus> Jit<B> {
     pub fn counts(&self) -> Counts {
         let (jit, front) =
             self.jit.as_ref().map_or_else(Default::default, |jit| (jit.counts(), jit.front.counts));
-        Counts { console_runs: self.console_runs, jit, front, failed: self.failed }
+        Counts {
+            console_runs: self.console_runs,
+            jit,
+            front,
+            run_ends: self.run_ends,
+            failed: self.failed,
+        }
     }
 }
 
@@ -86,16 +106,22 @@ impl<B: Bus> Jit<B> {
 struct Runner<'a, B: Bus> {
     jit: &'a mut Option<n64_jit::Jit<Front<B>>>,
     failed: &'a mut bool,
+    run_ends: &'a mut [u64; RUN_ENDS.len()],
+    until: u64,
 }
 
 impl<B: Bus> Blocks<B> for Runner<'_, B> {
     fn run_block(&mut self, cpu: &mut Vr4300, bus: &mut B) -> bool {
-        let limit = cpu.limit();
         let Some(jit) = self.jit.as_mut() else { return false };
-        if cpu.now() >= limit {
+        if cpu.now() >= cpu.limit() {
             return false;
         }
-        match jit.run(cpu, bus, limit) {
+        // The run goes on over the processor's own limits and the bus's stops that it may pass, and ends where the processor's run
+        // ends: the processor finds that itself (`Front`'s step).
+        jit.front.until = self.until;
+        let end = jit.run(cpu, bus, self.until);
+        self.run_ends[usize::from(end != RunEnd::Limit)] += 1;
+        match end {
             RunEnd::Limit | RunEnd::Contact => true,
             RunEnd::Differs(why) => panic!("{why}"),
             RunEnd::Failed(_) => {
