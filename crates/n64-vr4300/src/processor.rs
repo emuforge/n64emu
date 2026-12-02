@@ -254,17 +254,6 @@ pub struct Remembered {
     pub dirty: bool,
 }
 
-/// The owner of what was in a line of the instruction cache, with its tag and words, kept for when the line has them again.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Kept {
-    /// The tag, which is valid, or 0 where nothing is kept.
-    pub tag: u32,
-    /// The words.
-    pub words: [u32; 8],
-    /// The owner.
-    pub owner: u64,
-}
-
 /// What is found again at any time, or only used inside of a step. **It is no state:** it is not saved, and equal to any other.
 #[derive(Clone, Debug)]
 #[repr(C)]
@@ -308,18 +297,6 @@ pub struct Scratch {
     pub needs: [Needs; 4096],
     /// The words of `needs`.
     pub needed_words: [u32; 4096],
-    /// For each line of the instruction cache, what a recompiler wrote there after it compared the line's tag and words with those that its
-    /// code was made from ([`Vr4300::set_line_owner`]), or 0. **A write that changes the line's tag or words sets it to 0** (a fill with the same
-    /// words at the same address keeps it, compared word by word), **and so does loading a state,** so compiled code that finds its own
-    /// number here runs on the words that it was made from.
-    pub code_owner: [u64; 512],
-    /// For each line, the owners of what left it last, with their tags and words (`Vr4300::code_written`).
-    pub code_kept: [[Kept; 2]; 512],
-    /// Why compiled code last left for the interpreter, which it writes before it leaves and a recompiler reads, only for its counters.
-    pub exit_note: u64,
-    /// For a recompiler's counters: instructions that ended in calls from its compiled code (steps of the interpreter, and rounds of
-    /// loops that wait which were passed), and steps made in them ([`Vr4300::take_called`]).
-    pub called: (u64, u64),
 }
 
 impl PartialEq for Scratch {
@@ -358,10 +335,6 @@ impl Default for Scratch {
             // What the word 0 needs.
             needs: [0; 4096],
             needed_words: [0; 4096],
-            code_owner: [0; 512],
-            code_kept: [[Kept::default(); 2]; 512],
-            exit_note: 0,
-            called: (0, 0),
         }
     }
 }
@@ -1034,7 +1007,6 @@ impl Vr4300 {
     pub(crate) fn rebuild(&mut self) {
         let watch = Watch::new(self.scratch.watch.passes);
         let counts = self.scratch.watch.counts;
-        // Every line's owner is 0 again: a recompiler compares the words again before its code runs on them.
         self.scratch = Scratch { careful: self.scratch.careful, watch, ..Scratch::default() };
         self.scratch.watch.counts = counts;
         self.refresh();

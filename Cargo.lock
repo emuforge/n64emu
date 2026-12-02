@@ -1443,14 +1443,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "n64-vr4300-jit"
-version = "0.1.0"
-dependencies = [
- "n64-jit",
- "n64-vr4300",
-]
-
-[[package]]
 name = "n64emu"
 version = "0.1.0"
 dependencies = [
@@ -1473,7 +1465,6 @@ dependencies = [
  "n64-rsp",
  "n64-rsp-jit",
  "n64-vr4300",
- "n64-vr4300-jit",
 ]
 
 [[package]]

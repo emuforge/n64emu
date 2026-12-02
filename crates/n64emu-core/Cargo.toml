@@ -22,7 +22,6 @@ n64-rdp.workspace = true
 n64-rsp.workspace = true
 n64-rsp-jit = { workspace = true, optional = true }
 n64-vr4300.workspace = true
-n64-vr4300-jit.workspace = true
 
 [features]
 # Experimental: the RSP's recompiler (crates/n64-rsp-jit). Off by default.

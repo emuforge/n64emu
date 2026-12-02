@@ -204,6 +204,10 @@ instructions (Banjo-Kazooie: MUL.S 1.1%, ADD.S 0.6%, MUL.D and ADD.D 0.6% each),
 
 ### The recompiler
 
+**Removed on 2026-12-02.** The recompiler (`n64-vr4300-jit`) and its hooks in the interpreter were taken out of the emulator, as it never ran
+faster than the interpreter (at best 56 host cycles per instruction against the interpreter's 46). Everything below is what was learned. The code
+is kept in the git tag `archive/cpu-jit-m5` and the branch `part-cpu-jit2`.
+
 **Experimental and off by default** (`--jit` in n64emu-dev, `Options::recompiler` in the core; `--jit-lockstep` compares each block with the interpreter). The owner
 approved Cranelift for shipping on 2026-12-02; the recompiler becomes the default only when it is exact and faster. It is the crate `n64-vr4300-jit`, a front end of
 `n64-jit` (the framework that the processor and the RSP share, which has all `unsafe` code, the code heap, the dispatcher and the code cache). The interpreter stays the

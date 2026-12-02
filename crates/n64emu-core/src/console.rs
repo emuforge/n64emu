@@ -45,21 +45,6 @@ pub struct Options {
     /// **For developers, and never a setting for players:** parts of our own start with other values, by their names
     /// ([`n64_pif::boot::OwnStart::try_value`]), to find what the boot code of other chips leaves.
     pub own_start_tries: Vec<(String, u64)>,
-    /// **Experimental, for developers:** the processor's recompiler (`n64-vr4300-jit`). It changes nothing that comes out, only the speed.
-    /// Off by default.
-    pub recompiler: Recompiler,
-}
-
-/// Whether the processor runs with its recompiler.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Recompiler {
-    /// Only the interpreter.
-    #[default]
-    Off,
-    /// Blocks where it can.
-    On,
-    /// Blocks, each compared with the interpreter, which ends the process with what differs. It is slow.
-    Lockstep,
 }
 
 impl Default for Options {
@@ -75,7 +60,6 @@ impl Default for Options {
             guesses: Guesses::default(),
             own_start_wait: None,
             own_start_tries: Vec::new(),
-            recompiler: Recompiler::Off,
         }
     }
 }
@@ -241,7 +225,6 @@ impl Console {
         let joined::Start { set, cic, by, kept, header, own } = joined::start(game, options)?;
         let mut machine = Machine::new(set);
         machine.bus.guesses = options.guesses;
-        machine.processor.recompiler.set(options.recompiler);
         machine.bus.rcp.memory.ninth_bits = options.guesses.ninth_bits;
         let paks = options.paks.clone();
         let mut new = Self {
@@ -581,12 +564,6 @@ impl Console {
         self.machine.bus.parks = passes;
     }
 
-    /// **For developers:** what the processor's recompiler did, if it is on and has run.
-    #[must_use]
-    pub fn recompiler_counts(&self) -> Option<crate::RecompilerCounts> {
-        self.machine.processor.recompiler.counts()
-    }
-
     /// **For developers:** how much the processor waited in loops, and how much of that was passed, since the console was made.
     #[must_use]
     pub fn wait_counts(&self) -> crate::WaitCounts {
@@ -661,17 +638,7 @@ impl Console {
     /// they were given.
     #[must_use]
     pub fn hot_code(&self) -> Vec<u8> {
-        // The processor's list is its recompiler's, in the place of the one it was given, or after the others.
-        let processor = n64_vr4300_jit::NAME;
-        let mut own = self.machine.processor.recompiler.hot_list();
-        let mut lists: Vec<n64_jit::HotList> = self
-            .hot
-            .iter()
-            .filter_map(
-                |list| if list.front_end == processor { own.take() } else { Some(list.clone()) },
-            )
-            .collect();
-        lists.extend(own);
+        let mut lists = self.hot.clone();
         // The RSP's recompiler, if it is on, has its own list of this run.
         if let Some(list) = self
             .machine
@@ -692,10 +659,6 @@ impl Console {
     pub fn use_hot_code(&mut self, bytes: &[u8]) -> bool {
         match n64_jit::HotList::split(bytes) {
             Some(lists) => {
-                let processor = n64_vr4300_jit::NAME;
-                if let Some(list) = lists.iter().find(|list| list.front_end == processor) {
-                    self.machine.processor.recompiler.use_hot(list.clone());
-                }
                 self.hot = lists;
                 // The RSP's recompiler, if it is on already, compiles its list now.
                 if let Some(list) = self.hot.iter().find(|list| list.front_end == *b"RSP ") {

@@ -9,7 +9,7 @@ use crate::buffer::{Kind, Write};
 use crate::cache::{self, DataCache, InstructionCache};
 use crate::cop0::status;
 use crate::instruction::Instruction;
-use crate::processor::{Cause, Exception, Fault, Halt, Kept, Outcome, Remembered, Stage, Vr4300};
+use crate::processor::{Cause, Exception, Fault, Halt, Outcome, Remembered, Stage, Vr4300};
 use crate::space::{KSEG0, Segment};
 use crate::tlb::{Found, Page};
 use crate::{BEHIND, Bus, NO_ANSWER, Size, timing};
@@ -534,7 +534,6 @@ impl Vr4300 {
         physical: u32,
     ) -> Outcome {
         let line = InstructionCache::line(address);
-        let before = (self.code.tags[line], *self.code.line_mut(line));
         let hit = self.code.has(line, physical);
         let tag = self.code.tags[line];
         match operation {
@@ -570,7 +569,6 @@ impl Vr4300 {
             }
             _ => {}
         }
-        self.code_written(line, before);
         self.scratch.fetch_line = u64::MAX;
         Ok(())
     }
@@ -640,7 +638,6 @@ impl Vr4300 {
     /// error. The pipeline waits for all 8 words (4.6.3).
     fn fill_code<B: Bus>(&mut self, bus: &mut B, line: usize, physical: u32) -> Outcome<bool> {
         let at = self.turn_to_read(bus)?;
-        let before = (self.code.tags[line], *self.code.line_mut(line));
         let mut words = [0; 8];
         let wait = bus.read_line(at, physical & !31, &mut words);
         let failed = self.take_answer(bus, at, wait)?;
@@ -648,38 +645,7 @@ impl Vr4300 {
         // After an error, the whole line is filled too (4.7.8). **That it is not valid then is a guess.**
         self.code.tags[line] = if failed { 0 } else { physical & !0xFFF | cache::VALID };
         *self.code.line_mut(line) = words;
-        self.code_written(line, before);
         Ok(failed)
-    }
-
-    /// **After a line of the instruction cache was written:** a recompiler's owner of the line stays only while the line has the same
-    /// tag and words ([`Vr4300::set_line_owner`]). The owner of what leaves the line (made invalid, or replaced by another address) is kept
-    /// aside with its tag and words, two for each line, and comes back when the line has that tag and those words again, compared word
-    /// by word: so code that comes back to the cache, as when two places of a program take turns in one line, keeps its owner.
-    fn code_written(&mut self, line: usize, (tag, words): (u32, [u32; 8])) {
-        let (now, now_words) = (self.code.tags[line], *self.code.line_mut(line));
-        let owner = self.scratch.code_owner[line];
-        let kept = &mut self.scratch.code_kept[line];
-        if tag & cache::VALID != 0 && owner != 0 && (now, now_words) != (tag, words) {
-            // What leaves the line comes first, in place of the same tag and words, or of the older of the two.
-            let same = |kept: &Kept| kept.tag == tag && kept.words == words;
-            if !same(&kept[0]) {
-                if !same(&kept[1]) {
-                    kept[1] = kept[0];
-                }
-                kept.swap(0, 1);
-            }
-            kept[0] = Kept { tag, words, owner };
-        }
-        self.scratch.code_owner[line] = if now & cache::VALID == 0 {
-            0
-        } else if (now, now_words) == (tag, words) {
-            owner
-        } else {
-            kept.iter()
-                .find(|kept| kept.tag == now && kept.words == now_words)
-                .map_or(0, |kept| kept.owner)
-        };
     }
 
     /// Fetches the next instruction. Nothing if that has to wait for its turn.

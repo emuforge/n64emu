@@ -284,95 +284,6 @@ pub(crate) struct Cpu {
     /// notes it in `arrived`. It is in no state.
     pub(crate) stop_at: Vec<u32>,
     pub(crate) arrived: bool,
-    /// The recompiler, if it is on. It is in no state.
-    pub(crate) recompiler: Recompiling,
-}
-
-/// The processor's recompiler, if it is on. **It is no state:** a copy has a new one without units, and all are equal.
-#[derive(Default)]
-pub(crate) struct Recompiling {
-    mode: crate::console::Recompiler,
-    /// One for every type of bus: the console's, and the one that holds the pins while the processor waits.
-    jit: Option<Box<n64_vr4300_jit::Jit>>,
-    /// The processor's list of hot code from an earlier run, which it compiles when it is made.
-    hot: Option<n64_jit::HotList>,
-}
-
-impl Recompiling {
-    /// Turns it on or off.
-    pub(crate) fn set(&mut self, mode: crate::console::Recompiler) {
-        self.mode = mode;
-        self.jit = None;
-    }
-
-    /// The processor's list of hot code from an earlier run ([`Console::use_hot_code`](crate::Console::use_hot_code)): compiled now if
-    /// the recompiler is made, or when it is.
-    pub(crate) fn use_hot(&mut self, hot: n64_jit::HotList) {
-        if let Some(jit) = self.jit.as_mut() {
-            jit.prepare(&hot);
-        }
-        self.hot = Some(hot);
-    }
-
-    /// The processor's list of hot code: the recompiler's if it is on and was made, otherwise the one it was given.
-    pub(crate) fn hot_list(&self) -> Option<n64_jit::HotList> {
-        self.jit.as_ref().and_then(|jit| jit.hot_list()).or_else(|| self.hot.clone())
-    }
-
-    /// **For developers:** what it did.
-    pub(crate) fn counts(&self) -> Option<n64_vr4300_jit::Counts> {
-        self.jit.as_ref().map(|jit| jit.counts())
-    }
-
-    /// Runs the processor, with it if it is on, on a bus of any type.
-    fn run<B: n64_vr4300::Bus>(&mut self, processor: &mut Vr4300, bus: &mut B, until: u64) {
-        use crate::console::Recompiler;
-        use n64_vr4300_jit::Jit;
-        if self.mode == Recompiler::Off {
-            processor.run(bus, until);
-            return;
-        }
-        if self.jit.is_none() {
-            let check = if self.mode == Recompiler::Lockstep {
-                n64_jit::Check::Lockstep
-            } else {
-                n64_jit::Check::Off
-            };
-            match Jit::new(check) {
-                Ok(mut jit) => {
-                    // The hot code of an earlier run, before the first instruction.
-                    if let Some(hot) = &self.hot {
-                        jit.prepare(hot);
-                    }
-                    self.jit = Some(Box::new(jit));
-                }
-                // Without a recompiler for this host, the interpreter runs.
-                Err(_) => self.mode = Recompiler::Off,
-            }
-        }
-        match self.jit.as_mut() {
-            Some(jit) => jit.run(processor, bus, until),
-            None => processor.run(bus, until),
-        }
-    }
-}
-
-impl Clone for Recompiling {
-    fn clone(&self) -> Self {
-        Self { mode: self.mode, jit: None, hot: self.hot.clone() }
-    }
-}
-
-impl PartialEq for Recompiling {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl std::fmt::Debug for Recompiling {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Recompiling").field("mode", &self.mode).finish_non_exhaustive()
-    }
 }
 
 impl Default for Cpu {
@@ -384,7 +295,6 @@ impl Default for Cpu {
             statuses: Vec::new(),
             stop_at: Vec::new(),
             arrived: false,
-            recompiler: Recompiling::default(),
         }
     }
 }
@@ -558,7 +468,7 @@ impl<P: Parts> Processor<P> for Cpu {
         if self.watch.is_some() || !self.stop_at.is_empty() {
             self.run_watched(bus);
         } else {
-            self.recompiler.run(&mut self.processor, bus, u64::MAX);
+            self.processor.run(bus, u64::MAX);
         }
     }
 
@@ -582,8 +492,8 @@ impl<P: Parts> Processor<P> for Cpu {
             stop <= bus.stop_at()
                 && Processor::<P>::waits_until(self).is_some_and(|until| stop < until)
         );
-        // While it waits, with the pins as they were: the recompiler too, as its units serve every type of bus
-        self.recompiler.run(&mut self.processor, &mut Waiting { bus, pins, stop }, u64::MAX);
+        // While it waits, with the pins as they were
+        self.processor.run(&mut Waiting { bus, pins, stop }, u64::MAX);
     }
 
     fn now(&self) -> u64 {

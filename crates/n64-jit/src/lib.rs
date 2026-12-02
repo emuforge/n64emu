@@ -18,7 +18,8 @@
 //! - [`Counts`] and [`CallStats`]: **counters before speed.** Calls per frame, cycles per call, units compiled during play, fallbacks.
 //!
 //! # Front ends
-//! A front end ([`FrontEnd`]) knows one processor: the processor's (`n64-vr4300-jit`, side S) and the RSP's (`n64-rsp-jit`, side R). It
+//! A front end ([`FrontEnd`]) knows one processor: today the RSP's (`n64-rsp-jit`, side R). The processor's (`n64-vr4300-jit`) was removed
+//! on 2026-12-02, as it never ran faster than the interpreter; it is kept in the tag `archive/cpu-jit-m5`. It
 //! says where a run is ([`FrontEnd::key`]), what a unit is made of ([`FrontEnd::source`]), and how its function goes ([`FrontEnd::build`]).
 //! **What depends on the rest of the console is in [`OnHost`],** once for each type of host that the front end runs on (the console's bus,
 //! or a bus that holds the pins while the processor waits): the memories that compiled code reaches ([`OnHost::regions`]), the calls into
