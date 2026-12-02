@@ -145,6 +145,13 @@ impl Target {
         }
     }
 
+    /// Whether color and depth start at the same address, and a pixel of color is not 2 bytes as one of depth is. Then the depth of a pixel is
+    /// in the color of other pixels, which the same pass writes. The base's result depends on the order in which the GPU runs. Here it reads
+    /// memory as it was before the batch, which is what the base gives where it does not depend on that order.
+    pub(crate) fn same_address_other_size(&self) -> bool {
+        self.color == self.depth && !matches!(self.format, Format::Rgba5551 | Format::Ia88)
+    }
+
     /// The same for depth.
     pub(crate) fn depth_bytes(&self, height: u32) -> Range<u32> {
         let start = self.depth & !1;
@@ -491,7 +498,8 @@ impl Batch {
             || self.blends.list.len() >= BLEND_STATES
             || self.tiles.list.len() + 8 > TILE_INFOS
             || self.primitives() >= PRIMITIVES
-            || self.span_jobs.len() / 2 * GROUP + SIZE > SPANS
+            // One primitive has up to 1,025 lines, which are 17 jobs of 64.
+            || self.span_jobs.len() / 2 * GROUP + SIZE + GROUP > SPANS
             || self.squares + (SIZE / TILE) * (SIZE / TILE) > TILE_INSTANCES
             || self.loaded() + 1 >= TMEM_INSTANCES
     }
@@ -552,8 +560,8 @@ impl Batch {
         if last_line < first_line {
             self.span_offsets.extend([0, 0, u32::MAX, 0]);
         } else {
-            // One line more, as some modes look at the next one.
-            let lines = (last_line - first_line + 2).min(SIZE as i32) as usize;
+            // One line more, as some modes look at the next one: so up to 1,025, as there are up to 1,024 lines.
+            let lines = (last_line - first_line + 2).min(SIZE as i32 + 1) as usize;
             self.span_offsets.extend([
                 (self.span_jobs.len() / 2 * GROUP) as u32,
                 first_line as u32,
@@ -1388,9 +1396,22 @@ mod tests {
                     );
                 }
                 let n = batch.primitives();
+                // TMEM after load i is instance i + 1, as the first one is TMEM before the loads.
                 assert!(
-                    n <= PRIMITIVES && batch.loaded() <= LOADS && batch.squares <= TILE_INSTANCES
+                    n <= PRIMITIVES && batch.loaded() < LOADS && batch.squares <= TILE_INSTANCES
                 );
+                // Each primitive has the line after its last one too, for the mode that looks at it.
+                for offsets in batch.span_offsets.as_chunks::<4>().0 {
+                    let [first_job, first, last, _] = *offsets;
+                    if last != u32::MAX {
+                        let jobs = (last - first + 2).div_ceil(GROUP as u32);
+                        assert!(
+                            first_job + jobs * GROUP as u32
+                                <= (batch.span_jobs.len() / 2 * GROUP) as u32
+                        );
+                        assert!(batch.span_jobs[first_job as usize / GROUP * 2 + 1] == last + 1);
+                    }
+                }
                 assert!(
                     batch.statics().len() <= STATIC_STATES
                         && batch.blends.list.len() <= BLEND_STATES

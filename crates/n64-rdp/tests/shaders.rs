@@ -170,3 +170,42 @@ fn every_variable_in_the_sources_has_a_first_value() {
     assert!(seen > 500, "it looked at only {seen} lines that set something");
     assert!(found.is_empty(), "these have no first value:\n{}", found.join("\n"));
 }
+
+/// The instructions of a compiled shader, each as its words.
+fn instructions(path: &Path) -> Vec<Vec<u32>> {
+    let bytes = std::fs::read(path).unwrap();
+    let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+    let (mut at, mut out) = (5, Vec::new());
+    while at < words.len() {
+        let length = (words[at] >> 16) as usize;
+        assert_ne!(length, 0, "{}", path.display());
+        out.push(words[at..at + length].to_vec());
+        at += length;
+    }
+    out
+}
+
+/// What subgroups do depends on their size, which is the driver's, and floating point can round in another way on another device. No byte may depend
+/// on either, so the compiled shaders have neither: no floating-point type, no subgroup capability and no subgroup instruction.
+#[test]
+fn no_compiled_shader_has_floating_point_or_subgroups() {
+    const CAPABILITY: u32 = 17;
+    const TYPE_FLOAT: u32 = 22;
+    // GroupNonUniform and its kinds, and the older subgroup extensions.
+    let subgroups =
+        |capability: u32| (61..=68).contains(&capability) || [4423, 4431].contains(&capability);
+    let mut seen = 0;
+    for path in files(&folder().join("spv"), &["spv"]) {
+        for instruction in instructions(&path) {
+            let opcode = instruction[0] & 0xFFFF;
+            assert_ne!(opcode, TYPE_FLOAT, "{} has floating point", path.display());
+            // OpGroupNonUniformElect up to OpGroupNonUniformQuadSwap.
+            assert!(!(333..=366).contains(&opcode), "{} uses subgroups", path.display());
+            if opcode == CAPABILITY {
+                assert!(!subgroups(instruction[1]), "{} can use subgroups", path.display());
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 15, "it saw only {seen} capabilities");
+}

@@ -2,7 +2,7 @@
 
 mod device;
 
-use device::{Kind, allowed, own_shader_cache, random_allowed};
+use device::{Kind, allowed, own_shader_cache, random_allowed_with};
 
 const REAL: &str = "A real GPU (with a name)";
 
@@ -53,9 +53,15 @@ fn a_refused_device_is_named_with_the_reason() {
 }
 
 #[test]
-fn random_commands_are_for_a_cpu_device_only() {
+fn random_commands_are_for_a_cpu_device_or_one_that_is_named_for_them_exactly() {
     for number in -2..10 {
-        assert_eq!(random_allowed(Kind::from_vulkan(number)), number == 4, "type {number}");
+        let kind = Kind::from_vulkan(number);
+        assert_eq!(random_allowed_with(kind, REAL, None), number == 4, "type {number}");
+        assert!(random_allowed_with(kind, REAL, Some(REAL)), "type {number}");
+        for other in ["", "Arc", "intel(r) arc(tm) a750 graphics (dg2)", "llvmpipe"] {
+            assert_eq!(random_allowed_with(kind, REAL, Some(other)), number == 4, "{other:?}");
+        }
+        assert_eq!(random_allowed_with(kind, "", Some("")), number == 4);
     }
 }
 
