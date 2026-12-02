@@ -550,13 +550,19 @@ impl<P: Parts> Bus<P> {
                 self.look_at_rsp();
             }
             0x041 => {
-                // Commands can be in DMEM, as the RSP left it until now
+                // Commands can be in DMEM, as the RSP left it until now. It is only read where the write takes it.
                 self.run_rsp();
                 let cycle = self.rcp.cycle();
-                let dmem = self.rsp.dmem(cycle, &mut self.rcp);
-                self.look_at_rsp();
                 let register = (address >> 2 & 7) as u8;
+                let mut dmem = [0; 4096];
+                if self.rcp.devices.dpc.takes_dmem(register, word) {
+                    dmem = self.rsp.dmem(cycle, &mut self.rcp);
+                    self.look_at_rsp();
+                }
                 self.rcp.write_dpc(cycle, register, word, &dmem);
+                // What the RSP was told of the registers can be wrong now
+                self.rsp.dpc_changed();
+                self.look_at_rsp();
             }
             0x043 => {
                 self.rcp.write_register(address, word);
@@ -752,6 +758,7 @@ impl<P: Parts> Bus<P> {
     pub(crate) fn loaded(&mut self) {
         self.last_stop = self.rcp.devices.now;
         self.rcp.find_events();
+        self.rsp.dpc_changed();
         self.look_at_rsp();
     }
 }

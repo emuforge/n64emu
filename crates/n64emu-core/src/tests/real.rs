@@ -214,3 +214,29 @@ fn a_run_in_pieces_and_with_states_at_random_times_is_the_same_as_one_in_one_go(
         assert_eq!(sums(&mut pieces), sums(&mut whole));
     }
 }
+
+#[test]
+fn an_rsp_that_waits_for_dpc_current_sees_the_processor_s_write_as_one_that_stops_at_each_of_its_events_does()
+ {
+    use crate::programs::rsp_waits_for_dpc;
+    for delay in [1, 7, 40, 300, 2000] {
+        let mut late = console(&rsp_waits_for_dpc(delay));
+        let mut exact = console(&rsp_waits_for_dpc(delay));
+        exact.bus.exact_rsp = true;
+        exact.bus.look_at_rsp();
+        for frame in 0..3 {
+            late.run_frame(NO_PADS, false).unwrap();
+            exact.run_frame(NO_PADS, false).unwrap();
+            assert!(late.save_state().unwrap() == exact.save_state().unwrap(), "{delay} {frame}");
+        }
+        let [clock, current] = [0xF00, 0xF04].map(|at| dmem(&mut late, DMEM | at));
+        // The RSP saw the transfer move, and went on
+        assert!(current > 0x10_0000 && clock > delay, "{delay} {clock} {current:x}");
+        // The handler kept Count
+        assert!(late.bus.rcp.pif.boot_ended() && sums(&mut late).0 > 0);
+        let rsp = |console: &Machine<Joined>| console.stops()[0].count;
+        eprintln!("{delay}: {} stops, {} with each event", rsp(&late), rsp(&exact));
+    }
+}
+
+const DMEM: u32 = 0x0400_0000;

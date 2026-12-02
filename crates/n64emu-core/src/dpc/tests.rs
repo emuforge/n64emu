@@ -357,3 +357,50 @@ fn it_goes_on_from_a_state_at_any_time() {
         }
     }
 }
+
+#[test]
+fn no_register_reads_otherwise_before_the_time_that_it_is_steady_until() {
+    let mut numbers = Numbers(13);
+    let (mut promised, mut longest) = (0u64, 0u64);
+    for round in 0..60 {
+        let (mut memory, Writes(writes)) = random(&mut numbers);
+        let end = writes.last().unwrap().0 + 3000;
+        let mut dpc = Dpc::default();
+        let mut next_write = writes.iter().peekable();
+        // For each register: what it read, and until when that is promised
+        let mut promises = [(0, 0); 8];
+        for at in 0..end {
+            dpc.run_to(at, &mut memory);
+            for (register, &(value, until)) in (0..8).zip(&promises) {
+                if at < until {
+                    assert_eq!(dpc.read(at, register), value, "{round} {at} {register} {until}");
+                }
+            }
+            let mut written = false;
+            while let Some(&(_, register, value)) = next_write.next_if(|write| write.0 == at) {
+                dpc.write::<Memory>(at, register, value, NO_DMEM);
+                written = true;
+            }
+            for (register, promise) in (0..8).zip(&mut promises) {
+                if written || at + 1 >= promise.1 {
+                    let until = dpc.steady_until(at, 1 << register);
+                    assert!(until > at, "{round} {at} {register}");
+                    *promise = (dpc.read(at, register), until);
+                    if until != NEVER {
+                        promised += until - at;
+                        longest = longest.max(until - at);
+                    }
+                }
+            }
+            // A mask is the earliest of its registers
+            if at % 251 == 0 {
+                let mask = numbers.next() as u8;
+                let each = (0..8).filter(|r| mask >> r & 1 != 0);
+                let least = each.map(|r| dpc.steady_until(at, 1 << r)).fold(NEVER, u64::min);
+                assert_eq!(dpc.steady_until(at, mask), least, "{round} {at}");
+            }
+        }
+    }
+    // It has to say more than "the next cycle"
+    assert!(longest > 1000 && promised > 1_000_000, "{longest} {promised}");
+}

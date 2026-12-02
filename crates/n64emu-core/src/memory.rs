@@ -91,6 +91,12 @@ pub struct RdpCounts {
     pub ninth_writes: u64,
     /// The RSP's reads of the command interface's registers, which programs use to wait for room for commands.
     pub rsp_register_reads: u64,
+    /// The same, for each register (0 to 7).
+    pub rsp_register_reads_each: [u64; 8],
+    /// How many of them gave what the read of that register before gave.
+    pub rsp_register_reads_same: [u64; 8],
+    /// What each register gave last, for the count above.
+    pub rsp_register_last: [u32; 8],
 }
 
 /// The memory's bytes, and the RDP that shares them.
