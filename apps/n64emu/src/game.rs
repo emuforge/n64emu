@@ -14,7 +14,7 @@ use forge_state::{StateIo, Stateful};
 use n64_cart::Rom;
 use n64emu_core::{Console, LocalTime, Options, Pad, SETTINGS, SOUND_RATE, StartError, Weaver};
 
-use crate::{DEVICES, GPU};
+use crate::{BEST, DEVICES, GPU};
 
 /// The N64's stick from forge's axis, which is -32767 to 32767: 256 of forge's are one of the N64's. **The N64's range is -128 to 127**
 /// (n64brew, Joybus Protocol). This gives -127 to 127, the same for both ways, so -128 is never given.
@@ -187,8 +187,12 @@ pub(crate) fn options(settings: &[i32]) -> Options {
             .and_then(|&value| usize::try_from(value).ok())
             .unwrap_or(SETTINGS[at].default);
     }
-    let gpu = settings.get(GPU).and_then(|&value| usize::try_from(value).ok()?.checked_sub(1));
-    options.graphics.device = gpu.and_then(|at| DEVICES.get()?.get(at).cloned());
+    // 0 is Automatic, 1 the CPU's device, and from 2 on each device by its name
+    options.graphics.device = match settings.get(GPU).copied().unwrap_or(0) {
+        0 => BEST.get().cloned().flatten(),
+        1 => None,
+        value => usize::try_from(value - 2).ok().and_then(|at| DEVICES.get()?.get(at).cloned()),
+    };
     options
 }
 

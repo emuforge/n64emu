@@ -29,6 +29,8 @@ pub struct GraphicsDevice {
     pub name: String,
     /// It runs on the CPU. Without a name, the console takes such a device.
     pub cpu: bool,
+    /// Vulkan's type of the device: 1 integrated, 2 discrete, 3 virtual, 4 CPU, and 0 other. Apps can choose by it.
+    pub kind: i32,
 }
 
 /// All Vulkan devices, in the loader's order. It opens none of them.
@@ -39,7 +41,11 @@ pub fn graphics_devices() -> Result<Vec<GraphicsDevice>, String> {
     let all = Device::all().map_err(|why| why.message)?;
     Ok(all
         .iter()
-        .map(|device| GraphicsDevice { name: device.name().into(), cpu: device.kind() == CPU })
+        .map(|device| GraphicsDevice {
+            name: device.name().into(),
+            cpu: device.kind() == CPU,
+            kind: device.kind(),
+        })
         .collect())
 }
 

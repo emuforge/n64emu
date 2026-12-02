@@ -45,14 +45,20 @@ pub static AXES: [Axis; 2] = [
     Axis { names: ["stick_down", "stick_up"], pad: "left_y", keys: KEYS_PUSH },
 ];
 
-/// The names of the Vulkan devices, as the setting for the GPU lists them after its first value.
+/// The names of the Vulkan devices, as the setting for the GPU lists them after its first two values.
 pub(crate) static DEVICES: OnceLock<Vec<String>> = OnceLock::new();
+
+/// The device that `Automatic` takes: the first discrete GPU, or else the first integrated one, or else the first other one that does not
+/// run on the CPU. Without any of these, the CPU's device.
+pub(crate) static BEST: OnceLock<Option<String>> = OnceLock::new();
 
 /// The GPU's setting comes after all of the core's.
 pub(crate) const GPU: usize = SETTINGS.len();
 
-/// What the GPU's setting has first. It is the default: a device of the CPU type.
-const CPU: &str = "CPU (slow, the default)";
+/// What the GPU's setting has first, and its default: the best GPU there is ([`BEST`]).
+const AUTOMATIC: &str = "Automatic";
+/// What it has second: a device of the CPU type (llvmpipe). It is slow, and for machines without a GPU.
+const CPU: &str = "CPU (slow)";
 
 /// **The core's settings, as forge-app has them,** and the GPU after them. Their names in the file are the core's ids, and their values
 /// the core's names for players. The devices are known only when the app runs, so the list is made once at the start and kept for the
@@ -73,7 +79,7 @@ fn settings(devices: &[String]) -> Vec<Setting> {
     all.push(Setting {
         name: "gpu",
         label: "GPU",
-        values: Values::Choice(leak([CPU].into_iter().chain(names).collect())),
+        values: Values::Choice(leak([AUTOMATIC, CPU].into_iter().chain(names).collect())),
         default: 0,
         // The RDP is made on it
         at_reset: true,
@@ -88,16 +94,21 @@ Gamepad: left stick (the stick), D-pad, bottom button (A), left button (B),
       left trigger (Z), shoulders (L and R), start, right stick (C buttons).
       A Rumble Pak rumbles the gamepad.
 Controller Paks are the player's own, one for each port, whatever game is played.
-The GPU setting chooses the Vulkan device of the RDP. The first value, a device
-that runs on the CPU, is the default.";
+The GPU setting chooses the Vulkan device of the RDP. Automatic, the default,
+takes a discrete GPU, or else an integrated one, or else the CPU (slow).";
 
 fn main() -> ExitCode {
-    let devices = graphics_devices()
-        .map(|all| all.into_iter().map(|device| device.name).collect())
-        .unwrap_or_else(|why| {
-            eprintln!("n64emu: no Vulkan devices are listed: {why}");
-            Vec::new()
-        });
+    let all = graphics_devices().unwrap_or_else(|why| {
+        eprintln!("n64emu: no Vulkan devices are listed: {why}");
+        Vec::new()
+    });
+    let best = [2, 1]
+        .iter()
+        .find_map(|&kind| all.iter().find(|device| device.kind == kind))
+        .or_else(|| all.iter().find(|device| !device.cpu))
+        .map(|device| device.name.clone());
+    let _ = BEST.set(best);
+    let devices: Vec<String> = all.into_iter().map(|device| device.name).collect();
     let emulator: &'static Emulator = Box::leak(Box::new(Emulator {
         name: "n64emu",
         version: env!("CARGO_PKG_VERSION"),
@@ -132,7 +143,7 @@ mod tests {
             assert_eq!(setting.default, core.default as i32);
         }
         let Values::Choice(gpus) = all[GPU].values else { panic!("gpu") };
-        assert_eq!(gpus, [CPU, "A GPU"]);
+        assert_eq!(gpus, [AUTOMATIC, CPU, "A GPU"]);
         assert_eq!((all[GPU].default, all[GPU].at_reset), (0, true));
     }
 
