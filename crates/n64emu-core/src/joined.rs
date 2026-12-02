@@ -1,0 +1,561 @@
+//! **The real parts, each behind its trait in [`crate::parts`],** and how a console is made of them. The RDP is not there yet, so
+//! [`NoRdp`] is in its place.
+
+use std::{marker::PhantomData, sync::Arc};
+
+use forge_state::{StateIo, Stateful};
+use n64_cart::{Cart, EepromSetup, FlashChip, Rom, SaveKind, open_bus};
+use n64_pif::{
+    ClockSetup, Eeprom, MemoryPak, Outside,
+    boot::{self, Begin, ChosenBy, Cic, KeptCic},
+};
+use n64_rsp::Rsp as RealRsp;
+use n64_vr4300::Vr4300;
+
+pub use n64_pif::boot::Unknown;
+
+use crate::{
+    BUTTONS, Counter, Options, Pad, Pak, Region, StartError,
+    bus::{self, Bus},
+    console::Save,
+    machine::Set,
+    no_rdp::NoRdp,
+    parts::{self, Boot, Cartridge, Parts, Pif, PifEvent, Processor, Rdp, Rsp, RspBus, RspCounts},
+    pi::Domain,
+    rcp::Rcp,
+    settings::{CIC, SAVE},
+    trial,
+};
+
+/// A console made of the real parts, with this RDP.
+pub(crate) struct Real<D>(PhantomData<D>);
+
+impl<D: Rdp> Parts for Real<D> {
+    type Processor = Cpu;
+    type Rsp = RealRsp;
+    type Rdp = D;
+    type Cartridge = Cart;
+    type Pif = n64_pif::Pif;
+}
+
+/// The one that a front end gets.
+pub(crate) type Joined = Real<NoRdp>;
+
+// How a console is made
+
+impl From<boot::Region> for Region {
+    fn from(region: boot::Region) -> Self {
+        match region {
+            boot::Region::Ntsc => Self::Ntsc,
+            boot::Region::Pal => Self::Pal,
+            boot::Region::Mpal => Self::Mpal,
+        }
+    }
+}
+
+impl From<Region> for boot::Region {
+    fn from(region: Region) -> Self {
+        match region {
+            Region::Ntsc => Self::Ntsc,
+            Region::Pal => Self::Pal,
+            Region::Mpal => Self::Mpal,
+        }
+    }
+}
+
+/// What `n64-cart` says of the EEPROM, for `n64-pif`.
+fn eeprom(setup: EepromSetup) -> Eeprom {
+    match setup {
+        EepromSetup::Auto => Eeprom::Auto,
+        EepromSetup::Nothing => Eeprom::Nothing,
+        EepromSetup::K4 => Eeprom::K4,
+        EepromSetup::K16 => Eeprom::K16,
+    }
+}
+
+/// What `n64-pif` found out about the EEPROM, for `n64-cart`.
+fn found(found: n64_pif::EepromFound) -> n64_cart::EepromFound {
+    let n64_pif::EepromFound { used, large, written } = found;
+    n64_cart::EepromFound { used, large, written }
+}
+
+/// The state in which the game's boot code begins.
+pub(crate) fn boot(begin: &Begin) -> Boot {
+    let mut rsp = Box::new([0; 0x2000]);
+    rsp[..0x1000].copy_from_slice(&begin.dmem);
+    rsp[0x1000..].copy_from_slice(&begin.imem);
+    let boot::PiSettings { latency, pulse, page, release } = begin.pi;
+    Boot {
+        start: parts::Start { pc: begin.pc, registers: begin.registers },
+        rsp,
+        domain: Domain { latency, pulse, page, release },
+    }
+}
+
+/// What [`start`] gives.
+pub(crate) struct Start {
+    pub(crate) set: Set<Joined>,
+    pub(crate) cic: Cic,
+    pub(crate) by: ChosenBy,
+    pub(crate) kept: Option<KeptCic>,
+}
+
+/// Opens a game, reads what was kept, finds out which security chip it has, and makes the parts.
+pub(crate) fn start(game: &[u8], options: &Options) -> Result<Start, StartError> {
+    let rom = Rom::from_file(game.to_vec()).map_err(|why| StartError::Game(why.0))?;
+    let rom = Arc::new(rom);
+    let region = options.region().unwrap_or_else(|| boot::Region::auto(rom.region_letter()).into());
+    let size = options.memory();
+
+    // All of the save is read before anything is done with it
+    let save = options.battery.as_deref().map(Save::read).transpose().map_err(StartError::Save)?;
+    let mut cartridge = Cart::new(rom.clone());
+    let mut pif = n64_pif::Pif::new();
+    if let Some(save) = &save {
+        cartridge.load_battery(&save.cartridge).map_err(StartError::Save)?;
+        pif.load_battery(&save.joybus).map_err(StartError::Save)?;
+    }
+    cartridge.set_choice(save_kind(options.value(SAVE)));
+    let setup = n64_cart::setup(&cartridge, found(pif.eeprom_found()));
+
+    let setting = cic(options.value(CIC));
+    let before = save.and_then(|save| save.cic);
+    // A game without an id has nothing to compare what was kept with
+    let usable = before.as_ref().filter(|_| !options.game.is_empty());
+    let choice = boot::choose(setting, &options.game, usable, |cic| {
+        trial::run(&rom, cic, region, size, &options.unknown).0
+    });
+    let new = choice.to_keep(&options.game).filter(|_| !options.game.is_empty());
+    let kept = new.or(before);
+
+    let begin = |reset| boot::begin(choice.cic, region.into(), reset, rom.data(), &options.unknown);
+    let (begins, resets) = (begin(false), begin(true));
+    let has_clock = rom.homebrew().is_some_and(|homebrew| homebrew.clock);
+    cartridge.power_on(setup.parallel, FlashChip::default());
+    pif.power_on(n64_pif::PowerOn {
+        cic: choice.cic,
+        eeprom: eeprom(setup.eeprom),
+        clock: if has_clock { ClockSetup::Present } else { ClockSetup::Auto },
+        time: options.power_on.time.map(|time| n64_pif::LocalTime(time.0)),
+        ram: begins.pif_ram,
+    });
+    let set = Set {
+        processor: Cpu::default(),
+        rsp: RealRsp::new(),
+        rdp: NoRdp::new(size),
+        cartridge,
+        pif,
+        region,
+        size,
+        fill: options.power_on.ram_fill,
+        boot: boot(&begins),
+        reset: boot(&resets),
+    };
+    Ok(Start { set, cic: choice.cic, by: choice.by, kept })
+}
+
+/// What the setting for saves chooses, if anything.
+fn save_kind(value: usize) -> Option<SaveKind> {
+    let kinds = [
+        SaveKind::Nothing,
+        SaveKind::Eeprom4k,
+        SaveKind::Eeprom16k,
+        SaveKind::Sram,
+        SaveKind::Flash,
+    ];
+    value.checked_sub(1).and_then(|at| kinds.get(at).copied())
+}
+
+/// The same for the security chip.
+fn cic(value: usize) -> Option<Cic> {
+    let kinds = [Cic::C6102, Cic::C6103, Cic::C6105, Cic::C6106, Cic::C6101, Cic::C7102];
+    value.checked_sub(1).and_then(|at| kinds.get(at).copied())
+}
+
+// The processor
+
+/// The processor, which the PIF can stop for good.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Cpu {
+    pub(crate) processor: Vr4300,
+    frozen: bool,
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self { processor: Vr4300::new(), frozen: false }
+    }
+}
+
+impl Stateful for Cpu {
+    fn state(&mut self, io: &mut StateIo) {
+        self.processor.state(io);
+        io.section(*b"HALT", 1, |io, _| self.frozen.state(io));
+    }
+}
+
+impl<P: Parts> Processor<P> for Cpu {
+    /// **Guess:** an NMI leaves the processor as a soft reset does, with what the boot before the game's own code then
+    /// changes. That code is not run here.
+    fn start(&mut self, start: &parts::Start, nmi: bool) {
+        if nmi {
+            self.processor.soft_reset();
+        }
+        for (number, &value) in start.registers.iter().enumerate() {
+            self.processor.set_register(number, value);
+        }
+        self.processor.set_pc(start.pc);
+    }
+
+    fn run(&mut self, bus: &mut Bus<P>) {
+        if !self.frozen {
+            self.processor.run(bus, u64::MAX);
+        }
+    }
+
+    fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
+    /// It is never before the stop, unless it is frozen. How far past it it can be depends on its last access, which can
+    /// wait for the PIF.
+    fn fits(read: &Self, at: u64) -> bool {
+        read.frozen || (at..at + (1 << 32)).contains(&read.processor.now())
+    }
+}
+
+impl From<n64_vr4300::Size> for bus::Size {
+    fn from(size: n64_vr4300::Size) -> Self {
+        match size {
+            n64_vr4300::Size::Byte => Self::Byte,
+            n64_vr4300::Size::Half => Self::Half,
+            n64_vr4300::Size::Word => Self::Word,
+            n64_vr4300::Size::Double => Self::Double,
+        }
+    }
+}
+
+const _: () = assert!(bus::NO_ANSWER == n64_vr4300::NO_ANSWER);
+
+impl<P: Parts> n64_vr4300::Bus for Bus<P> {
+    fn read(&mut self, at: u64, address: u32, size: n64_vr4300::Size) -> (u64, u32) {
+        Self::read(self, at, address, size.into())
+    }
+    fn write(&mut self, at: u64, address: u32, size: n64_vr4300::Size, value: u64) -> u32 {
+        Self::write(self, at, address, size.into(), value)
+    }
+    fn write_masked(&mut self, at: u64, address: u32, value: u64, mask: u8) -> u32 {
+        Self::write_masked(self, at, address, value, mask)
+    }
+    fn read_line(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
+        Self::read_line(self, at, address, line)
+    }
+    fn write_line(&mut self, at: u64, address: u32, line: &[u32; 4]) -> u32 {
+        Self::write_line(self, at, address, line)
+    }
+    #[inline]
+    fn stop_at(&self) -> u64 {
+        Self::stop_at(self)
+    }
+    #[inline]
+    fn interrupts(&self) -> u8 {
+        Self::interrupts(self)
+    }
+}
+
+// The RSP
+
+impl<P: Parts> Rsp<P> for RealRsp {
+    fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
+        Self::run_to(self, at, bus);
+    }
+    fn next_event(&self) -> Option<u64> {
+        Self::next_event(self)
+    }
+    fn next_signal(&self) -> Option<u64> {
+        Self::next_signal(self)
+    }
+    fn run_to_counted(&mut self, at: u64, bus: &mut Rcp<P>, counts: &mut RspCounts) {
+        let mut theirs = n64_rsp::Counts::default();
+        Self::run_to_counted(self, at, bus, &mut theirs);
+        let n64_rsp::Counts { cycles, near_stops, far_stops, signal_stops, found } = theirs;
+        counts.cycles += cycles;
+        counts.near_stops += near_stops;
+        counts.far_stops += far_stops;
+        counts.signal_stops += signal_stops;
+        counts.found += found;
+    }
+    fn read(&mut self, at: u64, address: u32, bus: &mut Rcp<P>) -> u32 {
+        Self::read(self, at, address, bus)
+    }
+    fn write(&mut self, at: u64, address: u32, value: u32, bus: &mut Rcp<P>) {
+        Self::write(self, at, address, value, bus);
+    }
+    /// It is read as the processor would, as the console only uses the RSP's functions. Reading DMEM changes nothing.
+    fn dmem(&mut self, at: u64, bus: &mut Rcp<P>) -> [u8; 4096] {
+        let mut dmem = [0; 4096];
+        for (bytes, address) in
+            dmem.as_chunks_mut::<4>().0.iter_mut().zip((0x0400_0000..).step_by(4))
+        {
+            *bytes = Self::read(self, at, address, bus).to_be_bytes();
+        }
+        dmem
+    }
+    fn fits(read: &Self, at: u64) -> bool {
+        Self::fits(read, at)
+    }
+    fn halted(&self) -> bool {
+        self.status() & 1 != 0
+    }
+}
+
+impl<P: Parts> n64_rsp::Bus for Rcp<P> {
+    fn dma_time(&mut self, at: u64, address: u32, bytes: usize, write: bool) -> u32 {
+        RspBus::dma_time(self, at, address, bytes, write)
+    }
+    fn dma_read(&mut self, at: u64, address: u32, data: &mut [u8]) {
+        RspBus::dma_read(self, at, address, data);
+    }
+    fn dma_write(&mut self, at: u64, address: u32, data: &[u8]) {
+        RspBus::dma_write(self, at, address, data);
+    }
+    fn read_dpc(&mut self, at: u64, register: u8) -> u32 {
+        RspBus::read_dpc(self, at, register)
+    }
+    fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]) {
+        RspBus::write_dpc(self, at, register, value, dmem);
+    }
+    fn set_interrupt(&mut self, at: u64, on: bool) {
+        RspBus::set_interrupt(self, at, on);
+    }
+}
+
+// The cartridge
+
+/// Makes a [`Counter`] of each field. All fields have to be named, so that a new one cannot be forgotten.
+macro_rules! counters {
+    ($counts:expr, $t:path { $($f:ident),* $(,)? }) => {{
+        let $t { $($f),* } = $counts;
+        vec![$(Counter { name: stringify!($f), count: u64::from(*$f) }),*]
+    }};
+}
+
+impl Cartridge for Cart {
+    fn read(&mut self, at: u64, latched: u32, offset: u32, data: &mut [u8]) {
+        if latched < 0x0800_0000 {
+            // Below the cartridge, the bus has the 64DD or nothing. An even number of bytes was moved before.
+            open_bus(latched, data);
+        } else {
+            Self::read(self, at, latched, offset, data);
+        }
+    }
+    fn write(&mut self, at: u64, latched: u32, offset: u32, data: &[u8]) {
+        if latched >= 0x0800_0000 {
+            Self::write(self, at, latched, offset, data);
+        }
+    }
+    fn battery(&self) -> Vec<u8> {
+        Self::battery(self)
+    }
+    fn battery_changes(&self) -> u64 {
+        Self::battery_changes(self)
+    }
+    fn counters(&self) -> Vec<Counter> {
+        counters!(
+            self.counts(),
+            n64_cart::Counts {
+                unknown_reads,
+                quiet_reads,
+                nothing_reads,
+                nothing_writes,
+                found_sram,
+                found_sram_by_zero,
+                found_flash,
+                sram_became_flash,
+                outside_reads,
+                outside_writes,
+                outside_lowest,
+                outside_highest,
+                rom_reads_past_end,
+                rom_writes,
+                flash_unknown,
+                flash_ignored,
+                flash_reads_while_busy,
+                flash_not_erased,
+            }
+        )
+    }
+}
+
+// The PIF
+
+/// The bits of `n64-pif`'s buttons, in the order of [`BUTTONS`].
+const PAD: [u16; BUTTONS.len()] = {
+    use n64_pif::Pad;
+    [
+        Pad::A,
+        Pad::B,
+        Pad::Z,
+        Pad::START,
+        Pad::UP,
+        Pad::DOWN,
+        Pad::LEFT,
+        Pad::RIGHT,
+        Pad::L,
+        Pad::R,
+        Pad::C_UP,
+        Pad::C_DOWN,
+        Pad::C_LEFT,
+        Pad::C_RIGHT,
+    ]
+};
+
+/// What is held, as `n64-pif` asks for it.
+struct Held<'a>(&'a [Pad; 4]);
+
+impl Outside for Held<'_> {
+    fn pad(&mut self, port: usize) -> n64_pif::Pad {
+        let Pad { buttons, x, y } = self.0.get(port).copied().unwrap_or_default();
+        let bits = PAD.iter().enumerate().filter(|&(bit, _)| buttons >> bit & 1 != 0);
+        n64_pif::Pad { buttons: bits.fold(0, |all, (_, &bit)| all | bit), x, y }
+    }
+}
+
+fn data(pak: &n64_pif::Pak) -> Option<&MemoryPak> {
+    match pak {
+        n64_pif::Pak::Memory(pak) => Some(pak),
+        n64_pif::Pak::None | n64_pif::Pak::Rumble(_) => None,
+    }
+}
+
+impl Pif for n64_pif::Pif {
+    fn read_word(&mut self, at: u64, address: u32) -> u32 {
+        Self::read_word(self, at, address)
+    }
+    fn write_word(&mut self, at: u64, address: u32, value: u32) {
+        Self::write_word(self, at, address, value);
+    }
+    fn write_block(&mut self, at: u64, address: u32, data: &[u8; 64]) {
+        Self::write_block(self, at, address, data);
+    }
+    fn read_block(&mut self, at: u64, address: u32, pads: &[Pad; 4]) -> ([u8; 64], u64) {
+        let block = Self::read_block(self, at, address, &mut Held(pads));
+        (block.data, block.wait)
+    }
+    fn reset_button(&mut self, at: u64, pressed: bool) {
+        Self::reset_button(self, at, pressed);
+    }
+    fn next_event(&self) -> u64 {
+        Self::next_event(self)
+    }
+    fn event(&mut self, at: u64) -> Option<PifEvent> {
+        Some(match Self::event(self, at)? {
+            n64_pif::Event::ResetWarning => PifEvent::ResetWarning,
+            n64_pif::Event::Nmi => PifEvent::Nmi,
+            n64_pif::Event::Freeze => PifEvent::Freeze,
+        })
+    }
+    fn warns_of_reset(&self) -> bool {
+        Self::warns_of_reset(self)
+    }
+    fn plug(&mut self, port: usize, plugged: bool) {
+        Self::plug(self, port, plugged);
+    }
+    fn insert(&mut self, port: usize, pak: Pak) -> Result<Option<Vec<u8>>, String> {
+        let pak = match pak {
+            Pak::None => n64_pif::Pak::None,
+            Pak::Memory(data) => n64_pif::Pak::Memory(MemoryPak::new(&data)?),
+            Pak::Rumble => n64_pif::Pak::Rumble(n64_pif::RumblePak::default()),
+        };
+        let before = Self::insert(self, port, pak);
+        Ok(data(&before).map(|pak| pak.data().to_vec()))
+    }
+    fn pak(&self, port: usize) -> Option<&[u8]> {
+        Some(data(Self::pak(self, port)?)?.data())
+    }
+    fn pak_changes(&self, port: usize) -> u64 {
+        Self::pak(self, port).and_then(data).map_or(0, MemoryPak::changes)
+    }
+    fn rumbles(&self, port: usize) -> bool {
+        Self::rumbles(self, port)
+    }
+    fn battery(&self, at: u64) -> Vec<u8> {
+        Self::battery(self, at)
+    }
+    fn battery_changes(&self) -> u64 {
+        Self::battery_changes(self)
+    }
+    fn counters(&self) -> Vec<Counter> {
+        counters!(
+            self.counts(),
+            n64_pif::Counts {
+                eeprom_asked_unknown,
+                eeprom_grew,
+                eeprom_read_while_busy,
+                eeprom_write_while_busy,
+                clock_commands,
+                bad_addresses,
+                paks_before_info,
+                joybus_resets,
+                joybus_flags,
+                frames_changed,
+                commands_before_boot_ended,
+                reads_before_boot_ended,
+                unanswered_challenges,
+                other_challenges,
+                resets_too_early,
+            }
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_button_is_the_one_that_it_is_called() {
+        let held = |buttons| Held(&[Pad { buttons, x: 1, y: -2 }; 4]).pad(3).buttons;
+        let bit = |id| 1 << BUTTONS.iter().position(|button| button.id == id).unwrap();
+        use n64_pif::Pad as P;
+        for (id, button) in [
+            ("a", P::A),
+            ("b", P::B),
+            ("z", P::Z),
+            ("start", P::START),
+            ("up", P::UP),
+            ("down", P::DOWN),
+            ("left", P::LEFT),
+            ("right", P::RIGHT),
+            ("l", P::L),
+            ("r", P::R),
+            ("c_up", P::C_UP),
+            ("c_down", P::C_DOWN),
+            ("c_left", P::C_LEFT),
+            ("c_right", P::C_RIGHT),
+        ] {
+            assert_eq!(held(bit(id)), button, "{id}");
+        }
+        assert_eq!(held(u16::MAX), PAD.iter().fold(0, |all, bit| all | bit));
+    }
+
+    #[test]
+    fn each_value_of_a_setting_is_the_choice_that_it_is_called() {
+        let values = |at: usize| crate::SETTINGS[at].values.iter().map(|value| value.0);
+        for (value, id) in values(SAVE).enumerate() {
+            let expected = match id {
+                "auto" => None,
+                "none" => Some(SaveKind::Nothing),
+                "eeprom4k" => Some(SaveKind::Eeprom4k),
+                "eeprom16k" => Some(SaveKind::Eeprom16k),
+                "sram" => Some(SaveKind::Sram),
+                _ => Some(SaveKind::Flash),
+            };
+            assert_eq!(save_kind(value), expected, "{id}");
+        }
+        for (value, id) in values(CIC).enumerate() {
+            let name = cic(value).map_or("auto", |cic| cic.name(boot::Region::Ntsc));
+            assert_eq!(name, id);
+        }
+    }
+}

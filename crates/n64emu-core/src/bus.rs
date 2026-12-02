@@ -1,0 +1,594 @@
+//! What the processor is connected to: what is at each address, how long it takes, and the events.
+//!
+//! **Sources:** n64brew's Memory map and MIPS Interface pages, and NEC's manual of the processor. What is a guess is named.
+
+use crate::{
+    Region,
+    memory::Bank,
+    parts::{Parts, Pif, Rsp, RspBus, RspCounts},
+    rcp::Rcp,
+    time::{Event, NEVER, PROCESSOR, RCP, of_rcp, to_processor},
+    timing::{
+        MI_REGISTER, RDP_WAIT, READ_ANSWER, READ_REQUEST, REGISTER, WRITE_REQUEST, WRITE_REST,
+    },
+};
+
+/// Nothing answers a read, so the processor waits until the console is turned off.
+pub(crate) const NO_ANSWER: u32 = u32::MAX;
+/// Where the memory ends, and its registers begin.
+const MEMORY_END: u32 = 0x03F0_0000;
+
+/// How many bytes an access has that goes around the caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Size {
+    Byte,
+    Half,
+    Word,
+    Double,
+}
+
+impl Size {
+    fn bytes(self) -> usize {
+        match self {
+            Self::Byte => 1,
+            Self::Half => 2,
+            Self::Word => 4,
+            Self::Double => 8,
+        }
+    }
+
+    /// How far to the left the stored part is in a word on SysAD. The processor is big endian, so the first
+    /// byte is in the highest bits (figure 1-4 of NEC's manual).
+    fn shift(self, address: u32) -> u32 {
+        match self {
+            Self::Byte => (3 - (address & 3)) * 8,
+            Self::Half => (2 - (address & 2)) * 8,
+            Self::Word | Self::Double => 0,
+        }
+    }
+
+    /// **The first 32 bits that the processor drives for a store,** which a device takes whatever the size is. The
+    /// stored part is in its place, and more of the register is to the left of it. It is the high half of 64 bits.
+    ///
+    /// n64brew's pages say that the rest of the register can be seen, but their examples of where it is **contradict each
+    /// other:** the Memory map has both `S0 << 8` and `S0 << 16` for a byte at offset 1. The MIPS Interface page has `<< 8` for that
+    /// byte, and `<< 16` for a halfword at offset 2, where the manual's order has `<< 0`. This is the manual's order.
+    /// **What is to the right of the stored part is 0, as the bits come in from there (a guess).**
+    fn drive(self, address: u32, value: u64) -> u32 {
+        match self {
+            Self::Double => (value >> 32) as u32,
+            _ => (value as u32) << self.shift(address),
+        }
+    }
+
+    /// What the processor takes from the word that a device gives.
+    fn take(self, address: u32, word: u32) -> u64 {
+        let part = word >> self.shift(address);
+        match self {
+            Self::Byte => u64::from(part as u8),
+            Self::Half => u64::from(part as u16),
+            Self::Word | Self::Double => u64::from(part),
+        }
+    }
+}
+
+/// How often the processor had to stop for one kind of event. It is in no state, and changes nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stops {
+    /// What it stopped for.
+    pub name: &'static str,
+    /// How often.
+    pub count: u64,
+    /// How many of its cycles there were since the event before, together.
+    pub cycles: u64,
+}
+
+const NAMES: [&str; 8] =
+    ["RSP", "RDP", "PI", "SI", "PIF", "AI", "line of the picture", "limit of a frame"];
+
+/// One access of the processor that a [`Probe`] noted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Access {
+    /// The processor's cycle.
+    pub at: u64,
+    /// The physical address.
+    pub address: u32,
+    /// How many bytes, or 16 and 32 for lines.
+    pub bytes: u8,
+    /// It was a write.
+    pub write: bool,
+    /// The [`Probe::hash`] after it, which also has the value. **The value itself is not kept.**
+    pub hash: u64,
+}
+
+/// **For developers: notes each access of the processor.** It keeps the time, the address and the size, and a hash of all of it with the
+/// values, so that two runs can be compared. It never keeps a value: it is so that nothing can show the game's code or data. It is no part
+/// of a state, and costs one comparison for each access while it is off.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Probe {
+    /// The accesses, as far as there is room. Those to the main memory are only in the hash, unless `memory` is set.
+    pub accesses: Vec<Access>,
+    /// How many there can be.
+    pub room: usize,
+    /// Note accesses to the main memory too.
+    pub memory: bool,
+    /// A hash of all accesses, with their values.
+    pub hash: u64,
+    /// How many accesses there were, of all kinds.
+    pub count: u64,
+}
+
+impl Probe {
+    fn note(&mut self, at: u64, address: u32, bytes: u8, write: bool, value: u64) {
+        let mut hash = self.hash;
+        for part in [at, u64::from(address), u64::from(bytes) << 1 | u64::from(write), value] {
+            // FNV-1a, 8 bytes at a time
+            hash = (hash ^ part).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        self.hash = hash;
+        self.count += 1;
+        let kept = self.memory || address >= 0x0400_0000;
+        if kept && self.accesses.len() < self.room {
+            self.accesses.push(Access { at, address, bytes, write, hash });
+        }
+    }
+}
+
+pub(crate) struct Bus<P: Parts> {
+    pub(crate) rsp: P::Rsp,
+    pub(crate) rcp: Rcp<P>,
+    stops: [Stops; NAMES.len()],
+    last_stop: u64,
+    pub(crate) probe: Option<Box<Probe>>,
+    /// **For developers:** what [`Rsp::run_to_counted`] counts, when this is there.
+    pub(crate) rsp_counts: Option<RspCounts>,
+    /// **For tests:** the processor stops at each of the RSP's events, and not only at its signals. Nothing may differ but the speed.
+    pub(crate) exact_rsp: bool,
+}
+
+/// Folds bytes into a number, for a probe.
+fn fold(words: &[u32]) -> u64 {
+    words.iter().fold(0, |all: u64, &word| all.rotate_left(17) ^ u64::from(word))
+}
+
+impl<P: Parts> Bus<P> {
+    pub(crate) fn new(rsp: P::Rsp, rcp: Rcp<P>) -> Self {
+        let stops = NAMES.map(|name| Stops { name, ..Stops::default() });
+        let mut new =
+            Self { rsp, rcp, stops, last_stop: 0, probe: None, rsp_counts: None, exact_rsp: false };
+        new.look_at_rsp();
+        new
+    }
+
+    pub(crate) fn region(&self) -> Region {
+        self.rcp.region
+    }
+
+    pub(crate) fn stops(&self) -> &[Stops] {
+        &self.stops
+    }
+
+    /// **When the processor has to stop for the RSP. This is the only place that decides it.** It is when the RSP could next raise its
+    /// interrupt or write to the RDP's registers: what others can see without an access. **Everything else that it does runs late:** it is
+    /// run up to each access of the processor, each event and each state first ([`Bus::run_rsp_to`]).
+    fn rsp_time(&self) -> u64 {
+        let next = if self.exact_rsp { self.rsp.next_event() } else { self.rsp.next_signal() };
+        next.map_or(NEVER, of_rcp)
+    }
+
+    /// Every call to the RSP can change that time.
+    pub(crate) fn look_at_rsp(&mut self) {
+        let time = self.rsp_time();
+        self.rcp.set_event(Event::Rsp, time);
+    }
+
+    /// **The RSP runs up to a time, and at it.** While it does, [`Rcp::now`](crate::rcp::Devices::now) is the time of each of its calls,
+    /// so that what else runs late sees them in their order. It never runs past the time.
+    fn run_rsp_to(&mut self, time: u64) {
+        match &mut self.rsp_counts {
+            None => self.rsp.run_to(time / RCP, &mut self.rcp),
+            Some(counts) => self.rsp.run_to_counted(time / RCP, &mut self.rcp, counts),
+        }
+        let now = &mut self.rcp.devices.now;
+        *now = time.max(*now);
+        self.look_at_rsp();
+    }
+
+    /// The RSP comes up to now.
+    fn run_rsp(&mut self) {
+        self.run_rsp_to(self.rcp.devices.now);
+    }
+
+    /// **Does everything that is due up to a time, in order,** and then it is that time. The RSP comes up to each event first, as it goes
+    /// first at the same time.
+    pub(crate) fn advance(&mut self, time: u64) {
+        while self.rcp.events.next() <= time {
+            let (at, event) = (self.rcp.events.next(), self.rcp.events.first());
+            let stops = &mut self.stops[event as usize];
+            stops.count += 1;
+            stops.cycles += at.saturating_sub(self.last_stop) / PROCESSOR;
+            self.last_stop = at;
+            self.run_rsp_to(at);
+            // The RSP can only bring events in by its signals, which are events too. Its own one has moved on now, and only
+            // what is still due at this time happens.
+            if self.rcp.events.next() == at && self.rcp.events.first() != Event::Rsp {
+                let event = self.rcp.events.first();
+                self.rcp.happen(event);
+            }
+        }
+        self.run_rsp_to(time);
+    }
+
+    /// Brings everything up to now that is left behind. It changes nothing that follows.
+    pub(crate) fn catch_up(&mut self) {
+        self.run_rsp();
+        self.rcp.catch_up();
+    }
+
+    /// The processor has to stop at this cycle.
+    pub(crate) fn stop_at(&self) -> u64 {
+        to_processor(self.rcp.events.next())
+    }
+
+    /// The interrupt pins, with Int0 in bit 0: the MI's, and the reset button's warning on Int2.
+    pub(crate) fn interrupts(&self) -> u8 {
+        u8::from(self.rcp.devices.mi.line()) | u8::from(self.rcp.pif.warns_of_reset()) << 2
+    }
+
+    /// An access begins at this cycle of the processor. It gives the RCP's cycle: its clock is SysAD's.
+    ///
+    /// **Nothing is ever due here.** The processor only uses the bus at cycles before [`Bus::stop_at`], and such a
+    /// cycle begins before the next event.
+    fn arrive(&mut self, at: u64) -> u64 {
+        let time = at * PROCESSOR;
+        debug_assert!(time < self.rcp.events.next(), "an access at or after the stop");
+        debug_assert!(time >= self.rcp.devices.now, "an access before the last event or access");
+        self.run_rsp_to(time);
+        self.rcp.devices.now.div_ceil(RCP)
+    }
+
+    /// How many of its cycles the processor waits until a cycle of the RCP.
+    fn wait(&self, at: u64, until: u64) -> u32 {
+        let cycles = to_processor(of_rcp(until)).saturating_sub(at);
+        u32::try_from(cycles).unwrap_or(NO_ANSWER).min(NO_ANSWER - 1)
+    }
+
+    // How long the memory takes
+
+    /// The memory is asked.
+    fn ask(&mut self, at: u64, address: u32, bytes: u32, write: bool) -> u64 {
+        self.rcp.run_rdp();
+        let devices = &mut self.rcp.devices;
+        let wait = if devices.dpc.busy(at) { RDP_WAIT } else { 0 };
+        devices.bank.channel.short(at + wait, address, bytes, write)
+    }
+
+    /// A read, until this many words of it were on SysAD. The first ones come while the others are still being read.
+    fn read_time(&mut self, at: u64, start: u64, address: u32, bytes: u32, words: u64) -> u32 {
+        let done = self.ask(start + READ_REQUEST, address, bytes, false);
+        let first = done - u64::from(bytes.div_ceil(8) - 1);
+        self.wait(at, first + READ_ANSWER + words)
+    }
+
+    /// A write, until the next access can begin.
+    fn write_time(&mut self, at: u64, start: u64, address: u32, bytes: u32) -> u32 {
+        let done = self.ask(start + WRITE_REQUEST, address, bytes, true);
+        self.wait(at, done + WRITE_REST)
+    }
+
+    // The memory, with the MI's modes
+
+    /// Reads memory. **Guesses:** with EBus mode, the other 28 bits are 0. With upper mode, the word at a multiple of 8 is
+    /// read. It does nothing to 64 bits, and neither does the mode for repeated writes to any read.
+    fn read_memory(&mut self, address: u32, size: Size) -> u64 {
+        if self.rcp.devices.mi.plain() {
+            let mut data = [0; 8];
+            let bytes = size.bytes();
+            self.rcp.read_memory(address, &mut data[8 - bytes..]);
+            return u64::from_be_bytes(data);
+        }
+        if self.rcp.devices.mi.ebus {
+            self.rcp.run_rdp();
+            let Rcp { memory, devices, .. } = &mut self.rcp;
+            let mut read = |address| u32::from(memory.ninth(&mut devices.bank, address));
+            return match size {
+                Size::Double => u64::from(read(address)) << 32 | u64::from(read(address + 4)),
+                _ => size.take(address, read(address & !3)),
+            };
+        }
+        let mut data = [0; 8];
+        self.rcp.read_memory(address & !7, &mut data);
+        let both = u64::from_be_bytes(data);
+        match size {
+            Size::Double => both,
+            _ if self.rcp.devices.mi.upper || address & 4 == 0 => {
+                size.take(address, (both >> 32) as u32)
+            }
+            _ => size.take(address, both as u32),
+        }
+    }
+
+    /// Writes bytes of memory. `words` is all that the processor drove for the 8 bytes that they are in. **Guess:** in EBus mode,
+    /// the bytes are written too, and upper mode does nothing to a write.
+    fn write_memory(&mut self, address: u32, data: &[u8], words: u64) {
+        self.rcp.write_memory(address, data);
+        if self.rcp.devices.mi.ebus {
+            let Rcp { memory, devices, .. } = &mut self.rcp;
+            for (place, shift) in [(address & !7, 32), (address | 7, 0)] {
+                let place = place & !3;
+                let mask = (0..4).fold(0, |mask, byte| {
+                    let stored = (place + byte).wrapping_sub(address) < data.len() as u32;
+                    mask | u8::from(stored) << (3 - byte)
+                });
+                if mask != 0 {
+                    let bits = (words >> shift) as u8 & 0xF;
+                    memory.set_ninth(&mut devices.bank, place, bits, mask);
+                }
+            }
+        }
+    }
+
+    /// Repeats 8 bytes, and gives how many bytes the RI sends.
+    fn repeat(&mut self, address: u32, pattern: u64) -> u32 {
+        let (range, octbytes) = self.rcp.devices.mi.repeated(address);
+        let pattern = pattern.to_be_bytes();
+        let mut data = [0; 128];
+        let length = range.clone().count().min(data.len());
+        for (byte, place) in data[..length].iter_mut().zip(range) {
+            *byte = pattern[(place & 7) as usize];
+        }
+        if length > 0 {
+            self.rcp.write_memory(address, &data[..length]);
+        }
+        octbytes * 8
+    }
+
+    // The memory's registers
+
+    /// Reads one. The chip's 4 bytes are the first ones of 8, so a register that is not at a multiple of 8 needs
+    /// upper mode. **Guess:** the others are 0.
+    fn read_chip(&mut self, address: u32, size: Size) -> u64 {
+        let Bank { chips, ri, .. } = &mut self.rcp.devices.bank;
+        let word = chips.read(address).unwrap_or_else(|| {
+            ri.note(crate::rdram::NO_CHIP);
+            0
+        });
+        match size {
+            Size::Double => u64::from(word) << 32,
+            _ if self.rcp.devices.mi.upper || address & 4 == 0 => size.take(address, word),
+            _ => 0,
+        }
+    }
+
+    /// Writes one, or several.
+    fn write_chip(&mut self, address: u32, size: Size, value: u64) {
+        let mi = &mut self.rcp.devices.mi;
+        let word = u64::from(size.drive(address, value));
+        let (words, sent) = if mi.repeat {
+            let words = if size == Size::Double { value } else { word << 32 | word };
+            (words, mi.repeated(address).1 as usize * 8)
+        } else if size == Size::Double {
+            (value, 8)
+        } else if mi.upper || address & 4 == 0 {
+            (word << 32, 8)
+        } else {
+            (word, 8)
+        };
+        let bytes = words.to_be_bytes();
+        let sent = |at: usize| if at < sent { bytes[at % 8] } else { 0 };
+        self.rcp.devices.bank.chips.write(address, sent);
+    }
+
+    // Devices
+
+    /// Reads 32 bits of a device, and says how long that takes. Nothing answers 64 bits, and some addresses.
+    fn read_device(&mut self, at: u64, start: u64, address: u32) -> (u32, u32) {
+        match address >> 20 {
+            0x040 if address & 0xF_FFFF < 0xC_0000 => {
+                self.run_rsp();
+                let cycle = self.rcp.cycle();
+                let word = self.rsp.read(cycle, address, &mut self.rcp);
+                self.look_at_rsp();
+                (word, REGISTER)
+            }
+            0x043 => (self.rcp.read_register(address), MI_REGISTER),
+            0x041 | 0x042 | 0x044..=0x048 => (self.rcp.read_register(address), REGISTER),
+            0x1FC => {
+                let (word, until) = self.rcp.read_pif(address);
+                (word, self.wait(at, until))
+            }
+            0x050..=0x7FF => {
+                let (word, time) = self.rcp.read_bus(address);
+                (word, time.map_or(REGISTER, |time| self.wait(at, start + time)))
+            }
+            _ => (0, NO_ANSWER),
+        }
+    }
+
+    /// Writes 32 bits of a device. **Where nothing answers, the write is lost.** n64brew's Memory map says that it stops the
+    /// processor in the RCP's own addresses, and that it is ignored from 80000000 on. What the processor does when a
+    /// write gets no answer is not known, so it goes on (a guess).
+    fn write_device(&mut self, address: u32, word: u32) -> u32 {
+        match address >> 20 {
+            0x040 if address & 0xF_FFFF < 0xC_0000 => {
+                self.run_rsp();
+                let cycle = self.rcp.cycle();
+                let halted = self.rsp.halted();
+                self.rsp.write(cycle, address, word, &mut self.rcp);
+                self.rcp.activity.rsp_tasks += u64::from(halted && !self.rsp.halted());
+                self.look_at_rsp();
+            }
+            0x041 => {
+                // Commands can be in DMEM, as the RSP left it until now
+                self.run_rsp();
+                let cycle = self.rcp.cycle();
+                let dmem = self.rsp.dmem(cycle, &mut self.rcp);
+                self.look_at_rsp();
+                let register = (address >> 2 & 7) as u8;
+                self.rcp.write_dpc(cycle, register, word, &dmem);
+            }
+            0x043 => {
+                self.rcp.write_register(address, word);
+                return MI_REGISTER;
+            }
+            0x042 | 0x044..=0x048 => self.rcp.write_register(address, word),
+            0x1FC => self.rcp.write_pif(address, word),
+            0x050..=0x7FF => self.rcp.write_bus(address, word),
+            _ => {}
+        }
+        REGISTER
+    }
+
+    // What the processor calls
+
+    /// Reads, and gives the value in the low bits and how many cycles pass until all of it was on SysAD, or [`NO_ANSWER`].
+    pub(crate) fn read(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
+        let (value, cycles) = self.read_inner(at, address, size);
+        if let Some(probe) = &mut self.probe {
+            probe.note(at, address, size.bytes() as u8, false, value);
+        }
+        if cycles == NO_ANSWER {
+            self.rcp.activity.no_answer(address);
+        }
+        (value, cycles)
+    }
+
+    fn read_inner(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
+        let start = self.arrive(at);
+        if address < 0x0400_0000 {
+            let value = if address < MEMORY_END {
+                self.read_memory(address, size)
+            } else {
+                self.read_chip(address, size)
+            };
+            let bytes = size.bytes() as u32;
+            let words = u64::from(bytes.div_ceil(4));
+            return (value, self.read_time(at, start, address, bytes, words));
+        }
+        if size == Size::Double {
+            return (0, NO_ANSWER);
+        }
+        let (word, cycles) = self.read_device(at, start, address);
+        // A device gives its 32 bits. The PI's begin at the address itself, as it only leaves out its lowest bit. So 16 bits that are not
+        // at a multiple of 4 come from the next ones, as the Memory map says.
+        (size.take(address, word), cycles)
+    }
+
+    /// Writes, and gives how many cycles pass until the next access can begin. `value` is the whole register.
+    pub(crate) fn write(&mut self, at: u64, address: u32, size: Size, value: u64) -> u32 {
+        if let Some(probe) = &mut self.probe {
+            probe.note(at, address, size.bytes() as u8, true, value);
+        }
+        let start = self.arrive(at);
+        if address >= 0x0400_0000 {
+            return self.write_device(address, size.drive(address, value));
+        }
+        let mut bytes = size.bytes() as u32;
+        if address >= MEMORY_END {
+            self.write_chip(address, size, value);
+        } else if self.rcp.devices.mi.repeat {
+            let word = u64::from(size.drive(address, value));
+            let pattern = if size == Size::Double { value } else { word << 32 | word };
+            bytes = self.repeat(address, pattern);
+        } else {
+            let data = value.to_be_bytes();
+            let word = u64::from(size.drive(address, value));
+            let words = if size == Size::Double { value } else { word << 32 | word };
+            self.write_memory(address, &data[8 - size.bytes()..], words);
+        }
+        self.write_time(at, start, address, bytes)
+    }
+
+    /// Writes the bytes of the 8 at `address & !7` that are in `mask`, with the first one in its highest bit. They are all in
+    /// one word. **Guess:** a device gets all 32 bits of that word, also those outside of the mask, as it does for
+    /// other stores. No page has this case. A repeated write repeats the word.
+    pub(crate) fn write_masked(&mut self, at: u64, address: u32, value: u64, mask: u8) -> u32 {
+        if let Some(probe) = &mut self.probe {
+            probe.note(at, address, mask.count_ones() as u8, true, value & u64::from(mask));
+        }
+        let start = self.arrive(at);
+        let second = mask & 0xF0 == 0;
+        let word = if second { value as u32 } else { (value >> 32) as u32 };
+        let place = address & !7 | if second { 4 } else { 0 };
+        if address >= 0x0400_0000 {
+            return self.write_device(place, word);
+        }
+        let first = mask.leading_zeros();
+        let address = address & !7 | (first & 7);
+        let mut bytes = mask.count_ones();
+        if address >= MEMORY_END {
+            self.write_chip(place, Size::Word, word.into());
+        } else if self.rcp.devices.mi.repeat {
+            bytes = self.repeat(address, u64::from(word) << 32 | u64::from(word));
+        } else {
+            let data = value.to_be_bytes();
+            for byte in (0..8).filter(|byte| mask << byte & 0x80 != 0) {
+                let place = address & !7 | byte as u32;
+                self.write_memory(place, &data[byte..=byte], value);
+            }
+        }
+        self.write_time(at, start, address, bytes)
+    }
+
+    /// Fills a line of a cache: 4 words for data, until the first two are there, or 8 for instructions, until all are.
+    /// **Only the memory answers this,** and not its registers (a guess for these).
+    pub(crate) fn read_line(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
+        let cycles = self.read_line_inner(at, address, line);
+        if let Some(probe) = &mut self.probe {
+            probe.note(at, address, line.len() as u8 * 4, false, fold(line));
+        }
+        if cycles == NO_ANSWER {
+            self.rcp.activity.no_answer(address);
+        }
+        cycles
+    }
+
+    fn read_line_inner(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
+        let start = self.arrive(at);
+        if address >= MEMORY_END {
+            return NO_ANSWER;
+        }
+        let mut data = [0; 32];
+        let data = &mut data[..line.len().min(8) * 4];
+        self.rcp.read_memory(address, data);
+        for (word, bytes) in line.iter_mut().zip(data.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        let words = if line.len() > 4 { 8 } else { 2 };
+        let length = data.len() as u32;
+        self.read_time(at, start, address, length, words)
+    }
+
+    /// Writes back a line of the data cache. **Outside of the memory, it is lost,** as other writes that nothing answers.
+    pub(crate) fn write_line(&mut self, at: u64, address: u32, line: &[u32; 4]) -> u32 {
+        if let Some(probe) = &mut self.probe {
+            probe.note(at, address, 16, true, fold(line));
+        }
+        let start = self.arrive(at);
+        if address >= MEMORY_END {
+            return REGISTER;
+        }
+        let mut bytes = 16;
+        if self.rcp.devices.mi.repeat {
+            // Only the last 8 bytes are kept, as the MIPS Interface page says
+            let pattern = u64::from(line[2]) << 32 | u64::from(line[3]);
+            bytes = self.repeat(address, pattern);
+        } else {
+            let pairs = [(line[0], line[1]), (line[2], line[3])];
+            for ((first, second), place) in pairs.into_iter().zip([0, 8]) {
+                let words = u64::from(first) << 32 | u64::from(second);
+                self.write_memory(address + place, &words.to_be_bytes(), words);
+            }
+        }
+        self.write_time(at, start, address, bytes)
+    }
+
+    // States
+
+    /// What a state has of the bus's counters: nothing. They start again after it was loaded.
+    pub(crate) fn loaded(&mut self) {
+        self.last_stop = self.rcp.devices.now;
+        self.rcp.find_events();
+        self.look_at_rsp();
+    }
+}

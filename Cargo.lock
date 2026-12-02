@@ -58,3 +58,10 @@ dependencies = [
  "n64-rsp",
  "n64-vr4300",
 ]
+
+[[package]]
+name = "n64emu-dev"
+version = "0.1.0"
+dependencies = [
+ "n64emu-core",
+]

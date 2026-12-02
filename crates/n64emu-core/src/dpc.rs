@@ -1,0 +1,613 @@
+//! The RDP's command interface (DPC): its registers, how commands are fetched, and how long they take.
+//!
+//! **Sources:** n64brew's Reality Display Processor/Interface page for the registers, and Appendix A of
+//! US patent 6,331,856 for the commands that are looked at here. **How long commands take is a guess.** It only makes
+//! time grow with the work, and is never how long a GPU takes.
+//!
+//! Commands are fetched into a buffer at their own times. **It is as if this ran all the time:** [`Dpc::run_to`] is called
+//! before anything could tell, and before the memory is changed that a command could still be fetched from. Commands in
+//! the RSP's data memory are copied when DPC_END is written. So what is written there later does not change them, which is
+//! a guess. Programs that look at DPC_CURRENT first do not depend on it.
+
+use forge_state::{StateIo, Stateful, state_struct};
+
+use crate::{
+    time::NEVER,
+    timing::{COMMAND_BATCH, COMMAND_BUFFER, COMMAND_LINE, COMMAND_WORD, FILLED_DOTS, SYNC_FULL},
+};
+
+/// The most words that a command has.
+const LONGEST: usize = 22;
+/// The words of DMEM.
+const DMEM: usize = 512;
+const SYNC: u8 = 0x29;
+
+/// Bits of DPC_STATUS.
+const XBUS: u32 = 1;
+const FREEZE: u32 = 2;
+const FLUSH: u32 = 4;
+
+/// What [`Dpc::run_to`] needs of the console.
+pub(crate) trait Fetch {
+    /// How many words a command has that starts with this one.
+    fn length(first: u64) -> usize;
+    /// Reads words from RDRAM, and says when they are there.
+    fn fetch(&mut self, at: u64, address: u32, words: &mut [u64]) -> u64;
+    /// A command starts.
+    fn start(&mut self, at: u64, words: &[u64]);
+    /// A full sync is done.
+    fn synced(&mut self);
+}
+
+/// A counter of cycles in which something was busy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Busy {
+    /// All cycles up to `until`, which can be in the future, as what was started will end then.
+    count: u64,
+    until: u64,
+}
+state_struct!(Busy { count, until });
+
+impl Busy {
+    fn start(&mut self, at: u64, cycles: u64) {
+        self.count += cycles;
+        self.until = at + cycles;
+    }
+
+    fn read(&self, now: u64) -> u32 {
+        (self.count.wrapping_sub(self.until.saturating_sub(now)) & 0xFF_FFFF) as u32
+    }
+
+    fn clear(&mut self, now: u64) {
+        self.count = self.until.saturating_sub(now);
+    }
+}
+
+/// What is drawn to, and how. Both only change how long commands take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Drawing {
+    /// 0: one cycle for each dot, 1: two, 2: copy, 3: fill.
+    cycle_type: u8,
+    /// The scissor box: left, top, right and bottom, in quarters of a dot.
+    scissor: [u16; 4],
+}
+state_struct!(Drawing { cycle_type, scissor });
+
+/// Takes bits out of a command's word.
+fn bits(word: u64, low: u32, count: u32) -> i64 {
+    (word >> low & ((1 << count) - 1)) as i64
+}
+
+/// The same, with a sign.
+fn signed(word: u64, low: u32, count: u32) -> i64 {
+    bits(word, low, count) << (64 - count) >> (64 - count)
+}
+
+impl Drawing {
+    fn size(&self) -> [i64; 2] {
+        let [left, top, right, bottom] = self.scissor.map(i64::from);
+        [right - left, bottom - top].map(|size| size.max(0))
+    }
+
+    /// How long a number of dots takes, in this many lines. Both are in 16ths, as each side is in quarters.
+    fn dots(&self, dots: i64, lines: i64) -> u64 {
+        let dots = (dots.max(0) as u64).div_ceil(16);
+        let time = match self.cycle_type {
+            0 => dots,
+            1 => dots * 2,
+            _ => dots.div_ceil(FILLED_DOTS),
+        };
+        time + COMMAND_LINE * (lines.max(0) as u64).div_ceil(4)
+    }
+
+    /// A rectangle, cut off at the scissor box. Which corner comes first does not matter here.
+    fn rectangle(&self, word: u64) -> u64 {
+        let side = |a: i64, b: i64, low: u16, high: u16| {
+            (a.max(b).min(high.into()) - a.min(b).max(low.into())).max(0)
+        };
+        let [left, top, right, bottom] = self.scissor;
+        let width = side(bits(word, 44, 12), bits(word, 12, 12), left, right);
+        let height = side(bits(word, 32, 12), bits(word, 0, 12), top, bottom);
+        // In these two, the last row and column are drawn too
+        let more = if self.cycle_type >= 2 && width * height > 0 { 4 } else { 0 };
+        self.dots((width + more) * (height + more), height + more)
+    }
+
+    /// About how many dots a triangle has: its width at three heights. It is not cut off exactly, but is at most as
+    /// large as the scissor box.
+    fn triangle(&self, words: &[u64]) -> u64 {
+        let &[y, low, high, middle, ..] = words else { return 0 };
+        let [y_low, y_middle, y_high] = [32, 16, 0].map(|bit| signed(y, bit, 14));
+        // Coordinates have 16 bits of fraction, and slopes are for a line, so for 4 steps of y
+        let edge = |word: u64| (signed(word, 32, 32), signed(word, 0, 32));
+        let at = |(x, slope): (i64, i64), steps: i64| x + slope * steps / 4;
+        let [size_x, size_y] = self.size();
+        let width = |a: i64, b: i64| ((a - b).abs() >> 14).min(size_x);
+        let top = (y_middle - y_high).max(0);
+        let bottom = (y_low - y_middle.max(y_high)).max(0);
+        let (major, upper, lower) = (edge(high), edge(middle), edge(low));
+        let dots = (width(upper.0, major.0) + width(at(upper, top), at(major, top))) * top
+            + (width(lower.0, at(major, top)) + width(at(lower, bottom), at(major, top + bottom)))
+                * bottom;
+        self.dots((dots / 2).min(size_x * size_y), (top + bottom).min(size_y))
+    }
+
+    /// How long a command takes, and how much of it is loading texture memory. It also takes what it sets.
+    fn time(&mut self, words: &[u64]) -> (u64, u64) {
+        let first = words[0];
+        let own = words.len() as u64 * COMMAND_WORD;
+        // Loads are counted as 16 bits for each texel, as the sizes of the textures are not kept here
+        let load = |texels: i64| (texels.max(0) as u64).div_ceil(4);
+        let loaded = match bits(first, 56, 6) {
+            0x30 => load(bits(first, 14, 10) - bits(first, 46, 10) + 1),
+            0x33 => load(bits(first, 12, 12) - bits(first, 44, 12) + 1),
+            0x34 => {
+                let width = bits(first, 14, 10) - bits(first, 46, 10) + 1;
+                let height = bits(first, 2, 10) - bits(first, 34, 10) + 1;
+                load(width.max(0)) * height.max(0) as u64
+            }
+            _ => 0,
+        };
+        let drawn = match bits(first, 56, 6) {
+            0x08..=0x0F => self.triangle(words),
+            0x24 | 0x25 | 0x36 => self.rectangle(first),
+            0x29 => SYNC_FULL,
+            0x2D => {
+                self.scissor = [44, 32, 12, 0].map(|bit| bits(first, bit, 12) as u16);
+                0
+            }
+            0x2F => {
+                self.cycle_type = bits(first, 52, 2) as u8;
+                0
+            }
+            _ => 0,
+        };
+        (own + loaded + drawn, loaded)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Dpc {
+    start: u32,
+    end: u32,
+    start_pending: bool,
+    end_pending: bool,
+    /// XBUS, FREEZE and FLUSH.
+    modes: u32,
+    /// The transfer: where it is, and where it ends.
+    current: u32,
+    stop: u32,
+    /// When the next fetch can start: the last one has arrived, there is room, and there is something to fetch.
+    fetch_from: u64,
+
+    /// The buffer, from the oldest word on.
+    buffer: [u64; COMMAND_BUFFER],
+    first: usize,
+    count: usize,
+    /// How many of the words came last, and when they are there.
+    fresh: usize,
+    arrival: u64,
+
+    /// When the last command that started is done, and commands can start again after FREEZE.
+    done: u64,
+    thawed: u64,
+    /// The last command that started is a full sync, and it is not done.
+    syncing: bool,
+    drawing: Drawing,
+
+    clock_from: u64,
+    commands: Busy,
+    loads: Busy,
+    /// How long the pipeline was busy before the last time, and since when it is now.
+    pipe: u64,
+    pipe_since: Option<u64>,
+
+    /// What DMEM had where commands are, when they were given.
+    dmem: Box<[u64; DMEM]>,
+    /// When [`Dpc::run_to`] next has something to do. It follows from the rest.
+    next: u64,
+}
+
+impl Default for Dpc {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            start_pending: false,
+            end_pending: false,
+            modes: 0,
+            current: 0,
+            stop: 0,
+            fetch_from: 0,
+            buffer: [0; COMMAND_BUFFER],
+            first: 0,
+            count: 0,
+            fresh: 0,
+            arrival: 0,
+            done: 0,
+            thawed: 0,
+            syncing: false,
+            drawing: Drawing::default(),
+            clock_from: 0,
+            commands: Busy::default(),
+            loads: Busy::default(),
+            pipe: 0,
+            pipe_since: None,
+            dmem: Box::new([0; DMEM]),
+            next: NEVER,
+        }
+    }
+}
+
+impl Stateful for Dpc {
+    fn state(&mut self, io: &mut StateIo) {
+        let Self {
+            start,
+            end,
+            start_pending,
+            end_pending,
+            modes,
+            current,
+            stop,
+            fetch_from,
+            buffer,
+            first,
+            count,
+            fresh,
+            arrival,
+            done,
+            thawed,
+            syncing,
+            drawing,
+            clock_from,
+            commands,
+            loads,
+            pipe,
+            pipe_since,
+            dmem,
+            next: _,
+        } = self;
+        start.state(io);
+        end.state(io);
+        start_pending.state(io);
+        end_pending.state(io);
+        modes.state(io);
+        current.state(io);
+        stop.state(io);
+        fetch_from.state(io);
+        buffer.state(io);
+        first.state(io);
+        count.state(io);
+        fresh.state(io);
+        arrival.state(io);
+        done.state(io);
+        thawed.state(io);
+        syncing.state(io);
+        drawing.state(io);
+        clock_from.state(io);
+        commands.state(io);
+        loads.state(io);
+        pipe.state(io);
+        pipe_since.state(io);
+        dmem.state(io);
+    }
+}
+
+/// What happens next.
+enum Step {
+    Synced,
+    Start(usize),
+    Fetch,
+}
+
+impl Dpc {
+    fn frozen(&self) -> bool {
+        self.modes & FREEZE != 0
+    }
+
+    /// The transfer has something left. **Guess:** it has nothing when its end is before where it is.
+    fn fetching(&self) -> bool {
+        self.current < self.stop
+    }
+
+    fn word(&self, at: usize) -> u64 {
+        self.buffer[(self.first + at) % COMMAND_BUFFER]
+    }
+
+    /// The length of the command at a place in the buffer, if all of it is there, and when it can start.
+    fn command<F: Fetch>(&self, at: usize, done: u64) -> Option<(usize, u64)> {
+        let left = self.count.checked_sub(at).filter(|&left| left > 0)?;
+        let length = F::length(self.word(at)).clamp(1, LONGEST);
+        let fresh = at + length > self.count - self.fresh;
+        (length <= left).then(|| {
+            let arrived = if fresh { self.arrival } else { 0 };
+            (length, done.max(self.thawed).max(arrived))
+        })
+    }
+
+    fn step<F: Fetch>(&self) -> Option<(u64, Step)> {
+        if self.syncing {
+            // **Guess:** what comes after a full sync waits for it, and is still fetched
+            let fetch = self.fetch_time().filter(|&at| at < self.done);
+            return Some(match fetch {
+                Some(at) => (at, Step::Fetch),
+                None => (self.done, Step::Synced),
+            });
+        }
+        let start = if self.frozen() { None } else { self.command::<F>(0, self.done) };
+        match (start, self.fetch_time()) {
+            (Some((length, at)), fetch) if fetch.is_none_or(|fetch| at <= fetch) => {
+                Some((at, Step::Start(length)))
+            }
+            (_, Some(at)) => Some((at, Step::Fetch)),
+            (Some(_) | None, None) => None,
+        }
+    }
+
+    /// When the next words are fetched, if there are any and there is room.
+    fn fetch_time(&self) -> Option<u64> {
+        let room = COMMAND_BUFFER - self.count >= COMMAND_BATCH;
+        (self.fetching() && room && !self.frozen()).then(|| self.fetch_from.max(self.arrival))
+    }
+
+    /// When [`Dpc::run_to`] has something to do. Nobody has to call it before that.
+    pub(crate) fn next(&self) -> u64 {
+        self.next
+    }
+
+    /// Finds [`Dpc::next`]. It is needed after a state was loaded, and is done by all others.
+    pub(crate) fn find_next<F: Fetch>(&mut self) {
+        self.next = self.step::<F>().map_or(NEVER, |(at, _)| at);
+    }
+
+    /// **When a full sync could be done next.** It is not before all commands in the buffer are, if none of them is
+    /// one, as what is fetched later comes after them.
+    pub(crate) fn next_sync<F: Fetch>(&self) -> u64 {
+        if self.syncing {
+            return self.done;
+        }
+        let Some((next, _)) = self.step::<F>() else { return NEVER };
+        if self.frozen() {
+            return NEVER;
+        }
+        let (mut at, mut done, mut drawing) = (0, self.done, self.drawing);
+        let mut words = [0; LONGEST];
+        while let Some((length, start)) = self.command::<F>(at, done) {
+            let words = &mut words[..length];
+            for (word, place) in words.iter_mut().zip(at..) {
+                *word = self.word(place);
+            }
+            done = start + drawing.time(words).0;
+            if bits(words[0], 56, 6) == i64::from(SYNC) {
+                return done;
+            }
+            at += length;
+        }
+        if self.fetching() { next.max(done) } else { NEVER }
+    }
+
+    /// Does all that happens up to this time.
+    pub(crate) fn run_to<F: Fetch>(&mut self, time: u64, bus: &mut F) {
+        while self.next <= time {
+            let Some((at, step)) = self.step::<F>() else { break };
+            match step {
+                Step::Synced => {
+                    self.syncing = false;
+                    if let Some(since) = self.pipe_since.take() {
+                        self.pipe += at - since;
+                    }
+                    bus.synced();
+                }
+                Step::Start(length) => self.start_command(at, length, bus),
+                Step::Fetch => self.fetch(at, bus),
+            }
+            self.find_next::<F>();
+        }
+    }
+
+    fn start_command<F: Fetch>(&mut self, at: u64, length: usize, bus: &mut F) {
+        let mut words = [0; LONGEST];
+        let words = &mut words[..length];
+        for (word, place) in words.iter_mut().zip(0..) {
+            *word = self.word(place);
+        }
+        let (cycles, loading) = self.drawing.time(words);
+        let room = COMMAND_BUFFER - self.count >= COMMAND_BATCH;
+        self.first = (self.first + length) % COMMAND_BUFFER;
+        self.count -= length;
+        self.fresh = self.fresh.min(self.count);
+        if !room {
+            self.fetch_from = self.fetch_from.max(at);
+        }
+        self.done = at + cycles;
+        self.commands.start(at, cycles);
+        self.pipe_since.get_or_insert(at);
+        if loading > 0 {
+            self.loads.start(at, cycles);
+        }
+        self.syncing = bits(words[0], 56, 6) == i64::from(SYNC);
+        bus.start(at, words);
+    }
+
+    fn fetch<F: Fetch>(&mut self, at: u64, bus: &mut F) {
+        let left = ((self.stop - self.current) / 8) as usize;
+        let mut words = [0; COMMAND_BATCH];
+        let words = &mut words[..left.min(COMMAND_BATCH)];
+        self.arrival = if self.modes & XBUS == 0 {
+            bus.fetch(at, self.current, words)
+        } else {
+            for (word, place) in words.iter_mut().zip((self.current / 8) as usize..) {
+                *word = self.dmem[place % DMEM];
+            }
+            // **Guess:** the bus from DMEM moves 8 bytes in a cycle
+            at + words.len() as u64
+        };
+        for &word in &*words {
+            self.buffer[(self.first + self.count) % COMMAND_BUFFER] = word;
+            self.count += 1;
+        }
+        self.fresh = words.len();
+        self.current += words.len() as u32 * 8;
+        self.pipe_since.get_or_insert(at);
+        self.begin_pending(at);
+    }
+
+    /// The transfer that waits begins, if it can.
+    fn begin_pending(&mut self, at: u64) {
+        if self.end_pending && !self.fetching() && self.modes & (FREEZE | FLUSH) == 0 {
+            (self.current, self.stop) = (self.start, self.end);
+            (self.start_pending, self.end_pending) = (false, false);
+            self.fetch_from = self.fetch_from.max(at);
+        }
+    }
+
+    /// Copies what DMEM has for a transfer.
+    fn copy(&mut self, from: u32, to: u32, dmem: &[u8; 4096]) {
+        for at in (from / 8..to / 8).take(DMEM) {
+            let place = at as usize % DMEM;
+            let word = dmem.as_chunks::<8>().0[place];
+            self.dmem[place] = u64::from_be_bytes(word);
+        }
+    }
+
+    /// Reads a register. It has been run up to now.
+    pub(crate) fn read(&self, now: u64, register: u8) -> u32 {
+        match register & 7 {
+            0 => self.start,
+            1 => self.end,
+            2 => self.current,
+            3 => {
+                let commands = self.count > 0 || self.done > now;
+                let pipe = self.pipe_since.is_some();
+                let loads = self.loads.until > now;
+                let room = COMMAND_BUFFER - self.count >= COMMAND_BATCH;
+                // **Guesses:** DMA_BUSY is a transfer that has something left, CBUF_READY is room in the buffer, and GCLK
+                // is the same as PIPE_BUSY, as no waits for the memory are known here
+                self.modes
+                    | u32::from(pipe) << 3
+                    | u32::from(loads) << 4
+                    | u32::from(pipe) << 5
+                    | u32::from(commands) << 6
+                    | u32::from(room) << 7
+                    | u32::from(self.fetching()) << 8
+                    | u32::from(self.end_pending) << 9
+                    | u32::from(self.start_pending) << 10
+            }
+            4 => (now.wrapping_sub(self.clock_from) & 0xFF_FFFF) as u32,
+            5 => self.commands.read(now),
+            6 => {
+                let running = self.pipe_since.map_or(0, |since| now - since);
+                ((self.pipe + running) & 0xFF_FFFF) as u32
+            }
+            _ => self.loads.read(now),
+        }
+    }
+
+    /// Writes a register. It has been run up to now. What this starts happens in the next cycle at the earliest, so
+    /// that it comes after everything that happens now.
+    pub(crate) fn write<F: Fetch>(
+        &mut self,
+        now: u64,
+        register: u8,
+        value: u32,
+        dmem: &[u8; 4096],
+    ) {
+        let next = now + 1;
+        match register & 7 {
+            0 => {
+                self.start = value & 0xFF_FFF8;
+                self.start_pending = true;
+            }
+            1 => {
+                let before = if self.start_pending { self.start } else { self.stop };
+                // While a transfer waits, all of it is copied again
+                self.end = value & 0xFF_FFF8;
+                if self.modes & XBUS != 0 {
+                    self.copy(before, self.end, dmem);
+                }
+                if self.start_pending {
+                    self.end_pending = true;
+                    self.begin_pending(next);
+                } else if self.modes & FLUSH == 0 {
+                    self.stop = self.end;
+                    self.fetch_from = self.fetch_from.max(next);
+                }
+            }
+            3 => self.write_status(now, value, dmem),
+            _ => {}
+        }
+        self.find_next::<F>();
+    }
+
+    fn write_status(&mut self, now: u64, value: u32, dmem: &[u8; 4096]) {
+        let before = self.modes;
+        for bit in 0..3 {
+            // **Guess:** as in the MI, setting and clearing at the same time changes nothing
+            match value >> (bit * 2) & 3 {
+                1 => self.modes &= !(1 << bit),
+                2 => self.modes |= 1 << bit,
+                _ => {}
+            }
+        }
+        let (set, cleared) = (self.modes & !before, before & !self.modes);
+        if set & XBUS != 0 {
+            *self.dmem = std::array::from_fn(|at| u64::from_be_bytes(dmem.as_chunks::<8>().0[at]));
+        }
+        if self.modes & FLUSH != 0 {
+            // **Guess:** what waits is gone too, and what is in the buffer is not
+            self.stop = self.current;
+            (self.start_pending, self.end_pending) = (false, false);
+        }
+        if cleared & (FREEZE | FLUSH) != 0 {
+            // **Guess:** a command that had started went on while it was frozen
+            if cleared & FREEZE != 0 {
+                self.thawed = now + 1;
+            }
+            self.fetch_from = self.fetch_from.max(now + 1);
+            self.begin_pending(now + 1);
+        }
+        if value & 1 << 6 != 0 {
+            self.loads.clear(now);
+        }
+        if value & 1 << 7 != 0 {
+            self.pipe = 0;
+            if let Some(since) = &mut self.pipe_since {
+                *since = now;
+            }
+        }
+        if value & 1 << 8 != 0 {
+            self.commands.clear(now);
+        }
+        if value & 1 << 9 != 0 {
+            self.clock_from = now;
+        }
+    }
+
+    /// The RDP is drawing or loading.
+    pub(crate) fn busy(&self, now: u64) -> bool {
+        self.done > now
+    }
+
+    /// Whether it can be like this at this time, after it was run up to then.
+    pub(crate) fn is_sane(&self, now: u64) -> bool {
+        // A command draws at most a whole box of 1024 by 1024 dots, with two cycles for each of them
+        let last = now + (1 << 32);
+        [self.start, self.end, self.current, self.stop].iter().all(|a| a & !0xFF_FFF8 == 0)
+            && self.modes & !(XBUS | FREEZE | FLUSH) == 0
+            && self.first < COMMAND_BUFFER
+            && self.count <= COMMAND_BUFFER
+            && self.fresh <= self.count.min(COMMAND_BATCH)
+            && [self.fetch_from, self.arrival, self.done, self.thawed].iter().all(|&at| at <= last)
+            && (!self.syncing || self.done > now)
+            && self.drawing.cycle_type < 4
+            && self.drawing.scissor.iter().all(|&side| side < 0x1000)
+            && self.clock_from <= now
+            && [self.commands, self.loads].iter().all(|b| b.until <= last && b.count <= last)
+            && self.pipe <= now
+            // A fetch that a write just started comes one cycle later
+            && self.pipe_since.is_none_or(|since| since <= now)
+    }
+}
+
+#[cfg(test)]
+mod tests;

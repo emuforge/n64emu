@@ -1,0 +1,760 @@
+//! The RCP but for the RSP and the RDP's inside: all its devices, what happens by itself, and the registers.
+//!
+//! [`Rcp::now`] is the time of what happens now, and never goes back. Everything that is due before it has happened.
+
+use forge_state::{StateIo, Stateful};
+
+use crate::{
+    Counter, Pad, Region,
+    ai::Ai,
+    dpc::{Dpc, Fetch},
+    memory::{Bank, Memory},
+    mi::{Interrupt, Mi},
+    parts::{Cartridge, Parts, Pif, PifEvent, Rdp, RspBus},
+    pi::{BLOCK, Direction, Pi, Stage},
+    si::{Job, PIF_BLOCK, Si, WORD},
+    time::{Edge, Event, Events, LAST, RCP, Ratio, of_rcp},
+    timing::{LONGEST_FRAME, SHORTEST_FRAME},
+    vi::{CURRENT, Vi},
+};
+
+/// All that is the console's own, as plain data. It is what a state has of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Devices {
+    pub(crate) now: u64,
+    /// When the frame began, and when it ends if nothing else ends it.
+    pub(crate) frame_began: u64,
+    frame_limit: u64,
+    pub(crate) bank: Bank,
+    pub(crate) mi: Mi,
+    pub(crate) pi: Pi,
+    pub(crate) si: Si,
+    pub(crate) ai: Ai,
+    pub(crate) vi: Vi,
+    pub(crate) dpc: Dpc,
+}
+
+impl Devices {
+    pub(crate) fn new(region: Region, size: u32) -> Self {
+        Self {
+            now: 0,
+            frame_began: 0,
+            frame_limit: 0,
+            bank: Bank::new(size),
+            mi: Mi::default(),
+            pi: Pi::default(),
+            si: Si::default(),
+            ai: Ai::default(),
+            vi: Vi::new(region.clock()),
+            dpc: Dpc::default(),
+        }
+    }
+
+    /// Whether they can be like this. They were loaded.
+    pub(crate) fn is_sane(&self, clock: Ratio) -> bool {
+        let (now, cycle) = (self.now, self.now / RCP);
+        now < LAST
+            && self.frame_began <= now
+            && self.frame_limit > now
+            && self.frame_limit - now <= LONGEST_FRAME
+            && self.bank.channel.is_sane(cycle)
+            && self.pi.is_sane(cycle)
+            && self.si.is_sane(cycle)
+            && self.ai.is_sane(now, clock)
+            && self.vi.is_sane(now, clock)
+            && self.dpc.is_sane(cycle)
+    }
+}
+
+impl Stateful for Devices {
+    fn state(&mut self, io: &mut StateIo) {
+        let Self { now, frame_began, frame_limit, bank, mi, pi, si, ai, vi, dpc } = self;
+        io.section(*b"TIME", 1, |io, _| {
+            now.state(io);
+            frame_began.state(io);
+            frame_limit.state(io);
+        });
+        io.section(*b"RI  ", 1, |io, _| bank.state(io));
+        io.section(*b"MI  ", 1, |io, _| mi.state(io));
+        io.section(*b"PI  ", 1, |io, _| pi.state(io));
+        io.section(*b"SI  ", 1, |io, _| si.state(io));
+        io.section(*b"AI  ", 1, |io, _| ai.state(io));
+        io.section(*b"VI  ", 1, |io, _| vi.state(io));
+        io.section(*b"DPC ", 1, |io, _| dpc.state(io));
+    }
+}
+
+/// **What the RCP did, for developers.** It is in no state, and changes nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Activity {
+    pub(crate) rsp_tasks: u64,
+    rsp_rows: u64,
+    pi_transfers: u64,
+    si_reads: u64,
+    si_writes: u64,
+    sound_buffers: u64,
+    rdp_commands: u64,
+    full_syncs: u64,
+    no_answers: u64,
+    /// The address of the first read without an answer, and 1 more, or 0.
+    first_no_answer: u64,
+}
+
+impl Activity {
+    pub(crate) fn no_answer(&mut self, address: u32) {
+        if self.no_answers == 0 {
+            self.first_no_answer = u64::from(address) + 1;
+        }
+        self.no_answers += 1;
+    }
+
+    fn counters(&self) -> Vec<Counter> {
+        let Self {
+            rsp_tasks,
+            rsp_rows,
+            pi_transfers,
+            si_reads,
+            si_writes,
+            sound_buffers,
+            rdp_commands,
+            full_syncs,
+            no_answers,
+            first_no_answer,
+        } = *self;
+        [
+            ("rsp_tasks", rsp_tasks),
+            ("rsp_dma_rows", rsp_rows),
+            ("pi_dmas", pi_transfers),
+            ("si_reads_of_64_bytes", si_reads),
+            ("si_writes_of_64_bytes", si_writes),
+            ("sound_buffers", sound_buffers),
+            ("rdp_commands", rdp_commands),
+            ("rdp_full_syncs", full_syncs),
+            ("reads_without_answer", no_answers),
+            ("first_read_without_answer_plus_1", first_no_answer),
+        ]
+        .map(|(name, count)| Counter { name, count })
+        .to_vec()
+    }
+}
+
+/// All devices, the memory with the RDP, and what is on both buses.
+pub(crate) struct Rcp<P: Parts> {
+    pub(crate) devices: Devices,
+    pub(crate) events: Events,
+    pub(crate) region: Region,
+    pub(crate) clock: Ratio,
+    pub(crate) memory: Memory<P::Rdp>,
+    pub(crate) cartridge: P::Cartridge,
+    pub(crate) pif: P::Pif,
+    /// What the PIF did to the processor, until the console does it. There is hardly ever more than one.
+    pub(crate) for_processor: Vec<PifEvent>,
+    /// What is held, for when a game asks.
+    pub(crate) pads: [Pad; 4],
+    /// The sound of this frame, and whether there has to be any.
+    pub(crate) sound: Vec<i16>,
+    pub(crate) sound_on: bool,
+    /// The frame has ended, and the next one has not begun.
+    pub(crate) frame_ended: bool,
+    pub(crate) activity: Activity,
+}
+
+/// What the RDP's command interface needs, while it runs.
+struct Commands<'a, R> {
+    memory: &'a mut Memory<R>,
+    bank: &'a mut Bank,
+    ai: &'a mut Ai,
+    clock: Ratio,
+    sound: Option<&'a mut Vec<i16>>,
+    buffer_began: bool,
+    synced: bool,
+    started: u64,
+}
+
+impl<R: Rdp> Fetch for Commands<'_, R> {
+    fn length(first: u64) -> usize {
+        R::length(first)
+    }
+
+    fn fetch(&mut self, at: u64, address: u32, words: &mut [u64]) -> u64 {
+        for (word, n) in words.iter_mut().zip(0u32..) {
+            let mut bytes = [0; 8];
+            self.memory.read(self.bank, address + n * 8, &mut bytes);
+            *word = u64::from_be_bytes(bytes);
+        }
+        self.bank.channel.long(at, address, words.len() as u32 * 8, false)
+    }
+
+    fn start(&mut self, at: u64, words: &[u64]) {
+        // The samples that are read before this command are from before it
+        let (memory, bank) = (&mut *self.memory, &mut *self.bank);
+        self.buffer_began |= self.ai.run_to(
+            of_rcp(at),
+            self.clock,
+            |address, data| memory.read(bank, address, data),
+            self.sound.as_deref_mut(),
+        );
+        self.memory.start(words);
+        self.started += 1;
+    }
+
+    fn synced(&mut self) {
+        self.synced = true;
+    }
+}
+
+impl<P: Parts> Rcp<P> {
+    pub(crate) fn new(
+        region: Region,
+        size: u32,
+        rdp: P::Rdp,
+        cartridge: P::Cartridge,
+        pif: P::Pif,
+    ) -> Self {
+        let mut new = Self {
+            devices: Devices::new(region, size),
+            events: Events::default(),
+            region,
+            clock: region.clock(),
+            memory: Memory::new(rdp, size),
+            cartridge,
+            pif,
+            for_processor: Vec::with_capacity(4),
+            pads: [Pad::default(); 4],
+            sound: Vec::with_capacity(2 * 8192),
+            sound_on: true,
+            frame_ended: false,
+            activity: Activity::default(),
+        };
+        new.begin_frame(0);
+        new.find_events();
+        new
+    }
+
+    /// This time in the RCP's cycles.
+    pub(crate) fn cycle(&self) -> u64 {
+        self.devices.now / RCP
+    }
+
+    /// When an event is. The RSP's is not known here.
+    fn time_of(&self, event: Event) -> Option<u64> {
+        let devices = &self.devices;
+        Some(match event {
+            Event::Rsp => return None,
+            Event::Rdp => of_rcp(devices.dpc.next_sync::<Commands<P::Rdp>>()),
+            Event::Pi => of_rcp(devices.pi.next()),
+            Event::Si => of_rcp(devices.si.next()),
+            Event::Pif => of_rcp(self.pif.next_event()),
+            Event::Ai => devices.ai.next(self.clock),
+            Event::Line => devices.vi.next(),
+            Event::Frame => devices.frame_limit,
+        })
+    }
+
+    /// **No event is before now.** One that is found for an earlier time is due at once, so that the processor is never
+    /// told to stop before its last access.
+    pub(crate) fn set_event(&mut self, event: Event, time: u64) {
+        self.events.set(event, time.max(self.devices.now));
+    }
+
+    /// Looks again when an event is. **Everything that can change it has to call this.**
+    pub(crate) fn look_at(&mut self, event: Event) {
+        if let Some(time) = self.time_of(event) {
+            self.set_event(event, time);
+        }
+    }
+
+    /// Finds all that follows from the rest, after a state was loaded. The RSP's event is the bus's to find.
+    pub(crate) fn find_events(&mut self) {
+        self.devices.dpc.find_next::<Commands<P::Rdp>>();
+        for event in
+            [Event::Rdp, Event::Pi, Event::Si, Event::Pif, Event::Ai, Event::Line, Event::Frame]
+        {
+            self.look_at(event);
+        }
+    }
+
+    /// Does what is due now. [`Rcp::now`] is the event's time.
+    pub(crate) fn happen(&mut self, event: Event) {
+        match event {
+            Event::Rsp => {}
+            Event::Rdp => self.run_rdp(),
+            Event::Pi => self.pi_step(),
+            Event::Si => self.si_ends(),
+            Event::Pif => {
+                let cycle = self.cycle();
+                while let Some(event) = self.pif.event(cycle) {
+                    self.for_processor.push(event);
+                }
+                self.look_at(Event::Pif);
+            }
+            Event::Ai => self.run_ai(),
+            Event::Line => self.line_begins(),
+            Event::Frame => self.end_frame(),
+        }
+    }
+
+    // Frames
+
+    /// When the frame ends by itself. With the VI on, it is only a limit.
+    fn begin_frame(&mut self, at: u64) {
+        let devices = &mut self.devices;
+        devices.frame_began = at;
+        let field = self.clock.after(Edge::default(), self.region.usual_field()).at;
+        let length = if devices.vi.on() { LONGEST_FRAME } else { field };
+        devices.frame_limit = at + length;
+    }
+
+    fn end_frame(&mut self) {
+        self.frame_ended = true;
+        self.begin_frame(self.devices.now);
+        self.look_at(Event::Frame);
+    }
+
+    fn line_begins(&mut self) {
+        let cycle = self.cycle();
+        self.run_rdp();
+        let devices = &mut self.devices;
+        let line = devices.vi.begin_line(self.clock);
+        if line.interrupt {
+            devices.mi.set(Interrupt::Vi, true);
+        }
+        let Bank { ri, channel, .. } = &mut devices.bank;
+        ri.refresh(cycle, channel);
+        let (address, bytes) = line.reads.unwrap_or_default();
+        channel.picture_line(cycle, devices.vi.line_time() / RCP, address, bytes);
+        if line.picture_ends && devices.now - devices.frame_began >= SHORTEST_FRAME {
+            self.end_frame();
+        }
+        self.look_at(Event::Line);
+    }
+
+    /// Brings everything up to now that is left behind. It changes nothing that follows.
+    pub(crate) fn catch_up(&mut self) {
+        self.run_ai();
+        let cycle = self.cycle();
+        self.devices.bank.channel.picture_to(cycle);
+    }
+
+    // The memory
+
+    /// The RDP's command interface comes up to now. **This comes before every use of the memory, and of its channel,** whoever
+    /// makes it. The interface fetches its commands from there at earlier times, and has to come first.
+    pub(crate) fn run_rdp(&mut self) {
+        let cycle = self.cycle();
+        let devices = &mut self.devices;
+        if devices.dpc.next() > cycle {
+            return;
+        }
+        let mut commands = Commands {
+            memory: &mut self.memory,
+            bank: &mut devices.bank,
+            ai: &mut devices.ai,
+            clock: self.clock,
+            sound: self.sound_on.then_some(&mut self.sound),
+            buffer_began: false,
+            synced: false,
+            started: 0,
+        };
+        devices.dpc.run_to(cycle, &mut commands);
+        let (began, synced) = (commands.buffer_began, commands.synced);
+        self.activity.rdp_commands += commands.started;
+        self.activity.full_syncs += u64::from(synced);
+        self.activity.sound_buffers += u64::from(began);
+        if synced {
+            devices.mi.set(Interrupt::Dp, true);
+        }
+        if began {
+            devices.mi.set(Interrupt::Ai, true);
+            self.look_at(Event::Ai);
+        }
+        self.look_at(Event::Rdp);
+    }
+
+    /// The AI comes up to now, after what the RDP did until then.
+    fn run_ai(&mut self) {
+        self.run_rdp();
+        let (memory, devices) = (&mut self.memory, &mut self.devices);
+        let bank = &mut devices.bank;
+        let began = devices.ai.run_to(
+            devices.now,
+            self.clock,
+            |address, data| memory.read(bank, address, data),
+            self.sound_on.then_some(&mut self.sound),
+        );
+        if began {
+            devices.mi.set(Interrupt::Ai, true);
+            self.activity.sound_buffers += 1;
+        }
+        self.look_at(Event::Ai);
+    }
+
+    pub(crate) fn read_memory(&mut self, address: u32, data: &mut [u8]) {
+        self.run_rdp();
+        self.memory.read(&mut self.devices.bank, address, data);
+    }
+
+    pub(crate) fn write_memory(&mut self, address: u32, data: &[u8]) {
+        self.before_write(address, data.len());
+        self.memory.write(&mut self.devices.bank, address, data);
+    }
+
+    /// Comes before these bytes are changed.
+    pub(crate) fn before_write(&mut self, address: u32, length: usize) {
+        self.run_rdp();
+        let watched = self.devices.ai.watched();
+        let end = address.saturating_add(length as u32);
+        let seen = address < watched.end && watched.start < end;
+        // While chips are elsewhere, two addresses can be the same memory
+        if seen || !watched.is_empty() && !self.devices.bank.chips.straight() {
+            self.run_ai();
+        }
+    }
+
+    /// Splits what a DMA moves where its addresses, which have 24 bits, go on at 0.
+    fn around(address: u32, length: usize) -> [(u32, std::ops::Range<usize>); 2] {
+        let address = address & 0xFF_FFFF;
+        let first = length.min((0x100_0000 - address) as usize);
+        [(address, 0..first), (0, first..length)]
+    }
+
+    fn dma_from_memory(&mut self, address: u32, data: &mut [u8]) {
+        for (address, part) in Self::around(address, data.len()) {
+            self.read_memory(address, &mut data[part]);
+        }
+    }
+
+    fn dma_to_memory(&mut self, address: u32, data: &[u8]) {
+        for (address, part) in Self::around(address, data.len()) {
+            self.write_memory(address, &data[part]);
+        }
+    }
+
+    // The PI
+
+    fn start_pi(&mut self, direction: Direction, length: u32) {
+        if self.devices.pi.can_start() {
+            self.activity.pi_transfers += 1;
+            self.devices.pi.start(direction, length);
+            self.begin_block(self.cycle());
+        }
+    }
+
+    /// The next block of a DMA. One to the bus is first read from the memory.
+    fn begin_block(&mut self, mut at: u64) {
+        if self.devices.pi.direction == Direction::ToBus {
+            let (kept, address) = self.devices.pi.kept();
+            let kept = kept.start as usize..kept.end as usize;
+            let mut data = [0; BLOCK];
+            self.dma_from_memory(address, &mut data[kept.clone()]);
+            self.devices.pi.buffer[kept.clone()].copy_from_slice(&data[kept.clone()]);
+            at = self.devices.bank.channel.long(at, address, kept.len() as u32, false);
+        }
+        self.devices.pi.begin_block(at);
+        self.look_at(Event::Pi);
+    }
+
+    fn pi_step(&mut self) {
+        let cycle = self.cycle();
+        if self.devices.pi.stage != Stage::Block {
+            self.devices.pi.stop();
+            self.devices.mi.set(Interrupt::Pi, true);
+            return self.look_at(Event::Pi);
+        }
+        let pi = &mut self.devices.pi;
+        let (kept, address) = pi.kept();
+        let kept = kept.start as usize..kept.end as usize;
+        let (direction, skipped) = (pi.direction, pi.skipped());
+        let mut data = pi.buffer;
+        let mut done = 0;
+        while let Some(piece) = pi.piece(done) {
+            let part = &mut data[(skipped + done) as usize..][..piece.bytes as usize];
+            match direction {
+                Direction::ToMemory => {
+                    self.cartridge.read(cycle, piece.latched, piece.offset, part);
+                }
+                Direction::ToBus => {
+                    self.cartridge.write(cycle, piece.latched, piece.offset, part);
+                }
+            }
+            done += piece.bytes;
+        }
+        pi.buffer = data;
+        let mut at = cycle;
+        if direction == Direction::ToMemory {
+            self.dma_to_memory(address, &data[kept.clone()]);
+            at = self.devices.bank.channel.long(cycle, address, kept.len() as u32, true);
+        }
+        if self.devices.pi.end_block() {
+            self.begin_block(at);
+        } else {
+            self.devices.pi.begin_ending(at.max(cycle + 1));
+            self.look_at(Event::Pi);
+        }
+    }
+
+    /// The processor reads 32 bits from the bus. It also gives how long it takes, if the bus is used.
+    pub(crate) fn read_bus(&mut self, address: u32) -> (u32, Option<u64>) {
+        let cycle = self.cycle();
+        if let Some(word) = self.devices.pi.writing(cycle) {
+            return (word, None);
+        }
+        let address = address & !1;
+        let mut data = [0; 4];
+        self.cartridge.read(cycle, address, 0, &mut data);
+        (u32::from_be_bytes(data), Some(self.devices.pi.direct(address)))
+    }
+
+    /// The processor writes 32 bits to it, and does not wait. One that comes during another is lost. **Guess:** the
+    /// cartridge sees it at once, and not at its end.
+    pub(crate) fn write_bus(&mut self, address: u32, word: u32) {
+        let cycle = self.cycle();
+        if self.devices.pi.writing(cycle).is_none() {
+            let address = address & !1;
+            self.cartridge.write(cycle, address, 0, &word.to_be_bytes());
+            self.devices.pi.write_direct(cycle, address, word);
+        }
+    }
+
+    // The SI
+
+    /// Does what the job does to the PIF, once. It is at the job's end, or earlier when a read has to wait for it.
+    fn finish_job(&mut self) {
+        let cycle = self.cycle();
+        let si = &mut self.devices.si;
+        if std::mem::replace(&mut si.done, true) {
+            return;
+        }
+        match si.job {
+            Job::None | Job::ReadBlock => {}
+            Job::WriteWord => self.pif.write_word(cycle, si.address, si.word),
+            Job::ReadWord => si.word = self.pif.read_word(cycle, si.address),
+            Job::WriteBlock => self.pif.write_block(cycle, si.address, &si.block),
+        }
+        self.look_at(Event::Pif);
+    }
+
+    fn si_ends(&mut self) {
+        self.finish_job();
+        if self.devices.si.job == Job::ReadBlock {
+            let (block, address) = (self.devices.si.block, self.devices.si.memory);
+            self.dma_to_memory(address, &block);
+            let cycle = self.cycle();
+            self.devices.bank.channel.long(cycle, address, 64, true);
+        }
+        self.devices.si.end();
+        self.devices.mi.set(Interrupt::Si, true);
+        self.look_at(Event::Si);
+    }
+
+    /// The processor reads a word of the PIF, and waits for it: first until what the SI does now is over, and then for
+    /// the word. **Guess:** it waits for a DMA as it does for a write. It gives the cycle at which the word is there.
+    pub(crate) fn read_pif(&mut self, address: u32) -> (u32, u64) {
+        let cycle = self.cycle();
+        let mut from = cycle;
+        if self.devices.si.busy() {
+            self.finish_job();
+            from = self.devices.si.next();
+        }
+        let address = address & 0x7FC;
+        let word = self.pif.read_word(cycle, address);
+        (self.devices.si.address, self.devices.si.word) = (address, word);
+        self.look_at(Event::Pif);
+        (word, from + WORD)
+    }
+
+    /// The processor writes a word of the PIF, and does not wait.
+    pub(crate) fn write_pif(&mut self, address: u32, word: u32) {
+        if self.devices.si.can_start(false) {
+            self.devices.si.address = address & 0x7FC;
+            self.start_word(Job::WriteWord, word);
+        }
+    }
+
+    fn start_word(&mut self, job: Job, word: u32) {
+        self.devices.si.word = word;
+        self.devices.si.start(job, self.cycle() + WORD);
+        self.look_at(Event::Si);
+    }
+
+    fn write_si(&mut self, register: u32, value: u32) {
+        let cycle = self.cycle();
+        let address = value & 0x7FC;
+        match register {
+            0 => self.devices.si.memory = value & 0xFF_FFFF,
+            1 if self.devices.si.can_start(true) => {
+                self.activity.si_reads += 1;
+                let (block, wait) = self.pif.read_block(cycle, address, &self.pads);
+                let si = &mut self.devices.si;
+                (si.address, si.block) = (address, block);
+                si.start(Job::ReadBlock, cycle + PIF_BLOCK + wait.min(1 << 31));
+                si.done = true;
+                self.look_at(Event::Pif);
+            }
+            4 if self.devices.si.can_start(true) => {
+                self.activity.si_writes += 1;
+                let from = self.devices.si.memory;
+                let mut block = [0; 64];
+                // **Guess:** all of it is read at the start
+                self.dma_from_memory(from, &mut block);
+                self.devices.bank.channel.long(cycle, from, 64, false);
+                let si = &mut self.devices.si;
+                (si.address, si.block) = (address, block);
+                si.start(Job::WriteBlock, cycle + PIF_BLOCK);
+            }
+            2 if self.devices.si.can_start(true) => self.start_word(Job::WriteWord, value),
+            5 if self.devices.si.can_start(true) => self.start_word(Job::ReadWord, value),
+            6 => self.devices.mi.set(Interrupt::Si, false),
+            _ => {}
+        }
+        self.look_at(Event::Si);
+    }
+
+    // Registers, but for the RSP's
+
+    /// Reads a register, from 04100000 to 048FFFFF.
+    pub(crate) fn read_register(&mut self, address: u32) -> u32 {
+        let (now, cycle) = (self.devices.now, self.cycle());
+        let register = address >> 2 & 0xF;
+        match address >> 20 & 0xF {
+            1 => {
+                self.run_rdp();
+                self.devices.dpc.read(cycle, (register & 7) as u8)
+            }
+            3 => self.devices.mi.read(register & 3),
+            4 => self.devices.vi.read(register as usize),
+            5 => {
+                self.run_ai();
+                self.devices.ai.read(now, register & 7, self.clock)
+            }
+            6 => self.devices.pi.read(cycle, register, self.devices.mi.has(Interrupt::Pi)),
+            7 => {
+                self.run_rdp();
+                let Bank { ri, channel, .. } = &mut self.devices.bank;
+                channel.picture_to(cycle);
+                ri.read(register & 7, channel)
+            }
+            8 => self.devices.si.read(register, self.devices.mi.has(Interrupt::Si)),
+            // The tests of the RDP's memories (042) are not emulated
+            _ => 0,
+        }
+    }
+
+    /// Writes one, but for the RDP's ([`RspBus::write_dpc`]).
+    pub(crate) fn write_register(&mut self, address: u32, value: u32) {
+        let cycle = self.cycle();
+        let register = address >> 2 & 0xF;
+        match address >> 20 & 0xF {
+            3 => self.devices.mi.write(register & 3, value),
+            4 => {
+                if register as usize == CURRENT {
+                    self.devices.mi.set(Interrupt::Vi, false);
+                }
+                if self.devices.vi.write(register as usize, value) {
+                    // It was turned on or off, so the frame has another limit. That is never before now.
+                    let (now, began) = (self.devices.now, self.devices.frame_began);
+                    self.begin_frame(began);
+                    let limit = &mut self.devices.frame_limit;
+                    *limit = (*limit).max(now + 1);
+                    self.look_at(Event::Frame);
+                }
+            }
+            5 => {
+                self.run_ai();
+                let began = self.devices.ai.write(register & 7, value);
+                if register & 7 == 3 {
+                    self.devices.mi.set(Interrupt::Ai, false);
+                }
+                self.activity.sound_buffers += u64::from(began);
+                if began {
+                    self.devices.mi.set(Interrupt::Ai, true);
+                }
+                self.look_at(Event::Ai);
+            }
+            6 => match register {
+                2 => self.start_pi(Direction::ToBus, value),
+                3 => self.start_pi(Direction::ToMemory, value),
+                4 => {
+                    if value & 1 != 0 {
+                        self.devices.pi.reset();
+                        self.look_at(Event::Pi);
+                    }
+                    if value & 2 != 0 {
+                        self.devices.mi.set(Interrupt::Pi, false);
+                    }
+                }
+                _ => self.devices.pi.write(register, value),
+            },
+            7 => {
+                self.run_rdp();
+                let Bank { ri, channel, .. } = &mut self.devices.bank;
+                channel.picture_to(cycle);
+                ri.write(register & 7, value, channel);
+            }
+            8 => self.write_si(register, value),
+            _ => {}
+        }
+    }
+
+    /// The data of a port's Controller Pak, if one is plugged in, and a number that changes with it.
+    pub(crate) fn pif_pak(&self, port: usize) -> Option<&[u8]> {
+        self.pif.pak(port)
+    }
+
+    pub(crate) fn pif_pak_changes(&self, port: usize) -> u64 {
+        self.pif.pak_changes(port)
+    }
+
+    /// What was counted on both buses.
+    pub(crate) fn counters(&self) -> Vec<Counter> {
+        [self.activity.counters(), self.cartridge.counters(), self.pif.counters()].concat()
+    }
+}
+
+impl<P: Parts> Rcp<P> {
+    /// The RSP runs late. **When it calls, it is its time,** so that what else runs late sees its calls in their order. Its times never go
+    /// back, and are never past the time up to which it runs.
+    fn rsp_calls(&mut self, at: u64) {
+        let now = &mut self.devices.now;
+        *now = of_rcp(at).max(*now);
+    }
+}
+
+impl<P: Parts> RspBus for Rcp<P> {
+    fn dma_time(&mut self, at: u64, address: u32, bytes: usize, write: bool) -> u32 {
+        self.rsp_calls(at);
+        self.run_rdp();
+        self.activity.rsp_rows += 1;
+        let until = self.devices.bank.channel.long(at, address & 0xFF_FFFF, bytes as u32, write);
+        u32::try_from(until - at).unwrap_or(u32::MAX)
+    }
+
+    fn dma_read(&mut self, at: u64, address: u32, data: &mut [u8]) {
+        self.rsp_calls(at);
+        self.dma_from_memory(address, data);
+    }
+
+    fn dma_write(&mut self, at: u64, address: u32, data: &[u8]) {
+        self.rsp_calls(at);
+        self.dma_to_memory(address, data);
+    }
+
+    fn read_dpc(&mut self, at: u64, register: u8) -> u32 {
+        self.rsp_calls(at);
+        self.run_rdp();
+        self.devices.dpc.read(self.cycle(), register)
+    }
+
+    fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]) {
+        self.rsp_calls(at);
+        self.run_rdp();
+        let cycle = self.cycle();
+        self.devices.dpc.write::<Commands<P::Rdp>>(cycle, register, value, dmem);
+        self.look_at(Event::Rdp);
+    }
+
+    fn set_interrupt(&mut self, at: u64, on: bool) {
+        self.rsp_calls(at);
+        self.devices.mi.set(Interrupt::Sp, on);
+    }
+}

@@ -1,0 +1,100 @@
+//! **How long things take.** What no source says is a guess, and all these guesses are here,
+//! so that a measurement can replace one without a search for it. They are in cycles of the RCP (62.5 MHz, 16 ns),
+//! where nothing else is said.
+//!
+//! Nothing here was measured by us. `docs/hw/memory-and-bus.md` and the pages beside it say more about each.
+
+// What the data sheet of NEC's uPD488170L says (1995 data book, page 299 and 298), in clocks of 4 ns. An RCP cycle has 4.
+
+/// From the start of a request to the start of what is read, when the row is open.
+pub(crate) const READ_HIT: u32 = 10;
+/// The same for a write.
+pub(crate) const WRITE_HIT: u32 = 4;
+/// What another open row adds, when nothing was written to it.
+pub(crate) const MISS_CLEAN: u32 = 22;
+/// What it adds when it was written to.
+pub(crate) const MISS_DIRTY: u32 = 30;
+/// What has to pass after a read.
+pub(crate) const AFTER_READ: u32 = 2;
+/// What has to pass after a write to the same chip. **Guess:** the RI waits for it with any chip.
+pub(crate) const AFTER_WRITE: u32 = 4;
+/// How long 8 bytes take.
+pub(crate) const OCTBYTE: u32 = 4;
+
+// Guesses about the way from the processor to the memory. They were chosen so that n64brew's measurements come out (its
+// MIPS Interface page: 1 MiB is filled by 64-bit writes in 25.7 ms, and by repeated ones in 3.80 ms). A test
+// compares them. How the sums are made up is a guess all the same.
+
+/// From the first cycle on SysAD to the request of a read.
+pub(crate) const READ_REQUEST: u64 = 4;
+/// From what is read to its first word on SysAD.
+pub(crate) const READ_ANSWER: u64 = 2;
+/// From the first cycle on SysAD to the request of a write.
+pub(crate) const WRITE_REQUEST: u64 = 6;
+/// From the end of a write to when the processor's next access can begin.
+pub(crate) const WRITE_REST: u64 = 3;
+/// **In cycles of the processor:** an access to a register of the RCP, and to the RSP's memories. n64brew's
+/// Memory map says 5 to 6, and that it can be more.
+pub(crate) const REGISTER: u32 = 6;
+/// **In cycles of the processor:** one to a register of the MI. The same page says about 2.
+pub(crate) const MI_REGISTER: u32 = 2;
+
+// Guesses about who waits for whom.
+
+/// The most bytes that one request moves. n64brew's RDRAM Interface page says so.
+pub(crate) const BURST: u32 = 128;
+/// What is between two bursts of one transfer. It was chosen so that n64brew's time for 1 MiB by the RSP's DMA comes out (2.58 ms, on
+/// its MIPS Interface page). The same test compares it.
+pub(crate) const BURST_GAP: u32 = 1;
+/// What an access waits for at the most while the RDP draws: half of a whole burst, as it can come at any time in one.
+/// How often the RDP uses the memory is not known.
+pub(crate) const RDP_WAIT: u64 = 8;
+
+// The parallel bus. The settings of its domains say most of it.
+
+/// How long the PI takes to put an address on the bus. n64brew's Parallel Interface page says that ALE_L is high for at
+/// least 14 cycles. That this is all of it is a guess.
+pub(crate) const PI_ADDRESS: u64 = 14;
+
+// The serial bus. No page that was used says how fast it is. n64brew's PIF-NUS page has a 16 MHz clock from the RCP to the
+// PIF, which would be 4 cycles, but not how many of them a bit takes.
+
+/// How long one bit takes between the SI and the PIF. It is 8 of those clocks.
+pub(crate) const SI_BIT: u64 = 32;
+/// The bits that name an access and its address, and the answer to them. n64brew's Serial Interface page has 2 and 9,
+/// and an answer. Its length is a guess.
+pub(crate) const SI_HEAD: u64 = 12;
+
+// The sound.
+
+/// **How many video clocks a sample has, besides what DACRATE says.** n64brew's Audio Interface page contradicts itself. **Its rule
+/// is "one more than this number",** which is 1104 clocks for DACRATE 1103, and 44,096 Hz on NTSC. **Its example for that value is 44,136 Hz,**
+/// which is 1103 clocks, and would be 0 here. The rule is taken, as H_TOTAL and the PI's settings count in this way too. A guess.
+pub(crate) const SAMPLE_MORE: u64 = 1;
+
+// The RDP. Its real time depends on its pipeline and on the memory. These only make the time grow with the work.
+
+/// How many 64-bit words the buffer for commands has.
+pub(crate) const COMMAND_BUFFER: usize = 128;
+/// How many words are fetched together at the most.
+pub(crate) const COMMAND_BATCH: usize = 16;
+/// What each 64-bit word of a command takes.
+pub(crate) const COMMAND_WORD: u64 = 1;
+/// What each line of something that is drawn takes, beside its dots.
+pub(crate) const COMMAND_LINE: u64 = 4;
+/// What a full sync takes after everything else is done.
+pub(crate) const SYNC_FULL: u64 = 64;
+/// For how many dots a cycle is enough when the RDP fills or copies.
+pub(crate) const FILLED_DOTS: u64 = 4;
+
+// Limits. They are choices, so that each frame ends, and say nothing about the console.
+
+/// The shortest line of the picture, in video clocks.
+pub(crate) const SHORTEST_LINE: u64 = 256;
+/// The shortest time between two samples, in video clocks. A bit of the sound's clock has to be 66 times
+/// faster than its samples (n64brew, Audio Interface), and it takes two clocks at least.
+pub(crate) const SHORTEST_SAMPLE: u64 = 132;
+/// **In ticks:** a frame is at least this long (5 ms). Where pictures come faster, some of them are in no frame.
+pub(crate) const SHORTEST_FRAME: u64 = super::time::TICKS / 200;
+/// **In ticks:** and at most this (50 ms). The longest field that the registers allow has 43 ms.
+pub(crate) const LONGEST_FRAME: u64 = super::time::TICKS / 20;

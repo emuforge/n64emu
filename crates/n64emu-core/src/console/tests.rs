@@ -1,0 +1,163 @@
+use super::*;
+use crate::{
+    LocalTime,
+    programs::{NOP, ZERO, beq, end_boot, file, store},
+    settings::{CIC, SAVE},
+};
+
+const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];
+
+/// Options for a game whose chip is known, so that there is no trial.
+fn options() -> Options {
+    let mut options = Options { game: "a game".into(), ..Options::default() };
+    options.settings[CIC] = 1;
+    options.settings[MEMORY] = 1;
+    options
+}
+
+#[test]
+fn a_value_that_a_setting_does_not_have_is_its_default() {
+    let mut options = Options::default();
+    assert_eq!((options.region(), options.memory()), (None, 8 << 20));
+    options.settings = vec![2, 1];
+    assert_eq!((options.region(), options.memory()), (Some(Region::Pal), 4 << 20));
+    options.settings = vec![9, 9];
+    assert_eq!((options.region(), options.memory()), (None, 8 << 20));
+    assert_eq!(options.value(99), 0);
+}
+
+#[test]
+fn no_picture_is_black_in_the_size_of_the_region_each_time() {
+    let mut rgba = vec![9; 5];
+    assert_eq!(black(Region::Pal, &mut rgba).height, 288);
+    assert_eq!(black(Region::Ntsc, &mut rgba).height, 240);
+    assert_eq!(rgba.len(), 640 * 240 * 4);
+    assert!(rgba.chunks(4).all(|dot| dot == [0, 0, 0, 0xFF]));
+}
+
+#[test]
+fn a_game_starts_and_runs_and_its_chip_is_found_and_kept() {
+    let game = file(&end_boot());
+    let mut options = options();
+    options.settings[CIC] = 0;
+    let mut console = Console::new(&game, &options).unwrap();
+    assert_eq!(console.cic(), (Cic::C6102, ChosenBy::Trial));
+    console.run_frame(NO_PADS, true).unwrap();
+    assert!(console.boot_ended() && console.sound().len() > 1000);
+    assert_eq!(console.picture(&mut Vec::new()).unwrap().height, 240);
+
+    options.battery = Some(console.battery());
+    let again = Console::new(&game, &options).unwrap();
+    assert_eq!(again.cic(), (Cic::C6102, ChosenBy::Kept));
+    assert_eq!(again.battery(), console.battery());
+    // Not for another game, and the setting comes first. What was kept stays with the save.
+    let other = Options { game: "another".into(), ..options.clone() };
+    assert_eq!(Console::new(&game, &other).unwrap().cic().1, ChosenBy::Trial);
+    options.settings[CIC] = 3;
+    let set = Console::new(&game, &options).unwrap();
+    assert_eq!(set.cic(), (Cic::C6105, ChosenBy::Setting));
+    assert_eq!(set.battery(), console.battery());
+}
+
+#[test]
+fn a_game_that_no_chip_starts_says_so() {
+    let mut options = options();
+    options.settings[CIC] = 0;
+    let console = Console::new(&file(&[beq(ZERO, ZERO, -1), NOP]), &options).unwrap();
+    assert_eq!(console.cic(), (Cic::C6102, ChosenBy::Nobody));
+    // It is tried again the next time
+    options.battery = Some(console.battery());
+    assert_eq!(Save::read(&console.battery()).unwrap().cic, None);
+}
+
+#[test]
+fn a_file_that_is_no_game_and_a_save_that_cannot_be_read_are_two_errors() {
+    assert!(matches!(Console::new(&[], &options()), Err(StartError::Game(_))));
+    let game = file(&end_boot());
+    let console = Console::new(&game, &options()).unwrap();
+    let battery = console.battery();
+    let saves = [
+        battery[..battery.len() - 1].to_vec(),
+        battery[1..].to_vec(),
+        Vec::new(),
+        Save { cartridge: vec![1], joybus: vec![], cic: None }.write(),
+        Save { joybus: vec![1], ..Save::read(&battery).unwrap() }.write(),
+    ];
+    for (n, save) in saves.into_iter().enumerate() {
+        let options = Options { battery: Some(save), ..options() };
+        let error = Console::new(&game, &options).err();
+        assert!(matches!(error, Some(StartError::Save(_))), "{n}");
+    }
+    // Also a pak that is too large, in a port that has another pak now
+    let mut paks = [const { None }; 4];
+    paks[3] = Some(vec![0; 0x8001]);
+    let error = Console::new(&game, &Options { paks, ..options() }).err();
+    assert!(matches!(error, Some(StartError::Save(_))));
+}
+
+#[test]
+fn a_controller_pak_keeps_its_data_while_another_pak_is_in_its_place() {
+    let game = file(&end_boot());
+    let mut options = options();
+    options.paks[1] = Some(vec![1, 2, 3]);
+    let mut console = Console::new(&game, &options).unwrap();
+    assert_eq!(console.pak(1), Some(&[1, 2, 3][..]));
+    assert_eq!([console.pak(0), console.pak(4)], [None; 2]);
+    let second = FIRST_PAK + 1;
+    assert!(console.set(second, 1));
+    let plugged = console.pak(1).unwrap().to_vec();
+    assert_eq!((plugged.len(), &plugged[..4]), (0x8000, &[1, 2, 3, 0][..]));
+    // The same again changes nothing
+    let changes = console.pak_changes(1);
+    assert!(console.set(second, 1));
+    assert_eq!(console.pak_changes(1), changes);
+    assert!(console.set(second, 2));
+    assert_eq!(console.pak(1), Some(&plugged[..]));
+    // Others wait for a restart, or are not there
+    assert!(!console.set(SAVE, 1) && !console.set(second, 3) && !console.set(99, 0));
+}
+
+#[test]
+fn a_state_gives_back_all_the_saves_that_it_replaced() {
+    let game = file(&end_boot());
+    let mut options = options();
+    options.settings[SAVE] = 4;
+    options.settings[FIRST_PAK] = 1;
+    let mut console = Console::new(&game, &options).unwrap();
+    let state = console.save_state().unwrap();
+    assert_eq!(console.load_state(&state).unwrap(), Loaded::default());
+
+    // SRAM is written to, and the pak is another one
+    console.machine.bus.rcp.write_bus(0x0800_0000, 0x1234_5678);
+    console.machine.insert(0, Pak::Memory(vec![9; 5])).unwrap();
+    let (battery, pak) = (console.battery(), console.pak(0).unwrap().to_vec());
+    let changes = console.battery_changes();
+    let refused = console.load_state(&state[1..]);
+    assert!(refused.is_err());
+    assert_eq!((console.battery(), console.battery_changes()), (battery.clone(), changes));
+
+    let Loaded { battery_before, paks_before } = console.load_state(&state).unwrap();
+    assert_eq!(battery_before.as_ref(), Some(&battery));
+    assert_eq!(paks_before, [Some(pak.clone()), None, None, None]);
+    assert_ne!(console.battery(), battery);
+    assert_ne!(console.battery_changes(), changes);
+    assert_ne!(console.pak(0), Some(&pak[..]));
+    // It can be used as before
+    let before = Options { battery: battery_before, ..options };
+    assert_eq!(Console::new(&game, &before).unwrap().battery(), battery);
+}
+
+#[test]
+fn two_runs_with_the_same_options_are_the_same_also_with_a_clock() {
+    let mut program = store(0xA430_000C, 0xAAA);
+    program.extend(end_boot());
+    let game = file(&program);
+    let mut options = options();
+    options.power_on.time = Some(LocalTime(1_000_000_000));
+    let run = || {
+        let mut console = Console::new(&game, &options).unwrap();
+        (0..5).for_each(|_| console.run_frame(NO_PADS, true).unwrap());
+        (console.save_state().unwrap(), console.battery(), console.memory().to_vec())
+    };
+    assert!(run() == run());
+}
