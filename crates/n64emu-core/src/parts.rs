@@ -248,6 +248,19 @@ pub(crate) trait Rdp: Kept {
         field: u64,
         rgba: &mut Vec<u8>,
     ) -> Result<Picture, String>;
+    /// Sets the scale of the upscaled picture, an extra that changes nothing exact. An RDP without a GPU has only 1.
+    fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
+        if scale == 1 { Ok(()) } else { Err("this RDP has no upscaled picture".into()) }
+    }
+    /// The picture at that scale. Without one, it is [`Rdp::picture`].
+    fn picture_scaled(
+        &mut self,
+        registers: &[u32; 14],
+        field: u64,
+        rgba: &mut Vec<u8>,
+    ) -> Result<Picture, String> {
+        self.picture(registers, field, rgba)
+    }
     /// The shaders that were used, for a front end to keep. An RDP without shaders has none.
     fn shader_list(&self) -> Vec<u8> {
         Vec::new()

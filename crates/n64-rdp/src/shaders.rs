@@ -21,3 +21,4 @@ shader!(VI_FETCH_1, "vi_fetch_1");
 shader!(VI_DIVOT_0, "vi_divot_0");
 shader!(VI_DIVOT_1, "vi_divot_1");
 shader!(VI_SCALE, "vi_scale");
+shader!(UPSCALE_SYNC, "upscale_sync");

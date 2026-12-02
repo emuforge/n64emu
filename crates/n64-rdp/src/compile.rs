@@ -27,6 +27,20 @@ pub(crate) enum Shader {
     /// Color format, color and depth at one address, and pass.
     Blender(u32, bool, u32),
     Vi(Stage),
+    /// The same for the upscaled picture, by the power of two of its scale.
+    ScaledSpanSetup(u32),
+    ScaledBinning(u32),
+    /// Color format, color and depth at one address, and the power of two.
+    ScaledBlender(u32, bool, u32),
+    /// The power of two, and what it does: 0 before a batch or a picture, 1 after a batch.
+    UpscaleSync(u32, u32),
+    /// The VI's status, and the power of two.
+    ScaledExtract(u32, u32),
+}
+
+/// How many squares of work an upscaled batch has room for. More than that only spoils the upscaled picture.
+pub(crate) fn scaled_instances(log2: u32) -> usize {
+    TILE_INSTANCES << (2 * log2).min(3)
 }
 
 /// What every game uses, compiled as soon as an RDP is made. The rasterizer is the one that fills and copies, which all seven
@@ -107,6 +121,57 @@ pub(crate) fn build(gpu: &Gpu, size: u32, shader: Shader) -> Result<Arc<Pipeline
             Pipeline::new(gpu, code, &[10, 13, 1], 20, &constants)
         }
         Shader::Vi(stage) => crate::vi::build(gpu, size, stage),
+        Shader::ScaledSpanSetup(log2) => Pipeline::new(
+            gpu,
+            shaders::SPAN_SETUP,
+            &[4, 1],
+            0,
+            &[(0, (GROUP as u32) << log2), (1, log2)],
+        ),
+        Shader::ScaledBinning(log2) => {
+            let code = if small { shaders::TILE_BINNING_1 } else { shaders::TILE_BINNING_0 };
+            let instances = scaled_instances(log2) as u32;
+            let constants = [
+                (1, TILE as u32),
+                (2, TILE as u32),
+                (3, PRIMITIVES as u32),
+                (4, (SIZE as u32) << log2),
+                (5, instances),
+                (6, 1 << log2),
+                (7, instances),
+                (8, STATIC_STATES as u32),
+            ];
+            Pipeline::new(gpu, code, &[8], 12, &constants)
+        }
+        Shader::ScaledBlender(format, same, log2) => {
+            let code = if small { shaders::DEPTH_BLEND_1 } else { shaders::DEPTH_BLEND_0 };
+            let constants = [
+                (0, size),
+                (1, format),
+                (2, u32::from(same)),
+                (3, TILE as u32),
+                (4, TILE as u32),
+                (5, PRIMITIVES as u32),
+                (6, (SIZE as u32) << log2),
+                (7, log2 << 1),
+                (8, 0),
+            ];
+            Pipeline::new(gpu, code, &[10, 13, 1], 20, &constants)
+        }
+        Shader::UpscaleSync(log2, mode) => Pipeline::new(
+            gpu,
+            shaders::UPSCALE_SYNC,
+            &[6],
+            8,
+            &[(0, size), (1, 1 << (2 * log2)), (2, mode)],
+        ),
+        Shader::ScaledExtract(status, log2) => Pipeline::new(
+            gpu,
+            shaders::EXTRACT_VRAM,
+            &[3],
+            24,
+            &[(0, size), (1, status), (2, log2)],
+        ),
     }
 }
 

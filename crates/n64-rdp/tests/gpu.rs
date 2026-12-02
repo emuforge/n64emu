@@ -91,9 +91,21 @@ fn run_with_pictures(
     copy_all: bool,
     pictures: bool,
 ) -> ([u64; 3], Vec<u64>) {
+    run_at_scale(gpu, scene, copy_all, pictures, 1)
+}
+
+/// The same, with an upscaled picture at `scale` beside the exact one, and one of those after each exact picture, whose checksum is not kept.
+fn run_at_scale(
+    gpu: &Gpu,
+    scene: &Scene,
+    copy_all: bool,
+    pictures: bool,
+    scale: u32,
+) -> ([u64; 3], Vec<u64>) {
     let mut sums = Vec::new();
     let mut rgba = Vec::new();
     let (mut rdp, mut memory) = Rdp::new(gpu, scene.size).unwrap();
+    rdp.set_render_scale(scale).unwrap();
     rdp.copy_all(copy_all);
     for step in &scene.steps {
         match step {
@@ -109,6 +121,16 @@ fn run_with_pictures(
                     .unwrap();
                 assert_eq!(rgba.len(), picture.width as usize * picture.height as usize * 4);
                 sums.push(checksum(&rgba));
+                if scale > 1 {
+                    let registers = n64_rdp::ViRegisters(*registers);
+                    let big =
+                        rdp.picture_scaled(&registers, field, &mut memory, &mut rgba).unwrap();
+                    assert_eq!(rgba.len(), big.width as usize * big.height as usize * 4);
+                    assert_eq!(
+                        [big.width, big.height],
+                        [picture.width * scale, picture.height * scale]
+                    );
+                }
             }
             Step::Picture(_) => {}
         }
@@ -1215,5 +1237,25 @@ fn a_write_where_commands_only_read_needs_only_send_and_gives_the_same_as_finish
         }
         assert!(sends > 0, "{name}: no scene had a write where commands only read");
         println!("{name}: {sends} sends");
+    }
+}
+
+#[test]
+fn the_exact_bytes_and_pictures_are_the_same_with_an_upscaled_picture_beside_them() {
+    let scenes = lists::all(1);
+    for (name, kind, gpu) in gpus() {
+        for scene in &scenes {
+            if scene.name.starts_with("long")
+                || scene.name.starts_with("wild") && !device::random_allowed(kind, &name)
+            {
+                continue;
+            }
+            let pictures = device::random_allowed(kind, &name);
+            let exact = run_at_scale(&gpu, scene, false, pictures, 1);
+            for scale in [2, 4] {
+                let beside = run_at_scale(&gpu, scene, false, pictures, scale);
+                assert_eq!(exact, beside, "{} on {name} at {scale}", scene.name);
+            }
+        }
     }
 }

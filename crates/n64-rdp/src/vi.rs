@@ -138,7 +138,12 @@ impl Frame {
 
     /// The images of the stages, as columns and rows: from memory, filtered, and after the divot filter.
     fn sizes(&self) -> [[i32; 2]; 3] {
-        let ([x, y], more) = (self.last, if self.divot() { 2 } else { 0 });
+        self.sizes_to(self.last)
+    }
+
+    /// The same, for an image whose last column and row are these: at a larger scale, they are more.
+    fn sizes_to(&self, last: [i32; 2]) -> [[i32; 2]; 3] {
+        let ([x, y], more) = (last, if self.divot() { 2 } else { 0 });
         [[x + 6 + more, y + 5], [x + 3 + more, y + 2], [x + 2, y + 2]]
     }
 
@@ -251,6 +256,8 @@ impl Vi {
     }
 
     /// Makes a picture. Everything else has to be finished, so that `memory` is right.
+    /// With `scaled`, it is made from the upscaled copy of RDRAM, at its scale, if there is one: every size and place is that many
+    /// times larger, and the fetch bug is not emulated, as in the base at a larger scale. **Without it, nothing here changes.**
     pub(crate) fn picture(
         &mut self,
         renderer: &mut Renderer,
@@ -258,16 +265,24 @@ impl Vi {
         field: u64,
         memory: &mut Rdram,
         rgba: &mut Vec<u8>,
+        scaled: bool,
     ) -> Result<Picture, Error> {
         let Some(frame) = Frame::new(registers) else {
             return Ok(Picture { width: 0, height: 0, field: None });
         };
+        let up = if scaled { renderer.upscaled.clone() } else { None };
+        let log2 = up.as_ref().map_or(0, |up| up.log2);
+        let factor = 1 << log2;
         let height = if frame.pal { 288 } else { 240 };
-        let bug = frame.fetch_bug();
+        let bug = frame.fetch_bug() && up.is_none();
         let layers = if bug { 2 } else { 1 };
-        let [raw_size, aa_size, divot_size] = frame.sizes();
+        let [raw_size, aa_size, divot_size] = if up.is_some() {
+            frame.sizes_to(frame.last.map(|last| ((last + 1) << log2) - 1))
+        } else {
+            frame.sizes()
+        };
         let pixels = |[x, y]: [i32; 2]| x as usize * y as usize;
-        let last = pixels([WIDTH, height]);
+        let last = pixels([WIDTH * factor, height * factor]);
         let raw = self.image(renderer, 0, pixels(raw_size))?;
         let aa = self.image(renderer, 1, pixels(aa_size) * layers)?;
         let divot = self.image(renderer, 2, pixels(divot_size) * layers)?;
@@ -277,7 +292,11 @@ impl Vi {
         let table = gamma_table();
         let mut data = vec![0; ROWS * 32];
         for row in frame.area[1]..frame.area[1] + frame.area[3] {
-            data[row as usize * 32..][..32].copy_from_slice(&bytes(&frame.line.map(|v| v as u32)));
+            let mut line = frame.line;
+            for i in [0, 1, 2, 3, 5] {
+                line[i] <<= log2;
+            }
+            data[row as usize * 32..][..32].copy_from_slice(&bytes(&line.map(|v| v as u32)));
         }
         let start = data.len().next_multiple_of(renderer.gpu().alignment());
         data.resize(start, 0);
@@ -298,6 +317,10 @@ impl Vi {
             recorder.barrier();
         }
         renderer.copy_up(&mut recorder, &upload, &data, &lines)?;
+        if let Some(up) = &up {
+            renderer.sync_scaled(&mut recorder, up, &[frame.reads(renderer.size())], 0)?;
+            recorder.barrier();
+        }
 
         let numbers = |list: &[i32]| list.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         let groups = |[x, y]: [i32; 2], wide: i32| {
@@ -307,8 +330,14 @@ impl Vi {
         let pixel_shift = if frame.status & 3 == 3 { 2 } else { 1 };
         let [x, y] = frame.corner();
 
-        let extract =
-            renderer.pipeline(Shader::Vi(Stage::Extract { status: frame.status & (3 | AA) }))?;
+        let extract = match &up {
+            Some(up) => {
+                renderer.pipeline(Shader::ScaledExtract(frame.status & (3 | AA), up.log2))?
+            }
+            None => {
+                renderer.pipeline(Shader::Vi(Stage::Extract { status: frame.status & (3 | AA) }))?
+            }
+        };
         let fetch = Stage::Fetch { status: frame.status & (AA | DITHER_FILTER), bug };
         let fetch = renderer.pipeline(Shader::Vi(fetch))?;
         let divot_stage = if frame.divot() {
@@ -322,7 +351,11 @@ impl Vi {
         let stage = extract;
         let push =
             numbers(&[frame.origin >> pixel_shift, frame.width, x, y, raw_size[0], raw_size[1]]);
-        let sets = [all(&raw), all(&renderer.rdram), all(&renderer.hidden)];
+        let (from, hidden) = match &up {
+            Some(up) => (&up.rdram, &up.hidden),
+            None => (&renderer.rdram, &renderer.hidden),
+        };
+        let sets = [all(&raw), all(from), all(hidden)];
         recorder.run(&stage, &[&sets], &push, groups(raw_size, 16))?;
         recorder.barrier();
 
@@ -344,22 +377,23 @@ impl Vi {
         let [left, top, columns, rows] = frame.area;
         // No cropping, the first row, the step, the number for the noise, and no interlacing: only this field's rows are made. Then one number that
         // only fills up, the two images, and the area.
-        let mut push = numbers(&[0, 0, top, frame.y_add]);
+        // At a larger scale, the rows of the lines are found by a shift.
+        let mut push = numbers(&[0, 0, top << log2, frame.y_add]);
         push.extend((field as u32).to_le_bytes());
         push.extend(numbers(&[
             0,
             0,
             0,
-            0,
+            log2 as i32,
             0,
             source_size[0],
             source_size[1],
-            WIDTH,
-            height,
-            left,
-            top,
-            columns,
-            rows,
+            WIDTH * factor,
+            height * factor,
+            left << log2,
+            top << log2,
+            columns << log2,
+            rows << log2,
         ]));
         let sets = [
             all(source),
@@ -367,7 +401,7 @@ impl Vi {
             Part(&lines, start..start + table.len()),
             all(&result),
         ];
-        recorder.run(&stage, &[&sets], &push, groups([WIDTH, height], 8))?;
+        recorder.run(&stage, &[&sets], &push, groups([WIDTH * factor, height * factor], 8))?;
         recorder.barrier();
 
         let host = renderer.host(last * 4)?;
@@ -376,7 +410,11 @@ impl Vi {
         renderer.submit()?;
         renderer.wait()?;
         host.with(0..last * 4, |bytes| rgba.extend_from_slice(bytes))?;
-        Ok(Picture { width: WIDTH as u32, height: height as u32, field: frame.field })
+        Ok(Picture {
+            width: (WIDTH * factor) as u32,
+            height: (height * factor) as u32,
+            field: frame.field,
+        })
     }
 }
 

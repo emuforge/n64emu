@@ -29,7 +29,11 @@ memory import). n64emu does not, because the console could then use memory that 
 - **To the GPU:** before a batch, the pages (1 KiB) that it needs and that the console changed. `write` marks them as changed.
 - **From the GPU:** in `finish`, the pages that batches could write.
 - `pending` has every page that commands since the last `finish` could read or write, and `pending_writes` the part that they could write. The
-  console calls `finish` before it writes in the first or reads in the second. If it does not, its bytes are old or wrong, in the same way each time.
+  console calls `finish` before it reads in the second or writes in it. If it does not, its bytes are old or wrong, in the same way each time.
+- **A write where commands only read does not wait for the GPU.** `unsent` has the pages of the commands that the GPU was not given yet. Before
+  the console writes there, `send` gives them to the GPU with a copy of the bytes as they are then, and nothing more is needed: the GPU reads the copy.
+  Games often write a buffer that the RDP took a texture from a moment earlier. In GoldenEye 007, 900 frames had 4,237 such writes, and each of them
+  waited about 0.6 ms for the GPU before (2026-12-02, on an Arc A750). A test compares this with finishing first, for every kind of list.
 
 ## The ninth bits
 
@@ -64,6 +68,12 @@ the divot filter takes out single pixels that stand out, and at last it is scale
 
 - Nothing depends on how long the GPU takes or when a shader was compiled. **Each shader is compiled before it is used,** and nothing else is drawn in
   its place. The first use of a new combination of modes can make the game wait for that.
+- **Shaders are compiled ahead, on threads of their own,** so that the game seldom waits: those that every game uses as soon as an RDP is made, and
+  the new ones of one batch side by side. A front end can keep the list of what a game used (`Rdp::shader_list`) and give it back the next time
+  (`Rdp::compile_ahead`); `n64emu-dev --shader-list PATH` does that. A batch that needs a shader that is not ready waits for it, so this changes when the
+  work is done and never what it gives. Measured on 2026-12-02 with an empty shader cache, Ocarina of Time (USA), 1,200 frames: without a list the game
+  waited 20 times longer than 0.5 ms, 829 ms in all and 122 ms at most, on an Arc A750 (337 ms on llvmpipe); with a list, never. With a full shader
+  cache, a shader takes about 0.2 ms on the Arc and 5 to 20 ms on llvmpipe.
 - Every variable in the shaders has a value before it is used. [Tests](../../crates/n64-rdp/tests/shaders.rs) look for that in the sources and in what was
   compiled, and say what they do not see.
 - Lines in a load are worked out with whole numbers, and not with floating point.
@@ -103,7 +113,23 @@ From the base's README:
 - In two-cycle mode, the blender reads the color in memory in its first cycle too. The alpha test uses the current pixel, and not the next one. Texel 1 in the
   second cycle is texel 0 of the current pixel.
 
-In n64emu, there is also no upscaling. There is room for it beside the exact result, as an [extra](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras).
+## Upscaling, beside the exact picture
+
+**An extra,** as the [commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras) want it, and a prototype for now.
+`Rdp::set_render_scale` (2 or 4) has every batch drawn a second time into an upscaled copy of RDRAM on the GPU, which only `Rdp::picture_scaled`
+reads. **RDRAM, the ninth bits, TMEM, states and `Rdp::picture` are the same at every scale:** a test runs every kind of list at 1, 2 and 4 and
+compares all of them, and the hashes of Super Mario 64 (900 frames, memory, sound, state and picture) were those of the exact build at 2 and 4.
+
+- The shaders are the base's, which kept its upscaling: lines, squares and pixels are worked out at the larger size, and each pixel of RDRAM has
+  a slice for each of its samples. Textures are read from TMEM as always, so they stay as sharp as the game made them.
+- **The upscaled copy takes the exact RDRAM where that changed some other way** (n64emu's own shader, `upscale_sync.comp`): before each batch and each
+  picture, every slice takes the exact bytes where they are not what it last took, and after a batch is drawn exactly, it notes the exact result, so
+  that only the upscaled drawing is kept there. So what the processor wrote, and a batch whose color and depth overlap (which is not drawn
+  upscaled), show at the exact size.
+- The picture goes through the VI's passes at the larger size. The fetch bug is not emulated there, as in the base.
+- **Cost, measured on 2026-12-02 on the Arc A750, Super Mario 64 (USA), 900 frames:** 12.9 s at 1, 12.8 s at 2 and 13.5 s at 4 without pictures;
+  with an upscaled picture after each frame, 15.1 s, 15.0 s and 16.8 s. A picture at 4 is 2,560 by 960 dots (9.8 MB), which goes from the GPU to the
+  processor each frame. A front end that draws with OpenGL takes it from there; one with Vulkan could take the GPU's image as it is.
 
 ## How it is tested
 

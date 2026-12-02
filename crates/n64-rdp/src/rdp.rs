@@ -351,7 +351,52 @@ impl Rdp {
     ) -> Result<Picture, Error> {
         rgba.clear();
         self.finish(memory)?;
-        let result = self.vi.picture(&mut self.renderer, registers, field, memory, rgba);
+        let result = self.vi.picture(&mut self.renderer, registers, field, memory, rgba, false);
+        self.keep(result)
+    }
+
+    /// Sets the scale of the upscaled picture, an extra beside the exact one: 1 (none, at power-on), 2 or 4. **Nothing exact changes:** RDRAM,
+    /// the ninth bits, states and [`Rdp::picture`] are the same at every scale. Each batch is drawn a second time into an upscaled copy of
+    /// RDRAM on the GPU, which only [`Rdp::picture_scaled`] reads. It is no part of the state, and starts again from the exact RDRAM.
+    ///
+    /// # Errors
+    /// Another scale, or Vulkan failed (also when there is not enough memory for it): then the RDP cannot go on.
+    pub fn set_render_scale(&mut self, scale: u32) -> Result<(), Error> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        if ![1, 2, 4].contains(&scale) {
+            return Err(Error {
+                device_lost: false,
+                message: format!("a scale of {scale} is not 1, 2 or 4"),
+            });
+        }
+        let result = self.renderer.set_scale(scale);
+        self.keep(result)
+    }
+
+    /// The scale of [`Rdp::picture_scaled`].
+    #[must_use]
+    pub fn render_scale(&self) -> u32 {
+        self.renderer.upscaled.as_ref().map_or(1, |up| 1 << up.log2)
+    }
+
+    /// The VI's picture at the scale of [`Rdp::set_render_scale`], from the upscaled copy: as [`Rdp::picture`], with that many times as many
+    /// columns and rows. **It is not exact:** what was drawn is drawn with more pixels, and textures, what the processor wrote and
+    /// what was drawn where color and depth overlap are as large as before. At a scale of 1 it is [`Rdp::picture`].
+    ///
+    /// # Errors
+    /// As [`Rdp::picture`].
+    pub fn picture_scaled(
+        &mut self,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+        rgba: &mut Vec<u8>,
+    ) -> Result<Picture, Error> {
+        rgba.clear();
+        self.finish(memory)?;
+        let result = self.vi.picture(&mut self.renderer, registers, field, memory, rgba, true);
         self.keep(result)
     }
 

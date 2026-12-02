@@ -469,6 +469,25 @@ impl Console {
         self.machine.processor.processor.wait_counts()
     }
 
+    /// Sets the scale of the upscaled picture, an extra: 1 (none), 2 or 4. **It changes nothing exact:** memory, states, sound and
+    /// [`Console::picture`] are the same at every scale. Only [`Console::picture_scaled`] shows it.
+    ///
+    /// # Errors
+    /// Another scale, or the RDP cannot make it.
+    pub fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
+        crate::parts::Rdp::set_render_scale(&mut self.machine.bus.rcp.memory.rdp, scale)
+    }
+
+    /// The last frame's picture at the scale of [`Console::set_render_scale`]: not exact, and with that many times as many dots across
+    /// and down. A blank picture is as in [`Console::picture`], at the exact size.
+    ///
+    /// # Errors
+    /// As [`Console::picture`].
+    pub fn picture_scaled(&mut self, rgba: &mut Vec<u8>) -> Result<Picture, String> {
+        let picture = self.machine.picture_at(rgba, true)?;
+        Ok(picture.unwrap_or_else(|| black(self.machine.bus.region(), rgba)))
+    }
+
     /// The shaders that the RDP used, as bytes for the front end to keep for this game. [`Console::compile_ahead`] takes them in a later run.
     #[must_use]
     pub fn shader_list(&self) -> Vec<u8> {
