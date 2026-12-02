@@ -27,6 +27,9 @@ use crate::plan::{
     Kind, NOT_CACHED, Op, Unit, WINDOW, WINDOW_WORDS, classify, from_key, key, kseg0,
 };
 
+/// The front end's name in a list of hot code ([`n64_jit::HotList`]).
+pub const NAME: [u8; 4] = *b"VR43";
+
 /// The key of a place where compiled code may not start.
 pub const NOWHERE: u64 = u64::MAX;
 
@@ -84,6 +87,8 @@ pub struct Front<B: Bus> {
     pending: Vec<Pending>,
     /// The sources that were made, and for each key where one of their blocks starts, those that have it.
     sources: Vec<Source>,
+    /// The number of each of them.
+    known: HashMap<Source, usize>,
     starts: HashMap<u64, Vec<(usize, Vec<usize>)>>,
     /// The keys inside blocks of those units, but for their starts.
     inside: std::collections::HashSet<u64>,
@@ -105,10 +110,11 @@ impl<B: Bus> std::fmt::Debug for Front<B> {
 impl<B: Bus> Default for Front<B> {
     fn default() -> Self {
         Self {
-            calls: Calls::new(&[branched_back::<B>]),
+            calls: Calls::new(&[branched_back::<B>, step::<B>]),
             owners: Owners::default(),
             pending: Vec::new(),
             sources: Vec::new(),
+            known: HashMap::new(),
             starts: HashMap::new(),
             inside: std::collections::HashSet::new(),
             until: u64::MAX,
@@ -132,6 +138,28 @@ fn branched_back<B: Bus>(call: &mut Call<'_, Front<B>>, _: u64, _: u64) -> u64 {
         call.stop_now();
     }
     0
+}
+
+/// **The interpreter's step from compiled code,** for an instruction that is not compiled ([`build::CALL_STEP`]): `steps` steps, the
+/// second (a branch's delay slot) only if the first left the processor at the start of the slot at `slot`, before its limit, as the
+/// interpreter's run would only go on then. Their time is spent. It gives where the processor is at the start of an instruction outside a
+/// delay slot, or [`build::NOT_AT_START`].
+fn step<B: Bus>(call: &mut Call<'_, Front<B>>, steps: u64, slot: u64) -> u64 {
+    let before = call.state.now();
+    call.state.block_step(call.host);
+    let ok = steps < 2
+        || call.state.at_start() == Some(true)
+            && call.state.pc() == slot
+            && call.state.now() < call.state.limit();
+    if steps >= 2 && ok {
+        call.state.block_step(call.host);
+    }
+    let passed = call.state.now() - before;
+    call.spend(passed);
+    match call.state.at_start() {
+        Some(false) if ok => call.state.pc(),
+        _ => build::NOT_AT_START,
+    }
 }
 
 /// The window's words that the cache has, with [`NOT_CACHED`] for the others.
@@ -161,11 +189,35 @@ const fn window_of(source: &Source) -> (u32, bool) {
     (source.address as u32 & !(WINDOW - 1), source.mode & 1 != 0)
 }
 
+impl<B: Bus> Front<B> {
+    /// Keeps a source, once, for the keys where its blocks start, with the lines that each block needs, and the keys inside its blocks.
+    fn remember(&mut self, plan: &Unit, source: &Source) {
+        if self.known.contains_key(source) {
+            return;
+        }
+        let (window, wide) = window_of(source);
+        let at = self.sources.len();
+        for block in &plan.blocks {
+            let mut lines = block.lines.clone();
+            lines.extend([block.start / 8, (block.start + 1) / 8]);
+            lines.sort_unstable();
+            lines.dedup();
+            let place = key(window + 4 * block.start as u32, wide);
+            self.starts.entry(place).or_default().push((at, lines));
+            for inside in block.start + 1..block.start + block.length {
+                self.inside.insert(key(window + 4 * inside as u32, wide));
+            }
+        }
+        self.known.insert(source.clone(), at);
+        self.sources.push(source.clone());
+    }
+}
+
 impl<B: Bus> FrontEnd for Front<B> {
     type State = Vr4300;
     type Host = B;
     const REGIONS: usize = 4;
-    const NAME: [u8; 4] = *b"VR43";
+    const NAME: [u8; 4] = NAME;
 
     fn key(state: &Vr4300) -> u64 {
         state.block_entry().map_or(NOWHERE, |entry| key(entry.physical, entry.wide))
@@ -215,19 +267,7 @@ impl<B: Bus> FrontEnd for Front<B> {
                 let root = (physical - window) as usize / 4;
                 let plan = Unit::new(window, window_words(state, window), &[root])?;
                 let source = plan.source(wide);
-                let at = self.sources.len();
-                for block in &plan.blocks {
-                    let mut lines = block.lines.clone();
-                    lines.extend([block.start / 8, (block.start + 1) / 8]);
-                    lines.sort_unstable();
-                    lines.dedup();
-                    let place = key(window + 4 * block.start as u32, wide);
-                    self.starts.entry(place).or_default().push((at, lines));
-                    for inside in block.start + 1..block.start + block.length {
-                        self.inside.insert(key(window + 4 * inside as u32, wide));
-                    }
-                }
-                self.sources.push(source.clone());
+                self.remember(&plan, &source);
                 source
             }
         };
@@ -250,6 +290,8 @@ impl<B: Bus> FrontEnd for Front<B> {
         let root = (source.address as u32).wrapping_sub(window) as usize / 4;
         let mut keys = vec![wanted];
         if let Some(plan) = Unit::new(window, source.words.to_vec(), &[index(wanted), root]) {
+            // A source of a hot list, which `source` has not seen: its keys find it from now on.
+            self.remember(&plan, source);
             keys.extend(
                 plan.blocks
                     .iter()

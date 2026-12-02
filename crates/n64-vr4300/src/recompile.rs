@@ -8,7 +8,8 @@
 //! - [`layout`] has where the fields are that compiled code reads and writes itself, and [`Vr4300::caches`] where the caches' arrays are.
 //!   Compiled code is a sequence of whole steps, so between two steps it leaves these fields as the interpreter would.
 //! - [`Vr4300::set_line_owner`]: **compiled code is checked by the words that it was made from.** A recompiler that compared a line of the
-//!   instruction cache with those words writes its own number for them to the line; any write of the line, and loading a state, sets it to 0.
+//!   instruction cache with those words writes its own number for them to the line; a write that changes the line's tag or words, and loading a state, sets it to 0;
+//!   a fill with the same words at the same address keeps it.
 //!
 //! **Compiled code only runs where nothing can stop it:** its fixed cycles end before [`Vr4300::limit`], which is when the interpreter
 //! would next look at interrupts, the write buffer and the bus's stop.
@@ -191,6 +192,14 @@ impl Vr4300 {
         })
     }
 
+    /// Whether the processor is at the start of an instruction, with nothing to do first (no access that waits, no fault of a fetch),
+    /// and whether that instruction is in a delay slot.
+    #[must_use]
+    pub fn at_start(&self) -> Option<bool> {
+        (self.pipe.stage == Stage::Start && self.pipe.fault == Fault::None)
+            .then_some(self.pipe.delayed)
+    }
+
     /// The current instruction's word, which was fetched already.
     #[must_use]
     pub const fn current_word(&self) -> u32 {
@@ -237,7 +246,7 @@ impl Vr4300 {
     }
 
     /// What a recompiler wrote to a line of the instruction cache after it compared its words ([`Vr4300::set_line_owner`]), or 0 if the
-    /// line was written since, or a state was loaded.
+    /// line's tag or words changed since, or a state was loaded.
     #[must_use]
     pub const fn line_owner(&self, line: usize) -> u64 {
         self.scratch.code_owner[line & 511]

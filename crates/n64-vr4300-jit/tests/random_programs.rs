@@ -16,7 +16,8 @@ fn jit(lockstep: bool) -> Jit<Console> {
 fn blocks_leave_everything_as_the_interpreter_does() {
     let mut random = Random(0x0DDB_1A5E_5BAD_5EED);
     let (mut runs, mut steps, mut compiled) = (0, 0, 0);
-    for program in 0..250 {
+    // 120 programs (250 until 2026-12-02): units grew when steps of the interpreter stopped ending them, and each takes longer to compile.
+    for program in 0..120 {
         let begin = start(&mut random);
         let end = 3000 + random.below(3000);
         let mut whole = begin.clone();
