@@ -770,7 +770,7 @@ fn main() -> ExitCode {
     if let Some(jit) = console.recompiler_counts() {
         // "counter" so that the comparisons of hashes leave it out.
         println!(
-            "counter jit compiled {} compile_ms {:.1} dropped {} runs {} block_steps {} outside_kseg0 {} elsewhere {} compared {} chained {} rechecked {} not_yet {}",
+            "counter jit compiled {} compile_ms {:.1} dropped {} runs {} block_steps {} outside_kseg0 {} elsewhere {} compared {} chained {} rechecked {} not_yet {} code_bytes {}",
             jit.compiled,
             jit.compile_nanos as f64 / 1e6,
             jit.dropped,
@@ -781,7 +781,8 @@ fn main() -> ExitCode {
             jit.compared,
             jit.chained,
             jit.rechecked,
-            jit.not_yet
+            jit.not_yet,
+            jit.code_bytes
         );
     }
     let rdp = console.rdp_counts();

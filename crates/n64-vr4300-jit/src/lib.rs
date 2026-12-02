@@ -9,17 +9,17 @@
 //! **All `unsafe` code of the recompiler is in this crate,** each block with why it is sound.
 
 pub mod compile;
+mod heap;
 mod lockstep;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use cranelift_codegen::Context;
-use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Module, default_libcall_names};
 use n64_vr4300::recompile::{Blocks, KSEG0_BASE, KSEG0_SIZE};
 use n64_vr4300::{Bus, Vr4300};
 
@@ -163,6 +163,8 @@ pub struct Counts {
     pub rechecked: u64,
     /// Steps of the interpreter at places that have not run often enough to be compiled yet.
     pub not_yet: u64,
+    /// Bytes of compiled code.
+    pub code_bytes: u64,
 }
 
 /// A block that was made, as a front end can keep it ([`Jit::blocks`]).
@@ -180,7 +182,8 @@ pub struct KeptBlock {
 
 /// The recompiler and its blocks.
 pub struct Jit {
-    module: JITModule,
+    isa: OwnedTargetIsa,
+    heap: heap::Heap,
     context: Context,
     function_context: FunctionBuilderContext,
     call_conv: CallConv,
@@ -232,10 +235,10 @@ impl Jit {
             .finish(settings::Flags::new(flags))
             .expect("Cranelift's settings");
         let call_conv = isa.default_call_conv();
-        let module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
         Self {
-            context: module.make_context(),
-            module,
+            context: Context::new(),
+            isa,
+            heap: heap::Heap::new(),
             function_context: FunctionBuilderContext::new(),
             call_conv,
             blocks: Vec::new(),
@@ -252,7 +255,7 @@ impl Jit {
     /// What it did.
     #[must_use]
     pub const fn counts(&self) -> Counts {
-        self.counts
+        Counts { code_bytes: self.heap.used() as u64, ..self.counts }
     }
 
     /// The blocks that were made, so that a front end can keep them for a game and have them made again at its next start
@@ -346,7 +349,7 @@ impl Jit {
             return Block { words, plan, code: None, checks, wide, pc, physical };
         }
         let started = Instant::now();
-        self.module.clear_context(&mut self.context);
+        self.context.clear();
         compile::build(
             &mut self.context,
             &mut self.function_context,
@@ -363,21 +366,20 @@ impl Jit {
             let shown: Vec<String> = plan.words.iter().map(|word| format!("{word:08X}")).collect();
             eprintln!("block at {pc:X}: {}\n{}", shown.join(" "), self.context.func.display());
         }
-        let signature = compile::block_signature(self.call_conv);
-        let id = self
-            .module
-            .declare_anonymous_function(&signature)
-            .expect("Cranelift declares a function");
-        if let Err(error) = self.module.define_function(id, &mut self.context) {
-            panic!(
-                "Cranelift refused a block at {pc:X}: {error:?}\n{}",
-                self.context.func.display()
-            );
-        }
-        self.module.finalize_definitions().expect("Cranelift finishes a block");
-        let pointer = self.module.get_finalized_function(id);
+        let compiled = match self.context.compile(&*self.isa, &mut ControlPlane::default()) {
+            Ok(compiled) => compiled,
+            Err(error) => panic!(
+                "Cranelift refused a block at {pc:X}: {:?}\n{}",
+                error.inner,
+                error.func.display()
+            ),
+        };
+        assert!(compiled.buffer.relocs().is_empty(), "a block's code has no relocations");
+        let Some(pointer) = self.heap.add(compiled.code_buffer()) else {
+            return Block { words, plan, code: None, checks, wide, pc, physical };
+        };
         // SAFETY: the function was made by `compile::build` with `compile::block_signature`, which is `Code`'s, for this host's
-        // calling convention, and it is finished.
+        // calling convention, and it is in the heap, which keeps it.
         let code = unsafe { std::mem::transmute::<*const u8, Code>(pointer) };
         self.counts.compiled += 1;
         self.counts.compile_nanos += Duration::as_nanos(&started.elapsed()) as u64;

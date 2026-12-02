@@ -296,7 +296,6 @@ pub struct Compiler<'a> {
     layout: Layout,
     ctx: Value,
     cpu: Value,
-    regs: [Variable; 32],
     now: Variable,
     instructions: Variable,
     waited: Variable,
@@ -305,6 +304,8 @@ pub struct Compiler<'a> {
     slot_next: Variable,
     /// Steps made in rounds of loops inside the block, which what it gives adds.
     rounds: Variable,
+    /// The block that returns what it is given.
+    leave: IrBlock,
     /// The registers in host variables, and those of them that memory does not have.
     cached: u32,
     dirty: u32,
@@ -371,10 +372,11 @@ pub fn build(
     b.switch_to_block(entry);
     let (ctx, start) = (b.block_params(entry)[0], b.block_params(entry)[1]);
     let cpu = b.ins().load(I64, flags(), ctx, 0);
-    let regs = [(); 32].map(|()| b.declare_var(I64));
     let [now, instructions, waited, limit] = [(); 4].map(|()| b.declare_var(I64));
     let slot_next = b.declare_var(I32);
     let rounds = b.declare_var(I32);
+    let leave = b.create_block();
+    b.append_block_param(leave, I32);
     let zero = b.ins().iconst(I32, 0);
     b.def_var(rounds, zero);
     let mut c = Compiler {
@@ -382,13 +384,13 @@ pub fn build(
         layout: layout(),
         ctx,
         cpu,
-        regs,
         now,
         instructions,
         waited,
         limit,
         slot_next,
         rounds,
+        leave,
         cached: 0,
         dirty: 0,
         pc,
@@ -420,6 +422,9 @@ pub fn build(
     c.give(0);
     c.entries = (0..plan.length).map(|k| (!plan.is_slot(k)).then_some(entries[k])).collect();
     c.compile(plan, &entries);
+    c.b.switch_to_block(leave);
+    let steps = c.b.block_params(leave)[0];
+    c.b.ins().return_(&[steps]);
     c.b.seal_all_blocks();
     c.b.finalize();
 }
@@ -442,25 +447,19 @@ impl Compiler<'_> {
         self.b.ins().iconst(I64, value as i64)
     }
 
-    /// A general register's value.
+    /// A general register's value. **The general registers stay in the processor's memory:** keeping them in the host's registers made
+    /// each entry, exit and call write back and read them, which was most of the code and of the time to compile it.
     fn get(&mut self, number: usize) -> Value {
         if number == 0 {
             return self.constant(0);
         }
-        if self.cached >> number & 1 == 0 {
-            let value = self.field(self.layout.general + 8 * number);
-            self.b.def_var(self.regs[number], value);
-            self.cached |= 1 << number;
-        }
-        self.b.use_var(self.regs[number])
+        self.field(self.layout.general + 8 * number)
     }
 
     /// Writes a general register. The first one stays 0.
     fn set(&mut self, number: usize, value: Value) {
         if number != 0 {
-            self.b.def_var(self.regs[number], value);
-            self.cached |= 1 << number;
-            self.dirty |= 1 << number;
+            self.set_field(self.layout.general + 8 * number, value);
         }
     }
 
@@ -469,25 +468,13 @@ impl Compiler<'_> {
         self.store_some_registers(u32::MAX);
     }
 
-    /// The same for some of them.
-    fn store_some_registers(&mut self, which: u32) {
-        for number in 1..32 {
-            if (self.dirty & which) >> number & 1 != 0 {
-                let value = self.b.use_var(self.regs[number]);
-                self.set_field(self.layout.general + 8 * number, value);
-            }
-        }
-    }
+    /// The same for some of them. Memory has them all now, so it does nothing.
+    #[allow(clippy::unused_self)]
+    const fn store_some_registers(&self, _which: u32) {}
 
-    /// Reads registers into their variables again.
-    fn reload_registers(&mut self, which: u32) {
-        for number in 1..32 {
-            if which >> number & 1 != 0 {
-                let value = self.field(self.layout.general + 8 * number);
-                self.b.def_var(self.regs[number], value);
-            }
-        }
-    }
+    /// Reads registers into their variables again. Memory has them all now, so it does nothing.
+    #[allow(clippy::unused_self)]
+    const fn reload_registers(&self, _which: u32) {}
 
     fn reload_times(&mut self) {
         let now = self.field(self.layout.now);
@@ -575,10 +562,11 @@ impl Compiler<'_> {
         self.store_registers();
     }
 
+    /// Leaves, through the one block that returns, so that the host's epilogue is there once.
     fn give(&mut self, steps: usize) {
         let rounds = self.b.use_var(self.rounds);
         let steps = self.b.ins().iadd_imm(rounds, steps as i64);
-        self.b.ins().return_(&[steps]);
+        self.b.ins().jump(self.leave, &[steps.into()]);
     }
 
     /// Calls one of the interpreter's functions that take `ctx` and an expected address, and give whether the block can go on there.
@@ -723,7 +711,18 @@ impl Compiler<'_> {
                 self.b.ins().jump(merge, &[]);
             }
             let had_pending = !pending.is_empty();
-            for &(path, defined) in &pending {
+            // All paths on which memory has everything meet first, so that what follows is there once.
+            let joined = if pending.len() > 1 {
+                let join = self.b.create_block();
+                for &(path, _) in &pending {
+                    self.b.switch_to_block(path);
+                    self.b.ins().jump(join, &[]);
+                }
+                vec![(join, 0)]
+            } else {
+                pending.clone()
+            };
+            for &(path, defined) in &joined {
                 self.b.switch_to_block(path);
                 if !is_slot {
                     // The processor's words have to be the block's.

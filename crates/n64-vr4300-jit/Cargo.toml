@@ -16,9 +16,9 @@ workspace = true
 n64-vr4300.workspace = true
 cranelift-codegen = "0.128.4"
 cranelift-frontend = "0.128.4"
-cranelift-jit = "0.128.4"
-cranelift-module = "0.128.4"
 cranelift-native = "0.128.4"
+# Memory for compiled code that can be run (MIT).
+region = "3.0.2"
 
 [dev-dependencies]
 n64-vr4300 = { workspace = true, features = ["testkit"] }
