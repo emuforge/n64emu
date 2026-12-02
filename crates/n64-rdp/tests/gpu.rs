@@ -80,6 +80,18 @@ fn one_filled_rectangle_is_in_memory_after_finish_and_nothing_else_changed() {
 
 /// Runs a scene, and gives the checksums of RDRAM, its ninth bits and TMEM.
 fn run(gpu: &Gpu, scene: &Scene, copy_all: bool) -> [u64; 3] {
+    run_with_pictures(gpu, scene, copy_all, false).0
+}
+
+/// The same, and with `pictures` the checksums of its pictures too. Each picture's field is its number in the scene.
+fn run_with_pictures(
+    gpu: &Gpu,
+    scene: &Scene,
+    copy_all: bool,
+    pictures: bool,
+) -> ([u64; 3], Vec<u64>) {
+    let mut sums = Vec::new();
+    let mut rgba = Vec::new();
     let (mut rdp, mut memory) = Rdp::new(gpu, scene.size).unwrap();
     rdp.copy_all(copy_all);
     for step in &scene.steps {
@@ -89,12 +101,19 @@ fn run(gpu: &Gpu, scene: &Scene, copy_all: bool) -> [u64; 3] {
             }
             Step::Commands(words) => rdp.commands(words, &mut memory).unwrap(),
             Step::Finish => rdp.finish(&mut memory).unwrap(),
-            // The VI's filters are not there yet. A picture changes no memory.
+            Step::Picture(registers) if pictures => {
+                let field = sums.len() as u64;
+                let picture = rdp
+                    .picture(&n64_rdp::ViRegisters(*registers), field, &mut memory, &mut rgba)
+                    .unwrap();
+                assert_eq!(rgba.len(), picture.width as usize * picture.height as usize * 4);
+                sums.push(checksum(&rgba));
+            }
             Step::Picture(_) => {}
         }
     }
     let state = rdp.save(&mut memory).unwrap();
-    [checksum(memory.bytes()), checksum(memory.ninth()), checksum(state.tmem())]
+    ([checksum(memory.bytes()), checksum(memory.ninth()), checksum(state.tmem())], sums)
 }
 
 /// `N64_RDP_MANY`: how many scenes of each kind. When it is not set, there is one of each kind but `long`, and a note says so: llvmpipe needs
@@ -565,5 +584,36 @@ fn look_at_one_seed() {
             differ.first(),
             differ.last()
         );
+    }
+}
+
+/// `N64_RDP_PICTURES=file`: the checksums of each scene's pictures, after those of its memory. **Only on a CPU device for now:** the VI's registers in
+/// these lists are random.
+#[test]
+fn each_picture_is_the_same_twice() {
+    for (name, kind, gpu) in gpus() {
+        if !device::random_allowed(kind) {
+            println!("not run on {name}: the VI's registers here are random");
+            continue;
+        }
+        let mut lines = String::new();
+        for scene in lists::all(3)
+            .iter()
+            .filter(|s| s.steps.iter().any(|step| matches!(step, Step::Picture(_))))
+        {
+            let (memory, pictures) = run_with_pictures(&gpu, scene, false, true);
+            assert_eq!(
+                run_with_pictures(&gpu, scene, false, true),
+                (memory, pictures.clone()),
+                "{} on {name}",
+                scene.name
+            );
+            let all: Vec<String> =
+                memory.iter().chain(&pictures).map(|v| format!("{v:016x}")).collect();
+            lines += &format!("{} {}\n", scene.name, all.join(" "));
+        }
+        if let Ok(file) = std::env::var("N64_RDP_PICTURES") {
+            std::fs::write(file, lines).unwrap();
+        }
     }
 }

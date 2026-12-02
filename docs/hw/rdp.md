@@ -7,7 +7,7 @@ their depth into RDRAM. The VI (Video Interface) reads a finished image from RDR
 (MIT), with thanks. [Its credits](../../crates/n64-rdp/ATTRIBUTION.md) name the commit, what was ported and how its author says that it was
 made. The rest of n64emu is written from scratch. The noise, the Vulkan code and the way that memory is shared are n64emu's own.
 
-**What works now:** drawing and loads, and saving them in a state. The VI's filters are written, but they have not run on a device yet.
+**What works now:** drawing and loads, saving them in a state, and the VI's picture. The VI has only run on llvmpipe so far.
 
 ## How a list is drawn
 
@@ -110,7 +110,8 @@ wrong has to be found on a console.
 - All 63 lists, those with noise too, were run twice on the Arc, with an empty shader cache and then with a full one. All results were the same.
 - **Random and broken commands** run on llvmpipe only, with one process for each seed. Each seed runs three times, and has to give the same each time. No
   page outside of `pending_writes` may change. No failure is no proof.
-- Two drivers cannot show that others agree. Pictures have not been compared.
+- **Pictures:** 42 pictures of 9 lists, with random registers of the VI, are the same as the base's, on llvmpipe. The VI has not run on another device.
+- Two drivers cannot show that others agree.
 
 **Tests take a CPU device such as llvmpipe, and never the first GPU that they find.** A real GPU needs its exact name in `N64_RDP_TEST_DEVICE` for that run, and
 random lists never run on one for now. `MESA_SHADER_CACHE_DIR` has to name a folder for the run, or no device is used:
