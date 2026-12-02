@@ -74,6 +74,17 @@ impl Options {
     }
 }
 
+/// What a 32-bit write in the MI's normal mode puts in the other half of the bus, which a chip takes for a register at 4 in its 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OddRegisterWrites {
+    /// The same word.
+    Both,
+    /// Zeros.
+    Zeros,
+    /// What the last write to a chip's register had in that half.
+    Before,
+}
+
 /// **For developers, and never a setting for players:** the way chosen for things that no source says, where one could make a game hang. The
 /// defaults are those that the sources make likelier (`timing.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +95,8 @@ pub struct Guesses {
     pub register_lines_hang: bool,
     /// A chip whose Delay is late takes what is late as the next register's, so that a write to DeviceId is one to Delay after a reset.
     pub late_writes_take_next_register: bool,
+    /// What a chip gets for a register at 4 in its 8 bytes, from a write in the MI's normal mode.
+    pub odd_register_writes: OddRegisterWrites,
 }
 
 impl Default for Guesses {
@@ -92,6 +105,7 @@ impl Default for Guesses {
             registers_without_chip_hang: crate::timing::REGISTERS_WITHOUT_CHIP_HANG,
             register_lines_hang: crate::timing::REGISTER_LINES_HANG,
             late_writes_take_next_register: crate::timing::LATE_WRITES_TAKE_NEXT_REGISTER,
+            odd_register_writes: crate::timing::ODD_REGISTER_WRITES,
         }
     }
 }

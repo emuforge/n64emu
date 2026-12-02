@@ -225,6 +225,15 @@ pub const DMEM_CHIPS: u32 = 0xA400_0F10;
 /// `delay_at` is where Delay is written: 08 by the page's table, or 04, as its list of steps has it (A3F80004). The current is
 /// found by trying each step with a write and a read of the chip's first word, and not by the page's sums.
 pub fn rdram_steps(delay_at: u32) -> Vec<u32> {
+    steps(delay_at, true)
+}
+
+/// The same with Delay at 08, and **the writes to all chips in the MI's normal mode**, as the probe showed one game's boot code making them.
+pub fn rdram_steps_normal() -> Vec<u32> {
+    steps(0x08, false)
+}
+
+fn steps(delay_at: u32, upper: bool) -> Vec<u32> {
     const RI: u32 = 0xA470_0000;
     const MI_MODE: u32 = 0xA430_0000;
     const ALL: u32 = 0xA3F8_0000;
@@ -241,10 +250,15 @@ pub fn rdram_steps(delay_at: u32) -> Vec<u32> {
     // Step 5: Delay, with 16 bytes and its halves the wrong way round
     p.add(store(MI_MODE, 0x10F));
     p.add(store(ALL + delay_at, 0x1808_2838));
-    // Step 6: RefRow, and all chips at the top. Upper mode for registers at 4 in their 8 bytes
-    p.add(store(MI_MODE, 0x2000));
+    // Step 6: RefRow, and all chips at the top. The page says that registers at 4 in their 8 bytes need the upper mode
+    if upper {
+        p.add(store(MI_MODE, 0x2000));
+    }
     p.add(store(ALL + 0x14, 0));
     p.add(store(ALL + 0x04, 0x8000_0000));
+    if !upper {
+        p.add(store(MI_MODE, 0x2000));
+    }
     // Step 8, for each chip: S0 counts them
     p.add([addiu(S0, ZERO, 0)]);
     p.add(set(S4, KEPT));

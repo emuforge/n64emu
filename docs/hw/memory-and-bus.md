@@ -48,7 +48,13 @@ RDRAM and RDRAM Interface pages and their list of the steps (which the owner all
 - A register write to one chip reaches the first chip of the chain that is still off, or one that is on at that place. One to `03F80000` reaches all.
 - **Delay is wrong after a reset,** so a normal write gives the chip garbage. Each chip takes 4 bytes at the time that its Delay says, from what
   the RI sends. So the MI's repeated write of 16 bytes sets it, as the steps do.
-- Registers that are not at a multiple of 8 need the MI's upper mode.
+- A chip takes the first 4 bytes of the 8 that the RI sends, the upper half of the bus. So **reading** a register that is at 4 in its 8 bytes
+  (DeviceId, Mode, RefRow) needs the MI's upper mode, as the MI otherwise takes the other half (MIPS Interface page).
+- **What a write in the MI's normal mode puts in the other half is a guess:** the same word. The MIPS Interface page says that normal mode is right
+  only for registers at even offsets, but its table for the repeat mode shows a 32-bit write as its word in both halves. That the bus has this in
+  normal mode too is the likelier reading, and then such writes work. A developer can choose zeros, or what the last such write had there
+  (`Guesses::odd_register_writes`). One game's boot code writes DeviceId to all chips in normal mode, and the console boots it, as the owner has seen.
+  A test runs the page's steps with those writes in normal mode: only the default sets up the memory.
 - **Where Delay is written: the pages differ.** The RDRAM page's table has Delay at `08`, and so do two examples on the RI page. The page's
   list of steps writes it to `A3F80004`, which is DeviceId in that table, and its section about resets says that the chip then reads "halfway
   between two words". **n64emu follows the table:** a write reaches the register at its address. A developer can choose the other reading

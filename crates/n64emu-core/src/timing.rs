@@ -107,6 +107,14 @@ pub(crate) const REGISTER_LINES_HANG: bool = false;
 /// then a write to 04 that comes 6 bytes late is one to Delay. Nothing else says so, and the table is the plainer reading.
 pub(crate) const LATE_WRITES_TAKE_NEXT_REGISTER: bool = false;
 
+/// **What a 32-bit write in the MI's normal mode puts in the half of the bus that the address does not choose: the same word.** A chip takes
+/// the first 4 bytes, the upper half, so this is what a write to a register at 4 in its 8 bytes (DeviceId, Mode, RefRow) gives it. n64brew's
+/// MIPS Interface page says that normal mode is right only for registers at even offsets, but its table for the repeat mode shows a 32-bit write
+/// as its word in both halves, and 8 and 16 bits as the same after the processor shifted them. That the bus has this in normal mode too is
+/// the likelier reading: then only reads of such registers need the upper mode, as the MI chooses the half. The other ways, which a developer
+/// can choose, are zeros and what the last such write had there (`Guesses::odd_register_writes`).
+pub(crate) const ODD_REGISTER_WRITES: crate::OddRegisterWrites = crate::OddRegisterWrites::Both;
+
 // Limits. They are choices, so that each frame ends, and say nothing about the console.
 
 /// The shortest line of the picture, in video clocks.

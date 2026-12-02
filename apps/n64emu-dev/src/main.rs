@@ -5,7 +5,8 @@
 //! ```
 //!
 //! `GAME` is a file, `-` for standard input, or `program:NAME` for one of the core's own test programs (`end-boot`, `rsp-rounds`,
-//! `rdram-registers`, and `rdram-steps-08` and `rdram-steps-04`, the RDRAM page's steps with Delay at 08 or at 04).
+//! `rdram-registers`, and `rdram-steps-08` and `rdram-steps-04`, the RDRAM page's steps with Delay at 08 or at 04, and `rdram-steps-normal`, the same with Delay at 08
+//! and the writes to all chips in the MI's normal mode).
 //!
 //! | Option | What it does |
 //! |---|---|
@@ -18,7 +19,8 @@
 //! | `--accesses-memory` | the same list also has the accesses to RDRAM itself |
 //! | `--registers-without-chip zero\|hang` | what a read of an RDRAM chip's register gives that no chip answers. `zero` is the default, from what the pages make likelier |
 //! | `--late-writes own\|next` | where a write goes that an RDRAM chip takes late, as its Delay is still that after a reset: to the register at its address (`own`, the default), or to the next one (`next`) |
-//! | `--chips` | prints the model's state of each RDRAM chip when the boot ends, or at the end: its place in MiB, whether it is on, whether it can be read, and how late it takes writes. No values of registers |
+//! | `--chips` | prints the model's state of each RDRAM chip when the boot ends, or at the end: its id (bits 35 to 20 of its addresses, which is its MiB), whether it is on, whether it can be read, and how late it takes writes. No values of registers |
+//! | `--odd-register-writes both\|zeros\|before` | what a write to an RDRAM register at 4 in its 8 bytes gives the chip in the MI's normal mode: the word (`both`, the default), zeros, or what the last such write had in that half |
 //! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
@@ -38,7 +40,9 @@ use std::{
 
 use n64emu_core::{
     Chip, Console, Options, Pad, Probe, SETTINGS, StartError,
-    programs::{end_boot, file, rdram_registers_first, rdram_steps, rsp_rounds},
+    programs::{
+        end_boot, file, rdram_registers_first, rdram_steps, rdram_steps_normal, rsp_rounds,
+    },
 };
 
 const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];
@@ -68,7 +72,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --chips\n  --unknown-register N=VALUE\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --chips\n  --unknown-register N=VALUE\n{}",
         settings.join("\n")
     )
 }
@@ -111,6 +115,14 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--each-rsp-step" => run.each_rsp_step = true,
             "--accesses-memory" => run.accesses_memory = true,
             "--chips" => run.chips = true,
+            "--odd-register-writes" => {
+                run.options.guesses.odd_register_writes = match value(&mut at, argument)?.as_str() {
+                    "both" => n64emu_core::OddRegisterWrites::Both,
+                    "zeros" => n64emu_core::OddRegisterWrites::Zeros,
+                    "before" => n64emu_core::OddRegisterWrites::Before,
+                    other => return Err(format!("both, zeros or before, not {other}")),
+                };
+            }
             "--late-writes" => {
                 let next = match value(&mut at, argument)?.as_str() {
                     "own" => false,
@@ -175,6 +187,7 @@ fn read_game(name: &str) -> Result<Vec<u8>, String> {
         "program:rdram-registers" => Ok(file(&rdram_registers_first())),
         "program:rdram-steps-08" => Ok(file(&rdram_steps(0x08))),
         "program:rdram-steps-04" => Ok(file(&rdram_steps(0x04))),
+        "program:rdram-steps-normal" => Ok(file(&rdram_steps_normal())),
         _ => std::fs::read(name).map_err(|why| format!("{name}: {why}")),
     }
 }
@@ -357,7 +370,7 @@ fn main() -> ExitCode {
 fn print_chips(console: &Console) {
     for (at, chip) in console.rdram_chips().iter().enumerate() {
         println!(
-            "rdram_chip {at} place_mib {} on {} readable {} late_bytes {}",
+            "rdram_chip {at} id {} on {} readable {} late_bytes {}",
             chip.place, chip.on, chip.readable, chip.delay_late
         );
     }

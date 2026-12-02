@@ -150,6 +150,27 @@ fn the_rdram_page_s_steps_set_up_all_of_the_memory_with_either_reading_of_where_
 }
 
 #[test]
+fn writes_to_all_chips_in_the_mi_s_normal_mode_set_up_the_memory_as_the_guess_says() {
+    use crate::{
+        Guesses, OddRegisterWrites,
+        programs::{DMEM_CHIPS, rdram_steps_normal},
+    };
+    for megabytes in [4, 8] {
+        for (writes, works) in [
+            (OddRegisterWrites::Both, true),
+            (OddRegisterWrites::Zeros, false),
+            (OddRegisterWrites::Before, false),
+        ] {
+            let guesses = Guesses { odd_register_writes: writes, ..Guesses::default() };
+            let mut console = after(&rdram_steps_normal(), megabytes, guesses);
+            let found = dmem(&mut console, DMEM_CHIPS);
+            assert_eq!(found == megabytes / 2, works, "{megabytes} {writes:?}: {found}");
+            assert_eq!(memory_works(&mut console, megabytes), works, "{megabytes} {writes:?}");
+        }
+    }
+}
+
+#[test]
 fn a_run_in_pieces_and_with_states_at_random_times_is_the_same_as_one_in_one_go() {
     let frames = 4;
     let mut whole = console(&rsp_rounds());

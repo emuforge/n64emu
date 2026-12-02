@@ -198,7 +198,7 @@ pub(crate) fn register_name(register: u32) -> &'static str {
 /// What the console's model has of one chip, for a developer: no values of its registers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChipState {
-    /// Bits 35 to 20 of the addresses that it answers: which MiB.
+    /// Its id, as DeviceId has it: bits 35 to 20 of the addresses that it answers, which is the MiB where it is.
     pub place: u32,
     /// It is turned on.
     pub on: bool,
@@ -672,6 +672,44 @@ mod tests {
         let mut chips = Chips::new(2 * CHIP);
         chips.write(ALL | DEVICE_ID << 2, send(0x1808_2838, 16), false);
         assert!(chips.chips.iter().all(|chip| chip.first() == 6 && chip.id != 0));
+    }
+
+    /// DeviceId's value for an id, by the bits of the RDRAM page's table, and not by `Device::place`.
+    fn id_value(id: u32) -> u32 {
+        // IdField[25:20] in bits 31 to 26, [26] in bit 23, [34:27] in bits 15 to 8, and [35] in bit 7
+        (id & 0x3F) << 26 | (id >> 6 & 1) << 23 | (id >> 7 & 0xFF) << 8 | (id >> 15 & 1) << 7
+    }
+
+    #[test]
+    fn a_chip_s_id_from_device_id_is_the_one_that_the_ri_s_addresses_of_registers_and_memory_reach()
+    {
+        for id in (0..64).step_by(2).chain([0x80, 0x1000, 0xFFFE]) {
+            let mut chips = Chips::new(4 * CHIP);
+            chips.write(ALL | DELAY << 2, send(0x1808_2838, 16), false);
+            // All of them to the id, and then the register at that id. The RI's page: bits 10 and up of the address are
+            // bits 35 to 20 of its id, and 0x808 is Delay of the chip with id 2
+            chips.write(ALL | DEVICE_ID << 2, send(id_value(id), 8), false);
+            let registers = 0x03F0_0000 | (id & 0x1FF) << 10;
+            let reached = if id < 0x200 {
+                chips.target(registers | MODE << 2, true)
+            } else {
+                crate::Chip::Nobody
+            };
+            assert_eq!(
+                reached,
+                if id < 0x200 { crate::Chip::One(0) } else { crate::Chip::Nobody },
+                "{id:#x}"
+            );
+            chips.write(registers | MODE << 2, send(0x4600_0000, 8), false);
+            // Its memory is at its MiB: below 64 MiB, ids of 2 MiB chips are even
+            let found = chips.find(id << 20);
+            assert_eq!(found.map(|(place, _)| place), (id < 64).then_some(0), "{id:#x}");
+        }
+        assert_eq!(id_value(2), 2 << 26);
+        let mut chips = Chips::new(4 * CHIP);
+        chips.write(ALL | DELAY << 2, send(0x1808_2838, 16), false);
+        chips.write(DEVICE_ID << 2, send(id_value(2), 8), false);
+        assert_eq!(chips.target(0x03F0_0808, true), crate::Chip::One(0));
     }
 
     #[test]

@@ -429,11 +429,20 @@ impl<P: Parts> Bus<P> {
             (words, mi.repeated(address).1 as usize * 8)
         } else if size == Size::Double {
             (value, 8)
-        } else if mi.upper || address & 4 == 0 {
+        } else if mi.upper {
             (word << 32, 8)
         } else {
-            (word, 8)
+            // The address chooses the half, and the other is a guess
+            let other = match self.guesses.odd_register_writes {
+                crate::OddRegisterWrites::Both => word,
+                crate::OddRegisterWrites::Zeros => 0,
+                crate::OddRegisterWrites::Before if address & 4 == 0 => mi.last & 0xFFFF_FFFF,
+                crate::OddRegisterWrites::Before => mi.last >> 32,
+            };
+            let words = if address & 4 == 0 { word << 32 | other } else { other << 32 | word };
+            (words, 8)
         };
+        mi.last = words;
         let bytes = words.to_be_bytes();
         let sent = |at: usize| if at < sent { bytes[at % 8] } else { 0 };
         let late = self.guesses.late_writes_take_next_register;
