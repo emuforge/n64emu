@@ -276,13 +276,20 @@ memory and starts the game.
 **libdragon does not say where any of this is from. It shows what its own IPL3 expects, and not what the console does.** `Begin::known` says for each
 register whether its value is only known from there. Only r0 is certain.
 
-**These are gaps,** and all of them are in one place, `boot::Unknown`. They are fixed values, 0 by default but for two, so that each start is the same and
+**These are gaps,** and all of them are in one place, `boot::Unknown`. They are fixed values, 0 by default but for three, so that each start is the same and
 other values can be tried:
 
-- **The stack pointer (r29) is `A4001FF0` by default, near the end of IMEM: a guess** (`boot::STACK`). No source gives it. The only evidence is one
-  game's own boot code (Super Mario 64, USA), which uses it at its 12th access. With 0, that access misses the TLB and the processor goes to the
-  vector at `1FC00200`. With `A4000FF0`, `A4001FF0` and `A4001FFC`, it goes on, so any value in DMEM or IMEM did for that game. The developer
-  program found this on the owner's file, by addresses and counts only.
+- **The stack pointer (r29) is `A4001FF0` by default, near the end of IMEM: a guess** (`boot::STACK`). No source gives it. The evidence is from
+  the developer program on the owner's files, by addresses and counts only:
+  - One game's own boot code (Super Mario 64, USA) uses it at its 12th access. With 0, that access misses the TLB and the processor goes to the
+    vector at `1FC00200`. With `A4000FF0`, `A4001FF0` and `A4001FFC`, it goes on, so any value in DMEM or IMEM did for that game.
+  - [The 6105's boot code](#the-6105s-boot-code) reads at sp − FF0h in its second instruction, and walks on from there. With `A4001FF0`,
+    that is IMEM's first word. With `A4001FFC`, `A4001FE0`, `A4001F00` and `A4000FF0`, it began at `0400100C`, `04000FF0`, `04000F10` and
+    `04000000`. A walk that begins at the start of a memory speaks for this value, but does not prove it.
+- **t3 (r11) is `A4000040` by default, the boot code's own address: a guess** (`boot::T3`). No source gives it. Only the 6105's boot code was
+  seen to use it before setting it: with 0, its third instruction misses the TLB at BadVAddr 44h, and `--registers` names t3. With `A4000040`,
+  that read is at DMEM 84h, right after the instructions that it ran (40h to 80h), and its loop reads on from there. The 6102's boot code gives the
+  same accesses with any value of t3, and the trials of all of the owner's files chose the same chips with it as without it.
 
 - **Status (COP0's register 12) is `34000000h` by default: CU0, CU1 and FR set, and all else clear, BEV and ERL too** (`boot::STATUS`).
   - **Measured at our program's own start** on one console, the owner's, by program 2 (`tools/console/m2.c`,
@@ -308,6 +315,41 @@ other values can be tried:
 **These are gaps too,** as the registers of the processor's COP0 and of the RCP, domain 2's settings, and the PIF's RAM after a reset
 are also not known. They are the console's, but for the RAM, which stays as it is here. The plan is to log, from outside, **what a cartridge's boot code
 reads before it writes it**, and to try values. It is a log of reads and writes with their times, addresses and sizes. **It keeps no values,** and no instructions: `n64emu-dev`'s probe has none to give.
+
+### The 6105's boot code
+
+**It needs the maker's own boot program (IPL2) in IMEM, which n64emu does not have.** So no game with a 6105 starts. This was found from
+outside, with `n64emu-dev` on the owner's files: only addresses, sizes, counts, times and hashes. No value that the boot code read was looked at.
+
+**Which games.** Of the owner's 977 retail files (those that `identify/sample.py` takes), the trials find no chip for 49. **43 of them have the same
+boot code** (a hash of ROM 40h to FFFh), with Zelda: Ocarina of Time and Majora's Mask, Banjo-Tooie and Perfect Dark among them, which are
+the CIC-NUS page's examples for the 6105. The others are not 6105 games:
+
+- **5 dumps for the Wii's Virtual Console** (Mario Tennis for three regions, Mario Party 2 for Japan, Ogre Battle 64) have the 6102's boot code: it has
+  the same hash as Super Mario 64 (USA)'s. Their own boot code stops right after it read the header's checksum at 10h, with each of the 256
+  values of the seed. What it checked was right: after its DMA, RDRAM from `300000h` has the same hash as the ROM's first megabyte from 1000h
+  for Mario Tennis (USA) (Wii Virtual Console). **So the checksum in their headers does not fit their data,** and n64emu does what their own boot
+  code says. The other dumps of the same games start, as 6102, by trial.
+- **The Nintendo 64 Modem (Japan)** has a boot code of its own, which was not looked at.
+
+**What it does from its start,** with t3 as `A4000040` and sp as `A4001FF0`. It is the same for Ocarina of Time (USA, Rev 2), Mickey's Speedway USA,
+Perfect Dark and Banjo-Tooie (all USA):
+
+1. Its second instruction reads IMEM's first word (sp − FF0h), and its third a word at t3 + 44h (DMEM 84h). Then it writes that word of IMEM.
+2. It goes on, a word of IMEM and the next word from 84h on each time, about 135 cycles for each, **until a word of IMEM whose bits 0 to 29 are all 0.**
+   With 0, 40000000h, 80000000h or C0000000h there, it ends after that word. With 1, 2, 7FFFFFFFh, 80000001h and FFFFFFFFh, it goes on
+   (`--unknown-imem`). With 256 words of 1 before a 0, it read 257 words of IMEM and from DMEM 84h to 484h.
+3. Then it writes the next three words of IMEM, and reads two more words of its data, and runs on to DMEM 84h, the first word of the data that it
+   read. **The processor finds a reserved instruction there,** not in a delay slot, and takes the exception to `80000180`, where RDRAM has
+   not been set up.
+
+It touches no register of the RSP or the PIF before that, and reads nothing of DMEM below 40h. **IMEM's first word is read before anything wrote
+it, and how far the boot code goes depends on what is in IMEM:** on a console, that is IPL2 (n64brew, PIF-NUS: IPL1 copies IPL2 to IMEM, and
+IPL2 runs from there and starts the boot code). The path after step 3 was the same with every content tried: zeros, 256 words of 1, and eight
+random fills of 9 to 62 words. Whether the console branches away from 84h because of what IPL2 is, or something else is different, is not known.
+
+**What comes later,** what it does with the RSP (CIC-NUS: the 6105 "involves the RSP at boot"), when it reads the PIF, and the challenge, was not
+reached, so it is not known. IPL2 is the maker's program, and n64emu will not have it. Another way to start these games is the owner's decision.
 
 ### The region
 
@@ -358,6 +400,7 @@ console, they began a little earlier.
 
 ## What is missing
 
+- **Games with a 6105 or 7105 do not start:** [their boot code needs IPL2 in IMEM](#the-6105s-boot-code).
 - **A challenge to a 6105 or 7105** is not answered.
 - **The gaps at the start of the boot code** above. Until games run, it is not known which of them they use.
 - **Paks with banks,** and the other paks and controllers listed above.
