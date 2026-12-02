@@ -246,7 +246,10 @@ fn a_processor_that_goes_on_at_the_rsp_s_stops_does_the_same_as_one_that_returns
     use crate::programs::rsp_waits_for_dpc;
     let programs = [rsp_rounds(), rsp_waits_for_dpc(40), rsp_waits_for_dpc(900)];
     for (number, program) in programs.iter().enumerate() {
+        // The states of each frame are the same whether the processor parks or not
+        let mut states: Vec<Vec<Vec<u8>>> = Vec::new();
         for parks in [true, false] {
+            let mut frames = Vec::new();
             let mut goes_on = console(program);
             let mut returns = console(program);
             returns.bus.passes_stops = false;
@@ -256,14 +259,17 @@ fn a_processor_that_goes_on_at_the_rsp_s_stops_does_the_same_as_one_that_returns
             for frame in 0..3 {
                 goes_on.run_frame(NO_PADS, true).unwrap();
                 returns.run_frame(NO_PADS, true).unwrap();
-                let same = goes_on.save_state().unwrap() == returns.save_state().unwrap();
-                assert!(same, "{number} {parks} {frame}");
+                let state = goes_on.save_state().unwrap();
+                assert!(state == returns.save_state().unwrap(), "{number} {parks} {frame}");
+                frames.push(state);
                 assert_eq!(goes_on.sound(), returns.sound());
             }
             let rsp = |console: &Machine<Joined>| console.stops()[0].count;
             assert_eq!(rsp(&goes_on), rsp(&returns), "{number} {parks}");
             let went_on = goes_on.stops()[0].went_on;
             assert!(went_on > 5 && returns.stops()[0].went_on == 0, "{number} {parks} {went_on}");
+            states.push(frames);
         }
+        assert!(states[0] == states[1], "{number}");
     }
 }

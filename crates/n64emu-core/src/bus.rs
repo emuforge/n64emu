@@ -304,6 +304,29 @@ impl<P: Parts> Bus<P> {
         self.look_at_rsp();
     }
 
+    /// **While the processor is parked, the RSP runs up to `bound` at the most, and stops at the first cycle at which it could have
+    /// signalled** ([`Rsp::run_to_signal`]). Nothing else may be due up to `bound`. It gives the time reached: a signal's own cycle is the
+    /// stop that [`Bus::advance`] would have made there, and `bound` otherwise. Only the processor is left behind then.
+    pub(crate) fn run_rsp_to_signal(&mut self, bound: u64) -> u64 {
+        let cycle = self.rsp.run_to_signal(bound / RCP, &mut self.rcp);
+        let time = if cycle >= bound / RCP { bound } else { of_rcp(cycle) };
+        let stops = &mut self.stops[Event::Rsp as usize];
+        stops.count += 1;
+        stops.cycles += time.saturating_sub(self.last_stop) / PROCESSOR;
+        self.last_stop = time;
+        self.rsp_ran = self.rsp_ran.max(cycle);
+        let now = &mut self.rcp.devices.now;
+        *now = time.max(*now);
+        self.look_at_rsp();
+        time
+    }
+
+    /// Whether the RSP's runs have to stop at each of its stops, also while the processor is parked: they are counted for developers, or a
+    /// test stops at each of its events.
+    pub(crate) fn counts_rsp(&self) -> bool {
+        self.rsp_counts.is_some() || self.rsp_spins.is_some() || self.exact_rsp
+    }
+
     /// The RSP comes up to now.
     fn run_rsp(&mut self) {
         self.run_rsp_to(self.rcp.devices.now);
