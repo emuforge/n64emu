@@ -639,6 +639,10 @@ impl Vr4300 {
                 continue;
             }
             if self.now >= stop {
+                // At the bus's own stop, it can let the processor go on
+                if stop < self.scratch.until && bus.pass_stop(self.waits_until().is_some()) {
+                    continue;
+                }
                 return false;
             }
             if self.is_stopped {

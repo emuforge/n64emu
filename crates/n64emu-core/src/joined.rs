@@ -535,6 +535,9 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
     fn interrupts(&self) -> u8 {
         Self::interrupts(self)
     }
+    fn pass_stop(&mut self, waiting: bool) -> bool {
+        Self::pass_stop(self, waiting)
+    }
 }
 
 /// **The bus as it was,** for a processor that waits and catches up: its pins and its stop are those of an earlier time. It is only used

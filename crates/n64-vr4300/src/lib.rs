@@ -133,8 +133,17 @@ pub trait Bus {
     fn stop_at(&self) -> u64;
 
     /// The interrupt pins now, as they are in Cause: bit 0 is IP2, and bit 4 is IP6. The timer's is the
-    /// processor's own. They change only in a call above, or while the processor is not running.
+    /// processor's own. They change only in a call above, in [`Bus::pass_stop`], or while the processor is not running.
     fn interrupts(&self) -> u8;
+
+    /// **The processor has reached [`Bus::stop_at`], and asks whether it has to return.** The bus may do what is due then itself, and
+    /// say `true`: the processor goes on as if it had returned and been run again, and looks at the stop and the pins again first.
+    /// `false` makes it return, and the bus must not have done anything then. `waiting` says that it goes around a loop that waits
+    /// ([`Vr4300::waits_until`]). It is only asked at the bus's own stop, and not at the `until` of [`Vr4300::run`]. The default always returns.
+    fn pass_stop(&mut self, waiting: bool) -> bool {
+        let _ = waiting;
+        false
+    }
 
     /// Whether the answer to the last [`Bus::read`] or [`Bus::read_line`] was an error: a bus error exception (6.4.9). It is called once, right
     /// after each of them and before anything else, unless that returned [`NO_ANSWER`]. What was read is not used then.

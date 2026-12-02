@@ -85,6 +85,8 @@ pub struct Stops {
     pub waiting: u64,
     /// How many of these did not need it to run at all, as it waited.
     pub parked: u64,
+    /// How many did not make it return, as they were only the RSP's ([`Bus::pass_stop`]).
+    pub went_on: u64,
 }
 
 const NAMES: [&str; 8] =
@@ -182,10 +184,15 @@ pub(crate) struct Bus<P: Parts> {
     pub(crate) exact_rsp: bool,
     /// The processor is not run for the RSP's stops while it waits ([`crate::machine::Machine`]'s `parked`). Nothing may differ but the speed.
     pub(crate) parks: bool,
+    /// **The processor does not return for a stop that is only the RSP's** ([`Bus::pass_stop`]). Nothing may differ but the speed.
+    pub(crate) passes_stops: bool,
     /// **For developers:** what is counted of the RSP's loops, while it is there.
     pub(crate) rsp_spins: Option<Box<RspSpins>>,
     /// For the trials: whether the processor reads a word of IMEM that nothing wrote before. It is in no state.
     pub(crate) imem_watch: Option<ImemWatch>,
+    /// **The RSP has been run up to this cycle at least,** and its event was looked at since: running it there again does nothing
+    /// (`n64_rsp`'s `run_to`). It is never more than the RSP's own time, and 0 after a state was loaded.
+    rsp_ran: u64,
 }
 
 /// **Whether the processor reads a word of IMEM before anything wrote it,** for the trials ([`crate::trial`]). On the console, IMEM then has the
@@ -238,8 +245,10 @@ impl<P: Parts> Bus<P> {
             guesses: crate::Guesses::default(),
             exact_rsp: false,
             parks: true,
+            passes_stops: true,
             rsp_spins: None,
             imem_watch: None,
+            rsp_ran: 0,
         };
         new.look_at_rsp();
         new
@@ -275,6 +284,12 @@ impl<P: Parts> Bus<P> {
     /// **The RSP runs up to a time, and at it.** While it does, [`Rcp::now`](crate::rcp::Devices::now) is the time of each of its calls,
     /// so that what else runs late sees them in their order. It never runs past the time.
     fn run_rsp_to(&mut self, time: u64) {
+        let now = &mut self.rcp.devices.now;
+        if time / RCP <= self.rsp_ran && self.rsp_spins.is_none() {
+            *now = time.max(*now);
+            return;
+        }
+        self.rsp_ran = time / RCP;
         match &mut self.rsp_counts {
             None => self.rsp.run_to(time / RCP, &mut self.rcp),
             Some(counts) => self.rsp.run_to_counted(time / RCP, &mut self.rcp, counts),
@@ -331,6 +346,27 @@ impl<P: Parts> Bus<P> {
     pub(crate) fn catch_up(&mut self) {
         self.run_rsp();
         self.rcp.catch_up();
+    }
+
+    /// **The processor reached its stop, and goes on without returning if it is only the RSP's.** That is what
+    /// [`crate::machine::Machine`]'s `step` would do: nothing else is due at that time, so it only brings the RSP up to it, and no
+    /// event of the PIF or end of a frame can come of it. A processor that waits returns, so that it can be parked.
+    pub(crate) fn pass_stop(&mut self, waiting: bool) -> bool {
+        let events = &self.rcp.events;
+        let next = events.next();
+        if !self.passes_stops
+            || waiting && self.parks
+            || events.first() != Event::Rsp
+            || events.after_rsp() <= next
+        {
+            return false;
+        }
+        if waiting {
+            self.note_wait();
+        }
+        self.stops[Event::Rsp as usize].went_on += 1;
+        self.advance(next);
+        true
     }
 
     /// The processor has to stop at this cycle.
@@ -757,6 +793,7 @@ impl<P: Parts> Bus<P> {
     /// What a state has of the bus's counters: nothing. They start again after it was loaded.
     pub(crate) fn loaded(&mut self) {
         self.last_stop = self.rcp.devices.now;
+        self.rsp_ran = 0;
         self.rcp.find_events();
         self.rsp.dpc_changed();
         self.look_at_rsp();
