@@ -662,11 +662,12 @@ fn main() -> ExitCode {
     for stop in console.stops().iter().filter(|stop| stop.count > 0) {
         let apart = stop.cycles / stop.count;
         println!(
-            "stops {} count {} cycles_apart {apart} waiting {} parked {}",
+            "stops {} count {} cycles_apart {apart} waiting {} parked {} went_on {}",
             stop.name.replace(' ', "_"),
             stop.count,
             stop.waiting,
-            stop.parked
+            stop.parked,
+            stop.went_on
         );
     }
     let n64emu_core::WaitCounts {
