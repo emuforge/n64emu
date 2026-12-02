@@ -129,7 +129,7 @@ apart. These are counts with one program, and they say nothing of games.
 
 ## The app
 
-`apps/n64emu` is forge's standalone app, and writes no app of its own. Its layer (`game.rs`) turns what forge holds into the console's controller, the
-core's settings into `Options`, the cartridge's save and the Controller Paks into one file, and fields into whole pictures with `Weaver`. **The console is
-made when forge gives the save,** as the security chip that a trial found is kept in it, or when it is first used. What forge-app does not have yet is
-marked `GAP` in the code, and listed in [the status](status.md#the-app).
+`apps/n64emu` is forge's standalone app, and writes no app of its own. Its layer (`game.rs`) turns what forge holds into the console's controller (the
+buttons in the core's order, and the stick from forge's axes), the core's settings into `Options`, and fields into whole pictures with `Weaver`. **The
+console is made once,** with the game's save (which keeps the security chip that a trial found) and each port's Controller Pak, which forge keeps as the
+player's own. Rumble, the reset button and plugged controllers go to the core's own calls. [The status](status.md#the-app) says what is still open.
