@@ -87,7 +87,7 @@ Halting the RSP does not stop a DMA. A reset does, and nothing of the row that r
   at the end of its row. It is found again when IMEM changes, which takes a few microseconds.
 - **A loop that waits keeps this bound short.** Its distance to the next of those instructions stays the same each time around, however
   long the wait lasts. In made-up programs that wait for their own DMA, the processor stopped about every 4 to 30 cycles, and not every
-  1.5. Counts in games will show more. `run_to_counted` counts this, and another bound that is only there to be counted.
+  1.5. `run_to_counted` counts this, and another bound that is only there to be counted.
 - **A loop that waits is passed** (`wait.rs`, our own). After a jump or branch back, the RSP is compared with what it was the last time
   at the same place: its scalar registers, the program counter, the pipeline, and SP_STATUS with the semaphore. If they are the same, and no
   instruction in between stored, changed the vector unit, wrote a register of COP0, read one of the RDP's, or was BREAK, the next time around does
@@ -104,9 +104,10 @@ What an instruction does is kept apart from how it is found and timed, so that a
 
 ## The recompiler (`n64-rsp-jit`)
 
-**Off by default, for developers** (`n64emu-dev --rsp-jit`, in a build with the feature `rsp-jit`). It is the RSP's front end on `n64-jit`, the recompiler
-framework that the processor's recompiler shares, and has no `unsafe` code of its own. The interpreter stays, runs every step that uses the rest of the console,
-and is the reference.
+**On by default.** `n64emu-dev --no-rsp-jit` runs the interpreter alone, and `--rsp-jit-lockstep` compares each block of compiled code with it. It is
+the RSP's front end on `n64-jit`, n64emu's recompiler framework on Cranelift, and has no `unsafe` code of its own. The interpreter stays, runs every step
+that uses the rest of the console, and is the reference. It is our own; what each instruction does in it is written again from the port of ares
+([its attribution](../../crates/n64-rsp-jit/ATTRIBUTION.md)).
 
 - **One unit per microcode,** entered by a key that has the program counter and the whole pipeline (`key.rs`), so that the time of each step is the
   interpreter's from where it starts. A microcode is a family of IMEM's contents that agree on every word that its units were made from, each compared in full:
@@ -141,10 +142,11 @@ start and end. Banjo-Kazooie reads DPC_CURRENT and DPC_STATUS 10,700 times each,
 runs a median of 16 to 32 cycles in Super Mario 64 and 8 to 16 in Banjo-Kazooie. **So runs end at the console, not in compiled code:** calls that end
 sooner (reads of the RDP's registers, the ends of DMA rows) are the scheduler's to make cheaper (`Bus::may_call_ahead` lets a lead read the RDP's registers).
 
-**Hot code and pieces** (`n64emu-dev --hot FILE`, `Console::use_hot_code`; `n64-jit` v2): a new key gets a piece of its own with only the code
+**Hot code and pieces** (`n64emu-dev --hot FILE`, `Console::use_hot_code`): a new key gets a piece of its own with only the code
 that the unit's other pieces do not have. The RSP's list has each microcode's words and all keys that it was asked about, and is compiled before the
-first frame (as whole units, by `n64-jit`'s `prepare`); a second run compiles nothing during play. User cycles, 900 frames (`perf stat -e cycles:u`,
-build `3bfbfb3`, 2026-12-02, the core answering `may_call_ahead`, other agents busy on the machine):
+first frame (as whole units, by `n64-jit`'s `prepare`); a second run compiles nothing during play. The app keeps the list in a file for each game.
+User cycles, 900 frames (`perf stat -e cycles:u`, build `3bfbfb3`, 2026-12-02, the core answering `may_call_ahead`, with other work on the machine at
+the same time):
 
 | | interpreter | first run | second run |
 |---|---|---|---|
@@ -174,7 +176,9 @@ is first the calls into Rust for the vector unit's loads and stores, then the st
   is in the [differences](#differences-from-ares). That the two agree does not show that ares is right.
 - **The crate's own tests** compare multiplications with accumulators of 48 bits, comparisons and clips with numbers of 32 bits, and loads and stores with
   a second way to write their rules. Others have small programs for all of the above.
-- **Not checked yet:** test programs on this core, games, and the console.
+- **The recompiler** is compared with the interpreter: every node from the same state on random programs, and whole runs in any pieces
+  ([above](#the-recompiler-n64-rsp-jit)). In games, the hashes of 900 frames of two games were the same with and without it.
+- **Not checked yet:** test programs on this core, and the console.
 
 ## Differences from ares
 
