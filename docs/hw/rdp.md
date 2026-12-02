@@ -155,8 +155,42 @@ compares all of them, and the hashes of Super Mario 64 (900 frames, memory, soun
   upscaled), show at the exact size.
 - The picture goes through the VI's passes at the larger size. The fetch bug is not emulated there, as in the base.
 - **Cost, measured on 2026-12-02 on the Arc A750, Super Mario 64 (USA), 900 frames:** 12.9 s at 1, 12.8 s at 2 and 13.5 s at 4 without pictures;
-  with an upscaled picture after each frame, 15.1 s, 15.0 s and 16.8 s. A picture at 4 is 2,560 by 960 dots (9.8 MB), which goes from the GPU to the
-  processor each frame. A front end that draws with OpenGL takes it from there; one with Vulkan could take the GPU's image as it is.
+  with an upscaled picture after each frame, 15.1 s, 15.0 s and 16.8 s. A picture at 4 is 2,560 by 960 dots (9.8 MB), which `picture_scaled` copies
+  from the GPU to the processor each frame. Shared pictures (below) are not copied.
+
+## Pictures shared with the front end, without a copy
+
+`Rdp::share(true)` and then `Rdp::shared_picture` once a frame, instead of `start_picture` and `take_picture`. **The picture is never copied
+through the host's memory:** the VI's last pass writes it into a buffer whose memory the RDP exports as a file descriptor, and the front end's
+OpenGL imports that memory once (`GL_EXT_memory_object_fd`) and reads it as a texture buffer, RGBA8, rows from the top down. Exported binary
+semaphores (`GL_EXT_semaphore_fd`) say when a picture is done and when the front end no longer reads it. This is n64emu's own code.
+
+- **Weaving is done there too,** by the same rules as n64emu's `Weaver`: a field is woven with the last one when that is the other field, of the same
+  shape, of the frame just before (`follows`), and otherwise each of its rows is there twice. The last pass writes each dot at its row of the whole
+  picture, and the other field's row beside it, from a small buffer of the GPU's own that keeps the last field (the same pass writes the new field there).
+  So there is no pass and no copy more, and for a picture that is not interlaced nothing at all.
+- `Shared::picture` is the picture that the call before started, so a front end shows each picture one frame later, as with `start_picture`.
+  `Picture` is woven: `height` has both fields' rows, `field` says which one is new, and `whole` and `at` stay in a field's rows, as `Weaver` leaves them.
+- **Three buffers,** made for the largest picture at the scale in use (640 by 576 dots times the scale: 1.5 MB at 1, 5.9 MB at 2 and 23.6 MB at 4 each).
+  New ones come with the first picture in them (`Shared::buffers`), only when the scale of the pictures changes or sharing is turned on again.
+- **What the front end does,** exactly: when `buffers` is not empty, `glFinish`, delete the old ones without signaling anything, and import the new ones
+  (a dedicated memory object of `allocation` bytes, a buffer of `size` bytes at offset 0, and both semaphores, all as opaque file descriptors). For each
+  picture in buffer B: `glWaitSemaphoreEXT(ready(B))` naming B, once, before B is read, also if it is never shown; and once, when it shows anything
+  else (the next shared picture, a blank or a CPU picture), `glSignalSemaphoreEXT(released(B))` naming B, and `glFlush`, **at the latest before the
+  call after the next one**: a picture that was handed out by call t is given back before call t + 2. With no picture it may keep B on the screen.
+- **What the RDP does:** it writes a picture only into a buffer that is neither the one that it handed out last nor the one that it started last. Before
+  it writes one that was handed out, its submission waits for `released(B)` and takes B from `VK_QUEUE_FAMILY_EXTERNAL`; after writing, it gives B to
+  `VK_QUEUE_FAMILY_EXTERNAL` and signals `ready(B)` in the same submission. Front ends that cannot share keep `start_picture` (or
+  `start_picture_scaled`, which is the upscaled picture one frame later) and `take_picture`.
+- **What a device needs for it:** `VK_KHR_external_memory_fd` and `VK_KHR_external_semaphore_fd`, a buffer's memory and a binary semaphore that can be
+  exported as opaque file descriptors, and a front end's OpenGL of the same device and driver UUIDs (`Gpu::uuids`). **llvmpipe (Mesa 25) cannot:** its binary
+  semaphores are exported only as sync files, which OpenGL does not take. So `share` refuses it, and the tests of sharing run on the Arc A750.
+- **Tested** ([`tests/shared.rs`](../../crates/n64-rdp/tests/shared.rs)), on 2026-12-02 on the Arc A750, by a front end of the tests' own: a second Vulkan
+  instance and device that imports the descriptors, waits for `ready`, takes the buffer, copies the picture to the host and gives the buffer back, as
+  OpenGL would. One image in five pictures (not interlaced, two fields that follow each other, one that does not, at scale 1 and from the upscaled
+  copy at 2) gave the bytes of `picture` or `picture_scaled`, woven by `Weaver`'s rules. That is all that was checked, by the owner's choice: not every
+  list, not scale 4, not a front end that holds a buffer, and the GPU's time was not measured. For a picture that is not interlaced, the last pass writes
+  the same dots as before, into the shared buffer instead of its own, and nothing is copied to the host.
 
 ## How it is tested
 
@@ -196,4 +230,4 @@ Building the crate needs no shader compiler, as the compiled shaders are in the 
 ## What a device needs
 
 Vulkan 1.1, `VK_KHR_8bit_storage`, 8-bit and 16-bit values in storage buffers, 24 storage buffers for a shader, and a queue for
-compute. Calculating with such values is optional. The base needs host memory import for its fastest way, and n64emu does not.
+compute. Calculating with such values is optional. Shared pictures need more (above), and without it the picture is copied. The base needs host memory import for its fastest way, and n64emu does not.

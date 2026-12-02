@@ -176,6 +176,12 @@ impl Device {
         if small_types {
             names.push(small.as_ptr());
         }
+        // For pictures that a front end reads from the GPU's memory (`Rdp::share`), when the device has them. Vulkan 1.1 has the rest of both.
+        let external = [ash::khr::external_memory_fd::NAME, ash::khr::external_semaphore_fd::NAME];
+        let external_fd = external.iter().all(|name| has(name));
+        if external_fd {
+            names.extend(external.iter().map(|name| name.as_ptr()));
+        }
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -206,8 +212,14 @@ impl Device {
             .map_err(|e| error("making a device", e))?;
         // SAFETY: one queue of this family was asked for.
         let queue = unsafe { device.get_device_queue(family, 0) };
-        let parts =
-            Parts { physical: self.physical, queue, family, small_types, lock: Arc::default() };
+        let parts = Parts {
+            physical: self.physical,
+            queue,
+            family,
+            small_types,
+            external_fd,
+            lock: Arc::default(),
+        };
         Gpu::new(Some(self.instance.clone()), &self.instance.instance, device, parts)
     }
 }
@@ -218,6 +230,7 @@ struct Parts {
     queue: vk::Queue,
     family: u32,
     small_types: bool,
+    external_fd: bool,
     lock: Arc<Mutex<()>>,
 }
 
@@ -256,6 +269,18 @@ struct Inner {
     timestamp_period: Option<f64>,
     /// **For developers:** the GPU's time in each pass, when it is measured. It changes no result.
     times: Mutex<Option<PassTimes>>,
+    /// The device's and its driver's UUIDs.
+    uuids: ([u8; 16], [u8; 16]),
+    /// What exports memory and semaphores, or why they cannot be.
+    #[cfg(unix)]
+    external: Result<External, String>,
+}
+
+/// The functions that export memory and semaphores as file descriptors, and the kind of memory for a shared buffer.
+#[cfg(unix)]
+struct External {
+    memory: ash::khr::external_memory_fd::Device,
+    semaphores: ash::khr::external_semaphore_fd::Device,
 }
 
 /// The GPU's time in each pass, by name (nanoseconds and how often), and of whole submissions.
@@ -310,6 +335,7 @@ impl Gpu {
     /// - `VK_KHR_8bit_storage` (or Vulkan 1.2), `storageBuffer8BitAccess` and `storageBuffer16BitAccess` were turned on, and
     ///   `shaderInt8` and `shaderInt16` too if `small_types` is true.
     /// - Nobody uses the queue without holding `queue_lock`, in any thread.
+    /// - `VK_KHR_external_memory_fd` and `VK_KHR_external_semaphore_fd` were turned on if `external_fd` is true.
     ///
     /// # Errors
     /// Vulkan failed.
@@ -319,6 +345,7 @@ impl Gpu {
             queue: f.queue,
             family: f.family,
             small_types: f.small_types,
+            external_fd: f.external_fd,
             lock: f.queue_lock,
         };
         Gpu::new(None, &f.instance, f.device, parts)
@@ -365,6 +392,13 @@ impl Gpu {
         let valid = families.get(parts.family as usize).map_or(0, |f| f.timestamp_valid_bits);
         let timestamp_period = (valid > 0 && limits.timestamp_period > 0.0)
             .then_some(f64::from(limits.timestamp_period));
+        let mut ids = vk::PhysicalDeviceIDProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+        // SAFETY: the physical device is this instance's, and the structure that is linked is of Vulkan 1.1.
+        unsafe { instance.get_physical_device_properties2(parts.physical, &mut properties) };
+        let uuids = (ids.device_uuid, ids.driver_uuid);
+        #[cfg(unix)]
+        let external = External::new(instance, &device, &parts);
         Ok(Gpu(Arc::new(Inner {
             device,
             parts,
@@ -374,6 +408,9 @@ impl Gpu {
             owned,
             timestamp_period,
             times: Mutex::new(None),
+            uuids,
+            #[cfg(unix)]
+            external,
         })))
     }
 
@@ -381,7 +418,7 @@ impl Gpu {
     /// same two.
     #[must_use]
     pub fn uuids(&self) -> ([u8; 16], [u8; 16]) {
-        todo!()
+        self.0.uuids
     }
 
     /// **For developers:** starts or stops measuring the GPU's time in each pass. Measuring changes no result.
@@ -476,6 +513,175 @@ impl Gpu {
             made.host = Mutex::new(Host { pointer: NonNull::new(pointer), users: 0 });
         }
         Ok(Arc::new(made))
+    }
+}
+
+#[cfg(unix)]
+impl External {
+    /// The functions, if the device has both extensions turned on and can export a buffer and a binary semaphore as opaque file descriptors.
+    fn new(
+        instance: &ash::Instance,
+        device: &ash::Device,
+        parts: &Parts,
+    ) -> Result<External, String> {
+        if !parts.external_fd {
+            return Err("the device does not have VK_KHR_external_memory_fd and VK_KHR_external_semaphore_fd turned on".into());
+        }
+        let opaque = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+        let info =
+            vk::PhysicalDeviceExternalBufferInfo::default().usage(SHARED_USAGE).handle_type(opaque);
+        let mut buffer = vk::ExternalBufferProperties::default();
+        let semaphore_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let mut semaphore = vk::ExternalSemaphoreProperties::default();
+        // SAFETY: both only ask about this instance's own device, with Vulkan 1.1's structures, which live until each call is over.
+        unsafe {
+            instance.get_physical_device_external_buffer_properties(
+                parts.physical,
+                &info,
+                &mut buffer,
+            );
+            instance.get_physical_device_external_semaphore_properties(
+                parts.physical,
+                &semaphore_info,
+                &mut semaphore,
+            );
+        }
+        let memory = buffer.external_memory_properties;
+        if !memory.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+            || !memory.compatible_handle_types.contains(opaque)
+        {
+            return Err(
+                "the device cannot export a buffer's memory as an opaque file descriptor".into()
+            );
+        }
+        if !semaphore
+            .external_semaphore_features
+            .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+        {
+            return Err("the device cannot export a semaphore as an opaque file descriptor".into());
+        }
+        Ok(External {
+            memory: ash::khr::external_memory_fd::Device::new(instance, device),
+            semaphores: ash::khr::external_semaphore_fd::Device::new(instance, device),
+        })
+    }
+}
+
+/// What a shared buffer is used for.
+#[cfg(unix)]
+const SHARED_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+);
+
+/// A buffer whose memory is exported: the file descriptor of its memory, and the size of that allocation.
+#[cfg(unix)]
+pub(crate) struct Exported {
+    pub(crate) buffer: Arc<Buffer>,
+    pub(crate) memory: std::os::fd::OwnedFd,
+    pub(crate) allocation: u64,
+}
+
+#[cfg(unix)]
+impl Gpu {
+    /// Whether this device can share pictures, or why not.
+    pub(crate) fn can_share(&self) -> Result<(), Error> {
+        self.0.external.as_ref().map(|_| ()).map_err(|why| misuse(why))
+    }
+
+    fn external(&self) -> Result<&External, Error> {
+        self.0.external.as_ref().map_err(|why| misuse(why))
+    }
+
+    /// Makes a buffer in the GPU's own memory, a dedicated allocation, whose memory is exported as an opaque file descriptor.
+    pub(crate) fn exported_buffer(&self, size: usize) -> Result<Exported, Error> {
+        let external = self.external()?;
+        let d = &self.0.device;
+        let opaque = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+        let mut outside = vk::ExternalMemoryBufferCreateInfo::default().handle_types(opaque);
+        let info = vk::BufferCreateInfo::default()
+            .size(size.max(4) as u64)
+            .usage(SHARED_USAGE)
+            .push_next(&mut outside);
+        // SAFETY: the device is valid, and `info` and what it links live until the call is over. The handle type was found exportable for this use.
+        let buffer =
+            unsafe { d.create_buffer(&info, None) }.map_err(|e| error("making a buffer", e))?;
+        // From here on, dropping `made` frees what is there.
+        let mut made = Buffer {
+            gpu: self.clone(),
+            buffer,
+            memory: vk::DeviceMemory::null(),
+            size,
+            host: Mutex::default(),
+        };
+        // SAFETY: the buffer is this device's.
+        let needs = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let kinds = &self.0.memory.memory_types[..self.0.memory.memory_type_count as usize];
+        let kind = (0..kinds.len())
+            .find(|i| {
+                needs.memory_type_bits >> i & 1 == 1
+                    && kinds[*i].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .ok_or_else(|| misuse("the device has no memory of its own for a shared buffer"))?;
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(opaque);
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(needs.size)
+            .memory_type_index(kind as u32)
+            .push_next(&mut dedicated)
+            .push_next(&mut export);
+        // SAFETY: the size and the kind of memory are what the buffer needs, the dedicated allocation names this buffer, which nothing was bound to,
+        // and the handle type is the buffer's. What `info` links lives until the call is over.
+        unsafe {
+            made.memory =
+                d.allocate_memory(&info, None).map_err(|e| error("allocating memory", e))?;
+            d.bind_buffer_memory(buffer, made.memory, 0).map_err(|e| error("binding memory", e))?;
+        }
+        let get = vk::MemoryGetFdInfoKHR::default().memory(made.memory).handle_type(opaque);
+        // SAFETY: the memory was allocated to be exported with this handle type. Each call gives a new descriptor, which belongs to the caller.
+        let fd = unsafe { external.memory.get_memory_fd(&get) }
+            .map_err(|e| error("exporting memory", e))?;
+        // SAFETY: Vulkan gave this descriptor to this process, and nobody else owns it.
+        let memory = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        Ok(Exported { buffer: Arc::new(made), memory, allocation: needs.size })
+    }
+
+    /// Makes a binary semaphore that is exported as an opaque file descriptor. Both sides have the same one then.
+    pub(crate) fn exported_semaphore(
+        &self,
+    ) -> Result<(Arc<Semaphore>, std::os::fd::OwnedFd), Error> {
+        let external = self.external()?;
+        let d = &self.0.device;
+        let opaque = vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD;
+        let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(opaque);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+        // SAFETY: the device is valid, and `info` and what it links live until the call is over. The handle type was found exportable.
+        let semaphore = unsafe { d.create_semaphore(&info, None) }
+            .map_err(|e| error("making a semaphore", e))?;
+        let made = Arc::new(Semaphore { gpu: self.clone(), semaphore });
+        let get = vk::SemaphoreGetFdInfoKHR::default().semaphore(semaphore).handle_type(opaque);
+        // SAFETY: the semaphore was made to be exported with this handle type, which needs no state for it. The descriptor belongs to the caller.
+        let fd = unsafe { external.semaphores.get_semaphore_fd(&get) }
+            .map_err(|e| error("exporting a semaphore", e))?;
+        // SAFETY: Vulkan gave this descriptor to this process, and nobody else owns it.
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        Ok((made, fd))
+    }
+}
+
+/// A binary semaphore, which a submission waits for or signals.
+pub(crate) struct Semaphore {
+    gpu: Gpu,
+    semaphore: vk::Semaphore,
+}
+
+impl Drop for Semaphore {
+    fn drop(&mut self) {
+        // SAFETY: recorders and submissions keep an `Arc` of it, so no work that waits for it or signals it is still running here. Whoever
+        // imported it has a payload of its own.
+        unsafe { self.gpu.0.device.destroy_semaphore(self.semaphore, None) };
     }
 }
 
@@ -696,6 +902,9 @@ struct Used {
     /// Dispatches and copies that were recorded.
     dispatches: u32,
     copies: u32,
+    /// Semaphores that the submission waits for before its work, and those that it signals after it.
+    waits: Vec<Arc<Semaphore>>,
+    signals: Vec<Arc<Semaphore>>,
 }
 
 impl Used {
@@ -750,6 +959,8 @@ impl Drop for Used {
                 // Nobody can tell if the GPU still uses them, so they are never freed. The buffers stay in use, too.
                 std::mem::forget(std::mem::take(&mut self.buffers));
                 std::mem::forget(std::mem::take(&mut self.pipelines));
+                std::mem::forget(std::mem::take(&mut self.waits));
+                std::mem::forget(std::mem::take(&mut self.signals));
                 std::mem::forget(self.gpu.clone());
                 return;
             }
@@ -802,6 +1013,8 @@ impl Recorder {
             labels: Vec::new(),
             dispatches: 0,
             copies: 0,
+            waits: Vec::new(),
+            signals: Vec::new(),
         };
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::TRANSIENT)
@@ -973,6 +1186,75 @@ impl Recorder {
         }
     }
 
+    /// Takes a buffer back from whoever outside of this Vulkan device used it last (`VK_QUEUE_FAMILY_EXTERNAL`), after `released`, which they
+    /// signal: the whole submission waits for that. Without `released` it is the buffer's first use, which needs neither.
+    pub(crate) fn acquire(
+        &mut self,
+        buffer: &Arc<Buffer>,
+        released: Option<&Arc<Semaphore>>,
+    ) -> Result<(), Error> {
+        let Some(released) = released else { return Ok(()) };
+        self.keep(buffer)?;
+        if !Arc::ptr_eq(&released.gpu.0, &self.used.gpu.0) {
+            return Err(misuse("a semaphore is another device's"));
+        }
+        self.used.waits.push(released.clone());
+        let ours = self.used.gpu.0.parts.family;
+        self.ownership(buffer, vk::QUEUE_FAMILY_EXTERNAL, ours);
+        Ok(())
+    }
+
+    /// Gives a buffer to whoever outside of this Vulkan device uses it next (`VK_QUEUE_FAMILY_EXTERNAL`), and signals `ready` when the submission is
+    /// done. **Nothing after this in the same submission may use the buffer.**
+    pub(crate) fn release(
+        &mut self,
+        buffer: &Arc<Buffer>,
+        ready: &Arc<Semaphore>,
+    ) -> Result<(), Error> {
+        self.keep(buffer)?;
+        if !Arc::ptr_eq(&ready.gpu.0, &self.used.gpu.0) {
+            return Err(misuse("a semaphore is another device's"));
+        }
+        self.used.signals.push(ready.clone());
+        let ours = self.used.gpu.0.parts.family;
+        self.ownership(buffer, ours, vk::QUEUE_FAMILY_EXTERNAL);
+        Ok(())
+    }
+
+    /// A transfer of a whole buffer between two queue families, for shaders and copies.
+    fn ownership(&mut self, buffer: &Arc<Buffer>, from: u32, to: u32) {
+        let work = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+        let access = vk::AccessFlags::SHADER_READ
+            | vk::AccessFlags::SHADER_WRITE
+            | vk::AccessFlags::TRANSFER_READ
+            | vk::AccessFlags::TRANSFER_WRITE;
+        let acquire = to != vk::QUEUE_FAMILY_EXTERNAL;
+        let barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(if acquire { vk::AccessFlags::empty() } else { access })
+            .dst_access_mask(if acquire { access } else { vk::AccessFlags::empty() })
+            .src_queue_family_index(from)
+            .dst_queue_family_index(to)
+            .buffer(buffer.buffer)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)];
+        // The acquire comes after the semaphore's wait, which is for these stages too; the release's second stages are not used.
+        let (first, second) =
+            if acquire { (work, work) } else { (work, vk::PipelineStageFlags::BOTTOM_OF_PIPE) };
+        // SAFETY: the command buffer is being recorded, outside of a render pass, the buffer is this device's and is kept, and one of the
+        // families is the queue's and the other the external one, as a transfer of ownership needs.
+        unsafe {
+            self.used.gpu.0.device.cmd_pipeline_barrier(
+                self.commands,
+                first,
+                second,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
+                &[],
+            );
+        }
+    }
+
     /// Runs a shader. `sets` are its buffers, set by set and from binding 0 on.
     pub(crate) fn run(
         &mut self,
@@ -1096,10 +1378,21 @@ impl Recorder {
         self.mark("rest");
         let gpu = self.used.gpu.clone();
         let commands = [self.commands];
-        let info = [vk::SubmitInfo::default().command_buffers(&commands)];
+        let waits: Vec<_> = self.used.waits.iter().map(|s| s.semaphore).collect();
+        let stages = vec![
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+            waits.len()
+        ];
+        let signals: Vec<_> = self.used.signals.iter().map(|s| s.semaphore).collect();
+        let info = [vk::SubmitInfo::default()
+            .command_buffers(&commands)
+            .wait_semaphores(&waits)
+            .wait_dst_stage_mask(&stages)
+            .signal_semaphores(&signals)];
         let locked = gpu.lock_queue();
-        // SAFETY: the command buffer is complete, and all that it names is kept in `used`. The fence is new. Everybody who uses
-        // the queue holds its lock.
+        // SAFETY: the command buffer is complete, and all that it names is kept in `used`, the semaphores too. The fence is new. Everybody who uses
+        // the queue holds its lock. Each semaphore that is waited for was signaled by whoever it was shared with, as the protocol of `Rdp::share`
+        // asks before the buffer is used again, and each one that is signaled was waited for since its last signal.
         let result = unsafe {
             gpu.0
                 .device
@@ -1140,6 +1433,8 @@ impl Submitted {
             buffer.lock().users -= 1;
         }
         used.pipelines.clear();
+        used.waits.clear();
+        used.signals.clear();
         used.labels.clear();
         (used.dispatches, used.copies) = (0, 0);
         // SAFETY: the GPU is done with all that was recorded (the fence was waited for), so the pools, the fence and the query pool can be

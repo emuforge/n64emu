@@ -1,5 +1,6 @@
 // Changed for n64emu: a compute shader over buffers, which makes only the area that is shown (from area_start, area_size dots, which is the
 // result's size), and writes 0 where a line is cut off in it. Pixels outside of its source are 0. Its noise has a number of its own.
+// Rows of the result can be apart (result_offset, result_stride), and a field can be woven with the last one (weave, `last`): n64emu's own.
 #version 450
 /* Copyright (c) 2020 Themaister
  *
@@ -45,6 +46,12 @@ layout(set = 0, binding = 1, std430) readonly buffer HorizontalInfo
     ivec4 elems[];
 } horizontal_info;
 
+// The last field, row after row, for weaving.
+layout(set = 0, binding = 4, std430) buffer Last
+{
+    uint elems[];
+} last;
+
 layout(set = 0, binding = 2, std430) readonly buffer GammaTable
 {
     uint elems[];
@@ -72,6 +79,13 @@ layout(push_constant, std430) uniform Registers
     // Where something is shown: the first pixel, and how many. The result has only these.
     ivec2 area_start;
     ivec2 area_size;
+    // n64emu's: where the result's first row is, in dots, how far one row is from the next, and where the other field's row of the first
+    // row is. weave 0: the result has only this field's rows. 1: the other field's rows come from `last`. 2: they are this field's again.
+    // With 1 and 2, this field goes into `last`.
+    int result_offset;
+    int result_stride;
+    int other_offset;
+    int weave;
 } registers;
 
 // Pixels outside of the source are 0.
@@ -84,7 +98,16 @@ uvec4 read_source(ivec2 coord, int layer)
 
 void write_result(ivec2 coord, int layer, uvec4 color)
 {
-    result.elems[(layer * registers.result_size.y + coord.y) * registers.result_size.x + coord.x] = pack_pixel(color);
+    uint value = pack_pixel(color);
+    int row = (layer * registers.result_size.y + coord.y) * registers.result_stride + coord.x;
+    result.elems[registers.result_offset + row] = value;
+    if (registers.weave != 0)
+    {
+        int index = coord.y * registers.area_size.x + coord.x;
+        uint other = registers.weave == 1 ? last.elems[index] : value;
+        result.elems[registers.other_offset + row] = other;
+        last.elems[index] = value;
+    }
 }
 
 uvec3 vi_lerp(uvec3 a, uvec3 b, uint l)

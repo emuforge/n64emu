@@ -31,7 +31,7 @@ use crate::batch::wrapped;
 use crate::compile::Shader;
 use crate::memory::Rdram;
 use crate::renderer::{Renderer, bytes, pages};
-use crate::vulkan::{Buffer, Groups, Part, Pipeline};
+use crate::vulkan::{Buffer, Groups, Part, Pipeline, Semaphore};
 use crate::{Error, Gpu, Parity, Picture, ViRegisters, shaders};
 
 /// The width of every picture.
@@ -137,6 +137,19 @@ impl Frame {
         })
     }
 
+    /// The picture at a scale of `1 << log2`.
+    fn picture(&self, log2: u32) -> Picture {
+        let shown = self.shown.map(|v| v << log2);
+        let height = if self.pal { 288 } else { 240 };
+        Picture {
+            width: shown[2] as u32,
+            height: shown[3] as u32,
+            field: self.field,
+            whole: [(WIDTH << log2) as u32, (height << log2) as u32],
+            at: [shown[0] as u32, shown[1] as u32],
+        }
+    }
+
     fn divot(&self) -> bool {
         self.status & DIVOT != 0
     }
@@ -228,7 +241,7 @@ pub(crate) fn build(gpu: &Gpu, size: u32, stage: Stage) -> Result<Arc<Pipeline>,
             Pipeline::new(gpu, code, &[2], 16, &[])
         }
         Stage::Scale { status, bug } => {
-            Pipeline::new(gpu, shaders::VI_SCALE, &[4], 72, &[(1, status), (2, u32::from(bug))])
+            Pipeline::new(gpu, shaders::VI_SCALE, &[5], 88, &[(1, status), (2, u32::from(bug))])
         }
     }
 }
@@ -243,6 +256,27 @@ pub(crate) struct Vi {
     result: [Option<Arc<Buffer>>; 2],
     /// The picture of each slot that was started last and not taken, with its bytes in `result`.
     started: [Option<(Picture, usize)>; 2],
+}
+
+/// Where a picture goes.
+pub(crate) enum Out<'a> {
+    /// To this process, by [`Vi::take`].
+    Host(Slot),
+    /// Into a buffer that is shared with a front end.
+    Shared(Shared<'a>),
+}
+
+/// A shared buffer for a picture, and how the picture is put there.
+pub(crate) struct Shared<'a> {
+    pub(crate) buffer: &'a Arc<Buffer>,
+    /// What the front end signals when it gave the buffer back, or nothing when this is its first use.
+    pub(crate) released: Option<&'a Arc<Semaphore>>,
+    /// What is signaled when the picture is there.
+    pub(crate) ready: &'a Arc<Semaphore>,
+    /// The last field, for weaving. It has room for this picture's.
+    pub(crate) last: &'a Arc<Buffer>,
+    /// 0: not interlaced. 1: woven with the last field, which `last` has. 2: woven with itself (each row twice).
+    pub(crate) weave: u32,
 }
 
 /// Pictures of one slot do not touch those of the other.
@@ -278,6 +312,17 @@ impl Vi {
         }
     }
 
+    /// The picture that [`Vi::start`] would make now, without its rows: `None` when the VI shows nothing. Interlaced, it has only one field's rows.
+    pub(crate) fn shape(
+        renderer: &Renderer,
+        registers: &ViRegisters,
+        scaled: bool,
+    ) -> Option<Picture> {
+        let frame = Frame::new(registers)?;
+        let log2 = if scaled { renderer.upscaled.as_ref().map_or(0, |up| up.log2) } else { 0 };
+        Some(frame.picture(log2))
+    }
+
     /// Starts a picture on the GPU, and does not wait for it: [`Vi::take`] gives it. The GPU's copy of RDRAM has to have everything that came
     /// before it, so all commands are given to the GPU first. What the console changed is copied to the GPU here, from `memory`, but not
     /// over `written`, the bytes that commands which the GPU has could write.
@@ -289,19 +334,29 @@ impl Vi {
         (registers, field): (&ViRegisters, u64),
         memory: &mut Rdram,
         scaled: bool,
-        slot: Slot,
+        out: Out<'_>,
         written: &[std::ops::Range<u32>],
     ) -> Result<(), Error> {
-        let slot = slot as usize;
-        self.started[slot] = None;
+        let slot = match &out {
+            Out::Host(slot) => Some(*slot as usize),
+            Out::Shared(_) => None,
+        };
+        if let Some(slot) = slot {
+            self.started[slot] = None;
+        }
         let Some(frame) = Frame::new(registers) else {
+            let Some(slot) = slot else {
+                // Its `ready` would never be signaled.
+                return Err(Error {
+                    device_lost: false,
+                    message: "a shared picture of a VI that shows nothing".into(),
+                });
+            };
             self.started[slot] = Some((Picture::default(), 0));
             return Ok(());
         };
         let up = if scaled { renderer.upscaled.clone() } else { None };
         let log2 = up.as_ref().map_or(0, |up| up.log2);
-        let factor = 1 << log2;
-        let height = if frame.pal { 288 } else { 240 };
         let bug = frame.fetch_bug() && up.is_none();
         let layers = if bug { 2 } else { 1 };
         let [raw_size, aa_size, divot_size] = if up.is_some() {
@@ -316,7 +371,11 @@ impl Vi {
         let raw = self.image(renderer, 0, pixels(raw_size))?;
         let aa = self.image(renderer, 1, pixels(aa_size) * layers)?;
         let divot = self.image(renderer, 2, pixels(divot_size) * layers)?;
-        let result = self.image(renderer, 3, last)?;
+        // A shared picture goes straight into its buffer.
+        let result = match &out {
+            Out::Host(_) => self.image(renderer, 3, last)?,
+            Out::Shared(shared) => shared.buffer.clone(),
+        };
 
         // The lines, and then the gamma table.
         let table = gamma_table();
@@ -341,6 +400,9 @@ impl Vi {
         let upload = renderer.changed(memory, &needed, &needed, written);
         let mut recorder = renderer.recorder()?;
         recorder.mark("between");
+        if let Out::Shared(shared) = &out {
+            recorder.acquire(shared.buffer, shared.released)?;
+        }
         if let Some(value) = renderer.poison {
             for buffer in [&raw, &aa, &divot, &result, &lines] {
                 recorder.fill(buffer, value)?;
@@ -430,16 +492,41 @@ impl Vi {
             shown[2],
             shown[3],
         ]));
+        // Where the rows go. Woven, this field's rows are every other row of the whole picture, and the other field's are between them.
+        let width = shown[2];
+        let weave = match (&out, frame.field) {
+            (Out::Shared(shared), Some(_)) => shared.weave,
+            _ => 0,
+        };
+        let (first, other, stride) = match (weave, frame.field) {
+            (0, _) | (_, None) => (0, 0, width),
+            (_, Some(Parity::Even)) => (0, width, width * 2),
+            (_, Some(Parity::Odd)) => (width, 0, width * 2),
+        };
+        push.extend(numbers(&[first, stride, other, weave as i32]));
+        let kept = match &out {
+            Out::Shared(shared) => shared.last.clone(),
+            Out::Host(_) => result.clone(),
+        };
         let sets = [
             all(source),
             Part(&lines, 0..ROWS * 32),
             Part(&lines, start..start + table.len()),
             all(&result),
+            all(&kept),
         ];
         recorder.run(&stage, &[&sets], &push, groups([shown[2], shown[3]], 8))?;
         recorder.barrier();
         recorder.mark("vi_scale");
 
+        let picture = frame.picture(log2);
+        let Some(slot) = slot else {
+            if let Out::Shared(shared) = &out {
+                recorder.release(shared.buffer, shared.ready)?;
+            }
+            renderer.give_back(recorder);
+            return renderer.submit();
+        };
         let host = match &self.result[slot] {
             Some(there) if there.size() >= last * 4 => there.clone(),
             _ => self.result[slot].insert(renderer.gpu().buffer(last * 4, true)?).clone(),
@@ -449,13 +536,6 @@ impl Vi {
         recorder.mark("vi_copy");
         renderer.give_back(recorder);
         renderer.submit()?;
-        let picture = Picture {
-            width: shown[2] as u32,
-            height: shown[3] as u32,
-            field: frame.field,
-            whole: [(WIDTH * factor) as u32, (height * factor) as u32],
-            at: [shown[0] as u32, shown[1] as u32],
-        };
         self.started[slot] = Some((picture, last * 4));
         Ok(())
     }
