@@ -47,9 +47,12 @@ use forge_state::state_enum;
 
 pub use ai::SOUND_RATE;
 pub use bus::{Access, Chip, Probe, Stops};
-pub use console::{ChosenBy, Cic, Console, Graphics, Guesses, Loaded, Options, StartError};
+pub use console::{
+    ChosenBy, Cic, Console, Graphics, Guesses, Loaded, OddRegisterWrites, Options, StartError,
+};
 pub use joined::Unknown;
 pub use parts::RspCounts;
+pub use rdram::ChipState;
 pub use settings::{BUTTONS, Button, SETTINGS, STICK, Setting};
 pub use weaver::Weaver;
 

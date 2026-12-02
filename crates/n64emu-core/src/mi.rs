@@ -31,8 +31,10 @@ pub(crate) struct Mi {
     pub(crate) upper: bool,
     interrupts: u8,
     mask: u8,
+    /// The 64 bits that the last write to a chip's register had on the bus, for one of the guesses ([`crate::OddRegisterWrites`]).
+    pub(crate) last: u64,
 }
-state_struct!(Mi { count, repeat, ebus, upper, interrupts, mask });
+state_struct!(Mi { count, repeat, ebus, upper, interrupts, mask, last });
 
 impl Mi {
     pub(crate) fn set(&mut self, interrupt: Interrupt, on: bool) {

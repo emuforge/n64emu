@@ -86,7 +86,7 @@ fn current(mode: u32) -> u32 {
 }
 
 /// The other way round.
-fn spread(current: u32) -> u32 {
+pub(crate) fn spread(current: u32) -> u32 {
     (current & 1) << 6
         | (current >> 1 & 1) << 14
         | (current >> 2 & 1) << 22
@@ -144,16 +144,68 @@ impl Device {
         }
     }
 
-    /// Takes four bytes from what the RI sends, at the time that its Delay says. The RI sends the data one
-    /// clock after the request, two bytes in each clock. What comes after the end is taken for 0.
-    fn sample(&self, sent: impl Fn(usize) -> u8) -> u32 {
+    /// Where in what the RI sends this chip takes a register's 4 bytes: as late as its Delay says. The RI sends the data one clock after
+    /// the request, two bytes in each clock (n64brew, RDRAM, "Reset Complications").
+    fn first(&self) -> usize {
         let delay = match self.delay >> 3 & 7 {
             0 => 8,
             delay => delay as usize,
         };
-        let first = (delay - 1) * 2;
+        (delay - 1) * 2
+    }
+
+    /// Takes those four bytes. What comes after the end is taken for 0.
+    fn sample(&self, sent: impl Fn(usize) -> u8) -> u32 {
+        let first = self.first();
         u32::from_be_bytes(std::array::from_fn(|i| sent(first + i)))
     }
+
+    /// Which register a write reaches. Without the guess, the one at its address. **With it, bytes that the chip takes late are the next
+    /// register's:** four for each 4 bytes that it is late. With Delay as it is after a reset, a write to DeviceId (04) is one to Delay (08).
+    fn written(&self, register: u32, late_takes_next: bool) -> u32 {
+        if late_takes_next && register < 16 { register + self.first() as u32 / 4 } else { register }
+    }
+
+    /// What the console's model has of it now, for a developer.
+    fn state(&self) -> ChipState {
+        ChipState {
+            place: self.place(),
+            on: self.enabled(),
+            readable: self.strength() >= ENOUGH,
+            delay_late: self.first() as u8,
+        }
+    }
+}
+
+/// The names of a chip's registers, by number (n64brew, RDRAM, its table). Others are read as 0.
+pub(crate) fn register_name(register: u32) -> &'static str {
+    match register {
+        0 => "DeviceType",
+        1 => "DeviceId",
+        2 => "Delay",
+        3 => "Mode",
+        4 => "RefInterval",
+        5 => "RefRow",
+        6 => "RasInterval",
+        7 => "MinInterval",
+        8 => "AddressSelect",
+        9 => "DeviceManufacturer",
+        128 => "Row",
+        _ => "other",
+    }
+}
+
+/// What the console's model has of one chip, for a developer: no values of its registers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChipState {
+    /// Its id, as DeviceId has it: bits 35 to 20 of the addresses that it answers, which is the MiB where it is.
+    pub place: u32,
+    /// It is turned on.
+    pub on: bool,
+    /// What is read from it is right, as its current is enough.
+    pub readable: bool,
+    /// How many bytes late it takes what is written: 0 when its Delay is set, and 6 after a reset.
+    pub delay_late: u8,
 }
 
 /// All chips, in the order in which they are connected.
@@ -259,6 +311,31 @@ impl Chips {
         found.map_or(Chip::Nobody, one)
     }
 
+    /// The name of the register that an access to the chips' registers reaches, as the model has it.
+    pub(crate) fn register_reached(
+        &self,
+        address: u32,
+        write: bool,
+        late_takes_next: bool,
+    ) -> &'static str {
+        let register = Self::register(address);
+        let chip = match self.target(address, write) {
+            crate::Chip::One(at) => self.chips.get(usize::from(at)),
+            crate::Chip::All => self.chips.first(),
+            _ => None,
+        };
+        let reached = match chip {
+            Some(chip) if write => chip.written(register, late_takes_next),
+            _ => register,
+        };
+        register_name(reached)
+    }
+
+    /// What the model has of each chip.
+    pub(crate) fn states(&self) -> Vec<ChipState> {
+        self.chips.iter().map(Device::state).collect()
+    }
+
     /// Reads a register. It is the first four bytes of the eight that the RI takes.
     pub(crate) fn read(&self, address: u32) -> Option<u32> {
         let place = address >> 10 & 0x1FF;
@@ -268,14 +345,20 @@ impl Chips {
     }
 
     /// Writes a register of one chip, or of all of them. `sent` has the bytes that the RI sends.
-    pub(crate) fn write(&mut self, address: u32, sent: impl Fn(usize) -> u8) {
+    pub(crate) fn write(
+        &mut self,
+        address: u32,
+        sent: impl Fn(usize) -> u8,
+        late_takes_next: bool,
+    ) {
         let register = Self::register(address);
         let place = address >> 10 & 0x1FF;
         let all = address & 0x8_0000 != 0;
         for chip in &mut self.chips {
             let enabled = chip.enabled();
             if all || chip.place() >> 1 == place >> 1 {
-                chip.write(register, chip.sample(&sent));
+                let written = chip.written(register, late_takes_next);
+                chip.write(written, chip.sample(&sent));
                 if !all {
                     break;
                 }
@@ -533,28 +616,28 @@ mod tests {
     /// The steps that n64brew's RDRAM page lists, as far as they are about chips.
     fn find_chips(chips: &mut Chips) -> u32 {
         // Delay needs its halves the wrong way round, for 16 bytes
-        chips.write(ALL | DELAY << 2, send(0x1808_2838, 16));
-        chips.write(ALL | REF_ROW << 2, send(0, 8));
-        chips.write(ALL | DEVICE_ID << 2, send(0x8000_0000, 8));
+        chips.write(ALL | DELAY << 2, send(0x1808_2838, 16), false);
+        chips.write(ALL | REF_ROW << 2, send(0, 8), false);
+        chips.write(ALL | DEVICE_ID << 2, send(0x8000_0000, 8), false);
         let mut found = 0;
         for at in 0..8 {
-            chips.write(AWAY | DEVICE_ID << 2, send(at << 27, 8));
+            chips.write(AWAY | DEVICE_ID << 2, send(at << 27, 8), false);
             let here = (at * 2) << 10;
             let mode = |auto: u32, steps: u32| auto << 31 | 0x4600_0000 | spread(63 - steps);
             let works = (0..64).find(|&steps| {
-                chips.write(here | MODE << 2, send(mode(0, steps), 8));
+                chips.write(here | MODE << 2, send(mode(0, steps), 8), false);
                 chips.find(at * CHIP) == Some((at * CHIP, true))
             });
             let Some(works) = works else { break };
             let wanted = works * 22 / 10;
             let off = |steps| {
                 let mut chips = chips.clone();
-                chips.write(here | MODE << 2, send(mode(1, steps), 8));
+                chips.write(here | MODE << 2, send(mode(1, steps), 8), false);
                 current(chips.read(here | MODE << 2).unwrap()).abs_diff(wanted)
             };
             let best = (0..64).min_by_key(|&steps| off(steps)).unwrap();
             assert!(best > 0 && off(best) <= 1);
-            chips.write(here | MODE << 2, send(mode(1, best), 8));
+            chips.write(here | MODE << 2, send(mode(1, best), 8), false);
             assert_eq!(chips.read(here | DEVICE_TYPE << 2), Some(TYPE));
             assert_eq!(chips.read(here | MANUFACTURER << 2), Some(NEC));
             found += 1;
@@ -576,20 +659,74 @@ mod tests {
     }
 
     #[test]
+    fn with_the_guess_a_late_write_reaches_the_next_register_and_only_while_delay_is_late() {
+        let mut chips = Chips::new(2 * CHIP);
+        // The page's step 5b: a repeated write of 16 bytes to A3F80004
+        chips.write(ALL | DEVICE_ID << 2, send(0x1808_2838, 16), true);
+        assert!(chips.chips.iter().all(|chip| chip.delay & DELAY_WRITABLE == 0x2838_1808));
+        assert!(chips.chips.iter().all(|chip| chip.id == 0));
+        // Now on time, a write to DeviceId is one
+        chips.write(ALL | DEVICE_ID << 2, send(0x8000_0000, 8), true);
+        assert!(chips.chips.iter().all(|chip| chip.id == 0x8000_0000));
+        // Without the guess, the same first write goes to DeviceId and Delay stays late
+        let mut chips = Chips::new(2 * CHIP);
+        chips.write(ALL | DEVICE_ID << 2, send(0x1808_2838, 16), false);
+        assert!(chips.chips.iter().all(|chip| chip.first() == 6 && chip.id != 0));
+    }
+
+    /// DeviceId's value for an id, by the bits of the RDRAM page's table, and not by `Device::place`.
+    fn id_value(id: u32) -> u32 {
+        // IdField[25:20] in bits 31 to 26, [26] in bit 23, [34:27] in bits 15 to 8, and [35] in bit 7
+        (id & 0x3F) << 26 | (id >> 6 & 1) << 23 | (id >> 7 & 0xFF) << 8 | (id >> 15 & 1) << 7
+    }
+
+    #[test]
+    fn a_chip_s_id_from_device_id_is_the_one_that_the_ri_s_addresses_of_registers_and_memory_reach()
+    {
+        for id in (0..64).step_by(2).chain([0x80, 0x1000, 0xFFFE]) {
+            let mut chips = Chips::new(4 * CHIP);
+            chips.write(ALL | DELAY << 2, send(0x1808_2838, 16), false);
+            // All of them to the id, and then the register at that id. The RI's page: bits 10 and up of the address are
+            // bits 35 to 20 of its id, and 0x808 is Delay of the chip with id 2
+            chips.write(ALL | DEVICE_ID << 2, send(id_value(id), 8), false);
+            let registers = 0x03F0_0000 | (id & 0x1FF) << 10;
+            let reached = if id < 0x200 {
+                chips.target(registers | MODE << 2, true)
+            } else {
+                crate::Chip::Nobody
+            };
+            assert_eq!(
+                reached,
+                if id < 0x200 { crate::Chip::One(0) } else { crate::Chip::Nobody },
+                "{id:#x}"
+            );
+            chips.write(registers | MODE << 2, send(0x4600_0000, 8), false);
+            // Its memory is at its MiB: below 64 MiB, ids of 2 MiB chips are even
+            let found = chips.find(id << 20);
+            assert_eq!(found.map(|(place, _)| place), (id < 64).then_some(0), "{id:#x}");
+        }
+        assert_eq!(id_value(2), 2 << 26);
+        let mut chips = Chips::new(4 * CHIP);
+        chips.write(ALL | DELAY << 2, send(0x1808_2838, 16), false);
+        chips.write(DEVICE_ID << 2, send(id_value(2), 8), false);
+        assert_eq!(chips.target(0x03F0_0808, true), crate::Chip::One(0));
+    }
+
+    #[test]
     fn delay_is_only_set_by_a_write_that_is_repeated() {
         let mut chips = Chips::new(2 * CHIP);
-        chips.write(ALL | DELAY << 2, send(0x2838_1808, 8));
+        chips.write(ALL | DELAY << 2, send(0x2838_1808, 8), false);
         assert_ne!(chips.chips[0].delay & DELAY_WRITABLE, 0x2838_1808);
         let mut chips = Chips::new(2 * CHIP);
-        chips.write(ALL | DELAY << 2, send(0x1808_2838, 16));
+        chips.write(ALL | DELAY << 2, send(0x1808_2838, 16), false);
         assert!(chips.chips.iter().all(|chip| chip.delay & DELAY_WRITABLE == 0x2838_1808));
     }
 
     #[test]
     fn only_the_first_chip_that_is_off_can_be_reached_by_itself() {
         let mut chips = Chips::new(2 * CHIP);
-        chips.write(ALL | DELAY << 2, send(0x1808_2838, 16));
-        chips.write(DEVICE_ID << 2, send(1 << 27, 8));
+        chips.write(ALL | DELAY << 2, send(0x1808_2838, 16), false);
+        chips.write(DEVICE_ID << 2, send(1 << 27, 8), false);
         assert_eq!([chips.chips[0].id, chips.chips[1].id], [1 << 27, 0]);
     }
 

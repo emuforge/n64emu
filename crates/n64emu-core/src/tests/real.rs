@@ -87,6 +87,89 @@ fn reads_of_a_chip_s_register_that_no_chip_answers_go_as_the_guesses_say() {
     assert_eq!((ended, first, &read[..2]), (false, 0x03F0_0001, &[0, 0][..]));
 }
 
+/// A console with this much memory and these guesses, after a program ran for some frames.
+fn after(program: &[u32], megabytes: u32, guesses: crate::Guesses) -> Machine<Joined> {
+    let mut options = Options::default();
+    options.settings[CIC] = 1;
+    options.settings[MEMORY] = usize::from(megabytes == 4);
+    options.guesses = guesses;
+    let start = joined::start(&file(program), &options).ok().unwrap();
+    let mut console = Machine::new(start.set);
+    console.bus.guesses = guesses;
+    for _ in 0..3 {
+        console.run_frame(NO_PADS, false).unwrap();
+    }
+    console
+}
+
+/// Whether all of the memory can be written and read back by the processor, and none past it.
+fn memory_works(console: &mut Machine<Joined>, megabytes: u32) -> bool {
+    use crate::bus::Size;
+    let size = megabytes << 20;
+    let mut at = console.processor.processor.now() + 10;
+    let mut ok = true;
+    for address in (0..size + (1 << 20)).step_by(0x1_0004) {
+        let value = u64::from(address ^ 0x5A5A_5A5A);
+        while console.bus.stop_at() <= at + 1000 {
+            let next = console.bus.rcp.events.next();
+            console.bus.advance(next);
+            at = at.max(console.bus.rcp.devices.now.div_ceil(2));
+        }
+        at += u64::from(console.bus.write(at, address, Size::Word, value));
+        let (read, cycles) = console.bus.read(at, address, Size::Word);
+        at += u64::from(cycles);
+        ok &= if address < size { read == value } else { read == 0 };
+    }
+    ok
+}
+
+#[test]
+fn the_rdram_page_s_steps_set_up_all_of_the_memory_with_either_reading_of_where_delay_is() {
+    use crate::{
+        Guesses,
+        programs::{DMEM_CHIPS, rdram_steps},
+    };
+    let table = Guesses::default();
+    let late = Guesses { late_writes_take_next_register: true, ..table };
+    for megabytes in [4, 8] {
+        // The table's Delay at 08, and the list of steps' A3F80004 with the other reading
+        for (delay_at, guesses) in [(0x08, table), (0x04, late)] {
+            let mut console = after(&rdram_steps(delay_at), megabytes, guesses);
+            assert_eq!(dmem(&mut console, DMEM_CHIPS), megabytes / 2, "{megabytes} {delay_at}");
+            assert!(console.bus.rcp.devices.bank.chips.straight(), "{megabytes} {delay_at}");
+            assert!(memory_works(&mut console, megabytes), "{megabytes} {delay_at}");
+            assert!(console.bus.rcp.pif.boot_ended());
+        }
+        // Each address with the other reading finds no chip, as Delay is never set
+        for (delay_at, guesses) in [(0x04, table), (0x08, late)] {
+            let mut console = after(&rdram_steps(delay_at), megabytes, guesses);
+            assert_eq!(dmem(&mut console, DMEM_CHIPS), 0, "{megabytes} {delay_at}");
+            assert!(!memory_works(&mut console, megabytes));
+        }
+    }
+}
+
+#[test]
+fn writes_to_all_chips_in_the_mi_s_normal_mode_set_up_the_memory_as_the_guess_says() {
+    use crate::{
+        Guesses, OddRegisterWrites,
+        programs::{DMEM_CHIPS, rdram_steps_normal},
+    };
+    for megabytes in [4, 8] {
+        for (writes, works) in [
+            (OddRegisterWrites::Both, true),
+            (OddRegisterWrites::Zeros, false),
+            (OddRegisterWrites::Before, false),
+        ] {
+            let guesses = Guesses { odd_register_writes: writes, ..Guesses::default() };
+            let mut console = after(&rdram_steps_normal(), megabytes, guesses);
+            let found = dmem(&mut console, DMEM_CHIPS);
+            assert_eq!(found == megabytes / 2, works, "{megabytes} {writes:?}: {found}");
+            assert_eq!(memory_works(&mut console, megabytes), works, "{megabytes} {writes:?}");
+        }
+    }
+}
+
 #[test]
 fn a_run_in_pieces_and_with_states_at_random_times_is_the_same_as_one_in_one_go() {
     let frames = 4;
