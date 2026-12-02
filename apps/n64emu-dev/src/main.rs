@@ -5,7 +5,7 @@
 //! ```
 //!
 //! `GAME` is a file, `-` for standard input, or `program:NAME` for one of the core's own test programs (`end-boot`, `rsp-rounds`,
-//! `rdram-registers`).
+//! `rdram-registers`, and `rdram-steps-08` and `rdram-steps-04`, the RDRAM page's steps with Delay at 08 or at 04).
 //!
 //! | Option | What it does |
 //! |---|---|
@@ -14,9 +14,11 @@
 //! | `--region R`, `--memory M`, `--save S`, `--cic C` | the settings of the same names, by the ids of their values |
 //! | `--unknown-register N=VALUE` | a value for a processor register at the start of the boot code that no source gives. It is for the search of what it has to be, and never a setting for players |
 //! | `--hashes` | prints the hashes of the memory, the sound and the state after each frame |
-//! | `--accesses N` | prints the first N accesses of the processor before the game ends its boot, to devices, the PIF and RDRAM's registers: the time, the address, the size, whether it is a write, and for RDRAM which chip the model chose (`chip 0`, `chip all`, `chip none`) |
+//! | `--accesses N` | prints the first N accesses of the processor before the game ends its boot, to devices, the PIF and RDRAM's registers: the time, the address, the size, whether it is a write, and for RDRAM which chip the model chose (`chip 0`, `chip all`, `chip none`). For RDRAM's registers, also which register the model reaches (`register Delay`), and the MI's modes then (`modes repeat+upper`) |
 //! | `--accesses-memory` | the same list also has the accesses to RDRAM itself |
 //! | `--registers-without-chip zero\|hang` | what a read of an RDRAM chip's register gives that no chip answers. `zero` is the default, from what the pages make likelier |
+//! | `--late-writes own\|next` | where a write goes that an RDRAM chip takes late, as its Delay is still that after a reset: to the register at its address (`own`, the default), or to the next one (`next`) |
+//! | `--chips` | prints the model's state of each RDRAM chip when the boot ends, or at the end: its place in MiB, whether it is on, whether it can be read, and how late it takes writes. No values of registers |
 //! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
@@ -36,7 +38,7 @@ use std::{
 
 use n64emu_core::{
     Chip, Console, Options, Pad, Probe, SETTINGS, StartError,
-    programs::{end_boot, file, rdram_registers_first, rsp_rounds},
+    programs::{end_boot, file, rdram_registers_first, rdram_steps, rsp_rounds},
 };
 
 const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];
@@ -53,6 +55,7 @@ struct Run {
     rsp_counts: bool,
     each_rsp_step: bool,
     accesses_memory: bool,
+    chips: bool,
 }
 
 fn usage() -> String {
@@ -65,7 +68,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang\n  --unknown-register N=VALUE\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --chips\n  --unknown-register N=VALUE\n{}",
         settings.join("\n")
     )
 }
@@ -90,6 +93,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         rsp_counts: false,
         each_rsp_step: false,
         accesses_memory: false,
+        chips: false,
     };
     let mut at = 0;
     let value = |at: &mut usize, name: &str| {
@@ -106,6 +110,15 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--rsp-counts" => run.rsp_counts = true,
             "--each-rsp-step" => run.each_rsp_step = true,
             "--accesses-memory" => run.accesses_memory = true,
+            "--chips" => run.chips = true,
+            "--late-writes" => {
+                let next = match value(&mut at, argument)?.as_str() {
+                    "own" => false,
+                    "next" => true,
+                    other => return Err(format!("own or next, not {other}")),
+                };
+                run.options.guesses.late_writes_take_next_register = next;
+            }
             "--registers-without-chip" => {
                 let hang = match value(&mut at, argument)?.as_str() {
                     "zero" => false,
@@ -160,6 +173,8 @@ fn read_game(name: &str) -> Result<Vec<u8>, String> {
         "program:end-boot" => Ok(file(&end_boot())),
         "program:rsp-rounds" => Ok(file(&rsp_rounds())),
         "program:rdram-registers" => Ok(file(&rdram_registers_first())),
+        "program:rdram-steps-08" => Ok(file(&rdram_steps(0x08))),
+        "program:rdram-steps-04" => Ok(file(&rdram_steps(0x04))),
         _ => std::fs::read(name).map_err(|why| format!("{name}: {why}")),
     }
 }
@@ -299,6 +314,9 @@ fn main() -> ExitCode {
             if let Some(probe) = console.probe(None) {
                 print_accesses(&probe);
             }
+            if run.chips {
+                print_chips(&console);
+            }
         }
         if run.hashes {
             let sound = sound_hash(console.sound());
@@ -312,6 +330,9 @@ fn main() -> ExitCode {
         println!("boot_ended never");
         if let Some(probe) = console.probe(None) {
             print_accesses(&probe);
+        }
+        if run.chips {
+            print_chips(&console);
         }
     }
     println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
@@ -332,6 +353,16 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The model's state of each RDRAM chip.
+fn print_chips(console: &Console) {
+    for (at, chip) in console.rdram_chips().iter().enumerate() {
+        println!(
+            "rdram_chip {at} place_mib {} on {} readable {} late_bytes {}",
+            chip.place, chip.on, chip.readable, chip.delay_late
+        );
+    }
+}
+
 /// The accesses to devices and the PIF before the boot ended: never their values.
 fn print_accesses(probe: &Probe) {
     for access in &probe.accesses {
@@ -342,8 +373,16 @@ fn print_accesses(probe: &Probe) {
             Chip::All => " chip all".into(),
             Chip::One(chip) => format!(" chip {chip}"),
         };
+        let register = access.register.map(|name| format!(" register {name}")).unwrap_or_default();
+        let modes: Vec<&str> = [(1, "repeat"), (2, "upper"), (4, "ebus")]
+            .iter()
+            .filter(|(bit, _)| access.modes & bit != 0)
+            .map(|(_, name)| *name)
+            .collect();
+        let modes =
+            if modes.is_empty() { String::new() } else { format!(" modes {}", modes.join("+")) };
         println!(
-            "access cycle {} address {:#010x} bytes {} {kind}{chip}",
+            "access cycle {} address {:#010x} bytes {} {kind}{chip}{register}{modes}",
             access.at, access.address, access.bytes
         );
     }

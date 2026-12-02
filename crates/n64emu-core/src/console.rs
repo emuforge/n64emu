@@ -82,6 +82,8 @@ pub struct Guesses {
     pub registers_without_chip_hang: bool,
     /// A read of a cache line in the range of RDRAM's registers never gets an answer.
     pub register_lines_hang: bool,
+    /// A chip whose Delay is late takes what is late as the next register's, so that a write to DeviceId is one to Delay after a reset.
+    pub late_writes_take_next_register: bool,
 }
 
 impl Default for Guesses {
@@ -89,6 +91,7 @@ impl Default for Guesses {
         Self {
             registers_without_chip_hang: crate::timing::REGISTERS_WITHOUT_CHIP_HANG,
             register_lines_hang: crate::timing::REGISTER_LINES_HANG,
+            late_writes_take_next_register: crate::timing::LATE_WRITES_TAKE_NEXT_REGISTER,
         }
     }
 }
@@ -388,6 +391,12 @@ impl Console {
     #[must_use]
     pub fn probed(&self) -> Option<&Probe> {
         self.machine.bus.probe.as_deref()
+    }
+
+    /// **For developers:** what the model has of each RDRAM chip now. It has no values of their registers.
+    #[must_use]
+    pub fn rdram_chips(&self) -> Vec<crate::ChipState> {
+        self.machine.bus.rcp.devices.bank.chips.states()
     }
 
     /// The processor's cycle now. It is the time since the console was turned on.

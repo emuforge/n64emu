@@ -100,6 +100,13 @@ pub(crate) const REGISTERS_WITHOUT_CHIP_HANG: bool = false;
 /// line has its word first and 0 after it, which is a guess.
 pub(crate) const REGISTER_LINES_HANG: bool = false;
 
+/// **A write that a chip takes late reaches the register as its address says, and does not move on: no.** n64brew's RDRAM page
+/// gives the register table (Delay at 08) and the RI page two examples with Delay at 08. Its list of the boot code's steps writes Delay to
+/// A3F80004, which is DeviceId in that table, and its section about resets says that the chip then reads "halfway between two words". The
+/// other way, which a developer can choose, reads that as the late bytes being the next register's (`Guesses::late_writes_take_next_register`):
+/// then a write to 04 that comes 6 bytes late is one to Delay. Nothing else says so, and the table is the plainer reading.
+pub(crate) const LATE_WRITES_TAKE_NEXT_REGISTER: bool = false;
+
 // Limits. They are choices, so that each frame ends, and say nothing about the console.
 
 /// The shortest line of the picture, in video clocks.

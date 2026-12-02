@@ -49,6 +49,12 @@ RDRAM and RDRAM Interface pages and their list of the steps (which the owner all
 - **Delay is wrong after a reset,** so a normal write gives the chip garbage. Each chip takes 4 bytes at the time that its Delay says, from what
   the RI sends. So the MI's repeated write of 16 bytes sets it, as the steps do.
 - Registers that are not at a multiple of 8 need the MI's upper mode.
+- **Where Delay is written: the pages differ.** The RDRAM page's table has Delay at `08`, and so do two examples on the RI page. The page's
+  list of steps writes it to `A3F80004`, which is DeviceId in that table, and its section about resets says that the chip then reads "halfway
+  between two words". **n64emu follows the table:** a write reaches the register at its address. A developer can choose the other reading
+  (`Guesses::late_writes_take_next_register`): bytes that a chip takes late are the next register's, so that a write to `04` that comes 6 bytes
+  late reaches Delay. Nothing else says so. A test runs the page's steps with Delay at `08` and the table, and at `04` and the other
+  reading: both set up all of the memory, for 4 and 8 MiB, and each address with the other reading finds no chip.
 - **Current:** a chip gives what is read only when its current is enough. When it is set by hand and is too low, it reads zeros. That threshold
   (`ENOUGH` in `rdram.rs`) is a guess, as real chips all differ. The way the steps find the current works with it.
 - What a chip says it is, is the value that n64brew shows from a console (`B4190010`). Its maker is NEC, a choice.

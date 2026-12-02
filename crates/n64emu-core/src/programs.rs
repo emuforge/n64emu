@@ -18,6 +18,15 @@ pub const T3: u32 = 11;
 pub const K0: u32 = 26;
 
 pub const K1: u32 = 27;
+pub const T4: u32 = 12;
+pub const T5: u32 = 13;
+pub const T6: u32 = 14;
+pub const S0: u32 = 16;
+pub const S1: u32 = 17;
+pub const S2: u32 = 18;
+pub const S3: u32 = 19;
+pub const S4: u32 = 20;
+pub const S5: u32 = 21;
 /// The registers of the RSP and the MI, as the processor sees them without its cache.
 pub const SP_MEM_ADDR: u32 = 0xA404_0000;
 pub const SP_DRAM_ADDR: u32 = 0xA404_0004;
@@ -57,6 +66,12 @@ pub const fn beq(rs: u32, rt: u32, offset: i32) -> u32 {
 }
 pub const fn bne(rs: u32, rt: u32, offset: i32) -> u32 {
     immediate(0x05, rs, rt, offset)
+}
+pub const fn sll(rd: u32, rt: u32, shift: u32) -> u32 {
+    rt << 16 | rd << 11 | shift << 6
+}
+pub const fn or(rd: u32, rs: u32, rt: u32) -> u32 {
+    rs << 21 | rt << 16 | rd << 11 | 0x25
 }
 pub const fn jr(rs: u32) -> u32 {
     rs << 21 | 8
@@ -166,6 +181,134 @@ pub fn rdram_registers_first() -> Vec<u32> {
 
 /// Where [`rdram_registers_first`] keeps what it read.
 pub const DMEM_RESULTS: u32 = 0xA400_0F00;
+
+/// A program whose branches go to places that are named.
+struct Program {
+    words: Vec<u32>,
+    places: Vec<(&'static str, usize)>,
+    branches: Vec<(usize, &'static str)>,
+}
+
+impl Program {
+    fn new() -> Self {
+        Self { words: Vec::new(), places: Vec::new(), branches: Vec::new() }
+    }
+    fn add(&mut self, words: impl IntoIterator<Item = u32>) {
+        self.words.extend(words);
+    }
+    fn here(&mut self, name: &'static str) {
+        self.places.push((name, self.words.len()));
+    }
+    /// A branch to a place, with a NOP after it.
+    fn branch(&mut self, word: u32, to: &'static str) {
+        self.branches.push((self.words.len(), to));
+        self.words.extend([word, NOP]);
+    }
+    fn done(mut self) -> Vec<u32> {
+        for (at, to) in self.branches {
+            let place = self.places.iter().find(|place| place.0 == to).unwrap().1;
+            let offset = place as i64 - at as i64 - 1;
+            self.words[at] = self.words[at] & 0xFFFF_0000 | (offset as u32 & 0xFFFF);
+        }
+        self.words
+    }
+}
+
+/// Where [`rdram_steps`] keeps the number of chips that it found, in DMEM.
+pub const DMEM_CHIPS: u32 = 0xA400_0F10;
+
+/// **The steps of n64brew's RDRAM page to set up the memory's chips** (its "Initialization Sequence", which the project's owner allowed), as
+/// a program of our own: the RI's current and timing, Delay for all chips with a repeated write, all chips to the top, then for each chip
+/// its place and the current that works, with a test of its memory, then all off and at the top again, and each one in its place with its
+/// current. Then refresh. 1 MB chips, and the order that puts them after 2 MB ones, are left out.
+///
+/// `delay_at` is where Delay is written: 08 by the page's table, or 04, as its list of steps has it (A3F80004). The current is
+/// found by trying each step with a write and a read of the chip's first word, and not by the page's sums.
+pub fn rdram_steps(delay_at: u32) -> Vec<u32> {
+    const RI: u32 = 0xA470_0000;
+    const MI_MODE: u32 = 0xA430_0000;
+    const ALL: u32 = 0xA3F8_0000;
+    const TOP: u32 = 0xA3F0_8000;
+    const REGISTERS: u32 = 0xA3F0_0000;
+    const TABLE: u32 = 0xA400_0C00;
+    const KEPT: u32 = 0xA400_0D00;
+    const MEMORY: u32 = 0xA000_0000;
+    let mut p = Program::new();
+    // Steps 1 to 4: the RI's current, its timing (its page has these for the boot code), and a reset of the chips' mode
+    for (register, value) in [(0x04, 0x40), (0x08, 0), (0x0C, 0x14), (0x00, 0), (0x00, 0x0E)] {
+        p.add(store(RI + register, value));
+    }
+    // Step 5: Delay, with 16 bytes and its halves the wrong way round
+    p.add(store(MI_MODE, 0x10F));
+    p.add(store(ALL + delay_at, 0x1808_2838));
+    // Step 6: RefRow, and all chips at the top. Upper mode for registers at 4 in their 8 bytes
+    p.add(store(MI_MODE, 0x2000));
+    p.add(store(ALL + 0x14, 0));
+    p.add(store(ALL + 0x04, 0x8000_0000));
+    // Step 8, for each chip: S0 counts them
+    p.add([addiu(S0, ZERO, 0)]);
+    p.add(set(S4, KEPT));
+    p.here("chip");
+    p.add([sll(T0, S0, 27)]);
+    p.add(set(T1, TOP + 4));
+    p.add([sw(T0, 0, T1)]);
+    p.add(set(S1, REGISTERS));
+    p.add([sll(T1, S0, 11), addu(S1, S1, T1)]);
+    p.add(set(S3, MEMORY));
+    p.add([sll(T1, S0, 21), addu(S3, S3, T1)]);
+    p.add(set(S2, TABLE));
+    p.add([addiu(T3, ZERO, 64)]);
+    p.here("current");
+    p.add([lw(T1, 0, S2), sw(T1, 0xC, S1)]);
+    p.add([addiu(T2, ZERO, -1), sw(T2, 0, S3), lw(T4, 0, S3)]);
+    p.branch(beq(T4, T2, 0), "found");
+    p.add([addiu(S2, S2, 4), addiu(T3, T3, -1)]);
+    p.branch(bne(T3, ZERO, 0), "current");
+    // No chip answers: there are no more
+    p.branch(beq(ZERO, ZERO, 0), "second");
+    p.here("found");
+    // The same current, set automatically, which is kept for the second pass
+    p.add([lui(T5, 0x8000), or(T1, T1, T5), sw(T1, 0xC, S1)]);
+    p.add([sll(T6, S0, 2), addu(T6, T6, S4), sw(T1, 0, T6)]);
+    // What the chip is
+    p.add([lw(T4, 0, S1), addiu(S0, S0, 1), addiu(T3, ZERO, 8)]);
+    p.branch(bne(S0, T3, 0), "chip");
+    // Step 9: all of them off, and at the top
+    p.here("second");
+    p.add(store(ALL + 0x0C, 0xC400_0000));
+    p.add(store(ALL + 0x04, 0x8000_0000));
+    // Step 10: each one in its place, with its current
+    p.add([addiu(S5, ZERO, 0)]);
+    p.here("place");
+    p.branch(beq(S5, S0, 0), "end");
+    p.add([sll(T0, S5, 27)]);
+    p.add(set(T1, TOP + 4));
+    p.add([sw(T0, 0, T1)]);
+    p.add(set(S1, REGISTERS));
+    p.add([sll(T1, S5, 11), addu(S1, S1, T1)]);
+    p.add([sll(T6, S5, 2), addu(T6, T6, S4), lw(T1, 0, T6), sw(T1, 0xC, S1)]);
+    p.add([addiu(S5, S5, 1)]);
+    p.branch(beq(ZERO, ZERO, 0), "place");
+    p.here("end");
+    p.add(set(T0, DMEM_CHIPS));
+    p.add([sw(S0, 0, T0)]);
+    p.add(store(MI_MODE, 0x1000));
+    // Step 11: refresh, with a bit for each chip of 2 MB
+    p.add([addiu(T1, ZERO, 1), T1 << 16 | S0 << 21 | T1 << 11 | 4]);
+    p.add([addiu(T1, T1, -1), sll(T1, T1, 19)]);
+    p.add(set(T0, 0x6_3634));
+    p.add([or(T1, T1, T0)]);
+    p.add(set(T0, RI + 0x10));
+    p.add([sw(T1, 0, T0)]);
+    p.add(end_boot());
+    // The table of currents, set by hand and with the chip on, from none to all
+    let table = (0..64u32).map(|steps| 0x4600_0000 | crate::rdram::spread(63 - steps));
+    let mut words = p.done();
+    assert!(words.len() * 4 <= 0xC00 - 0x40, "the program reaches its table");
+    words.resize((0xC00 - 0x40) / 4, 0);
+    words.extend(table);
+    words
+}
 
 /// What the RSP does in [`rsp_rounds`]: it adds up the first 256 bytes of DMEM, puts the sum at 800h, and stops with an interrupt.
 const RSP_SUM: [u32; 9] = [
