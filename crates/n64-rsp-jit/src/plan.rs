@@ -86,6 +86,9 @@ pub struct Node {
     pub steps: Vec<Step>,
     /// How it ends.
     pub end: End,
+    /// **The words of IMEM that planning it read,** by their addresses: each step's, the next one where pairing was looked at, and those
+    /// of a step after it that it ended before. Code made from it is right wherever IMEM has these words.
+    pub read: Vec<u16>,
 }
 
 impl Node {
@@ -164,6 +167,14 @@ pub fn node(imem: &Memory, at: u64) -> Option<Node> {
     let mut pc = start;
     let mut steps = Vec::new();
     let mut end = None;
+    let mut read = Vec::new();
+    // What `plan_step` reads: the word, and the next one when it looks at pairing.
+    let reads = |read: &mut Vec<u16>, pc: u16, pipeline: &Pipeline, first: &Instruction| {
+        read.push(pc & 0xffc);
+        if !pipeline.single && !first.has(BRANCH) {
+            read.push(pc.wrapping_add(4) & 0xffc);
+        }
+    };
     while steps.len() < LONGEST {
         let before = pipeline;
         let planned = plan_step(imem, pc, &mut pipeline);
@@ -177,6 +188,7 @@ pub fn node(imem: &Memory, at: u64) -> Option<Node> {
             after: pipeline,
         };
         let here = key::encode(pc, &before)?;
+        reads(&mut read, pc, &before, &step.first);
         if step_is_contact(&step.first, step.second.as_ref()) {
             end = Some(End::Fall(here));
             break;
@@ -184,7 +196,9 @@ pub fn node(imem: &Memory, at: u64) -> Option<Node> {
         if let Some((branch, branch_pc)) = step.branch() {
             let mut slot_pipeline = pipeline;
             let slot_pc = step.next_pc();
+            let slot_before = slot_pipeline;
             let slot = plan_step(imem, slot_pc, &mut slot_pipeline);
+            reads(&mut read, slot_pc, &slot_before, &slot.first);
             if slot.second.is_some()
                 || slot.first.has(BRANCH)
                 || step_is_contact(&slot.first, slot.second.as_ref())
@@ -212,7 +226,9 @@ pub fn node(imem: &Memory, at: u64) -> Option<Node> {
         Some(end) => end,
         None => End::Fall(key::encode(pc, &pipeline)?),
     };
-    (!steps.is_empty()).then_some(Node { key: at, steps, end })
+    read.sort_unstable();
+    read.dedup();
+    (!steps.is_empty()).then_some(Node { key: at, steps, end, read })
 }
 
 /// The most nodes in a unit. Places past them are left to other runs, as exits.
@@ -228,6 +244,21 @@ pub struct Plan {
     pub by_key: HashMap<u64, usize>,
     /// The keys whose first step is the interpreter's, that were found.
     pub interpreter: HashSet<u64>,
+}
+
+impl Plan {
+    /// The words of IMEM that all of its nodes were planned from ([`Node::read`]), one bit for each of the 1024.
+    #[must_use]
+    pub fn read(&self) -> [u64; 16] {
+        let mut words = [0u64; 16];
+        for node in &self.nodes {
+            for &at in &node.read {
+                let word = usize::from(at >> 2) & 1023;
+                words[word / 64] |= 1 << (word % 64);
+            }
+        }
+        words
+    }
 }
 
 /// Plans a unit with these entries.

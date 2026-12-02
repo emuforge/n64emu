@@ -867,13 +867,9 @@ impl Pif for n64_pif::Pif {
     }
 }
 
-/// The RSP, with the experimental recompiler when the feature `rsp-jit` is on.
+/// The RSP at power-on. Its recompiler is put in by [`crate::Console::use_rsp_recompiler`] (feature `rsp-jit`), and is off by default.
 fn new_rsp() -> RealRsp {
-    #[allow(unused_mut, reason = "only with the recompiler")]
-    let mut rsp = RealRsp::new();
-    #[cfg(feature = "rsp-jit")]
-    rsp.set_recompiler(Some(Box::new(n64_rsp_jit::Jit::new())));
-    rsp
+    RealRsp::new()
 }
 
 #[cfg(test)]

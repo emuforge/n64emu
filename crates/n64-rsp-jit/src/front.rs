@@ -15,6 +15,7 @@
 //! console. Units leave with the key of where the program goes on written to the state ([`Rsp::compiled_key`]), which is put into the
 //! fields ([`sync`]) before the interpreter or anything else looks at them.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use n64_jit::{
@@ -34,13 +35,79 @@ pub struct Front {
     lockstep: bool,
     /// The last step of [`FrontEnd::interpret`] could not run, as it calls the console, or the RSP is halted now.
     stuck: bool,
-    /// IMEM's words, while [`Rsp::code_epoch`] is this.
-    source: Option<(u64, Source)>,
+    /// The microcodes that were seen.
+    families: Vec<Family>,
+    /// The family of IMEM while [`Rsp::code_epoch`] is this.
+    current: Option<(u64, usize)>,
+}
+
+/// **A microcode:** IMEM's contents that agree on every word that its units were made from ([`plan::Plan::read`]), each compared in
+/// full. Its [`Source`] for `n64-jit` is the words that it was first seen with. Our own: games change words of IMEM that are no code
+/// between tasks (Super Mario 64 (USA) changes one at 0xEC0 in each task, 2026-12-02), so all of IMEM would be a new unit for each task.
+struct Family {
+    imem: Box<Memory>,
+    source: Source,
+    /// The words that its units were made from, one bit for each.
+    read: [u64; 16],
+    /// **The keys that were asked about:** a key is compiled when it is asked about the second time (the dispatcher asks again after
+    /// its first 16 visits), and then with all the others, so that keys that run once are left to the interpreter, and a unit is made
+    /// again for many new keys at once.
+    asked: HashSet<u64>,
+    /// **Places inside the nodes of its units,** after their first step: a run that starts there (as the run before it ended there) is
+    /// left to the interpreter up to the next node, and never made an entry, as all of them would make the units much larger.
+    inside: HashSet<u64>,
+}
+
+/// Whether two IMEMs have the same words where `read` has a bit.
+fn same(a: &Memory, b: &Memory, read: &[u64; 16]) -> bool {
+    read.iter().enumerate().all(|(n, &bits)| {
+        let mut bits = bits;
+        while bits != 0 {
+            let word = n * 64 + bits.trailing_zeros() as usize;
+            if a[4 * word..4 * word + 4] != b[4 * word..4 * word + 4] {
+                return false;
+            }
+            bits &= bits - 1;
+        }
+        true
+    })
 }
 
 impl Front {
     fn new(lockstep: bool) -> Self {
-        Self { calls: Calls::new(&calls::table()), lockstep, stuck: false, source: None }
+        Self {
+            calls: Calls::new(&calls::table()),
+            lockstep,
+            stuck: false,
+            families: Vec::new(),
+            current: None,
+        }
+    }
+
+    /// A new family from what IMEM has now.
+    fn found(&mut self, imem: &Memory) -> usize {
+        self.families.push(Family {
+            imem: Box::new(*imem),
+            source: source_of(imem),
+            read: [0; 16],
+            asked: HashSet::new(),
+            inside: HashSet::new(),
+        });
+        self.families.len() - 1
+    }
+
+    /// The family of what IMEM has now.
+    fn family(&mut self, state: &Rsp) -> usize {
+        let epoch = state.code_epoch();
+        if let Some((known, family)) = self.current
+            && known == epoch
+        {
+            return family;
+        }
+        let found = self.families.iter().position(|family| same(&family.imem, &state.imem, &family.read));
+        let family = found.unwrap_or_else(|| self.found(&state.imem));
+        self.current = Some((epoch, family));
+        family
     }
 }
 
@@ -200,29 +267,55 @@ impl FrontEnd for Front {
         regions
     }
 
-    /// IMEM's words, if a node can start at the key: not where the first step is the interpreter's.
+    /// **The words of the microcode** ([`Family`]) that IMEM has now, if a node can start at the key (not where the first step is the
+    /// interpreter's), and the key was asked about before (in lockstep at once). The code that can be reached from the key has to be the
+    /// same in the family's words, or IMEM is a new family.
     fn source(&mut self, state: &Rsp, (): &(), key: u64) -> Option<Source> {
         if key == key::NONE || plan::node(&state.imem, key).is_none() {
             return None;
         }
-        let epoch = state.code_epoch();
-        match &self.source {
-            Some((known, source)) if *known == epoch => Some(source.clone()),
-            _ => {
-                let source = source_of(&state.imem);
-                self.source = Some((epoch, source.clone()));
-                Some(source)
-            }
+        let mut family = self.family(state);
+        if self.families[family].inside.contains(&key) && !self.lockstep {
+            return None;
         }
+        let read = plan::unit(&state.imem, &[key]).read();
+        if !same(&self.families[family].imem, &state.imem, &read) {
+            family = self.found(&state.imem);
+            self.current = Some((state.code_epoch(), family));
+        }
+        let family = &mut self.families[family];
+        for (all, new) in family.read.iter_mut().zip(read) {
+            *all |= new;
+        }
+        let first = family.asked.insert(key);
+        (!first || self.lockstep).then(|| family.source.clone())
     }
 
-    /// The wanted key, and in lockstep every node that can be reached from it (as each node leaves there).
+    /// **Every node that can be reached from the wanted key and from all keys of the microcode that were asked about,** as each of them
+    /// is a place where a run can come back to the unit. Their words are all the microcode's ([`FrontEnd::source`] made sure of it).
     fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
-        if self.lockstep {
-            plan::unit(&imem_of(source), &[wanted]).nodes.iter().map(|node| node.key).collect()
-        } else {
-            vec![wanted]
+        let mut keys = vec![wanted];
+        let family = self.families.iter_mut().find(|family| family.source == *source);
+        if let Some(family) = &family {
+            let mut others: Vec<u64> = family.asked.iter().copied().filter(|&key| key != wanted).collect();
+            others.sort_unstable();
+            keys.extend(others);
         }
+        let plan = plan::unit(&imem_of(source), &keys);
+        if let Some(family) = family {
+            for node in &plan.nodes {
+                for pair in node.steps.windows(2) {
+                    if let Some(key) = key::encode(pair[1].pc, &pair[0].after) {
+                        family.inside.insert(key);
+                    }
+                }
+            }
+            // A node's own start is not inside, also where another node passes it.
+            for node in &plan.nodes {
+                family.inside.remove(&node.key);
+            }
+        }
+        plan.nodes.iter().map(|node| node.key).collect()
     }
 
     fn build(&mut self, source: &Source, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Error> {
@@ -420,6 +513,9 @@ impl RspJit {
             counts.code_bytes,
             counts.compared,
         );
+        let mut asked: Vec<usize> = self.jit.front.families.iter().map(|family| family.asked.len()).collect();
+        asked.sort_unstable_by(|a, b| b.cmp(a));
+        let _ = writeln!(text, "rsp_jit microcodes {} keys_asked_by_microcode {asked:?}", asked.len());
         if let Some(why) = &self.failed {
             let _ = writeln!(text, "rsp_jit FAILED {why}");
         }
