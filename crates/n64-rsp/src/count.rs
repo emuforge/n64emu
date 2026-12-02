@@ -45,7 +45,7 @@ impl Rsp {
     pub fn run_to_counted<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B, counts: &mut Counts) {
         let before = self.cache.times_found();
         let mut far = self.far_event();
-        let (mut signal, mut kind) = self.signal_bound::<true>();
+        let mut signal = self.signal_bound::<true>();
         while let Some(next) = self.next_event().filter(|&next| next <= at) {
             // It can be between two steps. Then there is nothing to do, but it is a stop.
             if far.is_some_and(|far| far < next) {
@@ -54,8 +54,7 @@ impl Rsp {
             }
             if signal.is_some_and(|signal| signal < next) {
                 counts.signal_stops += 1;
-                self.cache.bounds[kind] += 1;
-                (signal, kind) = self.signal_bound::<true>();
+                signal = self.signal_bound::<true>();
             }
             let clock = self.clock;
             self.run_to(next, bus);
@@ -66,8 +65,7 @@ impl Rsp {
             }
             if signal.is_some_and(|signal| signal <= next) {
                 counts.signal_stops += 1;
-                self.cache.bounds[kind] += 1;
-                (signal, kind) = self.signal_bound::<true>();
+                signal = self.signal_bound::<true>();
             }
             counts.cycles += self.clock - clock;
         }

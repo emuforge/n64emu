@@ -17,11 +17,14 @@
 //
 // What emuforge changed is under MPL-2.0 (COPYING): it is in Rust. A caller gives a time to run up
 // to, and the result is the same in any pieces. A DMA's rows end at their own times. Nothing waits
-// for anything else of the console.
+// for anything else of the console. Blocks, loops that wait, the runs that stop at a signal or
+// before a call, and the hook for a recompiler are our own.
 
 //! How the RSP runs: what comes next, which instructions run beside each other, and when.
 
 use crate::decode::{BRANCH, Instruction, Op, UNSEEN};
+use crate::pipeline::Step;
+use crate::{Bus, Rsp};
 
 /// How [`Rsp::run`] runs: as [`Rsp::run_to`] does.
 pub(crate) const PLAIN: u8 = 0;
@@ -29,8 +32,6 @@ pub(crate) const PLAIN: u8 = 0;
 pub(crate) const SIGNAL: u8 = 1;
 /// As [`Rsp::run_to_call`] does.
 pub(crate) const QUIET: u8 = 2;
-use crate::pipeline::Step;
-use crate::{Bus, Rsp};
 
 impl Rsp {
     /// The longest that a step can take, in cycles: the step itself, three cycles of waiting for
@@ -77,7 +78,7 @@ impl Rsp {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
                 let pc = self.scalar.pc;
                 if !self.scalar.delay && pc & 3 == 0 && self.recompiler.is_some() {
-                    let ran = self.run_region(at);
+                    let ran = self.run_compiled(at);
                     // The check for loops that wait after a branch that compiled code took, with the console.
                     if core::mem::take(&mut self.wait.deferred) {
                         self.arrive::<MODE, B>(at.saturating_add(1).min(self.dma.due), bus);
@@ -129,7 +130,7 @@ impl Rsp {
 
     /// Runs compiled code from here, if the recompiler has some, up to `at` and not at or after the DMA row's end. Whether it ran any.
     #[inline(never)]
-    fn run_region(&mut self, at: u64) -> bool {
+    fn run_compiled(&mut self, at: u64) -> bool {
         let Some(mut recompiler) = self.recompiler.take() else { return false };
         self.wait.deferred = false;
         self.blocks.leave();

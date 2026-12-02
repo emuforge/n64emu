@@ -1,5 +1,6 @@
 //! Blocks: the steps from an address up to a branch and its delay slot, found once with their pairs and cycles, and run again
-//! without fetching, pairing or timing. Our own (step A of the plan for a recompiler, `docs/hw/rsp.md`).
+//! without fetching, pairing or timing. Our own. The recompiler (`n64-rsp-jit`) times its code with the same rules
+//! ([`crate::recompile::plan_step`]), and runs in place of blocks where it has code.
 //!
 //! **Why it is the same as running each step:** which instructions run beside each other, and how many cycles a step takes, only
 //! depend on the instructions and on the pipeline's state before the step ([`crate::pipeline`]). So a block is kept for an

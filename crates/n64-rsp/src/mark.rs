@@ -112,8 +112,8 @@ impl Rsp {
             self.dmem[line..line + 64].copy_from_slice(&mark.dmem[line..line + 64]);
             copied &= copied - 1;
         }
-        // What was known of loops that wait, and where a block was left, is from a later time.
-        // What was known of loops that wait, also the console's answers about the RDP's registers, which may be about later times.
+        // What was known of loops that wait, with the console's answers about the RDP's registers, and where a block was left, is
+        // from a later time.
         self.wait.forget_dpc();
         self.blocks.leave();
         true
@@ -124,8 +124,7 @@ impl Rsp {
     /// those are copied first, if they were not since the mark. As 40 bytes are less than a line, they are two lines at most.
     #[inline(always)]
     pub(crate) fn will_store(&mut self, address: u32) {
-        let start = (address & 0xff0) as usize;
-        let lines = 1u64 << (start >> 6) | 1u64 << (((start + 39) & 0xfff) >> 6);
+        let lines = Self::store_lines(address);
         if self.mark.copied & lines != lines {
             self.copy_lines(lines);
         }

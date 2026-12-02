@@ -75,9 +75,12 @@
 //!
 //! # What it is made of
 //!
-//! **How its parts are split,** so that a recompiler can be added later: [`decode`] says what each instruction is and what it uses, [`pipeline`]
+//! **How its parts are split,** so that a recompiler can use them: [`decode`] says what each instruction is and what it uses, [`pipeline`]
 //! how long it takes, and [`vector`], [`transfer`] and [`Rsp::execute`] what it does. Only `run` fetches and pairs them. The
 //! fields of [`Rsp`] are public for that and for tests. **The console only uses its functions.**
+//!
+//! **A recompiler plugs in** through [`recompile`] ([`Rsp::set_recompiler`]): n64emu's is the crate `n64-rsp-jit`. It runs the steps
+//! between the calls of the [`Bus`], and the interpreter here runs those calls, so the protocol above stays the same with it.
 #![forbid(unsafe_code)]
 
 mod block;
@@ -156,7 +159,7 @@ pub trait Bus {
     /// default, `false`, stops before every call. Only reads that change nothing in the console should be let through: a read of
     /// the RDP's registers ([`CallKind::ReadDpc`], at the step's time) and [`Bus::dpc_steady_until`] ([`CallKind::DpcSteady`], at the
     /// time that it is asked for). [`Rsp::rewind`] stays right after them. For a console that answers them exactly at a time in its future
-    /// (the scheduler, side S). Our own.
+    /// (n64emu's scheduler). Our own.
     fn may_call_ahead(&mut self, call: CallKind, at: u64) -> bool {
         let _ = (call, at);
         false

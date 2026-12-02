@@ -33,8 +33,6 @@ pub(crate) struct Cache {
     jump_writes: Box<[u32; COUNT]>,
     /// What [`Cache::signal_cycles`] needs of each instruction, found from the tables and the slack in one place.
     ahead: Box<[Ahead; COUNT]>,
-    /// For developers: how often each kind of instruction was the bound of [`Rsp::next_signal`](crate::Rsp::next_signal) at a stop.
-    pub(crate) bounds: [u64; 6],
     /// Whether IMEM changed after `quiet` was found.
     stale: bool,
     /// How often `quiet` was found.
@@ -54,7 +52,6 @@ impl Default for Cache {
             dma: Box::new([0; COUNT]),
             dpc_slack: 0,
             dma_slack: 0,
-            bounds: [0; 6],
             stale: true,
             found: 0,
         }
@@ -201,7 +198,7 @@ impl Cache {
         !self.stale
     }
 
-    /// Finds both tables for all of IMEM, when that has changed.
+    /// Finds all tables for all of IMEM, when that has changed.
     pub(crate) fn look_ahead(&mut self, imem: &Memory) {
         if !self.stale {
             return;
