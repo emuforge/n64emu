@@ -263,6 +263,109 @@ fn next_event_is_never_later_than_the_first_call_to_any_function_of_bus() {
     assert!(exact.iter().all(|&count| count > 100), "{exact:?}");
 }
 
+/// The words in the documentation of `next_signal`. The RSP gets behind with random states and accesses, and is then stepped one cycle at a time.
+/// The bounds are asked for once, and not again.
+#[test]
+fn next_signal_is_never_later_than_the_first_call_to_set_interrupt_or_write_dpc() {
+    let mut random = Random::new(8);
+    let (mut first_calls, mut exact, mut further, mut none) = ([0; 2], 0, 0, 0);
+    for round in 0..12_000 {
+        let (mut rsp, mut console) = start(&mut random, round % 3);
+        let mut at = 10 + u64::from(random.below(200));
+        rsp.run_to(at, &mut console);
+        for _ in 0..random.below(5) {
+            access(&mut rsp, &mut console, at, random.next(), random.next());
+        }
+        let signal = rsp.next_signal();
+        assert!(signal.is_none_or(|signal| signal > at), "round {round}");
+        further += u64::from(
+            signal.is_none_or(|signal| rsp.next_event().is_some_and(|next| signal > next)),
+        );
+        none += u64::from(signal.is_none() && !rsp.status.halted);
+        console.calls.clear();
+        let end = at + 500;
+        while at < end {
+            at += 1;
+            rsp.run_to(at, &mut console);
+        }
+        let mut seen = [false; 2];
+        for (time, call) in &console.calls {
+            let function = match call {
+                Call::Interrupt(..) => 0,
+                Call::WriteDpc(..) => 1,
+                _ => continue,
+            };
+            if !core::mem::replace(&mut seen[function], true) {
+                first_calls[function] += 1;
+                let signal = signal.expect("there is a call, so there has to be a time");
+                assert!(signal <= *time, "round {round}: {call:?} at {time} before {signal}");
+            }
+        }
+        let first = console
+            .calls
+            .iter()
+            .find(|(_, call)| matches!(call, Call::Interrupt(..) | Call::WriteDpc(..)));
+        exact += u64::from(first.is_some_and(|&(time, _)| signal == Some(time)));
+    }
+    println!(
+        "first calls: {first_calls:?}; exact {exact}, later than next_event {further}, none while running {none}"
+    );
+    assert!(
+        first_calls.iter().all(|&count| count > 300) && exact > 100 && further > 1000 && none > 100
+    );
+}
+
+#[test]
+fn next_signal_is_later_than_any_call_and_the_same_after_loading() {
+    let mut random = Random::new(9);
+    for round in 0..300 {
+        let (mut rsp, mut console) = start(&mut random, round % 3);
+        let mut at = 10;
+        for _ in 0..40 {
+            at += u64::from(random.below(40));
+            rsp.run_to(at, &mut console);
+            assert!(rsp.next_signal().is_none_or(|signal| signal > at));
+            access(&mut rsp, &mut console, at, random.below(16), random.next());
+            assert!(rsp.next_signal().is_none_or(|signal| signal > at));
+            let mut io = StateIo::save();
+            rsp.state(&mut io);
+            let mut loaded = Rsp::new();
+            loaded.state(&mut StateIo::load(io.into_bytes()));
+            assert_eq!(loaded.next_signal(), rsp.next_signal());
+        }
+        rsp.reset(at);
+        assert_eq!(rsp.next_signal(), None);
+    }
+}
+
+#[test]
+fn only_signals_end_the_bound_and_a_dma_into_imem() {
+    let (mut rsp, mut console) = (Rsp::new(), Console::default());
+    // Work, a wait for the DMA, more work, and then a write to DPC_END.
+    let mut program = vec![NOP; 6];
+    program.extend([mfc0(1, 6), bne(1, 0, -2), NOP, mtc0(0, 0), mtc0(0, 1), mtc0(0, 3)]);
+    program.extend(vec![NOP; 80]);
+    program.extend([mtc0(2, 9), BREAK]);
+    load(&mut rsp, &mut console, 0, &program);
+    rsp.write(0, STATUS, 1, &mut console);
+    // 92 instructions before it, two in each cycle at most: 46 cycles after the first step at 1.
+    assert_eq!((rsp.next_event(), rsp.next_signal()), (Some(1), Some(47)));
+    // A DMA into DMEM does not change that, and one into IMEM does.
+    rsp.write(0, DMA_READ, 0xff, &mut console);
+    assert_eq!(rsp.next_signal(), Some(47));
+    rsp.run_to(40, &mut console);
+    assert!(rsp.next_signal().is_some_and(|signal| signal > 56));
+    // A row of 128 bytes ends at 56.
+    rsp.write(40, DMA_ADDRESS, 0x1800, &mut console);
+    rsp.write(40, DMA_READ, 0x7f, &mut console);
+    assert_eq!((rsp.next_event(), rsp.next_signal()), (Some(41), Some(56)));
+    rsp.run_to(1000, &mut console);
+    assert_eq!(
+        console.copies().iter().filter(|(_, call)| matches!(call, Call::WriteDpc(..))).count(),
+        1
+    );
+}
+
 #[test]
 fn counting_changes_nothing() {
     let mut random = Random::new(7);
@@ -282,9 +385,10 @@ fn counting_changes_nothing() {
                 access(&mut other, &mut its_console, at, kind, value);
             }
         }
-        let Counts { cycles, near_stops, far_stops, found } = counts;
+        let Counts { cycles, near_stops, far_stops, found, .. } = counts;
         println!("{quiet}: {counts:?}");
         assert!(far_stops > 0 && far_stops < near_stops && near_stops < cycles && found > 100);
+        assert!(counts.signal_stops <= far_stops, "{counts:?}");
     }
 }
 
@@ -300,7 +404,8 @@ fn the_counts_are_the_stops_of_each_bound() {
     for at in [3, 3, 7, 1000] {
         rsp.run_to_counted(at, &mut console, &mut counts);
     }
-    assert_eq!((counts.cycles, counts.near_stops, counts.found), (19, 19, 1));
+    // What is found ahead was found when the program was started, before the counting.
+    assert_eq!((counts.cycles, counts.near_stops, counts.found), (19, 19, 0));
     // The bound is half of the way, again and again, as it expects two instructions in each step.
     assert!(counts.far_stops >= 3 && counts.far_stops < 19, "{counts:?}");
     assert_eq!(console.calls, [(9, Call::ReadDpc(3)), (18, Call::ReadDpc(3))]);

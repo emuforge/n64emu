@@ -21,7 +21,8 @@
 
 //! All that the RSP has.
 
-use crate::cache::Cache;
+use crate::cache::{Cache, Kind};
+use crate::dma::Direction;
 use crate::dma::Dma;
 use crate::pipeline::Pipeline;
 use crate::registers::Status;
@@ -106,6 +107,48 @@ impl Rsp {
     /// Forgets what it knows of IMEM, which was changed by something else.
     pub fn forget_code(&mut self) {
         self.cache.forget();
+        self.look_ahead();
+    }
+
+    /// Finds what [`Rsp::next_signal`] needs to know of IMEM, after it changed, if a program runs.
+    pub(crate) fn look_ahead(&mut self) {
+        if !self.status.halted {
+            self.cache.look_ahead(&self.imem);
+        }
+    }
+
+    /// **The first time at which [`Rsp::run_to`] could call [`Bus::set_interrupt`](crate::Bus::set_interrupt) or
+    /// [`Bus::write_dpc`](crate::Bus::write_dpc).** It can be too early, and never too late. `None` is never, until the
+    /// processor writes something. It is always later than the last call, and each call can change it.
+    ///
+    /// It is the step of the first instruction that could do so, by the shortest way through the program in IMEM, with
+    /// two instructions in each cycle. Those instructions are BREAK, and MTC0 to SP_STATUS or to the RDP's registers. **MTC0 to
+    /// SP_DMA_RD_LEN counts as well,** since a DMA into IMEM changes the program, and a jump to an address in a register can go to any of them.
+    /// A DMA that runs into IMEM, or one that waits to, ends it at the end of its row. Other DMAs and other instructions do not.
+    ///
+    /// What is found ahead is not in the state. It depends only on IMEM, and is found again after IMEM changed: by the processor, by
+    /// DMA, after a reset and after a state was loaded. It takes a few microseconds.
+    #[must_use]
+    pub fn next_signal(&self) -> Option<u64> {
+        if self.status.halted {
+            return None;
+        }
+        let into_imem =
+            |direction, transfer: &crate::Transfer| direction == Direction::Read && transfer.imem;
+        let dma = (into_imem(self.dma.busy, &self.dma.current)
+            || into_imem(self.dma.full, &self.dma.pending))
+        .then_some(self.dma.due);
+        // While nothing is known, it is the next step.
+        let quiet = if self.cache.is_ready() {
+            self.cache.quiet(Kind::Signal, self.scalar.pc, self.scalar.next_pc)
+        } else {
+            0
+        };
+        let program = (quiet != u16::MAX).then(|| self.clock.saturating_add(u64::from(quiet / 2)));
+        match (dma, program) {
+            (Some(dma), Some(program)) => Some(dma.min(program)),
+            (dma, program) => dma.or(program),
+        }
     }
 
     /// **`next_event` is never later than the first call to any function of [`Bus`](crate::Bus).** This is so as long as only

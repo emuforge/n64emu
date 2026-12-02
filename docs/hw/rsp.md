@@ -80,8 +80,14 @@ Halting the RSP does not stop a DMA. A reset does, and nothing of the row that r
   SP_STATUS and the DMA's registers do not change before it either. It is the end of a DMA's row or the next step, whichever is first. The
   time can be too early, and never too late. It is always later than the last time that the core ran the RSP up to. Tests check this from random states, one
   cycle at a time.
-- **A bound that looks further ahead is only there to be counted,** with `run_to_counted`. It is the shortest way through the program
-  in IMEM to an instruction that can be seen, and the core does not use it. Only counts in games can show if it would help enough.
+- **It also says when it could next set its interrupt or write to the RDP's registers.** These are the only two things that the rest of the
+  console sees without an access of its own, so the core can let the RSP get behind until then, as long as it runs the RSP up to the
+  time before anything else that the RSP could see or change, such as RDRAM. This bound is the shortest way through the program in IMEM
+  to BREAK, to a write to SP_STATUS or to the RDP's registers, or to the start of a DMA, which could change IMEM. A DMA into IMEM ends it
+  at the end of its row. It is found again when IMEM changes, which takes a few microseconds.
+- **A loop that waits keeps this bound short.** Its distance to the next of those instructions stays the same each time around, however
+  long the wait lasts. In made-up programs that wait for their own DMA, the processor stopped about every 4 to 30 cycles, and not every
+  1.5. Counts in games will show more. `run_to_counted` counts this, and another bound that is only there to be counted.
 - **A change of DMEM, the semaphore or the program counter is not among these.** Others can only see those with an access, and before each access
   the RSP first runs up to its time.
 - **The state is all that the RSP has,** also in the middle of a row. What it finds ahead from IMEM is not in it.
