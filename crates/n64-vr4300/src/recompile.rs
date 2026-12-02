@@ -75,6 +75,8 @@ pub struct Layout {
     pub fetch_direct: usize,
     /// `[u64; 512]`: [`Vr4300::line_owner`].
     pub code_owner: usize,
+    /// [`Vr4300::take_exit_note`].
+    pub exit_note: usize,
     /// `u32`: how many branches back the search for loops that wait leaves alone before it looks again. While it is not 0, a branch back
     /// that is taken only takes 1 from it, and adds 1 to `branches_back`.
     pub watch_skip: usize,
@@ -105,6 +107,7 @@ pub const fn layout() -> Layout {
         direct: offset_of!(Vr4300, scratch.direct),
         fetch_direct: offset_of!(Vr4300, scratch.fetch_direct),
         code_owner: offset_of!(Vr4300, scratch.code_owner),
+        exit_note: offset_of!(Vr4300, scratch.exit_note),
         watch_skip: offset_of!(Vr4300, scratch.watch.skip),
         branches_back: offset_of!(Vr4300, scratch.watch.counts.branches_back),
     }
@@ -172,6 +175,12 @@ impl Vr4300 {
         })
     }
 
+    /// The current instruction's word, which was fetched already.
+    #[must_use]
+    pub const fn current_word(&self) -> u32 {
+        self.pipe.word
+    }
+
     /// Until when nothing has to be looked at: interrupts, the timer, the write buffer and the bus's stop. It can be too early, and never too
     /// late. Compiled code runs only instructions that start before it.
     #[must_use]
@@ -197,6 +206,12 @@ impl Vr4300 {
     /// line has `owner`. Each recompiler has numbers of its own, and never 0.
     pub const fn set_line_owner(&mut self, line: usize, owner: u64) {
         self.scratch.code_owner[line & 511] = owner;
+    }
+
+    /// **For a recompiler's counters:** what its compiled code wrote before it left for the interpreter (0 if nothing), which is 0 again
+    /// after this. It is no state, and changes nothing that the processor does.
+    pub const fn take_exit_note(&mut self) -> u64 {
+        std::mem::replace(&mut self.scratch.exit_note, 0)
     }
 
     /// Where the caches' arrays are.

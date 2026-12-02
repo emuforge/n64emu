@@ -1,6 +1,6 @@
 [package]
 name = "n64-vr4300-jit"
-description = "An experimental block recompiler for the VR4300, on Cranelift. Off by default; the interpreter in n64-vr4300 is the reference."
+description = "The VR4300's recompiler: n64-jit's front end for the processor. Off by default; the interpreter in n64-vr4300 is the reference."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,13 +13,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+n64-jit.workspace = true
 n64-vr4300.workspace = true
-cranelift-codegen = "0.128.4"
-cranelift-frontend = "0.128.4"
-cranelift-native = "0.128.4"
-# Memory for compiled code that can be run (MIT).
-region = "3.0.2"
 
 [dev-dependencies]
 n64-vr4300 = { workspace = true, features = ["testkit"] }
-forge-state.workspace = true

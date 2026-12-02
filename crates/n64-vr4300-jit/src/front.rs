@@ -1,0 +1,348 @@
+//! **The VR4300 as `n64-jit`'s front end** ([`FrontEnd`]): where a run is, what a unit is made of, its code, the interpreter's step, and
+//! the lockstep check.
+//!
+//! - **Keys** are physical addresses in kseg0 with the address mode ([`crate::plan::key`]). Where compiled code may not start (a delay
+//!   slot, another segment, another mode, an access that waits: [`Vr4300::block_entry`]), the key is [`NOWHERE`], which the dispatcher
+//!   leaves to the interpreter.
+//! - **A unit's source** is the window of 4 KB that the key is in, with the words of the lines that the instruction cache has there, and
+//!   [`NOT_CACHED`] for the others. So any key in the window finds the same unit while the cache has the same lines, and a unit gets the
+//!   entries of all keys that were wanted in it.
+//! - **Lines are checked by their words:** each line's words get a number of this recompiler's own ([`Owners`]). When a unit is looked for,
+//!   the lines of its window are compared with the cache again before the next step of the interpreter, and get their numbers in the
+//!   processor ([`Vr4300::set_line_owner`]). A line that is written loses it, and its blocks leave with [`Stop::Changed`] until it has
+//!   the same words again.
+//! - **The time:** compiled code writes the processor's time and count of instructions itself, as it needs them when it leaves in the
+//!   middle of a block, so [`FrontEnd::spend`] adds nothing.
+
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use n64_jit::{Call, Calls, Emit, Error, FrontEnd, REGIONS, RawRegion, Source};
+use n64_vr4300::{Bus, NO_ANSWER, Size, Vr4300};
+
+use crate::build::{self, CALL_BRANCHED_BACK, Reason};
+use crate::plan::{Kind, NOT_CACHED, Op, Unit, WINDOW, WINDOW_WORDS, classify, from_key, key, kseg0};
+
+/// The key of a place where compiled code may not start.
+pub const NOWHERE: u64 = u64::MAX;
+
+/// **The numbers of lines' words.** Each line of a window, by its physical address and its 8 words, gets a number once; a recompiler has
+/// numbers of its own (in the high 32 bits), so that a processor that another one used never has one of its numbers.
+#[derive(Debug)]
+pub struct Owners {
+    instance: u64,
+    ids: HashMap<(u32, [u32; 8]), u64>,
+}
+
+impl Default for Owners {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { instance: NEXT.fetch_add(1, Ordering::Relaxed) << 32, ids: HashMap::new() }
+    }
+}
+
+impl Owners {
+    /// The number of a line's words, at its physical address.
+    pub fn of(&mut self, physical: u32, words: [u32; 8]) -> u64 {
+        let next = self.ids.len() as u64 + 1;
+        self.instance | *self.ids.entry((physical, words)).or_insert(next)
+    }
+}
+
+/// A line that gets its owner at the next step, if the cache has its words then.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    physical: u32,
+    words: [u32; 8],
+    owner: u64,
+}
+
+/// **For developers:** what the front end counted, besides `n64-jit`'s counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrontCounts {
+    /// Exits for the interpreter, by [`Reason`] (by its number less 1).
+    pub reasons: [u64; 5],
+    /// Instructions that are not compiled, by [`Kind`], where a unit exited for one (also in a delay slot).
+    pub kinds: [u64; 8],
+    /// Compiled instructions that took the interpreter's slow way: arithmetic (an overflow), loads, stores and branches (a fetch that the
+    /// cache did not have there).
+    pub slow: [u64; 4],
+    /// Lines that got an owner after they were compared.
+    pub owned: u64,
+    /// Lines that were to get one, but the cache had other words by then.
+    pub not_owned: u64,
+}
+
+/// The front end, for a bus of type `B`.
+pub struct Front<B: Bus> {
+    calls: Calls<Self>,
+    owners: Owners,
+    pending: Vec<Pending>,
+    /// What it counted.
+    pub counts: FrontCounts,
+    _bus: PhantomData<fn(&mut B)>,
+}
+
+impl<B: Bus> std::fmt::Debug for Front<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Front").field("counts", &self.counts).finish_non_exhaustive()
+    }
+}
+
+impl<B: Bus> Default for Front<B> {
+    fn default() -> Self {
+        Self {
+            calls: Calls::new(&[branched_back::<B>]),
+            owners: Owners::default(),
+            pending: Vec::new(),
+            counts: FrontCounts::default(),
+            _bus: PhantomData,
+        }
+    }
+}
+
+/// **After a compiled branch back that was taken:** the interpreter's search for loops that wait, which can pass whole rounds of the loop.
+/// Their time is spent; the rest of the block (its delay slot) goes on only if it starts before the limit, which it always does as only
+/// rounds that end before it are passed.
+fn branched_back<B: Bus>(call: &mut Call<'_, Front<B>>, _: u64, _: u64) -> u64 {
+    debug_assert_eq!(CALL_BRANCHED_BACK, 0);
+    let before = call.state.now();
+    call.state.block_branched_back();
+    let passed = call.state.now() - before;
+    call.spend(passed);
+    if call.state.now() >= call.state.limit() {
+        call.stop_now();
+    }
+    0
+}
+
+/// The window's words that the cache has, with [`NOT_CACHED`] for the others.
+fn window_words(state: &Vr4300, window: u32) -> Vec<u32> {
+    let mut words = vec![NOT_CACHED; WINDOW_WORDS];
+    for (line, chunk) in words.chunks_mut(8).enumerate() {
+        let physical = window + 32 * line as u32;
+        if let Some(found) = state.cached_line(kseg0(physical), physical) {
+            chunk.copy_from_slice(found);
+        }
+    }
+    words
+}
+
+/// The window and the address mode of a source.
+const fn window_of(source: &Source) -> (u32, bool) {
+    (source.address as u32 & !(WINDOW - 1), source.mode & 1 != 0)
+}
+
+impl<B: Bus> FrontEnd for Front<B> {
+    type State = Vr4300;
+    type Host = B;
+    const REGIONS: usize = 4;
+    const NAME: [u8; 4] = *b"VR43";
+
+    fn key(state: &Vr4300) -> u64 {
+        state.block_entry().map_or(NOWHERE, |entry| key(entry.physical, entry.wide))
+    }
+
+    fn now(state: &Vr4300) -> u64 {
+        state.now()
+    }
+
+    /// Nothing: compiled code writes the time itself.
+    fn spend(_: &mut Vr4300, _: u64) {}
+
+    fn regions(state: &mut Vr4300, _: &mut B) -> [RawRegion; REGIONS] {
+        let caches = state.caches();
+        let region = |(base, bytes): (*mut u8, usize)| RawRegion { base, mask: bytes as u64 - 1 };
+        let mut regions = [RawRegion::none(); REGIONS];
+        regions[build::DATA_WORDS.0 as usize] = region(caches.data_words);
+        regions[build::DATA_TAGS.0 as usize] = region(caches.data_tags);
+        regions[build::CODE_WORDS.0 as usize] = region(caches.code_words);
+        regions[build::CODE_TAGS.0 as usize] = region(caches.code_tags);
+        regions
+    }
+
+    fn source(&mut self, state: &Vr4300, _: &B, wanted: u64) -> Option<Source> {
+        if wanted == NOWHERE {
+            return None;
+        }
+        let (physical, wide) = from_key(wanted);
+        let window = physical & !(WINDOW - 1);
+        let words = window_words(state, window);
+        // Nothing to make if nothing can be compiled there.
+        let root = (physical - window) as usize / 4;
+        Unit::new(window, words.clone(), &[root])?;
+        // The lines get their owners before the next step, if the cache still has them then.
+        self.pending.clear();
+        for (line, chunk) in words.chunks(8).enumerate() {
+            if chunk.iter().any(|&word| word != NOT_CACHED) {
+                let physical = window + 32 * line as u32;
+                let words: [u32; 8] = chunk.try_into().unwrap_or([0; 8]);
+                let owner = self.owners.of(physical, words);
+                self.pending.push(Pending { physical, words, owner });
+            }
+        }
+        Some(Source { space: 0, address: u64::from(window), mode: u32::from(wide), words: words.into() })
+    }
+
+    fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
+        let (window, wide) = window_of(source);
+        let (physical, _) = from_key(wanted);
+        let root = physical.wrapping_sub(window) as usize / 4;
+        let mut keys = vec![wanted];
+        if let Some(plan) = Unit::new(window, source.words.to_vec(), &[root]) {
+            keys.extend(
+                plan.blocks
+                    .iter()
+                    .map(|block| key(window + 4 * block.start as u32, wide))
+                    .filter(|&other| other != wanted),
+            );
+        }
+        keys
+    }
+
+    fn build(&mut self, source: &Source, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Error> {
+        let (window, wide) = window_of(source);
+        let index = |entry: u64| {
+            let (physical, entry_wide) = from_key(entry);
+            let offset = physical.wrapping_sub(window);
+            (entry_wide == wide && offset < WINDOW && offset & 3 == 0).then_some(offset as usize / 4)
+        };
+        let roots: Vec<usize> = entries.iter().filter_map(|&entry| index(entry)).collect();
+        let Some(plan) = Unit::new(window, source.words.to_vec(), &roots) else {
+            // No block at any entry: each leaves for the interpreter.
+            let empty = Unit { window, words: Vec::new(), blocks: Vec::new(), by_start: HashMap::new() };
+            let entries: Vec<(u64, Option<usize>)> = entries.iter().map(|&entry| (entry, None)).collect();
+            return build::unit(emit, &empty, wide, &[], &entries);
+        };
+        let owners: Vec<Vec<(usize, u64)>> = plan
+            .blocks
+            .iter()
+            .map(|block| {
+                block
+                    .lines
+                    .iter()
+                    .map(|&line| {
+                        let physical = window + 32 * line as u32;
+                        let words: [u32; 8] =
+                            source.words[8 * line..8 * line + 8].try_into().unwrap_or([0; 8]);
+                        ((physical >> 5 & 511) as usize, self.owners.of(physical, words))
+                    })
+                    .collect()
+            })
+            .collect();
+        let entries: Vec<(u64, Option<usize>)> = entries
+            .iter()
+            .map(|&entry| (entry, index(entry).and_then(|at| plan.by_start.get(&at).copied())))
+            .collect();
+        build::unit(emit, &plan, wide, &owners, &entries)
+    }
+
+    fn interpret(&mut self, state: &mut Vr4300, host: &mut B) {
+        if !self.pending.is_empty() {
+            for line in std::mem::take(&mut self.pending) {
+                if state.cached_line(kseg0(line.physical), line.physical) == Some(&line.words) {
+                    state.set_line_owner((line.physical >> 5 & 511) as usize, line.owner);
+                    self.counts.owned += 1;
+                } else {
+                    self.counts.not_owned += 1;
+                }
+            }
+        }
+        if let Some(reason) = Reason::of(state.take_exit_note()) {
+            self.counts.reasons[reason as usize - 1] += 1;
+            let word = state.current_word();
+            match reason {
+                Reason::NotCompiled | Reason::Slot => {
+                    let kind = Kind::of(word);
+                    let at = Kind::ALL.iter().position(|&other| other == kind).unwrap_or(0);
+                    self.counts.kinds[at] += 1;
+                }
+                Reason::SlowPath => {
+                    let at = match classify(word) {
+                        Op::Alu => 0,
+                        Op::Load(..) => 1,
+                        Op::Store(_) => 2,
+                        _ => 3,
+                    };
+                    self.counts.slow[at] += 1;
+                }
+                Reason::Words | Reason::NoBlock => {}
+            }
+        }
+        state.block_step(host);
+    }
+
+    fn calls(&self) -> &Calls<Self> {
+        &self.calls
+    }
+
+    fn after_step(&mut self, state: &Vr4300, _: &B, limit: u64) -> Option<u64> {
+        Some(limit.min(state.limit()))
+    }
+
+    /// The interpreter from `before`, step by step until it has run as many instructions as compiled code did, with a bus that only has
+    /// the stop and the pins: compiled code never uses the bus, so the interpreter may not either.
+    fn compare(&mut self, before: &Vr4300, after: &Vr4300, host: &mut B, _: u64) -> Result<(), String> {
+        let mut reference = before.clone();
+        let mut probe = Probe { stop: host.stop_at(), pins: host.interrupts(), used: None };
+        let mut steps = 0;
+        while reference.instructions() < after.instructions() && steps < 100_000 {
+            reference.block_step(&mut probe);
+            steps += 1;
+        }
+        let differences = reference.differences(after);
+        if probe.used.is_some() || !differences.is_empty() {
+            return Err(format!(
+                "lockstep: from {:X} at cycle {} ({} steps): the interpreter used the bus: {:?}\n{differences}",
+                before.pc(),
+                before.now(),
+                steps,
+                probe.used
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A bus with only a stop and pins, which notes any other call.
+struct Probe {
+    stop: u64,
+    pins: u8,
+    used: Option<String>,
+}
+
+impl Probe {
+    fn note(&mut self, what: String) {
+        self.used.get_or_insert(what);
+    }
+}
+
+impl Bus for Probe {
+    fn read(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
+        self.note(format!("read {address:X} {size:?} at {at}"));
+        (0, NO_ANSWER)
+    }
+    fn write(&mut self, at: u64, address: u32, size: Size, _: u64) -> u32 {
+        self.note(format!("write {address:X} {size:?} at {at}"));
+        1
+    }
+    fn write_masked(&mut self, at: u64, address: u32, _: u64, _: u8) -> u32 {
+        self.note(format!("masked write {address:X} at {at}"));
+        1
+    }
+    fn read_line(&mut self, at: u64, address: u32, _: &mut [u32]) -> u32 {
+        self.note(format!("line read {address:X} at {at}"));
+        NO_ANSWER
+    }
+    fn write_line(&mut self, at: u64, address: u32, _: &[u32; 4]) -> u32 {
+        self.note(format!("line write {address:X} at {at}"));
+        1
+    }
+    fn stop_at(&self) -> u64 {
+        self.stop
+    }
+    fn interrupts(&self) -> u8 {
+        self.pins
+    }
+}

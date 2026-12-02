@@ -301,6 +301,8 @@ pub struct Scratch {
     /// code was made from ([`Vr4300::set_line_owner`]), or 0. **Any write of the line's tag or words sets it to 0, and so does loading a
     /// state,** so compiled code that finds its own number here runs on the words that it was made from.
     pub code_owner: [u64; 512],
+    /// Why compiled code last left for the interpreter, which it writes before it leaves and a recompiler reads, only for its counters.
+    pub exit_note: u64,
 }
 
 impl PartialEq for Scratch {
@@ -340,6 +342,7 @@ impl Default for Scratch {
             needs: [0; 4096],
             needed_words: [0; 4096],
             code_owner: [0; 512],
+            exit_note: 0,
         }
     }
 }

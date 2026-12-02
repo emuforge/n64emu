@@ -3,7 +3,13 @@
 
 use n64_vr4300::testkit::programs::{How, LENGTH, Seen, drive, drive_with, start, start_with};
 use n64_vr4300::testkit::rig::Random;
+use n64_jit::Check;
+use n64_vr4300::testkit::programs::Console;
 use n64_vr4300_jit::Jit;
+
+fn jit(lockstep: bool) -> Jit<Console> {
+    Jit::new(if lockstep { Check::Lockstep } else { Check::Off }).expect("a host that Cranelift supports")
+}
 
 #[test]
 fn blocks_leave_everything_as_the_interpreter_does() {
@@ -16,7 +22,7 @@ fn blocks_leave_everything_as_the_interpreter_does() {
         drive(&mut whole, end, How::Whole, &mut random, &mut Seen::default());
         for how in [How::Whole, How::One, How::Random, How::Saved] {
             for lockstep in [false, true] {
-                let mut jit = Jit::new(lockstep);
+                let mut jit = jit(lockstep);
                 let mut other = begin.clone();
                 drive_with(
                     &mut other,
@@ -38,13 +44,16 @@ fn blocks_leave_everything_as_the_interpreter_does() {
                 assert!(other.1 == whole.1, "{name}: the console differs");
                 let differences = other.0.differences(&whole.0);
                 assert!(differences.is_empty(), "{name}: {differences}");
-                let counts = jit.counts();
-                (runs, steps, compiled) =
-                    (runs + counts.runs, steps + counts.block_steps, compiled + counts.compiled);
+                let counts = jit.counts().jit;
+                (runs, steps, compiled) = (
+                    runs + counts.entries,
+                    steps + counts.compiled_cycles,
+                    compiled + counts.compiled_in_play,
+                );
             }
         }
     }
-    println!("{runs} blocks run, {steps} steps in them, {compiled} made");
+    println!("{runs} units entered, {steps} cycles in them, {compiled} made");
     assert!(runs > 20_000 && steps > 100_000, "{runs} {steps}");
 }
 
@@ -99,7 +108,7 @@ fn long_blocks_and_loops_that_wait_are_the_same() {
         let mut whole = begin.clone();
         drive(&mut whole, end, How::Whole, &mut random, &mut Seen::default());
         for (how, lockstep) in [(How::Whole, true), (How::Random, false), (How::Whole, false)] {
-            let mut jit = Jit::new(lockstep);
+            let mut jit = jit(lockstep);
             let mut other = begin.clone();
             drive_with(
                 &mut other,
@@ -113,9 +122,9 @@ fn long_blocks_and_loops_that_wait_are_the_same() {
             assert_eq!(other.1.bus.calls, whole.1.bus.calls, "{name}");
             let differences = other.0.differences(&whole.0);
             assert!(differences.is_empty(), "{name}: {differences}");
-            steps += jit.counts().block_steps;
+            steps += jit.counts().jit.compiled_cycles;
         }
     }
-    println!("{steps} steps in blocks");
+    println!("{steps} cycles in compiled code");
     assert!(steps > 100_000, "{steps}");
 }

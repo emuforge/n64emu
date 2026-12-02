@@ -246,7 +246,7 @@ pub struct Unit {
     pub window: u32,
     /// The window's words, with [`NOT_CACHED`] for those that the cache did not have.
     pub words: Vec<u32>,
-    /// The blocks, by the order of their starts. The root's is first.
+    /// The blocks: those of the roots first, in their order, then the others by the order of their starts.
     pub blocks: Vec<Block>,
     /// Where each start is, by its index in the window.
     pub by_start: HashMap<usize, usize>,
@@ -279,33 +279,39 @@ struct Scan {
 }
 
 impl Unit {
-    /// **The plan of a unit** whose root is at `root` (an index in the window), from the window's words. `None` if nothing at the root
-    /// can be compiled.
+    /// **The plan of a unit** whose roots are at `roots` (indexes in the window), from the window's words. `None` if nothing at any root
+    /// can be compiled. A root that cannot is left out.
     #[must_use]
-    pub fn new(window: u32, words: Vec<u32>, root: usize) -> Option<Self> {
+    pub fn new(window: u32, words: Vec<u32>, roots: &[usize]) -> Option<Self> {
         let mut plan = Self { window, words, blocks: Vec::new(), by_start: HashMap::new() };
-        let first = plan.scan(root, &BTreeSet::new());
-        if first.length == 0 {
+        let roots: Vec<usize> = roots
+            .iter()
+            .copied()
+            .filter(|&root| root < WINDOW_WORDS && plan.scan(root, &BTreeSet::new()).length != 0)
+            .collect();
+        if roots.is_empty() {
             return None;
         }
         // All places where code starts, as far as the unit may be large.
-        let mut starts = BTreeSet::from([root]);
-        let mut work = vec![root];
+        let mut starts: BTreeSet<usize> = roots.iter().copied().collect();
+        let mut work = roots.clone();
+        work.reverse();
         let mut size = 0;
         while let Some(start) = work.pop() {
             let scan = plan.scan(start, &BTreeSet::new());
             size += scan.length;
             for next in scan.next {
-                if size < LARGEST_UNIT && plan.scan(next, &BTreeSet::new()).length != 0 {
-                    if starts.insert(next) {
-                        work.push(next);
-                    }
+                if size < LARGEST_UNIT
+                    && plan.scan(next, &BTreeSet::new()).length != 0
+                    && starts.insert(next)
+                {
+                    work.push(next);
                 }
             }
         }
-        // The blocks, each up to the next start. The root's is first.
-        let mut order: Vec<usize> = vec![root];
-        order.extend(starts.iter().copied().filter(|&start| start != root));
+        // The blocks, each up to the next start. The roots' are first.
+        let mut order: Vec<usize> = roots.clone();
+        order.extend(starts.iter().copied().filter(|start| !roots.contains(start)));
         for (number, &start) in order.iter().enumerate() {
             plan.by_start.insert(start, number);
         }

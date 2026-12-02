@@ -27,6 +27,8 @@
 //! | `--ninth-bits odd-byte\|own-byte` | what a write that is not the RDP's puts in the ninth bits of the bytes that it stores: bit 0 of the second byte of their 16 bits (`odd-byte`, the default), or each byte's own bit 0, for both bytes of the 16 bits that it touches |
 //! | `--odd-register-writes both\|zeros\|before` | what a write to an RDRAM register at 4 in its 8 bytes gives the chip in the MI's normal mode: the word (`both`, the default), zeros, or what the last such write had in that half |
 //! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
+//! | `--jit` | runs the processor with its recompiler (`n64-vr4300-jit`, experimental and off by default), and prints its counters at the end as lines that start with `counter jit` |
+//! | `--jit-lockstep` | the same, with each block compared with the interpreter; a difference ends the process with what differs. Slow |
 //! | `--calls` | counts how long the scheduler's calls into each part run, and prints at the end for each part with calls: `calls PART clock CLOCK calls N per_frame F mean_cycles M`, and `calls_by_length PART` with the calls in each power of two of cycles per call (`LOW:COUNT`, for LOW up to 2·LOW−1 cycles; `0:` is for none). CLOCK is `processor` (93.75 MHz) or `rcp` (62.5 MHz). It changes nothing that comes out (`docs/hw/scheduler.md`) |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--rsp-spins` | estimates how many of the RSP's cycles are spent going around a loop with the same scalar registers, and how many of them while its DMA runs (slower) |
@@ -773,22 +775,7 @@ fn main() -> ExitCode {
         "waits branches_back {branches_back} compared {compared} rounds_run {rounds_run} cycles_run {cycles_run} rounds_passed {rounds_passed} cycles_passed {cycles_passed}"
     );
     if let Some(jit) = console.recompiler_counts() {
-        // "counter" so that the comparisons of hashes leave it out.
-        println!(
-            "counter jit compiled {} compile_ms {:.1} dropped {} runs {} block_steps {} outside_kseg0 {} elsewhere {} compared {} chained {} rechecked {} not_yet {} code_bytes {}",
-            jit.compiled,
-            jit.compile_nanos as f64 / 1e6,
-            jit.dropped,
-            jit.runs,
-            jit.block_steps,
-            jit.outside_kseg0,
-            jit.elsewhere,
-            jit.compared,
-            jit.chained,
-            jit.rechecked,
-            jit.not_yet,
-            jit.code_bytes
-        );
+        print_jit(&jit, frames);
     }
     let rdp = console.rdp_counts();
     println!(
@@ -831,6 +818,60 @@ fn main() -> ExitCode {
     }
     println!("result {result}");
     ExitCode::SUCCESS
+}
+
+/// The lines of `--jit`: the processor's recompiler's counters, each starting with "counter" so that comparisons of hashes leave them out.
+fn print_jit(counts: &n64emu_core::RecompilerCounts, frames: u64) {
+    let n64emu_core::RecompilerCounts { console_runs, jit, front, failed } = counts;
+    let per_frame = |count: u64| count as f64 / frames.max(1) as f64;
+    let stops: Vec<String> = ["limit", "leave", "contact", "fallback", "changed"]
+        .iter()
+        .zip(jit.stops)
+        .map(|(name, count)| format!("{name} {count}"))
+        .collect();
+    println!(
+        "counter jit console_runs {console_runs} runs {} runs_per_frame {:.1} mean_cycles {:.1} entries {} entries_per_run {:.2} compiled_cycles {} interpreted_cycles {} fallbacks {} fallbacks_per_frame {:.1} not_compiled {} limit_steps {} compiled_in_play {} found_again {} compile_ms {:.1} code_bytes {} compared {} failed {failed}",
+        jit.runs,
+        per_frame(jit.runs),
+        jit.run_cycles.mean(),
+        jit.entries,
+        jit.entries as f64 / jit.runs.max(1) as f64,
+        jit.compiled_cycles,
+        jit.interpreted_cycles,
+        jit.fallbacks,
+        per_frame(jit.fallbacks),
+        jit.not_compiled,
+        jit.limit_steps,
+        jit.compiled_in_play,
+        jit.found_again,
+        jit.compile_nanos as f64 / 1e6,
+        jit.code_bytes,
+        jit.compared,
+    );
+    println!("counter jit_stops {}", stops.join(" "));
+    let buckets: Vec<String> = jit
+        .run_cycles
+        .by_length
+        .iter()
+        .enumerate()
+        .filter(|&(_, &count)| count > 0)
+        .map(|(bucket, count)| format!("{}:{count}", if bucket == 0 { 0 } else { 1u64 << (bucket - 1) }))
+        .collect();
+    println!("counter jit_runs_by_length {}", buckets.join(" "));
+    let named = |names: &[&str], counts: &[u64]| -> String {
+        names
+            .iter()
+            .zip(counts)
+            .map(|(name, &count)| format!("{name} {count} ({:.1}/frame)", per_frame(count)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let reasons: Vec<&str> = n64emu_core::RecompilerReason::ALL.iter().map(|reason| reason.name()).collect();
+    let kinds: Vec<&str> = n64emu_core::RecompilerKind::ALL.iter().map(|kind| kind.name()).collect();
+    println!("counter jit_reasons {}", named(&reasons, &front.reasons));
+    println!("counter jit_not_compiled {}", named(&kinds, &front.kinds));
+    println!("counter jit_slow_path {}", named(&["alu", "load", "store", "branch"], &front.slow));
+    println!("counter jit_lines owned {} not_owned {}", front.owned, front.not_owned);
 }
 
 /// The lines of `--calls` for one part, if it had calls.

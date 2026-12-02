@@ -39,7 +39,8 @@ pub const CODE_WORDS: RegionId = RegionId(2);
 /// The instruction cache's tags.
 pub const CODE_TAGS: RegionId = RegionId(3);
 
-/// Where in an exit's `next` the reason for a [`Stop::Fallback`] is, above the key. Only the counters read it.
+/// Where the reason for a [`Stop::Fallback`] is in the shared exit's parameter, above the key. The exit writes it to the processor's
+/// note ([`Vr4300::take_exit_note`](n64_vr4300::Vr4300::take_exit_note)) for the counters, and leaves with the key.
 pub const REASON_SHIFT: u32 = 40;
 
 /// Why a unit exited for the interpreter.
@@ -51,23 +52,22 @@ pub enum Reason {
     /// A compiled instruction whose quick way could not be taken: an overflow, a miss, an access that is not to kseg0's cache, a line of
     /// data that is still filling, or a fetch that the instruction cache does not have.
     SlowPath = 2,
-    /// The block's cycles do not all end before the limit.
-    NearLimit = 3,
     /// The processor's current or next word is not the block's.
-    Words = 4,
+    Words = 3,
     /// A delay slot that is not compiled.
-    Slot = 5,
+    Slot = 4,
+    /// A unit's entry that has no block: its words there are not what it was made for.
+    NoBlock = 5,
 }
 
 impl Reason {
     /// All of them, by their numbers less 1.
-    pub const ALL: [Self; 5] =
-        [Self::NotCompiled, Self::SlowPath, Self::NearLimit, Self::Words, Self::Slot];
+    pub const ALL: [Self; 5] = [Self::NotCompiled, Self::SlowPath, Self::Words, Self::Slot, Self::NoBlock];
 
-    /// The reason in an exit's `next`, if it has one.
+    /// The reason of a note ([`Vr4300::take_exit_note`](n64_vr4300::Vr4300::take_exit_note)), if it has one.
     #[must_use]
-    pub fn of(next: u64) -> Option<Self> {
-        Self::ALL.get(((next >> REASON_SHIFT) & 0xFF).wrapping_sub(1) as usize).copied()
+    pub fn of(note: u64) -> Option<Self> {
+        Self::ALL.get(note.wrapping_sub(1) as usize).copied()
     }
 
     /// Its name in the counters.
@@ -76,9 +76,9 @@ impl Reason {
         match self {
             Self::NotCompiled => "not_compiled",
             Self::SlowPath => "slow_path",
-            Self::NearLimit => "near_limit",
             Self::Words => "words",
             Self::Slot => "slot",
+            Self::NoBlock => "no_block",
         }
     }
 }
@@ -175,10 +175,21 @@ struct Compiler<'e, 'a> {
     exit: Ir,
     now: Variable,
     instructions: Variable,
+    /// The boundary before the current instruction, as an exit for the interpreter writes it.
+    boundary: Option<Boundary>,
 }
 
-/// **Emits the function of a unit:** entry `n` is block `n` of the plan. `owners` has, for each block, the lines of the instruction cache
-/// that its code fetches from, and the owner that each has to have.
+/// What the boundary before an instruction has, besides the pipeline and the count: the time, and what the instruction waits for.
+#[derive(Clone, Copy)]
+struct Boundary {
+    now: Value,
+    needed: Value,
+    waited: Value,
+    fetch: Value,
+}
+
+/// **Emits the function of a unit:** entry `n` starts block `entries[n]` of the plan, or exits for the interpreter where it is `None`.
+/// `owners` has, for each block, the lines of the instruction cache that its code fetches from, and the owner that each has to have.
 ///
 /// # Errors
 /// What [`Emit`] refuses.
@@ -187,16 +198,22 @@ pub fn unit(
     plan: &Unit,
     wide: bool,
     owners: &[Vec<(usize, u64)>],
+    entries: &[(u64, Option<usize>)],
 ) -> Result<(), Error> {
     let heads: Vec<Ir> = plan.blocks.iter().map(|_| emit.builder().create_block()).collect();
-    let entries = emit.entries().to_vec();
-    for (&entry, &head) in entries.iter().zip(&heads) {
-        emit.builder().switch_to_block(entry);
-        emit.builder().ins().jump(head, &[]);
+    let starts = emit.entries().to_vec();
+    for (&start, &(_, block)) in starts.iter().zip(entries) {
+        emit.builder().switch_to_block(start);
+        match block {
+            Some(block) => {
+                emit.builder().ins().jump(heads[block], &[]);
+            }
+            None => {}
+        }
     }
     let exit = emit.builder().create_block();
     let b = emit.builder();
-    for ty in [I64, I64, I32, I32, I8, I64, I64, I64] {
+    for ty in [I64, I64, I32, I32, I8, I64, I64, I64, I64, I64, I64] {
         b.append_block_param(exit, ty);
     }
     let now = b.declare_var(I64);
@@ -211,8 +228,16 @@ pub fn unit(
         exit,
         now,
         instructions,
+        boundary: None,
     };
     c.fill_exit();
+    for (&start, &(key, block)) in starts.iter().zip(entries) {
+        if block.is_none() {
+            c.b().switch_to_block(start);
+            c.note(Reason::NoBlock);
+            c.emit.exit_at(Stop::Fallback, key);
+        }
+    }
     for block in 0..plan.blocks.len() {
         c.block(block, &owners[block]);
     }
@@ -260,24 +285,40 @@ impl<'a> Compiler<'_, 'a> {
         }
     }
 
+    fn var(&mut self, variable: Variable) -> Value {
+        self.b().use_var(variable)
+    }
+
+    fn set_var(&mut self, variable: Variable, value: Value) {
+        self.b().def_var(variable, value);
+    }
+
     fn now(&mut self) -> Value {
-        self.b().use_var(self.now)
+        self.var(self.now)
     }
 
     fn add_now(&mut self, cycles: Value) {
         let now = self.now();
         let now = self.b().ins().iadd(now, cycles);
-        self.b().def_var(self.now, now);
+        self.set_var(self.now, now);
     }
 
     /// The end of a step: its own cycle, and the next instruction is the current one.
     fn count_step(&mut self) {
         let now = self.now();
         let now = self.b().ins().iadd_imm(now, 1);
-        self.b().def_var(self.now, now);
-        let count = self.b().use_var(self.instructions);
+        self.set_var(self.now, now);
+        let count = self.var(self.instructions);
         let count = self.b().ins().iadd_imm(count, 1);
-        self.b().def_var(self.instructions, count);
+        self.set_var(self.instructions, count);
+    }
+
+    /// The boundary before the next instruction, which nothing waits for when it starts but what the one before gives late, and the time.
+    fn set_boundary(&mut self, needed: Needs, waited: Value) {
+        let now = self.now();
+        let needed = self.constant(needed);
+        let fetch = self.constant(0);
+        self.boundary = Some(Boundary { now, needed, waited, fetch });
     }
 
     /// The low 32 bits, with their sign extended.
@@ -322,19 +363,29 @@ impl<'a> Compiler<'_, 'a> {
         self.store(l.delayed, params[4]);
         self.store(l.now, params[5]);
         self.store(l.instructions, params[6]);
-        for offset in [l.needed, l.waited, l.waited_fetch] {
-            self.store_constant(offset, 0);
-        }
-        self.emit.exit(Stop::Fallback, params[7]);
+        self.store(l.needed, params[7]);
+        self.store(l.waited, params[8]);
+        self.store(l.waited_fetch, params[9]);
+        let note = self.b().ins().ushr_imm(params[10], i64::from(REASON_SHIFT));
+        self.store(l.exit_note, note);
+        let next = self.b().ins().band_imm(params[10], (1 << REASON_SHIFT) - 1);
+        self.emit.exit(Stop::Fallback, next);
     }
 
-    /// Exits for the interpreter at a boundary, after the start of the current instruction's EX and before it changed anything.
+    /// Writes why the unit leaves for the interpreter, for the counters.
+    fn note(&mut self, reason: Reason) {
+        self.store_constant(self.layout.exit_note, reason as u64);
+    }
+
+    /// Exits for the interpreter at the boundary before the current instruction ([`Compiler::boundary`]), before it changed anything.
     fn exit_here(&mut self, pipe: Pipe, reason: Reason) {
-        let now = self.now();
-        let count = self.b().use_var(self.instructions);
+        let Boundary { now, needed, waited, fetch } =
+            self.boundary.expect("an instruction's boundary before its exit");
+        let count = self.var(self.instructions);
         let delayed = self.b().ins().iconst(I8, i64::from(pipe.delayed));
         let key = self.key_of(pipe.pc, Some(reason));
-        let args = [pipe.pc, pipe.next, pipe.word, pipe.next_word, delayed, now, count, key];
+        let args =
+            [pipe.pc, pipe.next, pipe.word, pipe.next_word, delayed, now, count, needed, waited, fetch, key];
         let args: Vec<_> = args.iter().map(|&value| value.into()).collect();
         let exit = self.exit;
         self.b().ins().jump(exit, &args);
@@ -349,11 +400,14 @@ impl<'a> Compiler<'_, 'a> {
         self.b().switch_to_block(go_on);
     }
 
-    /// Exits with nothing written, as memory has the whole state: at the start of a block.
-    fn or_exit_plain(&mut self, fine: Value, stop: Stop, next: u64) {
+    /// Exits with nothing written but the note, as memory has the whole state: at the start of a block.
+    fn or_exit_plain(&mut self, fine: Value, stop: Stop, next: u64, reason: Option<Reason>) {
         let (go_on, out) = (self.b().create_block(), self.b().create_block());
         self.b().ins().brif(fine, go_on, &[], out, &[]);
         self.b().switch_to_block(out);
+        if let Some(reason) = reason {
+            self.note(reason);
+        }
         self.emit.exit_at(stop, next);
         self.b().switch_to_block(go_on);
     }
@@ -375,7 +429,8 @@ impl<'a> Compiler<'_, 'a> {
         let here = self.b().current_block();
         let block = self.b().create_block();
         self.b().switch_to_block(block);
-        let next = self.key_at(index) | (Reason::NotCompiled as u64) << REASON_SHIFT;
+        self.note(Reason::NotCompiled);
+        let next = self.key_at(index);
         self.emit.exit_at(Stop::Fallback, next);
         if let Some(here) = here {
             self.b().switch_to_block(here);
@@ -406,7 +461,7 @@ impl<'a> Compiler<'_, 'a> {
         self.store_constant(l.waited_fetch, 0);
         let now = self.now();
         self.store(l.now, now);
-        let count = self.b().use_var(self.instructions);
+        let count = self.var(self.instructions);
         self.store(l.instructions, count);
     }
 
@@ -447,18 +502,19 @@ impl<'a> Compiler<'_, 'a> {
         let second = self.b().ins().bxor_imm(next_word, i64::from(plan.word(s + 1).cast_signed()));
         let differs = self.b().ins().bor(first, second);
         let same = self.b().ins().icmp_imm(IntCC::Equal, differs, 0);
-        self.or_exit_plain(same, Stop::Fallback, here | (Reason::Words as u64) << REASON_SHIFT);
+        self.or_exit_plain(same, Stop::Fallback, here, Some(Reason::Words));
         for &(line, owner) in owners {
             let found = self.load(l.code_owner + 8 * line);
             let same = self.b().ins().icmp_imm(IntCC::Equal, found, owner.cast_signed());
-            self.or_exit_plain(same, Stop::Changed, here);
+            self.or_exit_plain(same, Stop::Changed, here, None);
         }
         // 2. What the first instruction waits for.
         let first_word = plan.word(s);
         let zero = self.constant(0);
+        let needed = self.load(l.needed);
+        let waited_before = self.load(l.waited);
+        let fetch = self.load(l.waited_fetch);
         let interlock = if cycles.may_interlock {
-            let needed = self.load(l.needed);
-            let fetch = self.load(l.waited_fetch);
             let needs = Instruction(first_word).needs(true).cast_signed();
             let hit = self.b().ins().band_imm(needed, needs);
             let hit = self.b().ins().icmp_imm(IntCC::NotEqual, hit, 0);
@@ -477,15 +533,16 @@ impl<'a> Compiler<'_, 'a> {
             zero
         };
         let extra = self.b().ins().iadd(interlock, wait);
-        // 3. The time.
+        // 3. The time: as `Emit::begin_block` does, with what the first instruction waits for, which is known only now.
         let left = self.emit.left();
         let need = self.b().ins().iadd_imm(extra, i64::from(cycles.fixed));
         let fits = self.b().ins().icmp(IntCC::SignedGreaterThanOrEqual, left, need);
-        self.or_exit_plain(fits, Stop::Fallback, here | (Reason::NearLimit as u64) << REASON_SHIFT);
+        self.or_exit_plain(fits, Stop::Limit, here, None);
         let now = self.load(l.now);
         let count = self.load(l.instructions);
-        self.b().def_var(self.now, now);
-        self.b().def_var(self.instructions, count);
+        self.set_var(self.now, now);
+        self.set_var(self.instructions, count);
+        self.boundary = Some(Boundary { now, needed, waited: waited_before, fetch });
         self.add_now(interlock);
         // The instructions.
         let branch_at = match block.end {
@@ -499,6 +556,7 @@ impl<'a> Compiler<'_, 'a> {
             let word = plan.word(k);
             let pipe = self.pipe_at(k);
             if k > s {
+                self.set_boundary(needed, waited);
                 let before = plan.word(k - 1);
                 if late(before) & Instruction(word).needs(true) != 0 {
                     let one = self.constant(1);
@@ -537,6 +595,7 @@ impl<'a> Compiler<'_, 'a> {
         let word = plan.word(at);
         let pipe = self.pipe_at(at);
         if at > s {
+            self.set_boundary(needed, waited);
             let before = plan.word(at - 1);
             if late(before) & Instruction(word).needs(true) != 0 {
                 let one = self.constant(1);
@@ -554,14 +613,15 @@ impl<'a> Compiler<'_, 'a> {
             delayed: true,
         };
         self.branched_back(at, &branch, at_slot);
+        self.set_boundary(0, zero);
         if !slot {
             // The interpreter runs the slot.
             self.store_end(at_slot, 0, zero);
-            let next = self.key_at(at + 1) | (Reason::Slot as u64) << REASON_SHIFT;
-            let next = self.constant(next);
+            let next = self.constant(self.key_at(at + 1));
             let exit = self.b().create_block();
             self.end(cycles, extra, next, Some(exit));
             self.b().switch_to_block(exit);
+            self.note(Reason::Slot);
             self.emit.exit(Stop::Fallback, next);
             return;
         }
@@ -768,8 +828,8 @@ impl<'a> Compiler<'_, 'a> {
         self.emit.call(CALL_BRANCHED_BACK, one, zero, Some(slot_key));
         let now = self.load(l.now);
         let count = self.load(l.instructions);
-        self.b().def_var(self.now, now);
-        self.b().def_var(self.instructions, count);
+        self.set_var(self.now, now);
+        self.set_var(self.instructions, count);
         self.b().ins().jump(done, &[]);
         self.b().switch_to_block(done);
     }
@@ -1057,7 +1117,7 @@ impl<'a> Compiler<'_, 'a> {
         let tag = self.emit.load_region(DATA_TAGS, I32, tag_at);
         let tag = self.b().ins().bor_imm(tag, i64::from(DATA_DIRTY));
         self.emit.store_region(DATA_TAGS, tag_at, tag);
-        let count = self.b().use_var(self.instructions);
+        let count = self.var(self.instructions);
         let next = self.b().ins().iadd_imm(count, 1);
         self.store(self.layout.after_store, next);
     }
