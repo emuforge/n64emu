@@ -1,5 +1,10 @@
 # Memory and the bus
 
+**On the console,** the processor has one bus, SysAD, to the RCP. Everything else is on the far side of it: RDRAM, the RSP and the RDP,
+the interfaces, and through them the cartridge and the PIF. RDRAM is the console's only main memory, made by Rambus's design: a few chips
+on one synchronous bus, which the RI drives. Every part that uses memory takes turns on that bus. The MI collects the
+interrupts of all parts into one line to the processor, and has the modes that the boot code needs to set up the chips.
+
 The processor reaches everything through the RCP. The RCP decides what is at an address, how long an access takes, and who gets the main
 memory (RDRAM) when several want it. This page says how n64emu does that. The code is in `crates/n64emu-core`: `bus.rs`, `memory.rs`,
 `rdram.rs` and `mi.rs`. **All its numbers that are guesses are in one file, `timing.rs`,** so that a measurement can replace each.
@@ -27,7 +32,7 @@ The bus finds the place with one comparison for RDRAM, which most accesses are, 
   and more of the register to the left of it** (NEC's manual, figure 1-4). What is to the right is 0, a guess.
 - **n64brew contradicts itself here.** The Memory map has both `S0 << 8` and `S0 << 16` for a byte at offset 1. The MIPS Interface page's
   examples of repeated writes have `<< 8` for that byte, and `<< 16` for a halfword at offset 2, where the manual's order has no shift.
-  **Measured on one console, the owner's, for VI_ORIGIN** (a 24-bit register: `n64-bench/console/m2-2026-12-01.txt`, from our program
+  **Measured on one console, the owner's, for VI_ORIGIN** (a 24-bit register: record [`m2-2026-12-01`](../../tools/console/records/m2-2026-12-01.txt), from our program
   `tools/console/m2.c`, group 3): after `00C3C3C3`, SB of `5A` at offsets 0 to 3 left `00000000`, `005A0000`, `00005A00` and `0000005A`, and
   SH of `5AA5` at 0 and 2 left `00A50000` and `00005AA5` (its bits 31 to 24 cannot be written). LB and LH of `00A1B2C3` gave the byte or the
   halfword at its place, with its sign. **This is the manual's order, with 0 to the right,** and n64emu gives the same 14 figures. The
@@ -110,7 +115,7 @@ A test (`the_memory_takes_as_long_as_n64brew_measured`) checks all three. No rea
 list for the owner's console.**
 
 **A read is fitted to our own measurement on one console, the owner's** (a US console, NTSC, with the Expansion Pak:
-`n64-bench/console/m1-2026-12-01.txt`, from our program [`tools/console/m1.c`](../../tools/console/m1.c)). The program times one load in Count
+record [`m1-2026-12-01`](../../tools/console/records/m1-2026-12-01.txt), from our program [`tools/console/m1.c`](../../tools/console/m1.c)). The program times one load in Count
 ticks (one each 2 cycles of the processor), 64 times at each of three phases (0, 1 and 2 NOPs between reading Count and the load), and keeps
 the least, the most and the sum. n64emu runs the same ROM (`n64emu-dev --isviewer`), and its record is decoded by the same `decode.py`. The
 least times are the ones that were fitted:
@@ -154,7 +159,7 @@ Its modes change what the processor's accesses to RDRAM do (MIPS Interface):
 
 - **Repeat:** the next write is repeated, as many bytes as the mode says, and then the mode ends. **Only a write that sets the mode (bit 8)
   changes how many bytes:** our program 2 read `0F` in MI_MODE after writing only `400` and `200` to it, which is what the boot code had left
-  (`n64-bench/console/m2-2026-12-01.txt`), and n64emu reads the same. The page's table has every write change it. The RI loses a carry from bit 2 to bit 3, so a
+  (record [`m2-2026-12-01`](../../tools/console/records/m2-2026-12-01.txt)), and n64emu reads the same. The page's table has every write change it. The RI loses a carry from bit 2 to bit 3, so a
   write that begins in the middle of 8 bytes can end early, or write nothing. A word is repeated twice in 8 bytes, a line gives its last 8. Reads
   are as usual, as the page only says that they can hang.
 - **EBus:** the ninth bits. A read gives the 4 ninth bits of its word in its lowest 4 bits, and 0 in the others. A write writes the bytes and the
@@ -162,7 +167,7 @@ Its modes change what the processor's accesses to RDRAM do (MIPS Interface):
 - **Upper:** a word always goes through the upper half of the 8 bytes. It matters for the chips' registers. For memory, a read takes the word at
   the multiple of 8 (a guess).
 - **Any other write, and each DMA, writes the ninth bits of the bytes that it stores** (`NINTH_BITS` in `timing.rs`). **Measured in part on one
-  console, the owner's** (`n64-bench/console/m2-2026-12-01.txt`, group 4, read in EBus mode):
+  console, the owner's** (record [`m2-2026-12-01`](../../tools/console/records/m2-2026-12-01.txt), group 4, read in EBus mode):
 
   | Written | Each word's ninth bits |
   |---|---|

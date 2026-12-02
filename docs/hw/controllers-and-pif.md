@@ -17,7 +17,7 @@ that the SI itself takes is the console's.
 | n64brew.dev's ROM_Header, RDRAM and RDRAM Interface, saved on 2026-12-01 | [our own start](#our-own-start): the copy to the entry, the memory's size at 318h or 3F0h, and how RDRAM is set up (the RDRAM page's steps, which the owner allowed). Of ROM_Header, only the boot address was used; its other rows name libultra |
 | n64emu's own runs of the 6102's, 6103's and 6106's boot code, compared by names and hashes | the rest of [our own start](#our-own-start) |
 
-**Nothing here was compared with a console.** Games were run for our own start only. What no source says is called a guess below and in the code.
+**Little here was compared with a console:** only Status at the start of a boot code, by our program 2 ([below](#what-the-boot-code-finds)). Games were run to find the chip, and to find our own start. What no source says is called a guess below and in the code.
 
 **Not used:** programs and dumps of the PIF, the CIC and the maker's boot code, and what the Controller Pak's page says about the SDK.
 What is used of the paks' pages is about their hardware.
@@ -243,11 +243,11 @@ is right. `boot::choose` goes in this order:
 
 **Each trial runs on a console of its own,** with empty saves, a fixed time and no controllers. So it is the same each time, and it changes nothing of
 the player's. A trial passes when the game ends the boot (08h). A trial is over when the 5 seconds are over, after which the PIF would stop the game
-anyway. The console can also end it early when the processor can never go on. **The only sure sign of that is a loop that goes back to exactly the same
-state, when nothing from outside can change it.** How the console can find that is not decided yet.
+anyway. The console also ends it early when the processor can never go on: **a loop that goes back to exactly the same state, when nothing
+from outside can change it** ([architecture](../architecture.md#the-trials)).
 
-- **This was not tested with a game.** It is not known that a game that has the right seed ends the boot in time. n64brew's page and
-  libdragon's boot code both give those 5 seconds.
+- **Tested with games:** in a fixed random sample of 40 of the owner's files, the trials found the chip of 38, and those games ended their boot
+  with it ([status](../status.md#games)). n64brew's page and libdragon's boot code both give those 5 seconds.
 - **More than one can pass,** such as with homebrew that does not check anything. Then the first one wins, so the order decides. That is our choice.
 - Trials cannot tell 6101, 6102, 7101 and 7102 apart, as all four have the same seed. They do not need to: between 6102 and 7101, only the region
   makes the difference. That it is the region of the console is a guess.
@@ -295,7 +295,7 @@ other values can be tried:
 
 - **Status (COP0's register 12) is `34000000h` by default: CU0, CU1 and FR set, and all else clear, BEV and ERL too** (`boot::STATUS`).
   - **Measured at our program's own start** on one console, the owner's, by program 2 (`tools/console/m2.c`,
-    `n64-bench/console/m2-2026-12-01.txt`), after libdragon's IPL3 (release r10). libdragon's `boot/README.md` says nothing of Status.
+    record [`m2-2026-12-01`](../../tools/console/records/m2-2026-12-01.txt)), after libdragon's IPL3 (release r10). libdragon's `boot/README.md` says nothing of Status.
   - **That the IPL3 found the same is a guess.** In n64emu, `n64emu-dev --exceptions` shows that this IPL3 changes no bit of Status from
     its start to our program's, with every value that was tried (`--unknown-cop0 12=VALUE`).
   - Program 1 (`tools/console/m1.c`) had shown before that CU1 has to be set at the start: with the processor's own Status after a cold
@@ -323,7 +323,7 @@ reads before it writes it**, and to try values. It is a log of reads and writes 
 **It needs the maker's own boot program (IPL2) in IMEM, which n64emu does not have.** So no game with a 6105 starts. This was found from
 outside, with `n64emu-dev` on the owner's files: only addresses, sizes, counts, times and hashes. No value that the boot code read was looked at.
 
-**Which games.** Of the owner's 977 retail files (those that `identify/sample.py` takes), the trials find no chip for 49. **43 of them have the same
+**Which games.** Of the owner's 977 retail files, the trials find no chip for 49. **43 of them have the same
 boot code** (a hash of ROM 40h to FFFh), with Zelda: Ocarina of Time and Majora's Mask, Banjo-Tooie and Perfect Dark among them, which are
 the CIC-NUS page's examples for the 6105. The others are not 6105 games:
 
@@ -396,7 +396,7 @@ that was then tried with `--own-start-try NAME=VALUE`: a guess stayed when the d
 - **For a 6103 and a 6106 only,** besides: the word right after the copied megabyte and `PI_DRAM_ADDR` 4 bytes after it, the word at 310h,
   all of DMEM and IMEM, which their boot code fills, and bit 16 of `RI_REFRESH`. Their values were not found, and our start does the 6102's.
 
-**How it was checked against the other chips** (`n64-bench`, 2026-12-01, `fca1d7e` and after), with the owner's games, found by trial:
+**How it was checked against the other chips** (2026-12-01, `fca1d7e` and after), with the owner's games, found by trial:
 
 - **At the entry,** 26 games: 12 of the 6102 (NTSC and PAL), 9 of the 6103 (NTSC and PAL), 5 of the 6106 (NTSC and PAL), with 8 MiB, and
   Super Mario 64 (USA) also with 4 MiB. For the 6102, nothing differs but the list above. For the 6103 and 6106, the same and their own items.
@@ -422,8 +422,8 @@ that was then tried with `--own-start-try NAME=VALUE`: a guess stayed when the d
 | how long it takes | as for the 6102 | not known |
 | the challenge (02h) | **not answered** | X-Scale's algorithm is not approved; nothing else gives it |
 
-**The setting `own_start`** ("Start the game"): `off` runs every game's own boot code, `6105` (the default) uses our start for 6105 games, and
-`always` for every game, for developers. **A 6105 game is found by its behaviour:** in the trials, a boot code that reads a word of IMEM before
+**The setting `own_start`,** for developers only (`n64emu-dev --own_start`), and not in the app's menu: `off` runs every game's own boot code,
+`6105` (the default, and always in the app) uses our start for 6105 games, and `always` for every game. **A 6105 game is found by its behaviour:** in the trials, a boot code that reads a word of IMEM before
 anything wrote it needs IPL2 (`Trial::NeedsIpl2`). If no candidate passes and one needed IPL2, the chip is a 6105 (`ChosenBy::NeedsIpl2`): of the
 known chips, only the 6105 is said to use the RSP at boot, and in the owner's files only its boot code reads IMEM. Once the processor starts a DMA
 of the RSP, nothing more counts, as such a DMA could write IMEM. A 6105 chosen in the CIC setting also gets our start. **No game is recognised by a
@@ -502,6 +502,7 @@ console, they began a little earlier.
 
 - **Games with a 6105 or 7105 begin with [our own start](#our-own-start),** as their boot code needs IPL2 in IMEM. What only the 6105 does is a guess.
 - **A challenge to a 6105 or 7105** is not answered.
-- **The gaps at the start of the boot code** above. Until games run, it is not known which of them they use.
+- **The gaps at the start of the boot code** above. Which of them games use is known only for the stack pointer and t3, and Perfect Dark needs
+  what the 6105's boot code leaves in some registers.
 - **Paks with banks,** and the other paks and controllers listed above.
 - **All guesses on this page.** Most can be checked with a small test program on a console.
