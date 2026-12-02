@@ -240,12 +240,19 @@ impl parts::Rdp for RealRdp {
     ) -> Result<Picture, String> {
         self.failed()?;
         let made = self.rdp.picture(&ViRegisters(*registers), field, &mut self.rdram, rgba);
-        let n64_rdp::Picture { width, height, field } = self.note(made)?;
-        let field = field.map(|field| match field {
-            n64_rdp::Parity::Even => Parity::Even,
-            n64_rdp::Parity::Odd => Parity::Odd,
-        });
-        Ok(Picture { width, height, field })
+        self.note(made).map(picture)
+    }
+
+    fn start_picture(&mut self, registers: &[u32; 14], field: u64) -> Result<(), String> {
+        self.failed()?;
+        let started = self.rdp.start_picture(&ViRegisters(*registers), field, &mut self.rdram);
+        self.note(started)
+    }
+
+    fn take_picture(&mut self, rgba: &mut Vec<u8>) -> Result<Option<Picture>, String> {
+        self.failed()?;
+        let taken = self.rdp.take_picture(rgba);
+        Ok(self.note(taken)?.map(picture))
     }
 
     fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
@@ -262,12 +269,27 @@ impl parts::Rdp for RealRdp {
     ) -> Result<Picture, String> {
         self.failed()?;
         let made = self.rdp.picture_scaled(&ViRegisters(*registers), field, &mut self.rdram, rgba);
-        let n64_rdp::Picture { width, height, field } = self.note(made)?;
-        let field = field.map(|field| match field {
-            n64_rdp::Parity::Even => Parity::Even,
-            n64_rdp::Parity::Odd => Parity::Odd,
-        });
-        Ok(Picture { width, height, field })
+        self.note(made).map(picture)
+    }
+
+    fn time_passes(&mut self, on: bool) {
+        self.rdp.time_passes(on);
+    }
+
+    fn pass_times(&self) -> Vec<(String, f64, u64)> {
+        self.rdp.pass_times()
+    }
+
+    fn waits(&self) -> Vec<(&'static str, u64, u64)> {
+        self.rdp.waits().all().iter().map(|(name, wait)| (*name, wait.count, wait.nanos)).collect()
+    }
+
+    fn waited_nanos(&self) -> u64 {
+        self.rdp.waits().nanos()
+    }
+
+    fn time_waits(&mut self, on: bool) {
+        self.rdp.time_waits(on);
     }
 
     fn shader_list(&self) -> Vec<u8> {
@@ -277,6 +299,15 @@ impl parts::Rdp for RealRdp {
     fn compile_ahead(&mut self, list: &[u8]) {
         self.rdp.compile_ahead(list);
     }
+}
+
+/// The core's picture for `n64-rdp`'s.
+fn picture(n64_rdp::Picture { width, height, field }: n64_rdp::Picture) -> Picture {
+    let field = field.map(|field| match field {
+        n64_rdp::Parity::Even => Parity::Even,
+        n64_rdp::Parity::Odd => Parity::Odd,
+    });
+    Picture { width, height, field }
 }
 
 /// **The bit order of the ninth bits, in one place.** `n64-rdp` keeps one bit for each byte of RDRAM, eight in a byte, and bit 7 is the first

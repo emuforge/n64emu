@@ -71,6 +71,15 @@ const DATA: usize = 0x8_0000;
 /// After so many batches, or so many primitives, the GPU gets them. Nothing here depends on time.
 const MOST_BATCHES: usize = 8;
 const MOST_PRIMITIVES: usize = 256;
+/// **For developers:** why this process waits for the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    Finish,
+    Picture,
+    State,
+    Full,
+}
+
 /// How many submissions the GPU can be behind before the next one waits for the first.
 const MOST_SUBMITTED: usize = 16;
 
@@ -249,6 +258,9 @@ pub(crate) struct Renderer {
     batches: usize,
     primitives: usize,
     submitted: Vec<Submitted>,
+    /// **For developers:** why this process waited for the GPU, and whether the host's time is measured. No result depends on them.
+    pub(crate) waits: crate::Waits,
+    pub(crate) time_waits: bool,
     /// The upscaled copy, when there is one.
     pub(crate) upscaled: Option<Upscaled>,
     /// For tests: copies all of RDRAM each time, and not only what is needed.
@@ -301,6 +313,8 @@ impl Renderer {
             batches: 0,
             primitives: 0,
             submitted: Vec::new(),
+            waits: crate::Waits::default(),
+            time_waits: false,
             upscaled: None,
             copy_all: false,
             poison: None,
@@ -581,6 +595,7 @@ impl Renderer {
         let binning = self.pipeline(Shader::Binning(self.squares))?;
         let load = self.pipeline(Shader::Load)?;
         let mut recorder = self.recorder()?;
+        recorder.mark("between");
         self.fill_with_poison(&mut recorder)?;
         let buffer = self.data.clone();
         self.copy_up(&mut recorder, &upload, &data, &buffer)?;
@@ -588,6 +603,7 @@ impl Renderer {
         if let Some(up) = &up {
             self.sync_scaled(&mut recorder, up, &image, 0)?;
         }
+        recorder.mark("upload");
         let part = |i: usize| Part(&buffer, places[i].clone());
         let [
             triangles,
@@ -645,6 +661,7 @@ impl Renderer {
             recorder.run(&load, &sets, &bytes(&[loaded as u32]), groups)?;
         }
         recorder.barrier();
+        recorder.mark("spans_binning_loads");
 
         if draws {
             // New states of a batch are compiled side by side.
@@ -681,6 +698,7 @@ impl Renderer {
                 recorder.run(&pipeline, &sets, &[], Groups::Indirect(&self.counts, i * 16))?;
             }
             recorder.barrier();
+            recorder.mark("rasterize");
 
             // Pass 1 reads memory as it was before the batch, and writes only color. Pass 2 does the same, and writes only depth.
             let passes: &[u32] = if batch.overlaps() {
@@ -748,6 +766,7 @@ impl Renderer {
                 recorder.barrier();
             }
             self.clear_counts(&mut recorder)?;
+            recorder.mark("depth_blend");
             // Where color and depth overlap, nothing is drawn upscaled: the next sync takes the exact result.
             if let Some(up) = &up
                 && passes == [0]
@@ -755,6 +774,8 @@ impl Renderer {
                 self.sync_scaled(&mut recorder, up, &image, 1)?;
                 let parts = Parts { buffer: &buffer, places: &places, tmem: &tmem };
                 self.draw_scaled(&mut recorder, batch, up, &parts)?;
+                recorder.barrier();
+                recorder.mark("upscaled");
             }
         }
         recorder.barrier();
@@ -984,22 +1005,69 @@ impl Renderer {
     /// first ones, so that the GPU is never more than [`MOST_SUBMITTED`] submissions behind and their buffers are used again.
     fn reclaim(&mut self) -> Result<(), Error> {
         let mut done = 0;
+        let mut full = false;
         for (i, submitted) in self.submitted.iter().enumerate() {
-            if i + MOST_SUBMITTED >= self.submitted.len() && !submitted.is_done()? {
+            let is_done = submitted.is_done()?;
+            if i + MOST_SUBMITTED >= self.submitted.len() && !is_done {
                 break;
             }
+            full |= !is_done;
             done = i + 1;
         }
+        let began = self.began(full);
         for submitted in self.submitted.drain(..done) {
             submitted.wait()?;
+        }
+        if full {
+            self.waited(Why::Full, began);
         }
         Ok(())
     }
 
-    /// Waits for everything that was submitted.
-    pub(crate) fn wait(&mut self) -> Result<(), Error> {
-        for submitted in std::mem::take(&mut self.submitted) {
+    /// The host's clock, when waits are timed and this is one.
+    fn began(&self, waits: bool) -> Option<std::time::Instant> {
+        (waits && self.time_waits).then(std::time::Instant::now)
+    }
+
+    /// Counts a wait, with its time since `began`.
+    fn waited(&mut self, why: Why, began: Option<std::time::Instant>) {
+        let wait = match why {
+            Why::Finish => &mut self.waits.finish,
+            Why::Picture => &mut self.waits.picture,
+            Why::State => &mut self.waits.state,
+            Why::Full => &mut self.waits.full,
+        };
+        wait.count += 1;
+        if let Some(began) = began {
+            wait.nanos += u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        }
+    }
+
+    /// Waits for the submissions from the first on until none of them names `buffer`, and counts it when one was not done yet.
+    pub(crate) fn wait_for(&mut self, buffer: &Arc<Buffer>, why: Why) -> Result<(), Error> {
+        let began = self.began(true);
+        let mut waited = false;
+        while !buffer.is_free() && !self.submitted.is_empty() {
+            let first = self.submitted.remove(0);
+            waited |= !first.is_done()?;
+            first.wait()?;
+        }
+        if waited {
+            self.waited(why, began);
+        }
+        Ok(())
+    }
+
+    /// Waits for everything that was submitted, and counts why.
+    pub(crate) fn wait(&mut self, why: Why) -> Result<(), Error> {
+        let submitted = std::mem::take(&mut self.submitted);
+        let began = self.began(!submitted.is_empty());
+        let any = !submitted.is_empty();
+        for submitted in submitted {
             submitted.wait()?;
+        }
+        if any {
+            self.waited(why, began);
         }
         Ok(())
     }
@@ -1010,7 +1078,7 @@ impl Renderer {
         let written = if self.copy_all { &all[..] } else { written };
         if written.is_empty() {
             self.submit()?;
-            return self.wait();
+            return self.wait(Why::Finish);
         }
         if self.copy_all {
             // What the console changed and the GPU does not have yet would be lost.
@@ -1021,6 +1089,7 @@ impl Renderer {
             self.recorder = Some(recorder);
         }
         let mut recorder = self.recorder()?;
+        recorder.mark("between");
         let host = self.host(written.len() * (PAGE_BYTES + PAGE_PAIRS) + 4)?;
         let pairs = written.len() * PAGE_BYTES;
         let mark = pairs + written.len() * PAGE_PAIRS;
@@ -1044,9 +1113,10 @@ impl Renderer {
             done += count;
         }
         recorder.barrier();
+        recorder.mark("copy_back");
         self.recorder = Some(recorder);
         self.submit()?;
-        self.wait()?;
+        self.wait(Why::Finish)?;
         if host.with(mark..mark + 4, |bytes| bytes.iter().any(|byte| *byte != 0))? {
             // Nothing of this reaches `memory`.
             let message =
@@ -1078,7 +1148,7 @@ impl Renderer {
         recorder.copy(&self.tmem, 0, &host, 0, TMEM)?;
         self.recorder = Some(recorder);
         self.submit()?;
-        self.wait()?;
+        self.wait(Why::State)?;
         let mut tmem = vec![0; TMEM];
         host.with(0..TMEM, |bytes| swap_words(bytes, &mut tmem))?;
         Ok(tmem)
@@ -1088,7 +1158,7 @@ impl Renderer {
     pub(crate) fn restart(&mut self, tmem: &[u8]) -> Result<(), Error> {
         self.recorder = None;
         (self.batches, self.primitives) = (0, 0);
-        self.wait()?;
+        self.wait(Why::State)?;
         self.begin()?;
         let mut recorder = self.recorder()?;
         let host = self.host(TMEM)?;
@@ -1097,6 +1167,6 @@ impl Renderer {
         recorder.barrier();
         self.recorder = Some(recorder);
         self.submit()?;
-        self.wait()
+        self.wait(Why::State)
     }
 }

@@ -292,6 +292,16 @@ pub(crate) trait Rdp: Kept {
         field: u64,
         rgba: &mut Vec<u8>,
     ) -> Result<Picture, String>;
+    /// Starts [`Rdp::picture`], and does not wait for it: [`Rdp::take_picture`] gives it later, the same as `picture` would now.
+    /// Without a GPU, nothing is started.
+    fn start_picture(&mut self, _registers: &[u32; 14], _field: u64) -> Result<(), String> {
+        Ok(())
+    }
+    /// The picture that was started last, after the GPU is done with it, or nothing. Without a GPU, it is [`Rdp::picture`]'s blank one.
+    fn take_picture(&mut self, rgba: &mut Vec<u8>) -> Result<Option<Picture>, String> {
+        rgba.clear();
+        Ok(Some(Picture::default()))
+    }
     /// Sets the scale of the upscaled picture, an extra that changes nothing exact. An RDP without a GPU has only 1.
     fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
         if scale == 1 { Ok(()) } else { Err("this RDP has no upscaled picture".into()) }
@@ -305,6 +315,22 @@ pub(crate) trait Rdp: Kept {
     ) -> Result<Picture, String> {
         self.picture(registers, field, rgba)
     }
+    /// **For developers:** measures the GPU's time in each pass, or stops.
+    fn time_passes(&mut self, _on: bool) {}
+    /// What was measured: name, milliseconds, how often.
+    fn pass_times(&self) -> Vec<(String, f64, u64)> {
+        Vec::new()
+    }
+    /// **For developers:** why the process waited for the GPU: by name, how often and the host's nanoseconds. It is in no state.
+    fn waits(&self) -> Vec<(&'static str, u64, u64)> {
+        Vec::new()
+    }
+    /// **For developers:** the host's nanoseconds in all of them.
+    fn waited_nanos(&self) -> u64 {
+        0
+    }
+    /// **For developers:** measures the host's time in each wait, or stops. It changes no result.
+    fn time_waits(&mut self, _on: bool) {}
     /// The shaders that were used, for a front end to keep. An RDP without shaders has none.
     fn shader_list(&self) -> Vec<u8> {
         Vec::new()

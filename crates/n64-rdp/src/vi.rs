@@ -229,6 +229,19 @@ pub(crate) struct Vi {
     /// The images between the stages, and the last one.
     images: Vec<Arc<Buffer>>,
     lines: Option<Arc<Buffer>>,
+    /// Where the GPU puts a picture for this process, in each [`Slot`]. They are no host buffers of the renderer's, so nothing else uses them.
+    result: [Option<Arc<Buffer>>; 2],
+    /// The picture of each slot that was started last and not taken, with its bytes in `result`.
+    started: [Option<(Picture, usize)>; 2],
+}
+
+/// Pictures of one slot do not touch those of the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    /// Taken at once.
+    Now,
+    /// Taken later.
+    Later,
 }
 
 impl Vi {
@@ -255,20 +268,24 @@ impl Vi {
         }
     }
 
-    /// Makes a picture. Everything else has to be finished, so that `memory` is right.
+    /// Starts a picture on the GPU, and does not wait for it: [`Vi::take`] gives it. The GPU's copy of RDRAM has to have everything that came
+    /// before it, so all commands are given to the GPU first. What the console changed is copied to the GPU here, from `memory`.
     /// With `scaled`, it is made from the upscaled copy of RDRAM, at its scale, if there is one: every size and place is that many
     /// times larger, and the fetch bug is not emulated, as in the base at a larger scale. **Without it, nothing here changes.**
-    pub(crate) fn picture(
+    pub(crate) fn start(
         &mut self,
         renderer: &mut Renderer,
         registers: &ViRegisters,
         field: u64,
         memory: &mut Rdram,
-        rgba: &mut Vec<u8>,
         scaled: bool,
-    ) -> Result<Picture, Error> {
+        slot: Slot,
+    ) -> Result<(), Error> {
+        let slot = slot as usize;
+        self.started[slot] = None;
         let Some(frame) = Frame::new(registers) else {
-            return Ok(Picture { width: 0, height: 0, field: None });
+            self.started[slot] = Some((Picture { width: 0, height: 0, field: None }, 0));
+            return Ok(());
         };
         let up = if scaled { renderer.upscaled.clone() } else { None };
         let log2 = up.as_ref().map_or(0, |up| up.log2);
@@ -310,6 +327,7 @@ impl Vi {
         let needed = pages(&needed, renderer.size());
         let upload = renderer.changed(memory, &needed, &needed);
         let mut recorder = renderer.recorder()?;
+        recorder.mark("between");
         if let Some(value) = renderer.poison {
             for buffer in [&raw, &aa, &divot, &result, &lines] {
                 recorder.fill(buffer, value)?;
@@ -321,6 +339,7 @@ impl Vi {
             renderer.sync_scaled(&mut recorder, up, &[frame.reads(renderer.size())], 0)?;
             recorder.barrier();
         }
+        recorder.mark("vi_upload");
 
         let numbers = |list: &[i32]| list.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         let groups = |[x, y]: [i32; 2], wide: i32| {
@@ -358,16 +377,19 @@ impl Vi {
         let sets = [all(&raw), all(from), all(hidden)];
         recorder.run(&stage, &[&sets], &push, groups(raw_size, 16))?;
         recorder.barrier();
+        recorder.mark("vi_extract");
 
         let stage = fetch;
         let push = numbers(&[2, 2, raw_size[0], raw_size[1], aa_size[0], aa_size[1]]);
         recorder.run(&stage, &[&[all(&raw), all(&aa)]], &push, groups(aa_size, 8))?;
         recorder.barrier();
+        recorder.mark("vi_fetch");
 
         let (source, source_size) = if let Some(stage) = divot_stage {
             let push = numbers(&[aa_size[0], aa_size[1], divot_size[0], divot_size[1]]);
             recorder.run(&stage, &[&[all(&aa), all(&divot)]], &push, groups(divot_size, 8))?;
             recorder.barrier();
+            recorder.mark("vi_divot");
             (&divot, divot_size)
         } else {
             (&aa, aa_size)
@@ -403,18 +425,43 @@ impl Vi {
         ];
         recorder.run(&stage, &[&sets], &push, groups([WIDTH * factor, height * factor], 8))?;
         recorder.barrier();
+        recorder.mark("vi_scale");
 
-        let host = renderer.host(last * 4)?;
+        let host = match &self.result[slot] {
+            Some(there) if there.size() >= last * 4 => there.clone(),
+            _ => self.result[slot].insert(renderer.gpu().buffer(last * 4, true)?).clone(),
+        };
         recorder.copy(&result, 0, &host, 0, last * 4)?;
+        recorder.barrier();
+        recorder.mark("vi_copy");
         renderer.give_back(recorder);
         renderer.submit()?;
-        renderer.wait()?;
-        host.with(0..last * 4, |bytes| rgba.extend_from_slice(bytes))?;
-        Ok(Picture {
+        let picture = Picture {
             width: (WIDTH * factor) as u32,
             height: (height * factor) as u32,
             field: frame.field,
-        })
+        };
+        self.started[slot] = Some((picture, last * 4));
+        Ok(())
+    }
+
+    /// The picture that [`Vi::start`] started last, in `rgba` (which has nothing else in it then), after the GPU is done with it, or
+    /// nothing. It is taken only once.
+    pub(crate) fn take(
+        &mut self,
+        renderer: &mut Renderer,
+        rgba: &mut Vec<u8>,
+        slot: Slot,
+    ) -> Result<Option<Picture>, Error> {
+        rgba.clear();
+        let Some((picture, bytes)) = self.started[slot as usize].take() else { return Ok(None) };
+        if bytes > 0
+            && let Some(host) = &self.result[slot as usize]
+        {
+            renderer.wait_for(host, crate::Why::Picture)?;
+            host.with(0..bytes, |from| rgba.extend_from_slice(from))?;
+        }
+        Ok(Some(picture))
     }
 }
 

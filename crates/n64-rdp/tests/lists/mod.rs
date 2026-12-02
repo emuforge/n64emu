@@ -423,7 +423,7 @@ impl List {
     }
 }
 
-const COLOR: u32 = 0x0010_0000;
+pub const COLOR: u32 = 0x0010_0000;
 const DEPTH: u32 = 0x0020_0000;
 pub const TEXTURES: u32 = 0x0030_0000;
 

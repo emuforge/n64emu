@@ -44,6 +44,10 @@
 //! | `--screenshot FRAME:PATH` | writes the picture after that frame to a PNG file, for a person to look at. It is the only thing that shows the game's own output |
 //! | `--scale 1\|2\|4` | draws everything a second time at that scale, as the RDP's extra beside the exact picture (`docs/hw/rdp.md`). Nothing exact changes |
 //! | `--screenshot-scaled FRAME:PATH` | writes the picture at that scale after that frame to a PNG file, for a person to look at |
+//! | `--pictures` | makes the picture after each frame, as the app does (`--hashes` makes it too) |
+//! | `--pictures-late` | makes the pictures of `--pictures` and `--hashes` one frame later, without waiting for the GPU (`Console::previous_picture`). `--hashes` prints each frame's line when its picture is there, so the lines are the same |
+//! | `--rdp-waits` | counts, for each frame, how often the emulator waited for the GPU and why, with the host's time, and prints `rdp_wait` lines at the end |
+//! | `--gpu-times` | measures the GPU's time in each of the RDP's passes with timestamps, and prints `gpu_pass NAME MS COUNT` at the end |
 //! | `--scaled-pictures` | makes the picture at that scale after each frame, to time it |
 //! | `--shader-list PATH` | compiles the RDP's shaders in that file ahead, if it is there, and writes the list of those that the run used to it at the end |
 //! | `--entry` | runs to that place first, prints its `entry` line, and goes on from there |
@@ -67,7 +71,7 @@ use std::{
 };
 
 use n64emu_core::{
-    Chip, Console, Options, Pad, Probe, SETTINGS, StartError,
+    Chip, Console, Options, Pad, Picture, Probe, SETTINGS, StartError,
     programs::{
         end_boot, file, rdram_registers_first, rdram_steps, rdram_steps_normal, rsp_rounds,
     },
@@ -103,6 +107,10 @@ struct Run {
     screenshots: Vec<(u64, String)>,
     shader_list: Option<String>,
     scale: u32,
+    gpu_times: bool,
+    pictures: bool,
+    pictures_late: bool,
+    rdp_waits: bool,
     scaled_pictures: bool,
     scaled_screenshots: Vec<(u64, String)>,
 }
@@ -117,7 +125,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -158,6 +166,10 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         screenshots: Vec::new(),
         shader_list: None,
         scale: 1,
+        gpu_times: false,
+        pictures: false,
+        pictures_late: false,
+        rdp_waits: false,
         scaled_pictures: false,
         scaled_screenshots: Vec::new(),
     };
@@ -175,6 +187,10 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--shader-list" => run.shader_list = Some(value(&mut at, argument)?),
             "--scale" => run.scale = number(&value(&mut at, argument)?)? as u32,
             "--scaled-pictures" => run.scaled_pictures = true,
+            "--gpu-times" => run.gpu_times = true,
+            "--pictures" => run.pictures = true,
+            "--pictures-late" => run.pictures_late = true,
+            "--rdp-waits" => run.rdp_waits = true,
             "--screenshot-scaled" => {
                 let value = value(&mut at, argument)?;
                 let (frame, path) =
@@ -607,6 +623,9 @@ fn main() -> ExitCode {
     {
         console.compile_ahead(&list);
     }
+    console.time_rdp_passes(run.gpu_times);
+    console.time_rdp_waits(run.rdp_waits);
+    let mut waits = RdpWaits::default();
     if let Err(why) = console.set_render_scale(run.scale) {
         println!("result scale {why}");
         return ExitCode::from(1);
@@ -640,6 +659,7 @@ fn main() -> ExitCode {
     let mut result = "frames".to_string();
     let mut frames = 0;
     let mut rgba = Vec::new();
+    let mut late: Option<String> = None;
     while frames < run.frames {
         if began.elapsed() >= limit {
             result = "seconds".into();
@@ -678,6 +698,13 @@ fn main() -> ExitCode {
                 Err(why) => println!("screenshot frame {frames} failed {why}"),
             }
         }
+        if run.pictures
+            && !run.hashes
+            && let Err(why) = picture(&mut console, &mut rgba, run.pictures_late)
+        {
+            result = format!("error {why}");
+            break;
+        }
         if run.scaled_pictures
             && let Err(why) = console.picture_scaled(&mut rgba)
         {
@@ -708,14 +735,21 @@ fn main() -> ExitCode {
             let sound = sound_hash(console.sound());
             let memory = hash(console.memory());
             let state = console.save_state().map(|state| hash(&state)).unwrap_or(0);
-            let (picture, size) = match console.picture(&mut rgba) {
-                Ok(made) => (hash(&rgba), format!("{}x{}", made.width, made.height)),
-                Err(_) => (0, "none".into()),
-            };
-            println!(
-                "frame {frames} memory {memory:016x} sound {sound:016x} state {state:016x} picture {picture:016x} {size}"
+            let line = format!(
+                "frame {frames} memory {memory:016x} sound {sound:016x} state {state:016x}"
             );
+            let picture = picture_hash(&mut console, &mut rgba, run.pictures_late);
+            // With `--pictures-late`, this frame's line waits for its picture.
+            if let Some(line) = if run.pictures_late { late.replace(line) } else { Some(line) } {
+                println!("{line} {picture}");
+            }
         }
+        if run.rdp_waits {
+            waits.frame(&console);
+        }
+    }
+    if let Some(line) = late.take() {
+        println!("{line} {}", picture_hash(&mut console, &mut rgba, true));
     }
     let seconds = began.elapsed().as_secs_f64();
     if !boot_ended {
@@ -741,6 +775,9 @@ fn main() -> ExitCode {
         println!("memory_hash start {start:#x} bytes {} hash {:016x}", part.len(), hash(part));
     }
     println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
+    for (name, ms, count) in console.rdp_pass_times() {
+        println!("gpu_pass {name} {ms:.1} {count}");
+    }
     if let Some(path) = &run.shader_list
         && let Err(why) = std::fs::write(path, console.shader_list())
     {
@@ -788,7 +825,10 @@ fn main() -> ExitCode {
         "rsp_register_reads each {:?} same_as_before {:?}",
         rdp.rsp_register_reads_each, rdp.rsp_register_reads_same
     );
-    let users = ["processor", "rsp_dma", "pi_dma", "si_dma", "sound", "fetch", "picture", "state"];
+    if run.rdp_waits {
+        waits.print(frames);
+    }
+    let users = USERS;
     for (user, [read, write, all]) in users.iter().zip(rdp.finishes) {
         if read + write + all > 0 {
             println!("rdp_finish {user} read {read} write {write} all {all}");
@@ -838,6 +878,100 @@ fn print_calls(part: &n64emu_core::PartCalls, frames: u64) {
         })
         .collect();
     println!("calls_by_length {} {}", part.name, buckets.join(" "));
+}
+
+/// The picture after the last frame, or with `late` the one after the frame before it.
+fn picture(console: &mut Console, rgba: &mut Vec<u8>, late: bool) -> Result<Picture, String> {
+    if late { console.previous_picture(rgba) } else { console.picture(rgba) }
+}
+
+/// The same, as `picture HASH SIZE` for `--hashes`.
+fn picture_hash(console: &mut Console, rgba: &mut Vec<u8>, late: bool) -> String {
+    let (picture, size) = match picture(console, rgba, late) {
+        Ok(made) => (hash(rgba), format!("{}x{}", made.width, made.height)),
+        Err(_) => (0, "none".into()),
+    };
+    format!("picture {picture:016x} {size}")
+}
+
+/// The core's users of the memory, in [`n64emu_core::User`]'s order.
+const USERS: [&str; 8] =
+    ["processor", "rsp_dma", "pi_dma", "si_dma", "sound", "fetch", "picture", "state"];
+
+/// For `--rdp-waits`: each reason to wait for the GPU, with what it was after the last frame, and, over all frames, how many had one, the
+/// most in one frame, and the sums of count and host nanoseconds.
+#[derive(Default)]
+struct RdpWaits {
+    rows: Vec<WaitRow>,
+}
+
+#[derive(Default)]
+struct WaitRow {
+    name: String,
+    last: (u64, u64),
+    frames: u64,
+    most: u64,
+    count: u64,
+    nanos: u64,
+}
+
+impl RdpWaits {
+    /// The reasons as they are now, added up since power-on: the core's `finish` by user and by read, write or all, and the RDP's own
+    /// waits but `finish` (which are those of the core).
+    fn now(console: &Console) -> Vec<(String, (u64, u64))> {
+        let counts = console.rdp_counts();
+        let mut rows = Vec::new();
+        for (user, (count, nanos)) in
+            USERS.iter().zip(counts.finishes.iter().zip(&counts.finish_nanos))
+        {
+            for (i, why) in ["read", "write", "all"].iter().enumerate() {
+                rows.push((format!("finish_{user}_{why}"), (count[i], nanos[i])));
+            }
+        }
+        for (name, count, nanos) in console.rdp_waits() {
+            if name != "finish" {
+                rows.push((format!("gpu_{name}"), (count, nanos)));
+            }
+        }
+        rows
+    }
+
+    fn frame(&mut self, console: &Console) {
+        let now = Self::now(console);
+        if self.rows.is_empty() {
+            self.rows = now
+                .iter()
+                .map(|(name, _)| WaitRow { name: name.clone(), ..WaitRow::default() })
+                .collect();
+        }
+        for (row, (_, (count, nanos))) in self.rows.iter_mut().zip(now) {
+            let (more, longer) = (count - row.last.0, nanos - row.last.1);
+            row.last = (count, nanos);
+            row.frames += u64::from(more > 0);
+            row.most = row.most.max(more);
+            row.count += more;
+            row.nanos += longer;
+        }
+    }
+
+    fn print(&self, frames: u64) {
+        let (mut count, mut nanos) = (0, 0);
+        for row in self.rows.iter().filter(|row| row.count > 0) {
+            println!(
+                "rdp_wait {} count {} per_frame {:.2} frames {} most_in_a_frame {} ms {:.1} ms_per_frame {:.3}",
+                row.name,
+                row.count,
+                row.count as f64 / frames.max(1) as f64,
+                row.frames,
+                row.most,
+                row.nanos as f64 / 1e6,
+                row.nanos as f64 / 1e6 / frames.max(1) as f64
+            );
+            count += row.count;
+            nanos += row.nanos;
+        }
+        println!("rdp_wait all count {count} ms {:.1}", nanos as f64 / 1e6);
+    }
 }
 
 /// The longest that the boot code may take: the PIF's 5 seconds, and one more (93.75 million cycles each).

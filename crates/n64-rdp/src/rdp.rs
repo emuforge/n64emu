@@ -8,7 +8,7 @@ use forge_state::{StateIo, Stateful};
 use crate::batch::{Batch, Overlaps, Registers, Taken, Target, take};
 use crate::memory::{PageSet, Rdram};
 use crate::renderer::{Renderer, TMEM};
-use crate::vi::Vi;
+use crate::vi::{Slot, Vi};
 use crate::{Error, Gpu, Memory, Picture, ViRegisters, length};
 
 /// The two sizes of RDRAM that a console can have.
@@ -335,10 +335,13 @@ impl Rdp {
         &self.pending_writes
     }
 
-    /// Makes the VI's picture in `rgba`, with its filters: 4 bytes for each pixel, after a [`Rdp::finish`] of its own. `field` counts the fields since power-on.
+    /// Makes the VI's picture in `rgba`, with its filters: 4 bytes for each pixel. `field` counts the fields since power-on. It is
+    /// [`Rdp::start_picture`] and then [`Rdp::take_picture`], so it waits for the GPU, and a picture that was started before is gone.
     ///
     /// **It depends only on its inputs, RDRAM with its ninth bits, and this RDP's saved state,** and not on what was in `rgba` or on
     /// earlier calls. Leaving out calls changes nothing later. When the VI shows nothing, the picture has no pixels and no field.
+    /// **It does not finish:** the GPU makes it from its own copy of RDRAM, which has all commands and all that the console wrote, so
+    /// nothing is copied back, and [`Rdp::pending`] stays.
     ///
     /// # Errors
     /// Vulkan failed, now or before, or `memory` belongs to another [`Rdp`]. Then `rgba` is empty.
@@ -350,8 +353,64 @@ impl Rdp {
         rgba: &mut Vec<u8>,
     ) -> Result<Picture, Error> {
         rgba.clear();
-        self.finish(memory)?;
-        let result = self.vi.picture(&mut self.renderer, registers, field, memory, rgba, false);
+        self.start(registers, field, memory, false, Slot::Now)?;
+        self.take(rgba, Slot::Now).map(Option::unwrap_or_default)
+    }
+
+    /// Starts the VI's picture as [`Rdp::picture`] makes it, from RDRAM as it is now, and **does not wait for the GPU.**
+    /// [`Rdp::take_picture`] gives it later, with the same pixels as `picture` now, whatever the console and the commands do in
+    /// between: the GPU does all work in order. A picture that was started before and not taken is gone. [`Rdp::picture`] and
+    /// [`Rdp::picture_scaled`] in between change nothing here.
+    ///
+    /// # Errors
+    /// As [`Rdp::picture`].
+    pub fn start_picture(
+        &mut self,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+    ) -> Result<(), Error> {
+        self.start(registers, field, memory, false, Slot::Later)
+    }
+
+    /// The picture that [`Rdp::start_picture`] started last, in `rgba`, or nothing when none was started since the last one was taken.
+    /// It waits for the GPU only while that picture is not done yet.
+    ///
+    /// # Errors
+    /// Vulkan failed, now or before. Then `rgba` is empty.
+    pub fn take_picture(&mut self, rgba: &mut Vec<u8>) -> Result<Option<Picture>, Error> {
+        self.take(rgba, Slot::Later)
+    }
+
+    fn take(&mut self, rgba: &mut Vec<u8>, slot: Slot) -> Result<Option<Picture>, Error> {
+        rgba.clear();
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        let result = self.vi.take(&mut self.renderer, rgba, slot);
+        if result.is_err() {
+            rgba.clear();
+        }
+        self.keep(result)
+    }
+
+    /// Gives the GPU all commands, so that its copy of RDRAM is what the console would see after a [`Rdp::finish`], and starts a picture
+    /// from it. With [`Rdp::copy_all`], which copies all pages up from `memory`, it finishes instead.
+    fn start(
+        &mut self,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+        scaled: bool,
+        slot: Slot,
+    ) -> Result<(), Error> {
+        self.check(memory)?;
+        if self.renderer.copy_all {
+            self.finish(memory)?;
+        } else {
+            self.send(memory)?;
+        }
+        let result = self.vi.start(&mut self.renderer, registers, field, memory, scaled, slot);
         self.keep(result)
     }
 
@@ -395,9 +454,8 @@ impl Rdp {
         rgba: &mut Vec<u8>,
     ) -> Result<Picture, Error> {
         rgba.clear();
-        self.finish(memory)?;
-        let result = self.vi.picture(&mut self.renderer, registers, field, memory, rgba, true);
-        self.keep(result)
+        self.start(registers, field, memory, true, Slot::Now)?;
+        self.take(rgba, Slot::Now).map(Option::unwrap_or_default)
     }
 
     /// Everything that the RDP keeps, after a [`Rdp::finish`] of its own.
@@ -469,6 +527,31 @@ impl Rdp {
     /// Bytes that are no such list, or entries of another version, are ignored.
     pub fn compile_ahead(&mut self, list: &[u8]) {
         self.renderer.compiler.ahead(crate::compile::parse(list));
+    }
+
+    /// **For developers:** starts (and empties) or stops measuring the GPU's time in each pass, with timestamps. It changes no result. A device
+    /// whose queue has no timestamps measures nothing.
+    pub fn time_passes(&mut self, on: bool) {
+        self.renderer.gpu().time_passes(on);
+    }
+
+    /// **For developers:** the GPU's time in each pass since [`Rdp::time_passes`]: its name, milliseconds and how often, or nothing.
+    /// "between" is the time between batches in one submission, which is nearly none.
+    #[must_use]
+    pub fn pass_times(&self) -> Vec<(String, f64, u64)> {
+        let times = self.renderer.gpu().pass_times().unwrap_or_default();
+        times.into_iter().map(|(name, (ns, count))| (name.to_string(), ns / 1e6, count)).collect()
+    }
+
+    /// **For developers:** how often this process waited for the GPU since this [`Rdp`] was made, and why. It is in no state.
+    #[must_use]
+    pub fn waits(&self) -> crate::Waits {
+        self.renderer.waits
+    }
+
+    /// **For developers:** measures the host's time in each wait of [`Rdp::waits`] from now on, or stops. It changes no result.
+    pub fn time_waits(&mut self, on: bool) {
+        self.renderer.time_waits = on;
     }
 
     /// For tests: gives the binning shader room for fewer squares, so that a batch can have too many.

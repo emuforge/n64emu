@@ -81,8 +81,12 @@ pub struct RdpCounts {
     pub most_pending_ranges: u64,
     /// Calls of `finish` that had something to finish, by [`User`] and by whether a read (0) or a write (1) needed it, or all (2).
     pub finishes: [[u64; 3]; USERS],
+    /// The host's nanoseconds that they waited for the GPU, in the same order, while the RDP's waits are timed.
+    pub finish_nanos: [[u64; 3]; USERS],
     /// Pictures.
     pub pictures: u64,
+    /// The host's nanoseconds that pictures waited for the GPU, after the `finish` before them, while the RDP's waits are timed.
+    pub picture_nanos: u64,
     /// Calls of `send`: writes where commands that the GPU did not have yet could read.
     pub sends: u64,
     /// Calls of `write`.
@@ -117,6 +121,8 @@ pub(crate) struct Memory<R> {
     /// **For developers:** who uses it now, and what was counted.
     pub(crate) user: User,
     pub(crate) counts: RdpCounts,
+    /// Whether a picture was started without waiting, and whether the VI showed something then. It is in no state.
+    pub(crate) picture_started: Option<bool>,
 }
 
 impl<R: Rdp> Memory<R> {
@@ -131,6 +137,7 @@ impl<R: Rdp> Memory<R> {
             ninth_bits: crate::timing::NINTH_BITS,
             user: User::Processor,
             counts: RdpCounts::default(),
+            picture_started: None,
         }
     }
 
@@ -163,7 +170,7 @@ impl<R: Rdp> Memory<R> {
     }
 
     /// The RDP gets all commands that have started.
-    fn hand_over(&mut self) {
+    pub(crate) fn hand_over(&mut self) {
         if self.started.is_empty() {
             return;
         }
@@ -191,10 +198,13 @@ impl<R: Rdp> Memory<R> {
         self.hand_over();
         if !self.quiet && self.error.is_none() {
             self.counts.finishes[self.user as usize][why] += 1;
+            let before = self.rdp.waited_nanos();
             match self.rdp.finish() {
                 Ok(()) => self.quiet = true,
                 Err(why) => self.fail(why),
             }
+            let waited = self.rdp.waited_nanos().saturating_sub(before);
+            self.counts.finish_nanos[self.user as usize][why] += waited;
         }
     }
 

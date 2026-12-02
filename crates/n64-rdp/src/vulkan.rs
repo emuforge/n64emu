@@ -250,7 +250,14 @@ struct Inner {
     cache: vk::PipelineCache,
     /// It is there when this crate made the device, and then closes both.
     owned: Option<Arc<Instance>>,
+    /// Nanoseconds for each step of a timestamp, or none when the queue has no timestamps.
+    timestamp_period: Option<f64>,
+    /// **For developers:** the GPU's time in each pass, when it is measured. It changes no result.
+    times: Mutex<Option<PassTimes>>,
 }
+
+/// The GPU's time in each pass, by name: nanoseconds and how often.
+pub(crate) type PassTimes = std::collections::BTreeMap<&'static str, (f64, u64)>;
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -336,7 +343,37 @@ impl Gpu {
             return Err(misuse("the device cannot give a shader enough storage buffers"));
         }
         let alignment = limits.min_storage_buffer_offset_alignment.max(16);
-        Ok(Gpu(Arc::new(Inner { device, parts, memory, alignment, cache, owned })))
+        // SAFETY: the physical device is this instance's.
+        let families =
+            unsafe { instance.get_physical_device_queue_family_properties(parts.physical) };
+        let valid = families.get(parts.family as usize).map_or(0, |f| f.timestamp_valid_bits);
+        let timestamp_period = (valid > 0 && limits.timestamp_period > 0.0)
+            .then_some(f64::from(limits.timestamp_period));
+        Ok(Gpu(Arc::new(Inner {
+            device,
+            parts,
+            memory,
+            alignment,
+            cache,
+            owned,
+            timestamp_period,
+            times: Mutex::new(None),
+        })))
+    }
+
+    /// **For developers:** starts or stops measuring the GPU's time in each pass. Measuring changes no result.
+    pub(crate) fn time_passes(&self, on: bool) {
+        let mut times = self.0.times.lock().unwrap_or_else(PoisonError::into_inner);
+        *times = (on && self.0.timestamp_period.is_some()).then(PassTimes::new);
+    }
+
+    /// What was measured so far, or `None`.
+    pub(crate) fn pass_times(&self) -> Option<PassTimes> {
+        self.0.times.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn measuring(&self) -> bool {
+        self.0.times.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 
     /// Whether shaders can calculate with 8-bit and 16-bit numbers.
@@ -625,6 +662,41 @@ struct Used {
     pipelines: Vec<Arc<Pipeline>>,
     /// The GPU can still be using them.
     running: bool,
+    /// Timestamps, when passes are measured: the pool and the name of each one after the first. A name is the pass before it.
+    queries: vk::QueryPool,
+    labels: Vec<&'static str>,
+}
+
+impl Used {
+    /// Adds the time of each pass, after the work is done.
+    fn add_times(&self) {
+        let count = self.labels.len();
+        let Some(period) = self.gpu.0.timestamp_period else { return };
+        if count < 2 || self.queries == vk::QueryPool::null() {
+            return;
+        }
+        let mut stamps = vec![0u64; count];
+        // SAFETY: the work that wrote these queries is done, and all `count` of them were written.
+        let read = unsafe {
+            self.gpu.0.device.get_query_pool_results(
+                self.queries,
+                0,
+                &mut stamps,
+                vk::QueryResultFlags::TYPE_64,
+            )
+        };
+        if read.is_err() {
+            return;
+        }
+        let mut times = self.gpu.0.times.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(times) = times.as_mut() else { return };
+        for (i, label) in self.labels.iter().enumerate().skip(1) {
+            let ns = stamps[i].wrapping_sub(stamps[i - 1]) as f64 * period;
+            let entry = times.entry(label).or_insert((0.0, 0));
+            entry.0 += ns;
+            entry.1 += 1;
+        }
+    }
 }
 
 impl Drop for Used {
@@ -650,6 +722,7 @@ impl Drop for Used {
             for pool in &self.descriptors {
                 d.destroy_descriptor_pool(*pool, None);
             }
+            d.destroy_query_pool(self.queries, None);
             d.destroy_command_pool(self.pool, None);
             d.destroy_fence(self.fence, None);
         }
@@ -674,6 +747,8 @@ impl Recorder {
             buffers: Vec::new(),
             pipelines: Vec::new(),
             running: false,
+            queries: vk::QueryPool::null(),
+            labels: Vec::new(),
         };
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::TRANSIENT)
@@ -700,6 +775,39 @@ impl Recorder {
             commands
         };
         Ok(Recorder { used, commands, sets_left: 0 })
+    }
+
+    /// **For developers:** marks the end of a pass by its name, when passes are measured. The first mark of a recorder starts the clock.
+    pub(crate) fn mark(&mut self, label: &'static str) {
+        const MOST: u32 = 1024;
+        let gpu = self.used.gpu.clone();
+        if !gpu.measuring() || self.used.labels.len() as u32 >= MOST - 1 {
+            return;
+        }
+        let d = &gpu.0.device;
+        if self.used.queries == vk::QueryPool::null() {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(MOST);
+            // SAFETY: `info` lives until the call is over. `used` destroys the pool.
+            let Ok(pool) = (unsafe { d.create_query_pool(&info, None) }) else { return };
+            self.used.queries = pool;
+            // SAFETY: the pool is this device's and new, and the command buffer is being recorded outside of a render pass.
+            unsafe { d.cmd_reset_query_pool(self.commands, pool, 0, MOST) };
+            self.used.labels.push("");
+        } else {
+            self.used.labels.push(label);
+        }
+        let index = self.used.labels.len() as u32 - 1;
+        // SAFETY: the query was reset in this command buffer, and is written once.
+        unsafe {
+            d.cmd_write_timestamp(
+                self.commands,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                self.used.queries,
+                index,
+            )
+        };
     }
 
     /// Keeps a buffer until the work is done, and keeps this process out of it until then.
@@ -944,6 +1052,7 @@ impl Submitted {
         unsafe { self.0.gpu.0.device.wait_for_fences(&[self.0.fence], true, u64::MAX) }
             .map_err(|e| error("waiting for the GPU", e))?;
         self.0.running = false;
+        self.0.add_times();
         Ok(())
     }
 }

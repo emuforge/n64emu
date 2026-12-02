@@ -211,6 +211,26 @@ fn the_same_twice_gives_the_same_state_with_any_gpu_and_with_or_without_sound_an
 }
 
 #[test]
+fn a_picture_one_frame_later_is_the_one_that_picture_gave_then_and_changes_nothing() {
+    for seed in 1..=6 {
+        let mut now = random::<Late>(seed);
+        let mut later = random::<Late>(seed);
+        let (mut rgba, mut kept) = (Vec::new(), None);
+        for frame in 0..12 {
+            now.run_frame(NO_PADS, true).unwrap();
+            later.run_frame(NO_PADS, true).unwrap();
+            let given = later.previous_picture(&mut rgba).unwrap();
+            assert_eq!(given.map(|picture| (picture, rgba.clone())), kept, "{seed} {frame}");
+            // `picture` in between changes nothing
+            later.picture(&mut Vec::new()).unwrap();
+            kept = now.picture(&mut rgba).unwrap().map(|picture| (picture, rgba.clone()));
+            assert!(all(&mut now) == all(&mut later), "{seed} {frame}");
+        }
+        assert!(kept.is_some(), "{seed}: nothing was shown");
+    }
+}
+
+#[test]
 fn an_rsp_that_runs_late_gives_the_same_as_one_that_stops_the_processor_at_each_of_its_events() {
     let (mut late_stops, mut exact_stops) = (0, 0);
     for seed in 1..=8 {
