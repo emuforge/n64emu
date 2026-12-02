@@ -305,11 +305,13 @@ impl<P: Parts> Bus<P> {
     }
 
     /// **While the processor is parked, the RSP runs up to `bound` at the most, and stops at the first cycle at which it could have
-    /// signalled** ([`Rsp::run_to_signal`]). Nothing else may be due up to `bound`. It gives the time reached: a signal's own cycle is the
-    /// stop that [`Bus::advance`] would have made there, and `bound` otherwise. Only the processor is left behind then.
+    /// signalled** ([`Rsp::run_to_signal`]). Nothing else may be due up to `bound`, which is not before the RSP's next stop. It gives the
+    /// time reached, the start of the RSP's cycle: for a signal, the stop that [`Bus::advance`] would have made there. Only the processor is
+    /// left behind then.
     pub(crate) fn run_rsp_to_signal(&mut self, bound: u64) -> u64 {
+        // At the start of a cycle, so that a signal in the last one is at the time given too
         let cycle = self.rsp.run_to_signal(bound / RCP, &mut self.rcp);
-        let time = if cycle >= bound / RCP { bound } else { of_rcp(cycle) };
+        let time = of_rcp(cycle);
         let stops = &mut self.stops[Event::Rsp as usize];
         stops.count += 1;
         stops.cycles += time.saturating_sub(self.last_stop) / PROCESSOR;
