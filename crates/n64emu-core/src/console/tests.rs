@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     LocalTime,
     programs::{NOP, ZERO, beq, end_boot, file, store},
-    settings::{CIC, SAVE},
+    settings::{CIC, MEMORY, PAK, REGION, SAVE},
 };
 
 const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];
@@ -19,9 +19,11 @@ fn options() -> Options {
 fn a_value_that_a_setting_does_not_have_is_its_default() {
     let mut options = Options::default();
     assert_eq!((options.region(), options.memory()), (None, 8 << 20));
-    options.settings = vec![2, 1];
+    options.settings[REGION] = 2;
+    options.settings[MEMORY] = 1;
     assert_eq!((options.region(), options.memory()), (Some(Region::Pal), 4 << 20));
-    options.settings = vec![9, 9];
+    options.settings[REGION] = 9;
+    options.settings[MEMORY] = 9;
     assert_eq!((options.region(), options.memory()), (None, 8 << 20));
     assert_eq!(options.value(99), 0);
 }
@@ -103,18 +105,19 @@ fn a_controller_pak_keeps_its_data_while_another_pak_is_in_its_place() {
     let mut console = Console::new(&game, &options).unwrap();
     assert_eq!(console.pak(1), Some(&[1, 2, 3][..]));
     assert_eq!([console.pak(0), console.pak(4)], [None; 2]);
-    let second = FIRST_PAK + 1;
-    assert!(console.set(second, 1));
+    assert!(console.set(PAK, 1));
     let plugged = console.pak(1).unwrap().to_vec();
     assert_eq!((plugged.len(), &plugged[..4]), (0x8000, &[1, 2, 3, 0][..]));
     // The same again changes nothing
     let changes = console.pak_changes(1);
-    assert!(console.set(second, 1));
+    assert!(console.set(PAK, 1));
     assert_eq!(console.pak_changes(1), changes);
-    assert!(console.set(second, 2));
+    // A Rumble Pak in its place, then nothing with Rumble off: the Controller Pak keeps its data
+    assert!(console.set(PAK, 0));
+    console.set_rumble(false);
     assert_eq!(console.pak(1), Some(&plugged[..]));
     // Others wait for a restart, or are not there
-    assert!(!console.set(SAVE, 1) && !console.set(second, 3) && !console.set(99, 0));
+    assert!(!console.set(SAVE, 1) && !console.set(PAK, 2) && !console.set(99, 0));
 }
 
 #[test]
@@ -122,7 +125,7 @@ fn a_state_gives_back_all_the_saves_that_it_replaced() {
     let game = file(&end_boot());
     let mut options = options();
     options.settings[SAVE] = 4;
-    options.settings[FIRST_PAK] = 1;
+    options.settings[PAK] = 1;
     let mut console = Console::new(&game, &options).unwrap();
     let state = console.save_state().unwrap();
     assert_eq!(console.load_state(&state).unwrap(), Loaded::default());

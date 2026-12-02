@@ -7,7 +7,7 @@ use crate::{
     joined::{self, Joined},
     machine::{Batteries, Machine},
     parts::RspCounts,
-    settings::{FIRST_PAK, MEMORY, REGION},
+    settings::{MEMORY, PAK, REGION},
 };
 
 pub use n64_pif::boot::{ChosenBy, Cic, KeptCic};
@@ -214,6 +214,10 @@ pub struct Console {
     /// The game's first 64 bytes, for developers.
     header: [u8; 64],
     own_start: bool,
+    /// The setting `pak`: a Controller Pak in every controller.
+    pak_on: bool,
+    /// The app's Rumble setting ([`Console::set_rumble`]).
+    rumble_on: bool,
     /// **The lists of hot code that the front end gave** ([`Console::use_hot_code`]), kept to be given back, as no recompiler is on yet
     /// to compile them or to make its own. It is in no state.
     hot: Vec<n64_jit::HotList>,
@@ -238,6 +242,8 @@ impl Console {
             paks,
             header,
             own_start: own,
+            pak_on: options.value(PAK) == 1,
+            rumble_on: true,
             hot: Vec::new(),
         };
         // Where Cranelift cannot compile for the host, the interpreter runs alone
@@ -252,7 +258,7 @@ impl Console {
             new.machine.insert(port, Pak::None).map_err(StartError::Save)?;
         }
         for port in 0..4 {
-            new.set_pak(port, options.value(FIRST_PAK + port)).map_err(StartError::Save)?;
+            new.set_pak(port).map_err(StartError::Save)?;
         }
         Ok(new)
     }
@@ -345,20 +351,35 @@ impl Console {
     /// keeps its data, and [`Console::pak`] still gives it.
     pub fn set(&mut self, setting: usize, value: usize) -> bool {
         let Some(of) = SETTINGS.get(setting) else { return false };
-        let port = setting.wrapping_sub(FIRST_PAK);
-        !of.restart && value < of.values.len() && port < 4 && self.set_pak(port, value).is_ok()
+        if of.restart || value >= of.values.len() || setting != PAK {
+            return false;
+        }
+        self.pak_on = value == 1;
+        (0..4).all(|port| self.set_pak(port).is_ok())
     }
 
-    /// Changes the pak of a port to a setting's value. Its own again changes nothing.
-    fn set_pak(&mut self, port: usize, value: usize) -> Result<(), String> {
+    /// **The app's Rumble setting:** on, every controller without a Controller Pak has a Rumble Pak; off, it has nothing. It is on
+    /// until the app says otherwise. The app turns the setting `pak` off when Rumble is turned on, and the other way round.
+    pub fn set_rumble(&mut self, on: bool) {
+        self.rumble_on = on;
+        for port in 0..4 {
+            let _ = self.set_pak(port);
+        }
+    }
+
+    /// Puts into a port what the settings say: the player's Controller Pak for that port when `pak` is on, else a Rumble Pak when
+    /// Rumble is on, else nothing. Its own again changes nothing.
+    fn set_pak(&mut self, port: usize) -> Result<(), String> {
         let has = self.machine.bus.rcp.pif_pak(port);
-        if value == 1 && has.is_some() {
+        if self.pak_on && has.is_some() {
             return Ok(());
         }
-        let pak = match value {
-            1 => Pak::Memory(self.paks[port].clone().unwrap_or_default()),
-            2 => Pak::Rumble,
-            _ => Pak::None,
+        let pak = if self.pak_on {
+            Pak::Memory(self.paks[port].clone().unwrap_or_default())
+        } else if self.rumble_on {
+            Pak::Rumble
+        } else {
+            Pak::None
         };
         if let Some(data) = self.machine.insert(port, pak)? {
             self.paks[port] = Some(data);

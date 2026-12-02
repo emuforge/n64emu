@@ -8,9 +8,6 @@ use n64emu_core::{
 use super::*;
 use crate::KEYS_PUSH;
 
-/// The settings: the first security chip and 4 MiB, so that there is no trial.
-const FIXED: [i32; 2] = [0, 1];
-
 fn cpu_device() -> bool {
     let found = graphics_devices().is_ok_and(|all| all.iter().any(|device| device.cpu));
     if !found {
@@ -22,9 +19,10 @@ fn cpu_device() -> bool {
 /// A game of our own, with the first security chip, 4 MiB and no saves. **The player's time is fixed,** as the save has the clock's time.
 fn game() -> Game {
     let made = file(&end_boot());
-    let mut options = options(&FIXED);
-    // The security chip's setting
-    options.settings[7] = 1;
+    let mut options = options(&[]);
+    // 4 MiB, and the first security chip: settings that a player does not see, by their places
+    options.settings[2] = 1;
+    options.settings[4] = 1;
     options.power_on.time = Some(LocalTime(0));
     let data = Rom::from_file(made.clone()).unwrap().data().to_vec();
     Game::with(&made, data, options, &Start::for_tests(&[])).unwrap()
@@ -42,10 +40,10 @@ fn the_stick_is_the_n64_s_at_its_edges_and_centre_and_a_key_pushes_it_to_80() {
 #[test]
 fn the_settings_are_the_core_s_in_their_order_and_those_not_given_are_their_defaults() {
     // A value that a setting does not have is the core's to refuse: it takes the default then
-    let options = options(&[2, 1, 9]);
-    assert_eq!(options.settings[..3], [2, 1, 9]);
-    let defaults: Vec<usize> = SETTINGS[3..].iter().map(|setting| setting.default).collect();
-    assert_eq!(options.settings[3..], defaults);
+    let options = options(&[1, 9]);
+    assert_eq!(options.settings[..1], [1]);
+    let defaults: Vec<usize> = SETTINGS[1..].iter().map(|setting| setting.default).collect();
+    assert_eq!(options.settings[1..], defaults);
     assert_eq!(options.graphics.device, None, "the first value of the GPU is a CPU device");
 }
 
@@ -106,10 +104,10 @@ fn a_controller_pak_is_the_player_s_and_a_rumble_pak_is_still_until_its_motor_ru
         return;
     }
     let mut game = game();
-    assert_eq!(game.card(0), None, "no pak, and none before");
-    game.set(3, 1);
+    assert_eq!(game.card(0), None, "a Rumble Pak, and no Controller Pak before");
+    game.set(0, 1);
     assert!(game.card(0).is_some_and(|pak| pak.len() == 32 * 1024));
-    game.set(4, 2);
+    game.set(0, 0);
     game.plug(1, true);
     game.step(&[Input::default(); PLAYERS]).unwrap();
     assert!(game.rumbles());

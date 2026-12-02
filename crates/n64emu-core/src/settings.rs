@@ -17,32 +17,29 @@ pub struct Setting {
     pub restart: bool,
 }
 
-const PAKS: &[(&str, &str)] =
-    &[("none", "Nothing"), ("memory", "Controller Pak"), ("rumble", "Rumble Pak")];
-const PAK: Setting = Setting {
-    id: "",
-    name: "",
-    help: "What is plugged into this controller: a Rumble Pak rumbles, a Controller Pak keeps the saves of games that use one",
-    values: PAKS,
-    // A Rumble Pak, as most players want; a game that saves only to a Controller Pak needs one in its controller
-    default: 2,
-    restart: false,
-};
-
-/// Where some settings are, and where those of the four controllers' paks begin.
-pub(crate) const REGION: usize = 0;
-pub(crate) const MEMORY: usize = 1;
-pub(crate) const SAVE: usize = 2;
-pub(crate) const FIRST_PAK: usize = 3;
-pub(crate) const CIC: usize = 7;
-pub(crate) const OWN_START: usize = 8;
+/// Where the settings are.
+pub(crate) const PAK: usize = 0;
+pub(crate) const REGION: usize = 1;
+pub(crate) const MEMORY: usize = 2;
+pub(crate) const SAVE: usize = 3;
+pub(crate) const CIC: usize = 4;
+pub(crate) const OWN_START: usize = 5;
 /// **How many of [`SETTINGS`] a player sees,** from the first: the rest are for developers (`n64emu-dev` sets them by their ids), and keep
-/// their defaults in the app. The security chip is found from the game. Our own start is one: it is always used for 6105 games, whose own boot code cannot run here, and only a
+/// their defaults in the app: the region, the save and the security chip are found from the game, and the memory has the Expansion
+/// Pak. Our own start is one: it is always used for 6105 games, whose own boot code cannot run here, and only a
 /// developer compares a game's own boot code with it.
-pub const PLAYER_SETTINGS: usize = CIC;
+pub const PLAYER_SETTINGS: usize = REGION;
 
 /// All settings, in their order. [`Console::set`](crate::Console::set) takes a place in this list.
 pub const SETTINGS: &[Setting] = &[
+    Setting {
+        id: "pak",
+        name: "Pak",
+        help: "A Controller Pak in every controller, for games that save to one. It turns Rumble off, and Rumble turns it off",
+        values: &[("off", "Off"), ("on", "On")],
+        default: 0,
+        restart: false,
+    },
     Setting {
         id: "region",
         name: "Region",
@@ -74,10 +71,6 @@ pub const SETTINGS: &[Setting] = &[
         default: 0,
         restart: true,
     },
-    Setting { id: "pak1", name: "Player 1", ..PAK },
-    Setting { id: "pak2", name: "Player 2", ..PAK },
-    Setting { id: "pak3", name: "Player 3", ..PAK },
-    Setting { id: "pak4", name: "Player 4", ..PAK },
     Setting {
         id: "cic",
         name: "Security chip",
@@ -159,9 +152,8 @@ mod tests {
             assert!(setting.default < setting.values.len(), "{}", setting.id);
             assert!(SETTINGS[..at].iter().all(|other| other.id != setting.id), "{}", setting.id);
         }
-        let places =
-            [REGION, MEMORY, SAVE, FIRST_PAK, CIC, OWN_START].map(|place| SETTINGS[place].id);
-        assert_eq!(places, ["region", "memory", "save", "pak1", "cic", "own_start"]);
+        let places = [PAK, REGION, MEMORY, SAVE, CIC, OWN_START].map(|place| SETTINGS[place].id);
+        assert_eq!(places, ["pak", "region", "memory", "save", "cic", "own_start"]);
     }
 
     #[test]

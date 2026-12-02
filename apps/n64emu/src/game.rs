@@ -377,6 +377,11 @@ impl App for Game {
         true
     }
 
+    /// What is plugged into the controllers follows the app's Rumble setting ([`Console::set_rumble`]).
+    fn set_rumble(&mut self, on: bool) {
+        self.console.set_rumble(on);
+    }
+
     /// All of the way while a Rumble Pak's motor runs: it is on or off.
     fn rumble(&self, player: usize) -> f32 {
         if self.console.rumbles(player) { 1.0 } else { 0.0 }
