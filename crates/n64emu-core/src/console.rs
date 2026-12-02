@@ -737,7 +737,7 @@ pub(crate) fn black(region: Region, rgba: &mut Vec<u8>) -> Picture {
     rgba.clear();
     rgba.resize(width as usize * height as usize * 4, 0);
     rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|dot| dot[3] = 0xFF);
-    Picture { width, height, field: None }
+    Picture { width, height, field: None, whole: [width, height], at: [0, 0] }
 }
 
 #[cfg(test)]

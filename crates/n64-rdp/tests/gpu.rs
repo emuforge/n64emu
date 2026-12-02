@@ -122,6 +122,15 @@ fn run_at_scale(
                     .picture(&n64_rdp::ViRegisters(*registers), field, &mut memory, &mut rgba)
                     .unwrap();
                 assert_eq!(rgba.len(), picture.width as usize * picture.height as usize * 4);
+                // Only what the VI shows, inside of the whole picture, and every dot has alpha 255.
+                let [x, y] = picture.at;
+                assert!(
+                    x + picture.width <= picture.whole[0] && y + picture.height <= picture.whole[1]
+                );
+                assert!(
+                    rgba.as_chunks::<4>().0.iter().all(|dot| dot[3] == 255),
+                    "a dot is not opaque"
+                );
                 sums.push(checksum(&rgba));
                 if scale > 1 {
                     let registers = n64_rdp::ViRegisters(*registers);
