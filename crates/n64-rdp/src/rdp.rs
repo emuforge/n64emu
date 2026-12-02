@@ -471,6 +471,20 @@ impl Rdp {
         self.renderer.compiler.ahead(crate::compile::parse(list));
     }
 
+    /// **For developers:** starts (and empties) or stops measuring the GPU's time in each pass, with timestamps. It changes no result. A device
+    /// whose queue has no timestamps measures nothing.
+    pub fn time_passes(&mut self, on: bool) {
+        self.renderer.gpu().time_passes(on);
+    }
+
+    /// **For developers:** the GPU's time in each pass since [`Rdp::time_passes`]: its name, milliseconds and how often, or nothing.
+    /// "between" is the time between batches in one submission, which is nearly none.
+    #[must_use]
+    pub fn pass_times(&self) -> Vec<(String, f64, u64)> {
+        let times = self.renderer.gpu().pass_times().unwrap_or_default();
+        times.into_iter().map(|(name, (ns, count))| (name.to_string(), ns / 1e6, count)).collect()
+    }
+
     /// For tests: gives the binning shader room for fewer squares, so that a batch can have too many.
     ///
     /// # Errors

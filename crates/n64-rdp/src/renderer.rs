@@ -581,6 +581,7 @@ impl Renderer {
         let binning = self.pipeline(Shader::Binning(self.squares))?;
         let load = self.pipeline(Shader::Load)?;
         let mut recorder = self.recorder()?;
+        recorder.mark("between");
         self.fill_with_poison(&mut recorder)?;
         let buffer = self.data.clone();
         self.copy_up(&mut recorder, &upload, &data, &buffer)?;
@@ -588,6 +589,7 @@ impl Renderer {
         if let Some(up) = &up {
             self.sync_scaled(&mut recorder, up, &image, 0)?;
         }
+        recorder.mark("upload");
         let part = |i: usize| Part(&buffer, places[i].clone());
         let [
             triangles,
@@ -645,6 +647,7 @@ impl Renderer {
             recorder.run(&load, &sets, &bytes(&[loaded as u32]), groups)?;
         }
         recorder.barrier();
+        recorder.mark("spans_binning_loads");
 
         if draws {
             // New states of a batch are compiled side by side.
@@ -681,6 +684,7 @@ impl Renderer {
                 recorder.run(&pipeline, &sets, &[], Groups::Indirect(&self.counts, i * 16))?;
             }
             recorder.barrier();
+            recorder.mark("rasterize");
 
             // Pass 1 reads memory as it was before the batch, and writes only color. Pass 2 does the same, and writes only depth.
             let passes: &[u32] = if batch.overlaps() {
@@ -748,6 +752,7 @@ impl Renderer {
                 recorder.barrier();
             }
             self.clear_counts(&mut recorder)?;
+            recorder.mark("depth_blend");
             // Where color and depth overlap, nothing is drawn upscaled: the next sync takes the exact result.
             if let Some(up) = &up
                 && passes == [0]
@@ -755,6 +760,8 @@ impl Renderer {
                 self.sync_scaled(&mut recorder, up, &image, 1)?;
                 let parts = Parts { buffer: &buffer, places: &places, tmem: &tmem };
                 self.draw_scaled(&mut recorder, batch, up, &parts)?;
+                recorder.barrier();
+                recorder.mark("upscaled");
             }
         }
         recorder.barrier();
@@ -1021,6 +1028,7 @@ impl Renderer {
             self.recorder = Some(recorder);
         }
         let mut recorder = self.recorder()?;
+        recorder.mark("between");
         let host = self.host(written.len() * (PAGE_BYTES + PAGE_PAIRS) + 4)?;
         let pairs = written.len() * PAGE_BYTES;
         let mark = pairs + written.len() * PAGE_PAIRS;
@@ -1044,6 +1052,7 @@ impl Renderer {
             done += count;
         }
         recorder.barrier();
+        recorder.mark("copy_back");
         self.recorder = Some(recorder);
         self.submit()?;
         self.wait()?;

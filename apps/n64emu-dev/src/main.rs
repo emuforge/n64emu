@@ -40,6 +40,7 @@
 //! | `--screenshot FRAME:PATH` | writes the picture after that frame to a PNG file, for a person to look at. It is the only thing that shows the game's own output |
 //! | `--scale 1\|2\|4` | draws everything a second time at that scale, as the RDP's extra beside the exact picture (`docs/hw/rdp.md`). Nothing exact changes |
 //! | `--screenshot-scaled FRAME:PATH` | writes the picture at that scale after that frame to a PNG file, for a person to look at |
+//! | `--gpu-times` | measures the GPU's time in each of the RDP's passes with timestamps, and prints `gpu_pass NAME MS COUNT` at the end |
 //! | `--scaled-pictures` | makes the picture at that scale after each frame, to time it |
 //! | `--shader-list PATH` | compiles the RDP's shaders in that file ahead, if it is there, and writes the list of those that the run used to it at the end |
 //! | `--entry` | runs to that place first, prints its `entry` line, and goes on from there |
@@ -95,6 +96,7 @@ struct Run {
     screenshots: Vec<(u64, String)>,
     shader_list: Option<String>,
     scale: u32,
+    gpu_times: bool,
     scaled_pictures: bool,
     scaled_screenshots: Vec<(u64, String)>,
 }
@@ -109,7 +111,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -146,6 +148,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         screenshots: Vec::new(),
         shader_list: None,
         scale: 1,
+        gpu_times: false,
         scaled_pictures: false,
         scaled_screenshots: Vec::new(),
     };
@@ -163,6 +166,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--shader-list" => run.shader_list = Some(value(&mut at, argument)?),
             "--scale" => run.scale = number(&value(&mut at, argument)?)? as u32,
             "--scaled-pictures" => run.scaled_pictures = true,
+            "--gpu-times" => run.gpu_times = true,
             "--screenshot-scaled" => {
                 let value = value(&mut at, argument)?;
                 let (frame, path) =
@@ -587,6 +591,7 @@ fn main() -> ExitCode {
     {
         console.compile_ahead(&list);
     }
+    console.time_rdp_passes(run.gpu_times);
     if let Err(why) = console.set_render_scale(run.scale) {
         println!("result scale {why}");
         return ExitCode::from(1);
@@ -706,6 +711,9 @@ fn main() -> ExitCode {
         println!("memory_hash start {start:#x} bytes {} hash {:016x}", part.len(), hash(part));
     }
     println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
+    for (name, ms, count) in console.rdp_pass_times() {
+        println!("gpu_pass {name} {ms:.1} {count}");
+    }
     if let Some(path) = &run.shader_list
         && let Err(why) = std::fs::write(path, console.shader_list())
     {

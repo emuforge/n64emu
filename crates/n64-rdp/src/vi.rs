@@ -310,6 +310,7 @@ impl Vi {
         let needed = pages(&needed, renderer.size());
         let upload = renderer.changed(memory, &needed, &needed);
         let mut recorder = renderer.recorder()?;
+        recorder.mark("between");
         if let Some(value) = renderer.poison {
             for buffer in [&raw, &aa, &divot, &result, &lines] {
                 recorder.fill(buffer, value)?;
@@ -321,6 +322,7 @@ impl Vi {
             renderer.sync_scaled(&mut recorder, up, &[frame.reads(renderer.size())], 0)?;
             recorder.barrier();
         }
+        recorder.mark("vi_upload");
 
         let numbers = |list: &[i32]| list.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         let groups = |[x, y]: [i32; 2], wide: i32| {
@@ -358,16 +360,19 @@ impl Vi {
         let sets = [all(&raw), all(from), all(hidden)];
         recorder.run(&stage, &[&sets], &push, groups(raw_size, 16))?;
         recorder.barrier();
+        recorder.mark("vi_extract");
 
         let stage = fetch;
         let push = numbers(&[2, 2, raw_size[0], raw_size[1], aa_size[0], aa_size[1]]);
         recorder.run(&stage, &[&[all(&raw), all(&aa)]], &push, groups(aa_size, 8))?;
         recorder.barrier();
+        recorder.mark("vi_fetch");
 
         let (source, source_size) = if let Some(stage) = divot_stage {
             let push = numbers(&[aa_size[0], aa_size[1], divot_size[0], divot_size[1]]);
             recorder.run(&stage, &[&[all(&aa), all(&divot)]], &push, groups(divot_size, 8))?;
             recorder.barrier();
+            recorder.mark("vi_divot");
             (&divot, divot_size)
         } else {
             (&aa, aa_size)
@@ -403,9 +408,12 @@ impl Vi {
         ];
         recorder.run(&stage, &[&sets], &push, groups([WIDTH * factor, height * factor], 8))?;
         recorder.barrier();
+        recorder.mark("vi_scale");
 
         let host = renderer.host(last * 4)?;
         recorder.copy(&result, 0, &host, 0, last * 4)?;
+        recorder.barrier();
+        recorder.mark("vi_copy");
         renderer.give_back(recorder);
         renderer.submit()?;
         renderer.wait()?;

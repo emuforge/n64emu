@@ -261,6 +261,12 @@ pub(crate) trait Rdp: Kept {
     ) -> Result<Picture, String> {
         self.picture(registers, field, rgba)
     }
+    /// **For developers:** measures the GPU's time in each pass, or stops.
+    fn time_passes(&mut self, _on: bool) {}
+    /// What was measured: name, milliseconds, how often.
+    fn pass_times(&self) -> Vec<(String, f64, u64)> {
+        Vec::new()
+    }
     /// The shaders that were used, for a front end to keep. An RDP without shaders has none.
     fn shader_list(&self) -> Vec<u8> {
         Vec::new()

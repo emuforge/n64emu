@@ -500,6 +500,17 @@ impl Console {
         crate::parts::Rdp::compile_ahead(&mut self.machine.bus.rcp.memory.rdp, list);
     }
 
+    /// **For developers:** measures the GPU's time in each of the RDP's passes, or stops. It changes no result.
+    pub fn time_rdp_passes(&mut self, on: bool) {
+        crate::parts::Rdp::time_passes(&mut self.machine.bus.rcp.memory.rdp, on);
+    }
+
+    /// **For developers:** what was measured: each pass's name, milliseconds and how often.
+    #[must_use]
+    pub fn rdp_pass_times(&self) -> Vec<(String, f64, u64)> {
+        crate::parts::Rdp::pass_times(&self.machine.bus.rcp.memory.rdp)
+    }
+
     /// **For developers:** how the core used the RDP since the console was made.
     #[must_use]
     pub fn rdp_counts(&self) -> crate::RdpCounts {

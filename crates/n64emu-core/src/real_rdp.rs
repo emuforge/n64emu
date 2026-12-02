@@ -270,6 +270,14 @@ impl parts::Rdp for RealRdp {
         Ok(Picture { width, height, field })
     }
 
+    fn time_passes(&mut self, on: bool) {
+        self.rdp.time_passes(on);
+    }
+
+    fn pass_times(&self) -> Vec<(String, f64, u64)> {
+        self.rdp.pass_times()
+    }
+
     fn shader_list(&self) -> Vec<u8> {
         self.rdp.shader_list()
     }
