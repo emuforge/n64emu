@@ -106,11 +106,14 @@ pub enum Kind {
     Trap,
     /// Anything else (reserved instructions, CP2).
     Other,
+    /// An instruction that is compiled, but the words that it fetches are not in the cache (or not in the window), so the interpreter
+    /// runs it, with its miss.
+    Fetch,
 }
 
 impl Kind {
     /// All of them, in the order of their numbers.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Float,
         Self::MultiplyDivide,
         Self::FloatMemory,
@@ -119,6 +122,7 @@ impl Kind {
         Self::PartialMemory,
         Self::Trap,
         Self::Other,
+        Self::Fetch,
     ];
 
     /// Its name in the counters.
@@ -133,6 +137,7 @@ impl Kind {
             Self::PartialMemory => "partial_memory",
             Self::Trap => "trap",
             Self::Other => "other",
+            Self::Fetch => "fetch",
         }
     }
 
@@ -140,6 +145,9 @@ impl Kind {
     #[must_use]
     pub const fn of(word: u32) -> Self {
         let i = Instruction(word);
+        if !matches!(classify(word), Op::Interpret) {
+            return Self::Fetch;
+        }
         match i.opcode() {
             0x00 => match i.function() {
                 0x18..=0x1F => Self::MultiplyDivide,

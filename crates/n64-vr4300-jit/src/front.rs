@@ -4,9 +4,10 @@
 //! - **Keys** are physical addresses in kseg0 with the address mode ([`crate::plan::key`]). Where compiled code may not start (a delay
 //!   slot, another segment, another mode, an access that waits: [`Vr4300::block_entry`]), the key is [`NOWHERE`], which the dispatcher
 //!   leaves to the interpreter.
-//! - **A unit's source** is the window of 4 KB that the key is in, with the words of the lines that the instruction cache has there, and
-//!   [`NOT_CACHED`] for the others. So any key in the window finds the same unit while the cache has the same lines, and a unit gets the
-//!   entries of all keys that were wanted in it.
+//! - **A unit's source** is the window of 4 KB that the key is in, with the words of the lines that its blocks use, and [`NOT_CACHED`]
+//!   for all others. A key where a block of a unit that was made before starts gets that unit's source again while the cache has that
+//!   block's lines with the same words, so that `n64-jit` finds the unit by its words and enters it there, instead of making another one
+//!   that overlaps it. The unit's other blocks check their own lines when they run.
 //! - **Lines are checked by their words:** each line's words get a number of this recompiler's own ([`Owners`]). When a unit is looked for,
 //!   the lines of its window are compared with the cache again before the next step of the interpreter, and get their numbers in the
 //!   processor ([`Vr4300::set_line_owner`]). A line that is written loses it, and its blocks leave with [`Stop::Changed`] until it has
@@ -64,7 +65,7 @@ pub struct FrontCounts {
     /// Exits for the interpreter, by [`Reason`] (by its number less 1).
     pub reasons: [u64; 5],
     /// Instructions that are not compiled, by [`Kind`], where a unit exited for one (also in a delay slot).
-    pub kinds: [u64; 8],
+    pub kinds: [u64; 9],
     /// Compiled instructions that took the interpreter's slow way: arithmetic (an overflow), loads, stores and branches (a fetch that the
     /// cache did not have there).
     pub slow: [u64; 4],
@@ -79,6 +80,11 @@ pub struct Front<B: Bus> {
     calls: Calls<Self>,
     owners: Owners,
     pending: Vec<Pending>,
+    /// The sources that were made, and for each key where one of their blocks starts, those that have it.
+    sources: Vec<Source>,
+    starts: HashMap<u64, Vec<(usize, Vec<usize>)>>,
+    /// The keys inside blocks of those units, but for their starts.
+    inside: std::collections::HashSet<u64>,
     /// What it counted.
     pub counts: FrontCounts,
     _bus: PhantomData<fn(&mut B)>,
@@ -96,6 +102,9 @@ impl<B: Bus> Default for Front<B> {
             calls: Calls::new(&[branched_back::<B>]),
             owners: Owners::default(),
             pending: Vec::new(),
+            sources: Vec::new(),
+            starts: HashMap::new(),
+            inside: std::collections::HashSet::new(),
             counts: FrontCounts::default(),
             _bus: PhantomData,
         }
@@ -127,6 +136,16 @@ fn window_words(state: &Vr4300, window: u32) -> Vec<u32> {
         }
     }
     words
+}
+
+/// Whether the cache has these lines of a source (by their numbers in its window) with its words.
+fn lines_are_cached(state: &Vr4300, source: &Source, lines: &[usize]) -> bool {
+    let (window, _) = window_of(source);
+    lines.iter().all(|&line| {
+        let physical = window + 32 * line as u32;
+        let chunk = source.words.get(8 * line..8 * line + 8).unwrap_or(&[]);
+        state.cached_line(kseg0(physical), physical).is_some_and(|found| found[..] == *chunk)
+    })
 }
 
 /// The window and the address mode of a source.
@@ -168,13 +187,43 @@ impl<B: Bus> FrontEnd for Front<B> {
         }
         let (physical, wide) = from_key(wanted);
         let window = physical & !(WINDOW - 1);
-        let words = window_words(state, window);
-        // Nothing to make if nothing can be compiled there.
-        let root = (physical - window) as usize / 4;
-        Unit::new(window, words.clone(), &[root])?;
-        // The lines get their owners before the next step, if the cache still has them then.
+        // A unit that has a block here, whose lines the cache has with the same words: its source, so that it is found again. Its other
+        // blocks check their own lines when they run.
+        let known = self.starts.get(&wanted).and_then(|known| {
+            known
+                .iter()
+                .rev()
+                .map(|(at, lines)| (&self.sources[*at], lines))
+                .find(|(source, lines)| lines_are_cached(state, source, lines))
+                .map(|(source, _)| source)
+        });
+        let source = match known {
+            Some(source) => source.clone(),
+            // Inside a block of a unit, after it left for the interpreter in its middle: the interpreter goes on to the next block.
+            None if self.inside.contains(&wanted) && !self.starts.contains_key(&wanted) => return None,
+            None => {
+                let root = (physical - window) as usize / 4;
+                let plan = Unit::new(window, window_words(state, window), &[root])?;
+                let source = plan.source(wide);
+                let at = self.sources.len();
+                for block in &plan.blocks {
+                    let mut lines = block.lines.clone();
+                    lines.extend([block.start / 8, (block.start + 1) / 8]);
+                    lines.sort_unstable();
+                    lines.dedup();
+                    let place = key(window + 4 * block.start as u32, wide);
+                    self.starts.entry(place).or_default().push((at, lines));
+                    for inside in block.start + 1..block.start + block.length {
+                        self.inside.insert(key(window + 4 * inside as u32, wide));
+                    }
+                }
+                self.sources.push(source.clone());
+                source
+            }
+        };
+        // Its lines get their owners before the next step, if the cache still has them then.
         self.pending.clear();
-        for (line, chunk) in words.chunks(8).enumerate() {
+        for (line, chunk) in source.words.chunks(8).enumerate() {
             if chunk.iter().any(|&word| word != NOT_CACHED) {
                 let physical = window + 32 * line as u32;
                 let words: [u32; 8] = chunk.try_into().unwrap_or([0; 8]);
@@ -182,15 +231,15 @@ impl<B: Bus> FrontEnd for Front<B> {
                 self.pending.push(Pending { physical, words, owner });
             }
         }
-        Some(Source { space: 0, address: u64::from(window), mode: u32::from(wide), words: words.into() })
+        Some(source)
     }
 
     fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
         let (window, wide) = window_of(source);
-        let (physical, _) = from_key(wanted);
-        let root = physical.wrapping_sub(window) as usize / 4;
+        let index = |key: u64| from_key(key).0.wrapping_sub(window) as usize / 4;
+        let root = (source.address as u32).wrapping_sub(window) as usize / 4;
         let mut keys = vec![wanted];
-        if let Some(plan) = Unit::new(window, source.words.to_vec(), &[root]) {
+        if let Some(plan) = Unit::new(window, source.words.to_vec(), &[index(wanted), root]) {
             keys.extend(
                 plan.blocks
                     .iter()
