@@ -1,8 +1,5 @@
 //! n64emu's standalone mode. **The app is forge's** (`forge-app`): this says what the Nintendo 64 is, and joins its core to it
-//! through a thin layer ([`game`]).
-//!
-//! **What forge-app does not have yet is marked `GAP`** here and in `docs/status.md`, with what the N64 needs from it. This crate
-//! does not work around it beyond what it has to, and changes nothing in forge.
+//! through a thin layer ([`game`]). It changes nothing in forge.
 #![forbid(unsafe_code)]
 
 mod game;
@@ -10,31 +7,25 @@ mod game;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
-use forge_app::standalone::{self, Button, Emulator, Setting, Values};
+use forge_app::standalone::{self, Axis, Button, Emulator, Setting, Values};
 use n64emu_core::{SETTINGS, graphics_devices};
 
 const fn button(name: &'static str, pad: &'static str) -> Button {
     Button { name, pad }
 }
 
-/// **The controller as forge-app can have it.** Each is a bit of what is held, in this order ([`game::pad`] turns them into the
-/// core's).
-///
-/// - A, B, Z, Start, L and R are where the core's [`BUTTONS`](n64emu_core::BUTTONS) say.
-/// - **GAP (stick):** forge-app has no analog axes, so the stick is four buttons that push it all the way. They are `up`, `down`, `left`
-///   and `right`, which forge gives the gamepad's left stick and D-pad, and the arrows and W A S D.
-/// - **GAP (right stick):** the C buttons are on the right stick by position, which forge's gamepads do not have. They have I K J L on the
-///   keyboard, and nothing on a gamepad until one is chosen in the Controls page.
-/// - **GAP (16 buttons):** so the D-pad does not fit, and is four more keys of the keyboard ([`game::DPAD_KEYS`]).
+/// **The controller's buttons, in the order of the core's [`BUTTONS`](n64emu_core::BUTTONS),** so that what forge holds is the core's
+/// bits as they are. Each is where the core's default says, in forge's names: the D-pad is the gamepad's D-pad and the arrows, and the C
+/// buttons are the right stick's directions and I K J L.
 pub static BUTTONS: [Button; 14] = [
     button("a", "south"),
     button("b", "west"),
     button("z", "l2"),
     button("start", "start"),
-    button("stick_up", "up"),
-    button("stick_down", "down"),
-    button("stick_left", "left"),
-    button("stick_right", "right"),
+    button("up", "up"),
+    button("down", "down"),
+    button("left", "left"),
+    button("right", "right"),
     button("l", "l1"),
     button("r", "r1"),
     button("c_up", "right_up"),
@@ -43,26 +34,32 @@ pub static BUTTONS: [Button; 14] = [
     button("c_right", "right_right"),
 ];
 
+/// **How far a key pushes the stick:** 80 of the 127 of each way. n64brew's Joybus Protocol page gives each axis as a signed byte, "even
+/// though a standard controller may not reach the full range". That a real stick reaches about 80 is from an agent's training, and was not
+/// measured: **a guess.** In forge's units, where 256 is one of the N64's ([`game::stick`]).
+pub(crate) const KEYS_PUSH: i16 = 80 * 256;
+
+/// The stick: the gamepad's left stick, and W A S D.
+pub static AXES: [Axis; 2] = [
+    Axis { names: ["stick_left", "stick_right"], pad: "left_x", keys: KEYS_PUSH },
+    Axis { names: ["stick_down", "stick_up"], pad: "left_y", keys: KEYS_PUSH },
+];
+
 /// The names of the Vulkan devices, as the setting for the GPU lists them after its first value.
 pub(crate) static DEVICES: OnceLock<Vec<String>> = OnceLock::new();
 
-/// **How many of the core's settings are in the menu,** from the first: all but the paks of controllers 2 to 4. **GAP (16 rows):**
-/// forge's menu has at most 16 rows, and 10 of them are forge's own. Only the first controller is plugged in for now (GAP: controllers), so
-/// the others' paks would change nothing that a game sees. They keep the core's defaults.
-pub(crate) const SHOWN: usize = 5;
-
-/// The GPU's setting comes after the core's that are shown.
-pub(crate) const GPU: usize = SHOWN;
+/// The GPU's setting comes after all of the core's.
+pub(crate) const GPU: usize = SETTINGS.len();
 
 /// What the GPU's setting has first. It is the default: a device of the CPU type.
 const CPU: &str = "CPU (slow, the default)";
 
 /// **The core's settings, as forge-app has them,** and the GPU after them. Their names in the file are the core's ids, and their values
-/// the core's names for players. **GAP (run-time values):** forge-app takes them only as `'static` data, and the names of the
-/// devices are known only when the app runs, so the list is made once at the start and kept for the whole run.
+/// the core's names for players. The devices are known only when the app runs, so the list is made once at the start and kept for the
+/// whole run, as forge-app says.
 fn settings(devices: &[String]) -> Vec<Setting> {
     let leak = |names: Vec<&'static str>| -> &'static [&'static str] { names.leak() };
-    let mut all: Vec<Setting> = SETTINGS[..SHOWN]
+    let mut all: Vec<Setting> = SETTINGS
         .iter()
         .map(|setting| Setting {
             name: setting.id,
@@ -85,11 +82,12 @@ fn settings(devices: &[String]) -> Vec<Setting> {
 }
 
 const HELP: &str = "\
-Keys: arrows or W A S D (the stick, pushed all the way), Z (A), C (B), Q (Z),
-      1 (L), 2 (R), Enter (start), I J K L (C buttons), T G F H (D-pad)
-Gamepad: left stick or D-pad (the stick, pushed all the way), bottom button (A),
-      left button (B), left trigger (Z), shoulders (L and R), start.
-      The C buttons have no gamepad button until one is chosen in Controls.
+Keys: W A S D (the stick), arrows (D-pad), Z (A), C (B), Q (Z), 1 (L), 2 (R),
+      Enter (start), I J K L (C buttons), F9 (the console's reset button)
+Gamepad: left stick (the stick), D-pad, bottom button (A), left button (B),
+      left trigger (Z), shoulders (L and R), start, right stick (C buttons).
+      A Rumble Pak rumbles the gamepad.
+Controller Paks are the player's own, one for each port, whatever game is played.
 The GPU setting chooses the Vulkan device of the RDP. The first value, a device
 that runs on the CPU, is the default.";
 
@@ -108,7 +106,7 @@ fn main() -> ExitCode {
         buttons: &BUTTONS,
         settings: settings(&devices).leak(),
         help: HELP,
-        load: |game, settings| Ok(Box::new(game::Game::load(game, settings)?)),
+        load: |game, start| Ok(Box::new(game::Game::load(game, start)?)),
     }));
     let _ = DEVICES.set(devices);
     standalone::main(emulator)
@@ -116,14 +114,15 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use n64emu_core::BUTTONS as CORE;
+
     use super::*;
 
     #[test]
-    fn the_settings_are_the_core_s_in_its_order_and_the_gpu_after_them() {
+    fn the_settings_are_all_of_the_core_s_in_its_order_and_the_gpu_after_them() {
         let all = settings(&["A GPU".into()]);
         assert_eq!(all.len(), GPU + 1);
-        assert_eq!(SETTINGS[SHOWN - 1].id, "pak1");
-        for (setting, core) in all.iter().zip(&SETTINGS[..SHOWN]) {
+        for (setting, core) in all.iter().zip(SETTINGS) {
             assert_eq!(
                 (setting.name, setting.label, setting.at_reset),
                 (core.id, core.name, core.restart)
@@ -135,7 +134,22 @@ mod tests {
         let Values::Choice(gpus) = all[GPU].values else { panic!("gpu") };
         assert_eq!(gpus, [CPU, "A GPU"]);
         assert_eq!((all[GPU].default, all[GPU].at_reset), (0, true));
-        // forge's menu: Resume, its own 5, these, Controls, Save states, Reset and Quit, and at most 16 rows
-        assert!(1 + 5 + all.len() + 4 <= 16);
+    }
+
+    #[test]
+    fn the_buttons_are_the_core_s_in_its_order_where_its_defaults_say() {
+        assert_eq!(BUTTONS.len(), CORE.len());
+        for (button, core) in BUTTONS.iter().zip(CORE) {
+            assert_eq!(button.name, core.id);
+            // The core names the right stick's directions by their axis, with up below zero as on most gamepads
+            let pad = match core.default {
+                "right_y-" => "right_up",
+                "right_y+" => "right_down",
+                "right_x-" => "right_left",
+                "right_x+" => "right_right",
+                other => other,
+            };
+            assert_eq!(button.pad, pad, "{}", core.id);
+        }
     }
 }

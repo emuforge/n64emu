@@ -1,55 +1,40 @@
 //! **The thin layer between n64emu's core and forge-app.** It turns what is held into the console's controller, the core's settings into
-//! [`Options`], its saves into one file, and its fields into whole pictures ([`Weaver`]). It decides nothing about the console.
+//! [`Options`], and its fields into whole pictures ([`Weaver`]). It decides nothing about the console.
 //!
-//! Where forge-app's interface does not fit the core, it is marked `GAP`, with what is done until forge has it:
-//!
-//! - **GAP (saves before the start):** the core takes its saves when it is made, as the security chip that a trial found is kept in them,
-//!   and forge gives them after `load`. So the console is made when they come ([`Game::load_battery`]), or when it is first used.
-//! - **GAP (player's saves):** Controller Paks are kept in the game's save, with the cartridge's.
-//! - **GAP (`&self` pictures, failures):** the core's picture needs `&mut`, so the console is in a `RefCell`. A frame, picture or state that
-//!   fails cannot be said to forge: it is logged, and the console stops ([`Game::save_state`] says what a state is then).
-//! - **GAP (rumble, controllers, reset button):** the core says when a Rumble Pak's motor runs, which goes nowhere. Only the first
-//!   controller is plugged in. forge's reset turns the console off and on.
-
-use std::cell::RefCell;
+//! - **Saves:** the game's save is the core's [`Console::battery`]. **Controller Paks are the player's own,** one for each port, whatever game
+//!   is played: forge keeps them as the player's saves ([`App::card`]).
+//! - **A save of an older build** had the paks in the game's save. Such a pak becomes the player's own for its port when that port has
+//!   none yet. When it has one that differs, the console does not start, and both files are left as they are, so that the player chooses.
+//! - The console is made once, with all of them ([`Start`]).
 
 use forge_app::clock::local_time;
 use forge_app::files::game_id;
-use forge_app::standalone::{Console as App, PLAYERS};
+use forge_app::standalone::{AXES, Axis, Console as App, Input, PLAYERS, Start};
 use forge_state::{StateIo, Stateful};
 use n64_cart::Rom;
-use n64emu_core::{Console, LocalTime, Options, Pad, SETTINGS, SOUND_RATE, Weaver};
+use n64emu_core::{Console, LocalTime, Options, Pad, SETTINGS, SOUND_RATE, StartError, Weaver};
 
-use crate::{DEVICES, GPU, SHOWN};
+use crate::{DEVICES, GPU};
 
-/// **How far the stick is pushed when a button pushes it,** for each axis. n64brew's Joybus Protocol page gives each axis as a signed byte,
-/// "even though a standard controller may not reach the full range". That a real stick reaches about 80 is from an agent's training, and was
-/// not measured: a guess, until forge has axes (GAP).
-pub(crate) const PUSHED: i8 = 80;
-
-/// The keys of the D-pad, up, down, left and right. **GAP (16 buttons):** they are not in the Controls page.
-pub(crate) const DPAD_KEYS: [&str; 4] = ["KeyT", "KeyG", "KeyF", "KeyH"];
-
-/// The core's controller from what forge holds for one player ([`crate::BUTTONS`]' order), and the D-pad's keys (bits 0 to 3).
-pub(crate) fn pad(held: u16, dpad: u16) -> Pad {
-    // A, B, Z and Start are the core's first four, and L, R and the C buttons its 8 to 13, as here
-    let buttons = held & 0x000F | held & 0x3F00 | (dpad & 0xF) << 4;
-    let axis = |less: u16, more: u16| match (held & less != 0, held & more != 0) {
-        (true, false) => -PUSHED,
-        (false, true) => PUSHED,
-        _ => 0,
-    };
-    Pad { buttons, x: axis(1 << 6, 1 << 7), y: axis(1 << 5, 1 << 4) }
+/// The N64's stick from forge's axis, which is -32767 to 32767: 256 of forge's are one of the N64's. **The N64's range is -128 to 127**
+/// (n64brew, Joybus Protocol). This gives -127 to 127, the same for both ways, so -128 is never given.
+pub(crate) fn stick(axis: i16) -> i8 {
+    (axis / 256) as i8
 }
 
-/// What the app keeps for a game: the core's save, and the Controller Pak of each port that ever had one.
+/// The core's controller from what forge holds for one player. The buttons are in the core's order already ([`crate::BUTTONS`]).
+pub(crate) fn pad(input: &Input) -> Pad {
+    Pad { buttons: input.buttons as u16, x: stick(input.axes[0]), y: stick(input.axes[1]) }
+}
+
+/// What the app kept for a game before the Controller Paks were the player's own: the core's save, and the pak of each port that had one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Kept {
-    battery: Vec<u8>,
-    paks: [Option<Vec<u8>>; 4],
+pub(crate) struct Older {
+    pub(crate) battery: Vec<u8>,
+    pub(crate) paks: [Option<Vec<u8>>; 4],
 }
 
-impl Stateful for Kept {
+impl Stateful for Older {
     fn state(&mut self, io: &mut StateIo) {
         let Self { battery, paks } = self;
         io.section(*b"N64S", 1, |io, _| {
@@ -65,132 +50,146 @@ impl Stateful for Kept {
     }
 }
 
-impl Kept {
-    fn write(mut self) -> Vec<u8> {
+impl Older {
+    /// It, if the save is one.
+    fn read(bytes: &[u8]) -> Option<Self> {
+        if forge_state::check(bytes).ok()? != [*b"N64S"] {
+            return None;
+        }
+        let mut older = Self::default();
+        let mut io = StateIo::load(bytes.to_vec());
+        older.state(&mut io);
+        io.failed().is_none().then_some(older)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write(mut self) -> Vec<u8> {
         let mut io = StateIo::save();
         self.state(&mut io);
         io.into_bytes()
     }
-
-    fn read(bytes: &[u8]) -> Result<Self, String> {
-        if forge_state::check(bytes)? != [*b"N64S"] {
-            return Err("this is not a save of n64emu's app".into());
-        }
-        let mut kept = Self::default();
-        let mut io = StateIo::load(bytes.to_vec());
-        kept.state(&mut io);
-        io.failed().map_or(Ok(kept), |why| Err(why.into()))
-    }
 }
 
-/// The picture, and what makes whole pictures of fields.
-#[derive(Default)]
-struct Shown {
-    field: Vec<u8>,
-    weaver: Weaver,
+/// What the game's save and each port's pak are, from what was kept. A save of an older build gives its paks to the ports that have none.
+///
+/// # Errors
+/// An older save has a pak for a port whose own differs: that port.
+pub(crate) type Saves = (Option<Vec<u8>>, [Option<Vec<u8>>; 4]);
+
+/// See [`Saves`].
+pub(crate) fn saves(
+    battery: Option<Vec<u8>>,
+    mut paks: [Option<Vec<u8>>; 4],
+) -> Result<Saves, usize> {
+    let Some(older) = battery.as_deref().and_then(Older::read) else { return Ok((battery, paks)) };
+    for (port, (pak, before)) in paks.iter_mut().zip(older.paks).enumerate() {
+        match (pak.as_ref(), before) {
+            (Some(now), Some(before)) if *now != before => return Err(port),
+            (None, Some(before)) => *pak = Some(before),
+            _ => {}
+        }
+    }
+    let battery = Some(older.battery).filter(|battery| !battery.is_empty());
+    Ok((battery, paks))
 }
 
 /// A game in the console, as forge-app has it.
 pub(crate) struct Game {
-    file: Vec<u8>,
     /// The game's data in the console's byte order. Its id is made from it.
     data: Vec<u8>,
-    options: Options,
-    console: RefCell<Option<Console>>,
-    /// Why the console stopped. Then it runs no frames until a state is loaded.
-    failed: RefCell<Option<String>>,
-    /// What [`App::battery`] gives, and the numbers of changes that it is from.
-    kept: Vec<u8>,
-    changes: Option<(u64, [u64; 4])>,
-    /// The last state that was good, so that one can always be given ([`Game::save_state`]).
-    last_good: RefCell<Vec<u8>>,
-    shown: RefCell<Shown>,
+    pub(crate) console: Console,
+    /// What [`App::battery`] gives, and the number of changes that it is from.
+    battery: Vec<u8>,
+    changes: u64,
+    field: Vec<u8>,
+    weaver: Weaver,
     sound: Vec<i16>,
-    frame: u64,
-    dpad: u16,
+    pub(crate) frame: u64,
+    /// The reset button is let go after the next frame.
+    let_go: bool,
 }
 
 impl Game {
-    /// Reads the game, and makes nothing yet (GAP: saves before the start).
-    pub(crate) fn load(file: &[u8], settings: &[i32]) -> Result<Self, String> {
+    /// Makes the console once, with the settings and saves that [`Start`] has.
+    pub(crate) fn load(file: &[u8], start: &Start) -> Result<Self, String> {
         let data = Rom::from_file(file.to_vec()).map_err(|why| why.0)?.data().to_vec();
-        let mut options = Options { game: game_id(&data), ..Options::default() };
-        for (at, value) in options.settings.iter_mut().enumerate().take(SHOWN) {
-            *value = settings
-                .get(at)
-                .and_then(|&value| usize::try_from(value).ok())
-                .unwrap_or(SETTINGS[at].default);
-        }
-        let gpu = settings.get(GPU).and_then(|&value| usize::try_from(value).ok()?.checked_sub(1));
-        options.graphics.device = gpu.and_then(|at| DEVICES.get()?.get(at).cloned());
+        let mut options = options(start.settings());
+        options.game = game_id(&data);
         // The player's time, which only a cartridge with a clock uses
         options.power_on.time = Some(LocalTime(local_time().try_into().unwrap_or(i64::MAX)));
+        Self::with(file, data, options, start)
+    }
+
+    /// The same, with these options.
+    pub(crate) fn with(
+        file: &[u8],
+        data: Vec<u8>,
+        mut options: Options,
+        start: &Start,
+    ) -> Result<Self, String> {
+        let battery = start.battery(&data)?;
+        let mut paks: [Option<Vec<u8>>; 4] = Default::default();
+        for (port, pak) in paks.iter_mut().enumerate() {
+            *pak = start.card(port)?;
+        }
+        let (battery, paks) = saves(battery, paks).map_err(|port| {
+            start.wrong_save(&format!(
+                "it is from an older build and has a Controller Pak for port {}, whose own is another",
+                port + 1
+            ))
+        })?;
+        options.battery = battery;
+        let given = paks.clone();
+        options.paks = paks;
+        let console = match Console::new(file, &options) {
+            Ok(console) => console,
+            Err(StartError::Save(why)) => {
+                // Which one it is, as far as can be said: the game's own first
+                let port = given.iter().position(Option::is_some);
+                return Err(match (&options.battery, port) {
+                    (None, Some(port)) => start.wrong_card(port, &why),
+                    _ => start.wrong_save(&why),
+                });
+            }
+            Err(why) => return Err(why.to_string()),
+        };
+        let (cic, by) = console.cic();
+        log::info!(target: "core", "security chip {} ({by:?})", cic.name(console.region().into()));
         Ok(Self {
-            file: file.to_vec(),
             data,
-            options,
-            console: RefCell::new(None),
-            failed: RefCell::new(None),
-            kept: Kept::default().write(),
-            changes: None,
-            last_good: RefCell::new(Vec::new()),
-            shown: RefCell::default(),
+            battery: console.battery(),
+            changes: console.battery_changes(),
+            console,
+            field: Vec::new(),
+            weaver: Weaver::default(),
             sound: Vec::new(),
             frame: 0,
-            dpad: 0,
+            let_go: false,
         })
     }
 
-    /// Makes the console, if it is not there and nothing stopped it. Its first state is the last good one.
-    fn make(&self) -> Result<(), String> {
-        if self.console.borrow().is_some() {
-            return Ok(());
-        }
-        if let Some(why) = self.failed.borrow().clone() {
-            return Err(why);
-        }
-        let made = Console::new(&self.file, &self.options).map_err(|why| why.to_string());
-        let made = made.and_then(|mut console| {
-            let state = console.save_state()?;
-            Ok((console, state))
-        });
-        match made {
-            Ok((console, state)) => {
-                let (cic, by) = console.cic();
-                log::info!(target: "core", "security chip {} ({by:?})", cic.name(console.region().into()));
-                *self.last_good.borrow_mut() = state;
-                *self.console.borrow_mut() = Some(console);
-                Ok(())
-            }
-            Err(why) => Err(self.stop(why)),
-        }
-    }
-
-    /// The console stops, and the player is told in the log. **GAP (failures):** forge-app has no way to show it.
-    fn stop(&self, why: String) -> String {
-        log::error!(target: "core", "the console stopped: {why}");
-        self.failed.borrow_mut().get_or_insert(why).clone()
-    }
-
-    /// Brings [`App::battery`] up to date, when a number of changes says that it has to be.
+    /// Brings [`App::battery`] up to date, when its number of changes says that it has to be.
     fn keep(&mut self, always: bool) {
-        let console = self.console.get_mut();
-        let Some(console) = console else { return };
-        let changes =
-            (console.battery_changes(), [0, 1, 2, 3].map(|port| console.pak_changes(port)));
-        if always || self.changes != Some(changes) {
-            let paks = [0, 1, 2, 3].map(|port| console.pak(port).map(<[u8]>::to_vec));
-            self.kept = Kept { battery: console.battery(), paks }.write();
-            self.changes = Some(changes);
+        let changes = self.console.battery_changes();
+        if always || changes != self.changes {
+            self.battery = self.console.battery();
+            self.changes = changes;
         }
     }
+}
 
-    fn running(&mut self) -> Option<&mut Console> {
-        if self.failed.get_mut().is_some() || self.make().is_err() {
-            return None;
-        }
-        self.console.get_mut().as_mut()
+/// The core's options from the values of the app's settings: the core's in their order, and then the GPU.
+pub(crate) fn options(settings: &[i32]) -> Options {
+    let mut options = Options::default();
+    for (at, value) in options.settings.iter_mut().enumerate() {
+        *value = settings
+            .get(at)
+            .and_then(|&value| usize::try_from(value).ok())
+            .unwrap_or(SETTINGS[at].default);
     }
+    let gpu = settings.get(GPU).and_then(|&value| usize::try_from(value).ok()?.checked_sub(1));
+    options.graphics.device = gpu.and_then(|at| DEVICES.get()?.get(at).cloned());
+    options
 }
 
 impl App for Game {
@@ -199,64 +198,58 @@ impl App for Game {
     }
 
     fn about(&self) -> (&'static str, String) {
-        let console = self.console.borrow();
-        let Some(console) = console.as_ref() else { return ("Region", "Not started".into()) };
-        let (cic, by) = console.cic();
+        let (cic, by) = self.console.cic();
+        let region = self.console.region();
         let chip = match by {
             n64emu_core::ChosenBy::Nobody => "no chip started it".into(),
-            _ => format!("chip {}", cic.name(console.region().into())),
+            _ => format!("chip {}", cic.name(region.into())),
         };
-        ("Region", format!("{:?}, {chip}", console.region()))
+        ("Region", format!("{region:?}, {chip}"))
     }
 
-    fn run_frame(&mut self, held: [u16; PLAYERS]) {
-        let dpad = self.dpad;
-        let pads = std::array::from_fn(|port| pad(held[port], if port == 0 { dpad } else { 0 }));
-        if self.running().is_none() {
-            return;
-        }
-        let Some(console) = self.console.get_mut() else { return };
-        let ran = console.run_frame(pads, true);
+    fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        let ran = self.console.run_frame(input.each_ref().map(pad), true);
         self.sound.clear();
-        self.sound.extend_from_slice(console.sound());
+        self.sound.extend_from_slice(self.console.sound());
         self.frame += 1;
-        if let Err(why) = ran {
-            self.stop(why);
+        if std::mem::take(&mut self.let_go) {
+            self.console.press_reset(false);
         }
         self.keep(false);
+        ran
     }
 
-    fn keys(&self) -> &'static [&'static str] {
-        &DPAD_KEYS
+    fn axes(&self) -> &'static [Axis] {
+        const _: () = assert!(crate::AXES.len() <= AXES);
+        &crate::AXES
     }
 
-    fn set_keys(&mut self, held: u128) {
-        self.dpad = (held & 0xF) as u16;
+    fn rumbles(&self) -> bool {
+        true
     }
 
-    fn picture(&self, rgba: &mut Vec<u8>) -> (u32, u32) {
-        let made = self.make();
-        let mut console = self.console.borrow_mut();
-        let mut shown = self.shown.borrow_mut();
-        let Shown { field, weaver } = &mut *shown;
-        let picture = match (made, console.as_mut()) {
-            (Ok(()), Some(console)) if self.failed.borrow().is_none() => console.picture(field),
-            _ => Err(String::new()),
-        };
-        match picture {
-            Ok(picture) => {
-                let (woven, size) = weaver.weave(picture, self.frame, field);
-                rgba.clear();
-                rgba.extend_from_slice(woven);
-                size
-            }
-            Err(why) => {
-                if !why.is_empty() {
-                    self.stop(why);
-                }
-                black(rgba)
-            }
-        }
+    /// All of the way while a Rumble Pak's motor runs: it is on or off.
+    fn rumble(&self, player: usize) -> f32 {
+        if self.console.rumbles(player) { 1.0 } else { 0.0 }
+    }
+
+    fn plug(&mut self, player: usize, plugged: bool) {
+        self.console.plug(player, plugged);
+    }
+
+    /// The button is held for one frame. The game is warned at once, and starts again after it is let go.
+    fn reset(&mut self) -> bool {
+        self.console.press_reset(true);
+        self.let_go = true;
+        true
+    }
+
+    fn draw(&mut self, rgba: &mut Vec<u8>) -> Result<(u32, u32), String> {
+        let picture = self.console.picture(&mut self.field)?;
+        let (woven, size) = self.weaver.weave(picture, self.frame, &self.field);
+        rgba.clear();
+        rgba.extend_from_slice(woven);
+        Ok(size)
     }
 
     /// The picture is the television's whole active area, which is 4:3.
@@ -273,119 +266,42 @@ impl App for Game {
     }
 
     fn frame_rate(&self) -> f64 {
-        let (frames, seconds) = self.console.borrow().as_ref().map_or((60, 1), Console::frame_rate);
+        let (frames, seconds) = self.console.frame_rate();
         frames as f64 / seconds.max(1) as f64
     }
 
     /// Only the paks change while the game runs. The others wait for a reset.
     fn set(&mut self, setting: usize, value: i32) {
-        let Ok(value) = usize::try_from(value) else { return };
-        if setting >= SHOWN {
-            return;
-        }
-        if let Some(stored) = self.options.settings.get_mut(setting) {
-            *stored = value;
-        }
-        if let Some(console) = self.running() {
-            console.set(setting, value);
+        if let Ok(value) = usize::try_from(value) {
+            self.console.set(setting, value);
         }
         self.keep(true);
     }
 
-    /// **When the console has stopped, or its state cannot be made, this is the last good state** (the last that was saved or loaded,
-    /// or the one from when it was made), which forge then keeps in the slot. **GAP (failures):** forge-app cannot be told that there is
-    /// none, and writes what it gets over the slot. A state that works is better there than nothing that loads, so no slot is left with
-    /// something that breaks the console.
-    fn save_state(&mut self) -> Vec<u8> {
-        let made = self.running().map(Console::save_state);
-        match made {
-            Some(Ok(state)) => {
-                self.last_good.get_mut().clone_from(&state);
-                state
-            }
-            Some(Err(why)) => {
-                self.stop(why);
-                log::warn!(target: "state", "the console stopped, so the last good state is saved");
-                self.last_good.get_mut().clone()
-            }
-            None => {
-                log::warn!(target: "state", "the console stopped, so the last good state is saved");
-                self.last_good.get_mut().clone()
-            }
-        }
+    fn save(&mut self) -> Result<Vec<u8>, String> {
+        self.console.save_state()
     }
 
-    /// **What the state replaced of the saves ([`Loaded`](n64emu_core::Loaded)) is in what [`App::battery`] gave before,** and that differs
-    /// from what it gives now, so forge copies it beside the save. That is also so for a Controller Pak that the state took out, which the
-    /// core then no longer has. A console that had stopped goes on from a state.
+    /// **What the state replaced of the saves ([`Loaded`](n64emu_core::Loaded)) is what [`App::battery`] and [`App::card`] gave before,**
+    /// which forge copies before a state that changes them.
     fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
-        if self.console.get_mut().is_none() {
-            self.failed.get_mut().take();
-            self.make()?;
+        let loaded = self.console.load_state(state)?;
+        if loaded.battery_before.is_some() || loaded.paks_before.iter().any(Option::is_some) {
+            log::info!(target: "state", "the state has other saves: those from before are copied beside them");
         }
-        let Some(console) = self.console.get_mut() else {
-            return Err("there is no console".into());
-        };
-        let loaded = console.load_state(state)?;
-        let replaced =
-            loaded.battery_before.is_some() || loaded.paks_before.iter().any(Option::is_some);
-        let before = self.kept.clone();
-        self.failed.get_mut().take();
-        self.shown.get_mut().weaver.forget();
-        self.last_good.get_mut().clear();
-        self.last_good.get_mut().extend_from_slice(state);
+        self.weaver.forget();
+        self.let_go = false;
         self.keep(true);
-        if replaced && before == self.kept {
-            log::error!(target: "state", "the state replaced saves, and forge will not copy them");
-        } else if replaced {
-            log::info!(target: "state", "the state has other saves: those from before are copied beside the save");
-        }
         Ok(())
     }
 
     fn battery(&self) -> Option<&[u8]> {
-        Some(&self.kept)
+        Some(&self.battery)
     }
 
-    /// The console is made now, with them. One that cannot be read is said, and forge keeps the file as it is.
-    fn load_battery(&mut self, kept: &[u8]) -> bool {
-        let Ok(Kept { battery, paks }) = Kept::read(kept) else { return false };
-        self.options.battery = (!battery.is_empty()).then_some(battery);
-        self.options.paks = paks;
-        *self.console.get_mut() = None;
-        match Console::new(&self.file, &self.options) {
-            Err(n64emu_core::StartError::Save(why)) => {
-                log::warn!(target: "app", "the save cannot be read: {why}");
-                false
-            }
-            Err(why) => {
-                self.stop(why.to_string());
-                true
-            }
-            Ok(mut console) => {
-                let (cic, by) = console.cic();
-                log::info!(target: "core", "security chip {} ({by:?})", cic.name(console.region().into()));
-                match console.save_state() {
-                    Ok(state) => *self.last_good.get_mut() = state,
-                    Err(why) => {
-                        self.stop(why);
-                    }
-                }
-                *self.console.get_mut() = Some(console);
-                self.keep(true);
-                true
-            }
-        }
+    fn card(&self, port: usize) -> Option<&[u8]> {
+        self.console.pak(port)
     }
-}
-
-/// What is shown when there is no picture: black, as the core's own.
-fn black(rgba: &mut Vec<u8>) -> (u32, u32) {
-    let (width, height) = (640, 240);
-    rgba.clear();
-    rgba.resize(width * height * 4, 0);
-    rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|dot| dot[3] = 0xFF);
-    (width as u32, height as u32)
 }
 
 #[cfg(test)]

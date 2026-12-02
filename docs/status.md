@@ -26,24 +26,29 @@ The parts:
 
 ## The app
 
-`apps/n64emu` is forge's standalone app (`forge-app`) with a thin layer of ours. It was started on our own test program only, under Xvfb: 120 frames, sound, a
-screenshot, its save, and the security chip from the save on the next start. On a hidden screen with the RDP on llvmpipe, Super Mario 64 showed its title
-screen and Mario's face with "Press Start" (600 frames in 16.5 s, no errors). **Nobody has played with it.** What forge-app
-does not have yet is marked `GAP` in its code, and is this:
+`apps/n64emu` is forge's standalone app (`forge-app`) with a thin layer of ours. **It is built on forge's branch `n64-input` for now,** through a
+path in `Cargo.toml` that is replaced by a pinned commit when forge is pushed. It was started on our own test program only, under Xvfb: 120 frames,
+sound, a screenshot, and the security chip from the save on the next start. On a hidden screen with the RDP on llvmpipe, an earlier build of it showed
+Super Mario 64's title screen and Mario's face with "Press Start" (600 frames in 16.5 s, no errors). **Nobody has played with it.**
 
-| Missing in forge-app | What the app does until then |
+- **The controller:** the stick is the gamepad's left stick and W A S D. A key pushes it 80 of the 127 of each way, which is a guess. The C buttons
+  are the right stick and I J K L, and the D-pad is the gamepad's and the arrows. All can be changed in Controls.
+- **Rumble:** a Rumble Pak's motor makes the player's gamepad rumble, all of the way or not at all.
+- **The reset button** is F9 and the menu's Reset game. It is held for one frame.
+- **Controllers** are plugged in as forge has them: the first always, and the others while they have a gamepad.
+- **Saves:** the game's own is in `saves/`. **Controller Paks are the player's own,** one for each port (`cards/port1.sav` to `port4.sav`), whatever
+  game is played. **A save of an earlier build of the app** has the paks in it: such a pak becomes the player's own for its port when that port has
+  none. When the port has one that differs, the game does not start, and says so. Both files are left as they are, so that the player chooses which to move away.
+- **When the GPU fails,** forge says why, runs no more frames and writes no state, until a state is loaded or the game is reset.
+- **All of the core's settings are in the menu,** with the GPU, as the menu scrolls.
+
+What is still open in it:
+
+| | |
 |---|---|
-| Analog axes | **The stick is four buttons that push it all the way,** 80 of the -128 to 127 that n64brew gives (a guess) |
-| The right stick, and stick directions, on gamepads | the C buttons are I J K L on the keyboard, and **on a gamepad only once they are chosen in Controls** |
-| More than 16 buttons | **the D-pad is on T G F H of the keyboard only,** and cannot be changed in the menu |
-| More than 16 rows in the menu | the paks of controllers 2 to 4 are not in the menu, and keep their defaults |
-| Rumble | the Rumble Pak's motor is not felt |
-| Frames, pictures and states that can fail | a failure of the GPU is logged, the picture is black and no frames run. **A state saved then is the last good one** (the last saved or loaded, or the one from the start). Loading a state goes on |
-| Saves given before the console is made | the console is made when forge gives the save, or when it is first used |
-| Saves of the player's own, apart from the game's | **Controller Paks are kept in the game's save** |
-| Settings whose values are found when the app runs | the list of Vulkan devices is made once at the start |
-| The console's own reset button | Reset game turns the console off and on |
-| Which controllers are plugged in | only the first one is |
+| A `controls.txt` of an earlier build | it had the stick as four buttons with other names. Those names are now the stick's directions, so such a file makes the stick the D-pad. Choose the defaults in Controls, or delete the file |
+| A Controller Pak that a state takes out | the core then gives the pak that the port had when the game started, or none, so forge keeps that, and copies the one from before the state beside it |
+| The stick's edge on the keyboard | 80 is a guess, to be measured on a console |
 
 `apps/n64emu-lab` is forge's lab of stepped consoles (`forge-sweep`). **Its list of games is empty,** so a sweep runs nothing until the list is made
 from the owner's files. It was tried on our own test program only. Its directions push the stick and the D-pad together, and its RDP runs on a device of the

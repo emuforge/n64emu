@@ -41,8 +41,11 @@ target/release/n64emu GAME.z64
 ```
 
 A game is a `.z64`, `.n64` or `.v64` file, or a `.zip` with one. `--help` has the keys and the options, which are forge's for every app. Saves,
-states, screenshots, `settings.txt` and `controls.txt` are in `~/.local/share/n64emu`, or in `--data-dir`. **The first start of a game can take some
-seconds** while its security chip is found out. It is then kept in the game's save.
+states, screenshots, `settings.txt` and `controls.txt` are in `~/.local/share/n64emu`, or in `--data-dir`. Controller Paks are the player's own, in
+`cards/`, one for each port. **The first start of a game can take some seconds** while its security chip is found out. It is then kept in the game's save.
+
+**forge-app is the local worktree of forge's branch `n64-input` for now** (the `[patch]` at the end of `Cargo.toml`), until it is pushed and pinned. A
+machine without that folder cannot build the app or the lab until then.
 
 To run it without a screen, for a test: `xvfb-run -a target/release/n64emu GAME --frames 120 --screenshot-at 100`, with `WAYLAND_DISPLAY` unset so
 that its window opens there.
