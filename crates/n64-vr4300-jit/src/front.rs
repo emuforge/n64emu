@@ -65,11 +65,19 @@ pub struct FrontCounts {
     /// Compiled instructions that took the interpreter's slow way: arithmetic (an overflow), loads, stores and branches (a fetch that the
     /// cache did not have there).
     pub slow: [u64; 4],
+    /// Steps of the interpreter in runs, by [`INTERPRETED`].
+    pub interpreted: [u64; 6],
     /// Lines that got an owner after they were compared.
     pub owned: u64,
     /// Lines that were to get one, but the cache had other words by then.
     pub not_owned: u64,
 }
+
+/// Why the interpreter ran a step in a run ([`FrontCounts::interpreted`]): no unit (or none that starts) at a place where one could; the time
+/// at the processor's limit; a delay slot; an access or fetch that waits; outside kseg0's cached code in Kernel mode; right after a unit
+/// left for the interpreter there.
+pub const INTERPRETED: [&str; 6] =
+    ["no_unit", "at_limit", "delay_slot", "waits", "outside", "after_exit"];
 
 /// The front end, for buses of any type ([`OnHost`]).
 #[derive(Default)]
@@ -353,7 +361,14 @@ impl<B: Bus> OnHost<B> for Front {
     /// ([`Vr4300::block_attend`]); if the processor has reached the end of its run then, the run of `n64-jit` ends after this
     /// ([`FrontEnd::after_step`]).
     fn interpret(&mut self, state: &mut Vr4300, host: &mut B) {
-        if let Some(reason) = Reason::of(state.take_exit_note()) {
+        let note = state.take_exit_note();
+        let why = match state.why_no_entry() {
+            0 if note != 0 => 5,
+            0 => 0,
+            why => usize::from(why),
+        };
+        self.counts.interpreted[why] += 1;
+        if let Some(reason) = Reason::of(note) {
             self.counts.reasons[reason as usize - 1] += 1;
             let word = state.current_word();
             match reason {

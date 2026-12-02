@@ -245,6 +245,24 @@ impl Vr4300 {
         }
     }
 
+    /// **For a recompiler's counters:** why compiled code could not start now ([`Vr4300::block_entry`]): 0 if it could, 1 if the time is at
+    /// the limit, 2 in a delay slot, 3 if an access or a fetch waits or a fetch faulted, 4 outside kseg0's cached code in Kernel mode.
+    #[must_use]
+    pub fn why_no_entry(&self) -> u8 {
+        let pipe = &self.pipe;
+        if self.now >= self.scratch.limit {
+            1
+        } else if pipe.delayed || pipe.next != pipe.pc.wrapping_add(4) {
+            2
+        } else if pipe.stage != Stage::Start || pipe.fault != Fault::None {
+            3
+        } else if self.block_entry().is_none() {
+            4
+        } else {
+            0
+        }
+    }
+
     /// Until when nothing has to be looked at: interrupts, the timer, the write buffer and the bus's stop. It can be too early, and never too
     /// late. Compiled code runs only instructions that start before it.
     #[must_use]
