@@ -2,7 +2,8 @@
 //! so that a measurement can replace one without a search for it. They are in cycles of the RCP (62.5 MHz, 16 ns),
 //! where nothing else is said.
 //!
-//! Nothing here was measured by us. `docs/hw/memory-and-bus.md` and the pages beside it say more about each.
+//! One of them was fitted to our own measurement on one console, the owner's ([`READ_ANSWER`]); the others were not measured by us.
+//! `docs/hw/memory-and-bus.md` and the pages beside it say more about each.
 
 // What the data sheet of NEC's uPD488170L says (1995 data book, page 299 and 298), in clocks of 4 ns. An RCP cycle has 4.
 
@@ -27,8 +28,12 @@ pub(crate) const OCTBYTE: u32 = 4;
 
 /// From the first cycle on SysAD to the request of a read.
 pub(crate) const READ_REQUEST: u64 = 4;
-/// From what is read to its first word on SysAD.
-pub(crate) const READ_ANSWER: u64 = 2;
+/// From what is read to its first word on SysAD. **Fitted to one console, the owner's** (US, NTSC: n64-bench/console/m1-2026-12-01.txt,
+/// from our program `tools/console/m1.c`): 7 in place of 2 makes the least times of a load that misses the data cache 18, 18 and 19 Count ticks
+/// at its three phases, where the console had 18, 19 and 19, and of an uncached load 17, 18 and 18, as on the console. 6 and 8 are farther off.
+/// The record gives only the sum of the way there and back: [`READ_REQUEST`] at 9 gives the same least times, and how the sum is split is a
+/// guess. No read is in n64brew's three measurements above.
+pub(crate) const READ_ANSWER: u64 = 7;
 /// From the first cycle on SysAD to the request of a write.
 pub(crate) const WRITE_REQUEST: u64 = 6;
 /// From the end of a write to when the processor's next access can begin.

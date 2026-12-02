@@ -123,7 +123,8 @@ rsp_inval_instrs and SaveTest-N64 show theirs on the screen, and RDP-Timing-Test
 
 ### What n64emu-dev needs
 
-A proposal; nothing of it is built yet.
+A proposal. The first item is built: `n64emu-dev --isviewer` (2026-12-01), as described here, for DMA and for the processor's own accesses.
+It is in no state. The others are not built yet.
 
 1. **`--isviewer`:** IS-Viewer 64 as a device in the cartridge's space: 512 bytes at `13FF0020h` that read back
    what was written (nemu64-test looks for the device before it uses it; that it reads the buffer back is a

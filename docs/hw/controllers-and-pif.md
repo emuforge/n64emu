@@ -276,7 +276,7 @@ memory and starts the game.
 **libdragon does not say where any of this is from. It shows what its own IPL3 expects, and not what the console does.** `Begin::known` says for each
 register whether its value is only known from there. Only r0 is certain.
 
-**These are gaps,** and all of them are in one place, `boot::Unknown`. They are fixed values, 0 by default but for one, so that each start is the same and
+**These are gaps,** and all of them are in one place, `boot::Unknown`. They are fixed values, 0 by default but for two, so that each start is the same and
 other values can be tried:
 
 - **The stack pointer (r29) is `A4001FF0` by default, near the end of IMEM: a guess** (`boot::STACK`). No source gives it. The only evidence is one
@@ -284,10 +284,25 @@ other values can be tried:
   vector at `1FC00200`. With `A4000FF0`, `A4001FF0` and `A4001FFC`, it goes on, so any value in DMEM or IMEM did for that game. The developer
   program found this on the owner's file, by addresses and counts only.
 
+- **Status (COP0's register 12) is `24400004h` by default: CU1 and FR set, and ERL and BEV as a cold reset leaves them. A guess**
+  (`boot::STATUS`). No source gives it. The evidence is our own measurement program `tools/console/m1.c`, built with libdragon's prebuilt IPL3
+  (release r10), which ran on the owner's console. libdragon's `boot/README.md` says nothing of Status. In n64emu, with `n64emu-dev --exceptions`:
+  - with the processor's own Status after a cold reset (`00400004h`), that IPL3 changes no bit of Status before its first instruction of the
+    FPU, at `A4000608h` (cycle 1160), and takes Coprocessor Unusable there (CE 1). On the console, the program ran, so CU1 was set when it
+    began.
+  - with CU1 alone (`--unknown-cop0 12=0x20400004`), it goes on, and later takes Coprocessor Unusable for COP2 at `7FFFF818h`, where there is no
+    memory. With CU1 and FR, it changes no bit of Status at all, and our program starts and runs. With CU0 too it is the same, as ERL already
+    puts the processor in kernel mode, so CU0 is not set.
+  - **Whether FR is set on the console, or our processor does with FR 0 what the console does not, the program cannot tell.** A program that
+    reads Status at its own start would, as the IPL3 does not change it in n64emu.
+  - Whether the games' own boot code does the same with it is to be checked on a sample of games.
+
+  After a reset (the NMI), SR is set too, as the soft reset sets it.
 - s7, which has a version. libdragon's IPL3 uses it, but does not say its value.
 - All other registers.
-- COP0's registers. `Unknown::cop0` has none by default, so that they are as the processor's crate has them after a cold reset, which is what
-  NEC's manual gives, or 0 where it says that they are undefined. That IPL3 finds them so is a guess: the PIF's own boot program runs before it.
+- COP0's other registers. `Unknown::cop0` has none of them by default, so that they are as the processor's crate has them after a cold reset,
+  which is what NEC's manual gives, or 0 where it says that they are undefined. That IPL3 finds them so is a guess: the PIF's own boot program runs
+  before it.
 - DMEM before 40h, and all of IMEM. On the console, IMEM has the PIF's own boot program, and **none of it is here**. If a cartridge's boot
   code reads it, the result is different. CIC-NUS says that the 6105's protection uses the RSP at boot.
 - The PIF's RAM. PIF-NUS says that it has the region and the seeds at 24h to 27h, but not in which form.

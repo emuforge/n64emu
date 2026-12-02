@@ -6,8 +6,9 @@ use crate::instruction::{self, Instruction};
 use crate::processor::{Exception, Halt, Outcome, Vr4300};
 use crate::timing::{self, Operand};
 
-/// FCR0: the unit is a VR4300's (7.2.5). **Its revision, the low 8 bits, is not known,** and is 0 here.
-pub const IMPLEMENTATION: u32 = 0x0B00;
+/// FCR0: implementation 0Ah and revision 0. **Measured on one console, the owner's** (US, NTSC: n64-bench/console/m1-2026-12-01.txt, read by
+/// our program `tools/console/m1.c`); other consoles may have others. Its implementation is not PRId's 0Bh.
+pub const IMPLEMENTATION: u32 = 0x0A00;
 
 /// The bits of FCR31 that exist (figure 7-2).
 const CONTROL: u32 = 0x0183_FFFF;

@@ -215,11 +215,13 @@ pub(crate) struct Cpu {
     frozen: bool,
     /// **For developers:** the exceptions that it took, while this is there. It is in no state.
     pub(crate) watch: Option<Vec<Exception>>,
+    /// **For developers:** each change of Status while exceptions are watched: the cycle, the address of the instruction and the new value.
+    pub(crate) statuses: Vec<(u64, u64, u64)>,
 }
 
 impl Default for Cpu {
     fn default() -> Self {
-        Self { processor: Vr4300::new(), frozen: false, watch: None }
+        Self { processor: Vr4300::new(), frozen: false, watch: None, statuses: Vec::new() }
     }
 }
 
@@ -277,6 +279,8 @@ impl Cpu {
             exl: status & 2 != 0,
             erl: status & 4 != 0,
             bev: status >> 22 & 1 != 0,
+            coprocessor: (cause >> 28 & 3) as u8,
+            usable: (status >> 28 & 0xF) as u8,
         }
     }
 
@@ -286,7 +290,12 @@ impl Cpu {
         loop {
             let (before, pc, now) =
                 (self.processor.instructions(), self.processor.pc(), self.processor.now());
+            let status = self.processor.system(n64_vr4300::register::STATUS);
             self.processor.run(bus, now + 1);
+            let changed = self.processor.system(n64_vr4300::register::STATUS);
+            if changed != status && self.statuses.len() < 1000 {
+                self.statuses.push((self.processor.now(), pc, changed));
+            }
             let went =
                 self.processor.pc() != pc && is_vector(self.processor.pc()) && !is_vector(pc);
             if went {
@@ -330,6 +339,10 @@ pub struct Exception {
     pub erl: bool,
     /// Status's BEV after it.
     pub bev: bool,
+    /// Cause's CE: the coprocessor of a Coprocessor Unusable exception.
+    pub coprocessor: u8,
+    /// Status's CU3 to CU0, with CU0 in bit 0.
+    pub usable: u8,
 }
 
 impl Stateful for Cpu {
@@ -353,6 +366,11 @@ impl<P: Parts> Processor<P> for Cpu {
             if let Some(value) = *value {
                 self.processor.set_system(number, value);
             }
+        }
+        // A value for Status keeps the mark of a soft reset (SR, NEC's manual 6.4.5)
+        if nmi {
+            let status = n64_vr4300::register::STATUS;
+            self.processor.set_system(status, self.processor.system(status) | 1 << 20);
         }
         self.processor.set_pc(start.pc);
     }

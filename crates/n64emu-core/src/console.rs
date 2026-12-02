@@ -386,6 +386,29 @@ impl Console {
         std::mem::replace(&mut self.machine.processor.watch, on.then(Vec::new))
     }
 
+    /// **For developers, and only for test programs:** IS-Viewer 64 in the cartridge's space from now on, or not. It is in no state.
+    pub fn isviewer(&mut self, on: bool) {
+        self.machine.bus.rcp.isviewer = on.then(crate::rcp::IsViewer::default);
+    }
+
+    /// **For developers:** the text that a program gave to IS-Viewer since this was last asked. It is what the program wrote, and nothing
+    /// else.
+    pub fn isviewer_text(&mut self) -> Vec<u8> {
+        self.machine
+            .bus
+            .rcp
+            .isviewer
+            .as_mut()
+            .map(|viewer| std::mem::take(&mut viewer.text))
+            .unwrap_or_default()
+    }
+
+    /// **For developers:** each change of the processor's Status while exceptions were watched, up to a thousand: the cycle, the address of the
+    /// instruction that changed it (or that was interrupted) and the new value. It gives them and forgets them.
+    pub fn status_changes(&mut self) -> Vec<(u64, u64, u64)> {
+        std::mem::take(&mut self.machine.processor.statuses)
+    }
+
     /// **For developers:** counts how often the RSP would stop the processor with each of its bounds, from now on. It makes the console slower,
     /// and changes nothing else.
     pub fn count_rsp(&mut self, on: bool) {

@@ -146,7 +146,7 @@ impl PiSettings {
 }
 
 /// **Everything at the start of IPL3 that no source gives, in one place.** It is fixed, so that each start is the same.
-/// The default is 0 for all of it but the stack pointer ([`STACK`]), which is a guess. Other values can be tried here.
+/// The default is 0 for all of it but the stack pointer ([`STACK`]) and Status ([`STATUS`]), which are guesses. Other values can be tried here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unknown {
     /// The processor's registers. Those that are known are not taken from here ([`Begin::known`]).
@@ -159,7 +159,7 @@ pub struct Unknown {
     pub pif_ram: [u8; 64],
     /// The processor's COP0 registers, by their numbers. **`None` leaves one as the processor's crate has it after a cold reset,** which is
     /// what NEC's manual gives, or 0 where it says that it is undefined. That this is what IPL3 finds is a guess: the PIF's own boot program
-    /// runs before it, and none of it is known. It is for trying values.
+    /// runs before it, and none of it is known. It is for trying values. The default has a value for Status only ([`STATUS`]).
     pub cop0: [Option<u64>; 32],
 }
 
@@ -169,11 +169,23 @@ pub struct Unknown {
 /// found this on the owner's file (`--registers` and `--unknown-register`), by addresses and counts only.
 pub const STACK: u64 = 0xFFFF_FFFF_A400_1FF0;
 
+/// **Status (COP0 register 12) at the start of IPL3: a guess, `24400004h`: CU1 and FR set, and ERL and BEV as a cold reset leaves them.** No
+/// source gives it. The evidence is our own measurement program (`tools/console/m1.c`) with libdragon's IPL3 (release r10), which ran on the
+/// owner's console. In n64emu, that IPL3 changes no bit of Status before its first instruction of the FPU, at `A4000608h`, so without CU1 it takes
+/// Coprocessor Unusable there, and the console would have stopped. With CU1 and without FR, it later runs where there is no memory
+/// (`7FFFF818h`), which it does not on the console. With both, it changes no bit of Status at all, and our program starts. Whether FR is set on
+/// the console, or our processor does with FR 0 what the console does not, the program cannot tell. Whether games' own boot code does the same
+/// with it is checked on a sample of games (docs/hw/controllers-and-pif.md). CU0 makes no difference here, as ERL puts the processor in kernel
+/// mode, and is not set.
+pub const STATUS: u64 = 0x2440_0004;
+
 impl Default for Unknown {
     fn default() -> Self {
         let mut registers = [0; 32];
         registers[29] = STACK;
-        Self { registers, dmem: [0; 64], imem: [0; 4096], pif_ram: [0; 64], cop0: [None; 32] }
+        let mut cop0 = [None; 32];
+        cop0[12] = Some(STATUS);
+        Self { registers, dmem: [0; 64], imem: [0; 4096], pif_ram: [0; 64], cop0 }
     }
 }
 
