@@ -436,6 +436,25 @@ impl Console {
         self.machine.bus.look_at_rsp();
     }
 
+    /// **For developers:** whether the processor's loops that wait are passed (the default), or each of their steps is run. Nothing may differ
+    /// but the speed. It is so that both can be compared.
+    pub fn pass_waits(&mut self, passes: bool) {
+        self.machine.processor.processor.pass_waits(passes);
+        self.machine.bus.parks = passes;
+    }
+
+    /// **For developers:** how much the processor waited in loops, and how much of that was passed, since the console was made.
+    #[must_use]
+    pub fn wait_counts(&self) -> crate::WaitCounts {
+        self.machine.processor.processor.wait_counts()
+    }
+
+    /// **For developers:** how the core used the RDP since the console was made.
+    #[must_use]
+    pub fn rdp_counts(&self) -> crate::RdpCounts {
+        self.machine.bus.rcp.memory.counts
+    }
+
     /// What was counted, while it is on.
     #[must_use]
     pub fn rsp_counts(&self) -> Option<RspCounts> {

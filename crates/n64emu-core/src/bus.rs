@@ -81,6 +81,10 @@ pub struct Stops {
     pub count: u64,
     /// How many of its cycles there were since the event before, together.
     pub cycles: u64,
+    /// At how many of them it was in a loop that waits.
+    pub waiting: u64,
+    /// How many of these did not need it to run at all, as it waited.
+    pub parked: u64,
 }
 
 const NAMES: [&str; 8] =
@@ -167,7 +171,7 @@ impl Probe {
 pub(crate) struct Bus<P: Parts> {
     pub(crate) rsp: P::Rsp,
     pub(crate) rcp: Rcp<P>,
-    stops: [Stops; NAMES.len()],
+    pub(crate) stops: [Stops; NAMES.len()],
     last_stop: u64,
     pub(crate) probe: Option<Box<Probe>>,
     /// **For developers:** what [`Rsp::run_to_counted`] counts, when this is there.
@@ -176,6 +180,8 @@ pub(crate) struct Bus<P: Parts> {
     pub(crate) guesses: crate::Guesses,
     /// **For tests:** the processor stops at each of the RSP's events, and not only at its signals. Nothing may differ but the speed.
     pub(crate) exact_rsp: bool,
+    /// The processor is not run for the RSP's stops while it waits ([`crate::machine::Machine`]'s `parked`). Nothing may differ but the speed.
+    pub(crate) parks: bool,
 }
 
 /// Folds bytes into a number, for a probe.
@@ -195,6 +201,7 @@ impl<P: Parts> Bus<P> {
             rsp_counts: None,
             guesses: crate::Guesses::default(),
             exact_rsp: false,
+            parks: true,
         };
         new.look_at_rsp();
         new
@@ -214,6 +221,11 @@ impl<P: Parts> Bus<P> {
     fn rsp_time(&self) -> u64 {
         let next = if self.exact_rsp { self.rsp.next_event() } else { self.rsp.next_signal() };
         next.map_or(NEVER, of_rcp)
+    }
+
+    /// **For developers:** the processor waits at the stop that comes next.
+    pub(crate) fn note_wait(&mut self) {
+        self.stops[self.rcp.events.first() as usize].waiting += 1;
     }
 
     /// Every call to the RSP can change that time.

@@ -7,7 +7,7 @@ use crate::{
     bus::Bus,
     parts::{Boot, Cartridge, Kept, Parts, Pif, PifEvent, Processor, Rdp, Rsp},
     rcp::{Devices, Rcp},
-    time::{PROCESSOR, RCP},
+    time::{Event, PROCESSOR, RCP, to_processor},
 };
 
 /// The parts of a console, before they are joined.
@@ -101,8 +101,43 @@ impl<P: Parts> Machine<P> {
     /// the processor's own time, which can be later: it can still have writes to do before that.
     pub(crate) fn step(&mut self) {
         self.processor.run(&mut self.bus);
+        if let Some(until) = self.processor.waits_until() {
+            self.bus.note_wait();
+            if self.bus.parks {
+                return self.parked(until);
+            }
+        }
         let next = self.bus.rcp.events.next();
         self.bus.advance(next);
+        self.for_processor();
+    }
+
+    /// **The processor waits, and is not run for the RSP's stops** while nothing that it sees changes: they only bring the RSP up to its time.
+    /// When the pins change, or something else happens, it catches up to that time with the pins as they were, as it would have, and
+    /// then goes on as usual. Without the RSP's stops, it is run as before. `until` is [`Processor::waits_until`].
+    fn parked(&mut self, until: u64) {
+        let mut last = None;
+        loop {
+            let (next, first) = (self.bus.rcp.events.next(), self.bus.rcp.events.first());
+            if first != Event::Rsp || to_processor(next) >= until {
+                break;
+            }
+            let pins = self.bus.interrupts();
+            self.bus.advance(next);
+            last = Some((pins, next));
+            let rcp = &self.bus.rcp;
+            if self.bus.interrupts() != pins || !rcp.for_processor.is_empty() || rcp.frame_ended {
+                break;
+            }
+            self.bus.stops[Event::Rsp as usize].parked += 1;
+        }
+        match last {
+            Some((pins, at)) => self.processor.run_held(&mut self.bus, pins, to_processor(at)),
+            None => {
+                let next = self.bus.rcp.events.next();
+                self.bus.advance(next);
+            }
+        }
         self.for_processor();
     }
 
@@ -133,7 +168,10 @@ impl<P: Parts> Machine<P> {
         if !rcp.devices.vi.on() {
             return Ok(None);
         }
+        rcp.memory.user = crate::memory::User::Picture;
         rcp.memory.finish();
+        rcp.memory.user = crate::memory::User::Processor;
+        rcp.memory.counts.pictures += 1;
         let (registers, field) = rcp.devices.vi.for_picture();
         if let Some(why) = rcp.memory.error() {
             return Err(why.into());
@@ -199,7 +237,9 @@ impl<P: Parts> Machine<P> {
 
     pub(crate) fn state(&mut self, io: &mut StateIo) {
         self.bus.catch_up();
+        self.bus.rcp.memory.user = crate::memory::User::State;
         self.bus.rcp.memory.finish();
+        self.bus.rcp.memory.user = crate::memory::User::Processor;
         same_console(io, self.bus.region(), self.bus.rcp.memory.size());
         self.processor.save(io);
         self.bus.rsp.save(io);
@@ -286,7 +326,9 @@ impl<P: Parts> Machine<P> {
     }
 
     pub(crate) fn memory(&mut self) -> &[u8] {
+        self.bus.rcp.memory.user = crate::memory::User::State;
         self.bus.rcp.memory.finish();
+        self.bus.rcp.memory.user = crate::memory::User::Processor;
         self.bus.rcp.memory.rdp.bytes()
     }
 }

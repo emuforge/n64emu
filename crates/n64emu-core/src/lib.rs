@@ -53,6 +53,8 @@ pub use console::{
     StartError,
 };
 pub use joined::{Exception, Unknown};
+pub use memory::{RdpCounts, USERS, User};
+pub use n64_vr4300::WaitCounts;
 pub use parts::RspCounts;
 pub use rdram::ChipState;
 pub use real_rdp::{GraphicsDevice, graphics_devices};

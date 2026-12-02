@@ -43,6 +43,54 @@ fn overlaps(all: &[Range<u32>], range: &Range<u32>) -> bool {
     all.iter().any(|other| other.start < range.end && range.start < other.end)
 }
 
+/// **For developers:** who uses the memory, for counting why the RDP had to finish. It changes nothing else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum User {
+    /// The processor, or the core's own reads of RDRAM.
+    #[default]
+    Processor,
+    /// The RSP's DMA.
+    RspDma,
+    /// The PI's DMA.
+    PiDma,
+    /// The SI's DMA.
+    SiDma,
+    /// The AI's reads of samples.
+    Sound,
+    /// The RDP's command interface, fetching commands.
+    Fetch,
+    /// The VI's picture.
+    Picture,
+    /// A state, or the memory for tools.
+    State,
+}
+
+/// How many users there are.
+pub const USERS: usize = 8;
+
+/// **For developers:** how the core used the RDP since the console was made. Only numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RdpCounts {
+    /// Calls of `commands`.
+    pub commands: u64,
+    /// The words in them.
+    pub words: u64,
+    /// The ranges in `pending` after each of them, added up, and the most.
+    pub pending_ranges: u64,
+    /// The most of them.
+    pub most_pending_ranges: u64,
+    /// Calls of `finish` that had something to finish, by [`User`] and by whether a read (0) or a write (1) needed it, or all (2).
+    pub finishes: [[u64; 3]; USERS],
+    /// Pictures.
+    pub pictures: u64,
+    /// Calls of `write`.
+    pub writes: u64,
+    /// Their bytes.
+    pub bytes: u64,
+    /// Changes of ninth bits.
+    pub ninth_writes: u64,
+}
+
 /// The memory's bytes, and the RDP that shares them.
 #[derive(Debug)]
 pub(crate) struct Memory<R> {
@@ -56,12 +104,24 @@ pub(crate) struct Memory<R> {
     error: Option<String>,
     /// What other writes put in the ninth bits ([`crate::timing::NINTH_BITS`]). It is an option, and in no state.
     pub(crate) ninth_bits: crate::NinthBits,
+    /// **For developers:** who uses it now, and what was counted.
+    pub(crate) user: User,
+    pub(crate) counts: RdpCounts,
 }
 
 impl<R: Rdp> Memory<R> {
     pub(crate) fn new(rdp: R, size: u32) -> Self {
         let started = Vec::with_capacity(KEPT + 32);
-        Self { rdp, size, started, quiet: true, error: None, ninth_bits: crate::timing::NINTH_BITS }
+        Self {
+            rdp,
+            size,
+            started,
+            quiet: true,
+            error: None,
+            ninth_bits: crate::timing::NINTH_BITS,
+            user: User::Processor,
+            counts: RdpCounts::default(),
+        }
     }
 
     pub(crate) fn size(&self) -> u32 {
@@ -99,17 +159,28 @@ impl<R: Rdp> Memory<R> {
         }
         if self.error.is_none() {
             self.quiet = false;
+            self.counts.commands += 1;
+            self.counts.words += self.started.len() as u64;
             if let Err(why) = self.rdp.commands(&self.started) {
                 self.fail(why);
             }
+            let ranges = self.rdp.pending().len() as u64;
+            self.counts.pending_ranges += ranges;
+            self.counts.most_pending_ranges = self.counts.most_pending_ranges.max(ranges);
         }
         self.started.clear();
     }
 
     /// Everything that has started is done.
     pub(crate) fn finish(&mut self) {
+        self.finish_for(2);
+    }
+
+    /// The same, and counts why: for a read (0), a write (1) or all (2).
+    fn finish_for(&mut self, why: usize) {
         self.hand_over();
         if !self.quiet && self.error.is_none() {
+            self.counts.finishes[self.user as usize][why] += 1;
             match self.rdp.finish() {
                 Ok(()) => self.quiet = true,
                 Err(why) => self.fail(why),
@@ -123,7 +194,7 @@ impl<R: Rdp> Memory<R> {
         if !self.quiet {
             let all = if write { self.rdp.pending() } else { self.rdp.pending_writes() };
             if overlaps(all, range) {
-                self.finish();
+                self.finish_for(usize::from(write));
             }
         }
     }
@@ -192,6 +263,8 @@ impl<R: Rdp> Memory<R> {
             if let Some((range, _)) = found {
                 memory.prepare(&range, true);
                 let first = range.start;
+                memory.counts.writes += 1;
+                memory.counts.bytes += u64::from(range.end - range.start);
                 let bytes = memory.rdp.write(range);
                 if bytes.len() == part.len() {
                     bytes.copy_from_slice(&data[part.clone()]);
@@ -227,6 +300,7 @@ impl<R: Rdp> Memory<R> {
             if mask != 0 {
                 let old = self.rdp.ninth(word);
                 if old & mask != bits {
+                    self.counts.ninth_writes += 1;
                     self.rdp.set_ninth(word, (old & !mask | bits) & 0xF);
                 }
             }
@@ -251,6 +325,7 @@ impl<R: Rdp> Memory<R> {
             if let Some((range, _)) = found {
                 memory.prepare(&range, true);
                 let old = memory.rdp.ninth(range.start);
+                memory.counts.ninth_writes += 1;
                 memory.rdp.set_ninth(range.start, (old & !mask | bits & mask) & 0xF);
             }
         });

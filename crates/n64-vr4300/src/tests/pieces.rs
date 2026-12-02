@@ -223,7 +223,12 @@ const LENGTH: usize = 160;
 
 /// A random program. All exceptions go to one that chooses, by Count, where to go on.
 fn start(random: &mut Random) -> (Vr4300, Console) {
-    let mut words: Vec<u32> = (0..LENGTH).map(|_| instruction(random)).collect();
+    let words: Vec<u32> = (0..LENGTH).map(|_| instruction(random)).collect();
+    start_with(random, words)
+}
+
+/// The same with this program, which goes on at its start after its end.
+fn start_with(random: &mut Random, mut words: Vec<u32>) -> (Vr4300, Console) {
     words.extend([2 << 26 | PROGRAM >> 2, NOP, NOP]);
     let mut rig = Rig::new(&words);
     let handler = [
@@ -549,4 +554,60 @@ fn the_layout_of_a_state_is_the_one_of_its_version() {
     let mut io = StateIo::probe();
     Vr4300::new().state(&mut io);
     assert_eq!(io.shape_hash(), 4711548035400859161, "{} bytes of shape", io.shape().len());
+}
+
+/// A loop that waits, or one that looks like one and is not. Each ends with an interrupt, or by itself.
+fn wait_loop(random: &mut Random) -> Vec<u32> {
+    let (a, b) = (5 + random.below(8) as u32, 5 + random.below(8) as u32);
+    let offset = random.below(16) as i32 * 4;
+    match random.below(9) {
+        // Until an interrupt: idle, and waiting for a cached word or a register that the loop does not change.
+        0 | 1 => vec![beq(0, 0, -1), NOP],
+        2 => vec![lw(a, offset, 1), NOP, beq(a, a, -3), NOP],
+        3 => vec![addu(a, b, 0), bne(a, 0, -2), random.one(&[NOP, addu(b, a, 0)])],
+        // A store in it, also of the same value.
+        4 => vec![lw(a, offset, 1), sw(a, offset, 1), beq(0, 0, -3), NOP],
+        // A word that the console changes, without the cache.
+        5 => vec![lw(a, offset & 0xFC0, 2), NOP, beq(a, a, -3), NOP],
+        // Count and Random, which change with time.
+        6 => vec![mfc0(a, register::COUNT), NOP, special(0x2B, a, 0, b, 0), beq(0, 0, -4), NOP],
+        7 => vec![mfc0(a, register::RANDOM), NOP, bne(a, 0, -3), NOP],
+        // One that counts down, which is no wait.
+        _ => vec![ori(a, 0, 40), addiu(a, a, -1), bne(a, 0, -2), NOP],
+    }
+}
+
+#[test]
+fn waits_that_are_passed_leave_everything_as_each_step_would() {
+    let mut random = Random(0x5EED_0FA1_1009);
+    let (mut passed, mut run) = (0, 0);
+    for program in 0..120 {
+        let mut words = Vec::new();
+        while words.len() < LENGTH {
+            words.extend((0..random.below(12)).map(|_| instruction(&mut random)));
+            words.extend(wait_loop(&mut random));
+        }
+        let begin = start_with(&mut random, words);
+        let end = 4000 + random.below(4000);
+        let mut exact = begin.clone();
+        exact.0.pass_waits(false);
+        drive(&mut exact, end, How::Whole, &mut random, &mut Seen::default());
+        assert_eq!(exact.0.wait_counts().rounds_passed, 0);
+        for how in [How::Whole, How::Random, How::Saved] {
+            let mut other = begin.clone();
+            drive(&mut other, end, how, &mut random, &mut Seen::default());
+            let name = format!("program {program}, {how:?}");
+            assert_eq!(other.1.bus.calls, exact.1.bus.calls, "{name}");
+            assert!(other.1 == exact.1, "{name}: the console differs");
+            assert_eq!(other.0.registers, exact.0.registers, "{name}");
+            assert_eq!(other.0.pipe, exact.0.pipe, "{name}");
+            assert_eq!(other.0.cop0, exact.0.cop0, "{name}");
+            assert_eq!(other.0.now(), exact.0.now(), "{name}");
+            assert!(other.0 == exact.0, "{name}: something else differs");
+            let counts = other.0.wait_counts();
+            (passed, run) = (passed + counts.cycles_passed, run + counts.cycles_run);
+        }
+    }
+    println!("{passed} cycles passed in waits, {run} run");
+    assert!(passed > 100_000 && run > 1000, "{passed} {run}");
 }

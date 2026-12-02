@@ -26,6 +26,7 @@ use crate::cop1::Cop1;
 use crate::instruction::{Existence, Instruction, Kind, Needs};
 use crate::space::{Mode, SEGMENT, Space};
 use crate::tlb::Tlb;
+use crate::wait::Watch;
 use crate::{Bus, timing};
 
 /// An exception (table 6-2 and 6.4).
@@ -285,6 +286,10 @@ pub struct Scratch {
     pub used_at: u64,
     /// Translations.
     pub pages: [Remembered; PAGES],
+    /// A number that changes with all that a loop that waits may not do ([`crate::wait`]).
+    pub effects: u64,
+    /// The last branch back, to find loops that wait.
+    pub watch: Watch,
 }
 
 impl PartialEq for Scratch {
@@ -317,6 +322,8 @@ impl Default for Scratch {
             until: 0,
             used_at: 0,
             pages: [Remembered::default(); PAGES],
+            effects: 0,
+            watch: Watch::new(true),
         }
     }
 }
@@ -413,6 +420,7 @@ impl Vr4300 {
     /// Sets a general register. The first one stays 0.
     #[inline]
     pub const fn set_register(&mut self, number: usize, value: u64) {
+        self.scratch.effects += 1;
         self.registers.general[number & 31] = value;
         self.registers.general[0] = 0;
     }
@@ -425,6 +433,7 @@ impl Vr4300 {
 
     /// Sets HI and LO.
     pub const fn set_hi_lo(&mut self, hi: u64, lo: u64) {
+        self.scratch.effects += 1;
         self.registers.hi = hi;
         self.registers.lo = lo;
     }
@@ -437,6 +446,7 @@ impl Vr4300 {
 
     /// Writes a register of CP0 as DMTC0 does, and at once.
     pub fn set_system(&mut self, number: usize, value: u64) {
+        self.scratch.effects += 1;
         let asid = self.cop0.asid();
         self.cop0.write(number, value, self.now, self.instructions);
         if self.cop0.asid() != asid {
@@ -456,6 +466,7 @@ impl Vr4300 {
 
     /// Sets all 64 bits of a floating point register.
     pub const fn set_float(&mut self, number: usize, value: u64) {
+        self.scratch.effects += 1;
         self.cop1.registers[number & 31] = value;
     }
 
@@ -474,6 +485,7 @@ impl Vr4300 {
 
     /// Looks at everything before each instruction, and takes no shortcut. **It is for tests:** nothing but the speed may differ.
     pub fn set_careful(&mut self, careful: bool) {
+        self.scratch.effects += 1;
         self.scratch.careful = careful;
         self.forget_pages();
         self.refresh();
@@ -502,6 +514,7 @@ impl Vr4300 {
     /// A non-maskable interrupt (6.4.6 and 14.1). It is taken before the next instruction, and not while the
     /// processor waits for an answer that never comes.
     pub const fn nmi(&mut self) {
+        self.scratch.effects += 1;
         self.has_nmi = true;
         self.scratch.limit = 0;
     }
@@ -524,6 +537,7 @@ impl Vr4300 {
 
     /// Starts again at an address after some cycles, with nothing in the pipeline.
     const fn go_to(&mut self, address: u64, cycles: u64) {
+        self.scratch.effects += 1;
         self.now += cycles;
         self.pipe.pc = address;
         self.pipe.next = address.wrapping_add(4);
@@ -617,7 +631,12 @@ impl Vr4300 {
                     continue;
                 }
             }
-            self.cop0.pins = u32::from(bus.interrupts() & 0x1F) << 10;
+            let pins = u32::from(bus.interrupts() & 0x1F) << 10;
+            // Effects for a loop that waits ([`crate::wait`])
+            if pins != self.cop0.pins || self.now >= self.cop0.timer_at || self.cop0.is_waiting() {
+                self.scratch.effects += 1;
+            }
+            self.cop0.pins = pins;
             self.cop0.tick(self.now);
             if self.cop0.is_waiting() {
                 self.land(self.instructions);
@@ -665,6 +684,7 @@ impl Vr4300 {
 
     /// Takes an NMI (6.4.6).
     fn take_nmi(&mut self) {
+        self.scratch.effects += 1;
         self.has_nmi = false;
         self.land_all();
         self.cop0.error_epc = self.resumed_at();
@@ -694,6 +714,7 @@ impl Vr4300 {
     /// **Table 6-5 also puts a bus error before an interrupt.** 4.7.6 has it after a cache miss, and that after an
     /// interrupt. This is how it is here: an instruction that is interrupted has not used the bus.
     fn interrupt<B: Bus>(&mut self, bus: &mut B) {
+        self.scratch.effects += 1;
         let before =
             (self.registers.clone(), self.cop0.clone(), self.cop1.clone(), self.pipe.clone());
         self.scratch.probing = true;
@@ -727,6 +748,7 @@ impl Vr4300 {
     /// Takes an exception of the current instruction (figures 6-14 and 6-15).
     #[cold]
     pub(crate) fn raise(&mut self, exception: Exception) {
+        self.scratch.effects += 1;
         self.land_all();
         let (address, resumed_at) = (self.scratch.bad_address, self.resumed_at());
         let cop0 = &mut self.cop0;
@@ -859,6 +881,8 @@ impl Vr4300 {
         self.scratch.ahead = 0;
         match outcome {
             Ok(()) => {
+                // A branch back that is taken, or a jump back
+                let back = flow.branches && flow.after <= self.pipe.pc;
                 self.pipe.delayed = flow.branches;
                 self.pipe.pc = self.pipe.next;
                 self.pipe.next = flow.after;
@@ -869,6 +893,9 @@ impl Vr4300 {
                     Some(word) => self.pipe.next_word = word,
                     None => self.pipe.stage = Stage::Fetch,
                 }
+                if back {
+                    self.branched_back();
+                }
             }
             Err(halt) => self.end(halt),
         }
@@ -877,6 +904,7 @@ impl Vr4300 {
     /// Ends a step that did not end as usual.
     #[cold]
     fn end(&mut self, halt: Halt) {
+        self.scratch.effects += 1;
         match halt {
             Halt::Raised(exception) => self.raise(exception),
             Halt::Paused => self.scratch.limit = 0,
@@ -926,7 +954,10 @@ impl Vr4300 {
 
     /// Finds what is not in a state again. Nothing that was remembered is true after loading one.
     pub(crate) fn rebuild(&mut self) {
-        self.scratch = Scratch { careful: self.scratch.careful, ..Scratch::default() };
+        let watch = Watch::new(self.scratch.watch.passes);
+        let counts = self.scratch.watch.counts;
+        self.scratch = Scratch { careful: self.scratch.careful, watch, ..Scratch::default() };
+        self.scratch.watch.counts = counts;
         self.refresh();
     }
 }
