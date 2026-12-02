@@ -927,9 +927,14 @@ impl Vr4300 {
                 self.pipe.word = self.pipe.next_word;
                 self.now += 1;
                 self.instructions += 1;
-                match self.fetch(bus, flow.after) {
-                    Some(word) => self.pipe.next_word = word,
-                    None => self.pipe.stage = Stage::Fetch,
+                // The same line as before, without a call.
+                if flow.after.rotate_right(2) >> 3 == self.scratch.fetch_line {
+                    self.pipe.next_word = self.code.word(flow.after);
+                } else {
+                    match self.fetch(bus, flow.after) {
+                        Some(word) => self.pipe.next_word = word,
+                        None => self.pipe.stage = Stage::Fetch,
+                    }
                 }
                 if back {
                     self.branched_back();
