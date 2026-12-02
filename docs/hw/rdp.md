@@ -64,7 +64,11 @@ pixel, on the number of the primitive since reset (in the VI, on the number of t
 and not on the picture before it. It goes through four passes: it reads the image with its coverage, filters edges or takes dither out, then
 the divot filter takes out single pixels that stand out, and at last it is scaled, with gamma if that is on.
 
-- A picture has 640 columns, and 240 rows for NTSC or 288 for PAL.
+- **A picture has only the dots that the VI shows,** each with alpha 255: the columns and rows between H_VIDEO and V_VIDEO, without the
+  first 8 and the last 7 pixels of each line, which the VI does not show unless the line is cut off there. Nothing else is made or copied.
+  `Picture::whole` is the television's whole picture in the same dots, 640 columns and 240 rows for NTSC or 288 for PAL (times the scale),
+  which has the shape 4:3, and `Picture::at` is where the picture is in it. Super Mario 64's is 625 by 237 at 8, 1. A front end shows it at
+  that shape. When the VI shows no dot, there is no picture, as when it is off.
 - **Interlaced, a picture has only the rows of its field,** and `Picture::field` says which ones. The console puts the fields together.
 - If the VI is off or has nothing to show, the picture has no pixels.
 - **A picture does not `finish`.** The GPU makes it from its own copy of RDRAM, after it was given all commands (`send`) and the pages that the

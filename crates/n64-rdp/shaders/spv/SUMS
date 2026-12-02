@@ -9,7 +9,7 @@ shaderc 2025.2-1;spirv-tools 2025.1~rc1-1;glslang 15.1.0+1.4.309.0-1;;Target: SP
 2636993409 2618 upscale_sync.comp
 1436491092 3558 vi_divot.comp
 1590989157 6796 vi_fetch.comp
-1906090694 6366 vi_scale.comp
+1632720997 6529 vi_scale.comp
 4227196334 5357 binning.h
 7575288 4809 blender.h
 558806367 2443 clamping.h
@@ -57,4 +57,4 @@ shaderc 2025.2-1;spirv-tools 2025.1~rc1-1;glslang 15.1.0+1.4.309.0-1;;Target: SP
 3543970292 8112 spv/vi_divot_1.spv
 4278382316 12328 spv/vi_fetch_0.spv
 2012949752 15356 spv/vi_fetch_1.spv
-1584260051 10840 spv/vi_scale.spv
+776399301 10992 spv/vi_scale.spv

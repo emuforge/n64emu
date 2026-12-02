@@ -579,7 +579,7 @@ impl<W: When> Rdp for Drawer<W> {
         let odd = registers[4] & 1 != 0;
         let parity = if odd { Parity::Odd } else { Parity::Even };
         let field = (registers[6] & 1 == 0).then_some(parity);
-        Ok(Picture { width: 1, height: 2, field })
+        Ok(Picture { width: 1, height: 2, field, whole: [1, 2], at: [0, 0] })
     }
     fn start_picture(&mut self, registers: &[u32; 14], field: u64) -> Result<(), String> {
         let mut rgba = Vec::new();
