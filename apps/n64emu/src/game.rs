@@ -107,6 +107,9 @@ pub(crate) struct Game {
     pub(crate) frame: u64,
     /// The reset button is let go after the next frame.
     let_go: bool,
+    /// How many challenges of the 6105 the core had not answered when it was last looked at. It is looked at once a second, and each new one is
+    /// logged, as a game that gets no answer may stop working later (`docs/hw/controllers-and-pif.md`).
+    unanswered: u64,
 }
 
 impl Game {
@@ -165,7 +168,27 @@ impl Game {
             sound: Vec::new(),
             frame: 0,
             let_go: false,
+            unanswered: 0,
         })
+    }
+
+    /// Logs the security chip's challenges that the core could not answer since it was last looked at.
+    fn note_challenges(&mut self) {
+        let now = self
+            .console
+            .counters()
+            .iter()
+            .find(|c| c.name == "unanswered_challenges")
+            .map_or(0, |c| c.count);
+        if now > self.unanswered {
+            log::warn!(
+                target: "core",
+                "the game asked the security chip (6105) {} challenge(s) that n64emu cannot answer, by frame {}: it may not work from here on",
+                now - self.unanswered,
+                self.frame
+            );
+        }
+        self.unanswered = now;
     }
 
     /// Brings [`App::battery`] up to date, when its number of changes says that it has to be.
@@ -225,6 +248,9 @@ impl App for Game {
             self.console.press_reset(false);
         }
         self.keep(false);
+        if self.frame.is_multiple_of(60) {
+            self.note_challenges();
+        }
         ran
     }
 
