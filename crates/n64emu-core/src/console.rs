@@ -210,6 +210,9 @@ pub struct Console {
     /// The game's first 64 bytes, for developers.
     header: [u8; 64],
     own_start: bool,
+    /// **The lists of hot code that the front end gave** ([`Console::use_hot_code`]), kept to be given back, as no recompiler is on yet
+    /// to compile them or to make its own. It is in no state.
+    hot: Vec<n64_jit::HotList>,
 }
 
 impl Console {
@@ -224,8 +227,15 @@ impl Console {
         machine.bus.guesses = options.guesses;
         machine.bus.rcp.memory.ninth_bits = options.guesses.ninth_bits;
         let paks = options.paks.clone();
-        let mut new =
-            Self { machine, cic: (cic, by), kept_cic: kept, paks, header, own_start: own };
+        let mut new = Self {
+            machine,
+            cic: (cic, by),
+            kept_cic: kept,
+            paks,
+            header,
+            own_start: own,
+            hot: Vec::new(),
+        };
         new.plug(0, true);
         // All paks are looked at first, so that a bad one is not found after something has run
         for (port, data) in options.paks.iter().enumerate() {
@@ -550,6 +560,28 @@ impl Console {
     /// them later. **It changes no result,** only how long the first use of a shader takes. Bytes that are no such list are ignored.
     pub fn compile_ahead(&mut self, list: &[u8]) {
         crate::parts::Rdp::compile_ahead(&mut self.machine.bus.rcp.memory.rdp, list);
+    }
+
+    /// **The code that was hot in this game, as bytes for the front end to keep for it** (one file per game), and to give to
+    /// [`Console::use_hot_code`] at the next start, so that the recompilers compile it before the first frame (`n64-bench/modern/PLAN.md`:
+    /// a load of some seconds is fine, and nothing should be compiled during play). It has a list for each recompiler
+    /// ([`n64_jit::HotList::join`]). **No recompiler is on yet,** so it gives back the lists that it was given.
+    #[must_use]
+    pub fn hot_code(&self) -> Vec<u8> {
+        n64_jit::HotList::join(&self.hot)
+    }
+
+    /// **Takes the bytes that [`Console::hot_code`] gave in an earlier run,** before the first frame: each recompiler that is on compiles its
+    /// list then. It changes no result, only how soon code runs compiled. Lists of recompilers that are off, or of front ends that this build
+    /// does not know, are kept and given back. `false`: the bytes are no such lists, and nothing was taken.
+    pub fn use_hot_code(&mut self, bytes: &[u8]) -> bool {
+        match n64_jit::HotList::split(bytes) {
+            Some(lists) => {
+                self.hot = lists;
+                true
+            }
+            None => false,
+        }
     }
 
     /// **For developers:** how the core used the RDP since the console was made.

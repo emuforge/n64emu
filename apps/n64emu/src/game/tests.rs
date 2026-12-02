@@ -114,3 +114,32 @@ fn a_controller_pak_is_the_player_s_and_a_rumble_pak_is_still_until_its_motor_ru
     assert!(game.rumbles());
     assert_eq!((game.rumble(0), game.rumble(1)), (0.0, 0.0));
 }
+
+#[test]
+fn hot_code_is_read_from_the_game_s_file_and_written_back_when_it_changed() {
+    if !cpu_device() {
+        return;
+    }
+    let folder = std::env::temp_dir().join(format!("n64emu-hot-test-{}", std::process::id()));
+    let path = hot_path(&folder, "abc");
+    assert_eq!(path, folder.join("hot").join("abc.hot"));
+    // No file: nothing is read, and an empty list is written at the end
+    let mut first = game();
+    first.read_hot(path.clone());
+    drop(first);
+    let empty = std::fs::read(&path).unwrap();
+    // A file that cannot be read is made again
+    std::fs::write(&path, b"junk").unwrap();
+    let mut second = game();
+    second.read_hot(path.clone());
+    drop(second);
+    assert_eq!(std::fs::read(&path).unwrap(), empty);
+    // What was read is given back, and the file is not written when nothing changed
+    let mut third = game();
+    third.read_hot(path.clone());
+    assert_eq!(third.console.hot_code(), empty);
+    std::fs::remove_file(&path).unwrap();
+    drop(third);
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&folder);
+}

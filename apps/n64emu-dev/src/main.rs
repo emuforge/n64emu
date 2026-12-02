@@ -45,6 +45,7 @@
 //! | `--scale 1\|2\|4` | draws everything a second time at that scale, as the RDP's extra beside the exact picture (`docs/hw/rdp.md`). Nothing exact changes |
 //! | `--screenshot-scaled FRAME:PATH` | writes the picture at that scale after that frame to a PNG file, for a person to look at |
 //! | `--scaled-pictures` | makes the picture at that scale after each frame, to time it |
+//! | `--hot PATH` | the hot code of the recompilers ([`Console::hot_code`]): read before the first frame if the file is there (`hot read BYTES` or `hot unreadable`), and written at the end (`hot written BYTES`, or `hot not_written` and why). No recompiler is on yet, so it writes back what it read |
 //! | `--shader-list PATH` | compiles the RDP's shaders in that file ahead, if it is there, and writes the list of those that the run used to it at the end |
 //! | `--entry` | runs to that place first, prints its `entry` line, and goes on from there |
 //! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size). Then the same for COP0's registers, each against the processor's own value after a cold reset |
@@ -102,6 +103,7 @@ struct Run {
     entry: bool,
     screenshots: Vec<(u64, String)>,
     shader_list: Option<String>,
+    hot: Option<String>,
     scale: u32,
     scaled_pictures: bool,
     scaled_screenshots: Vec<(u64, String)>,
@@ -117,7 +119,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --hot PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -157,6 +159,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         entry: false,
         screenshots: Vec::new(),
         shader_list: None,
+        hot: None,
         scale: 1,
         scaled_pictures: false,
         scaled_screenshots: Vec::new(),
@@ -173,6 +176,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--seconds" => run.seconds = number(&value(&mut at, argument)?)?,
             "--hashes" => run.hashes = true,
             "--shader-list" => run.shader_list = Some(value(&mut at, argument)?),
+            "--hot" => run.hot = Some(value(&mut at, argument)?),
             "--scale" => run.scale = number(&value(&mut at, argument)?)? as u32,
             "--scaled-pictures" => run.scaled_pictures = true,
             "--screenshot-scaled" => {
@@ -607,6 +611,15 @@ fn main() -> ExitCode {
     {
         console.compile_ahead(&list);
     }
+    if let Some(path) = &run.hot
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        if console.use_hot_code(&bytes) {
+            println!("hot read {}", bytes.len());
+        } else {
+            println!("hot unreadable");
+        }
+    }
     if let Err(why) = console.set_render_scale(run.scale) {
         println!("result scale {why}");
         return ExitCode::from(1);
@@ -745,6 +758,13 @@ fn main() -> ExitCode {
         && let Err(why) = std::fs::write(path, console.shader_list())
     {
         println!("shader_list not written: {why}");
+    }
+    if let Some(path) = &run.hot {
+        let bytes = console.hot_code();
+        match std::fs::write(path, &bytes) {
+            Ok(()) => println!("hot written {}", bytes.len()),
+            Err(why) => println!("hot not_written {why}"),
+        }
     }
     let [led, undone] = console.lead_counts();
     println!("rsp_leads {led} undone {undone}");

@@ -136,3 +136,23 @@ fn after_a_reset_our_own_start_begins_the_game_again() {
     }) && boots(&mut console);
     assert!(ended_again);
 }
+
+#[test]
+fn hot_code_that_was_given_is_given_back_and_bytes_that_are_none_are_ignored() {
+    use n64_jit::{HotList, Source};
+    let mut console = Console::new(&game(), &options(1)).unwrap();
+    assert_eq!(n64_jit::HotList::split(&console.hot_code()), Some(Vec::new()));
+    let source = Source { space: 0, address: 0x1000, mode: 0, words: [1, 2, 3].into() };
+    let lists = vec![
+        HotList { front_end: *b"VR43", units: vec![(source.clone(), vec![0x1000])] },
+        HotList { front_end: *b"RSP ", units: vec![(source, vec![0x1004, 0x1008])] },
+    ];
+    let bytes = HotList::join(&lists);
+    assert!(console.use_hot_code(&bytes));
+    console.run_frame(NO_PADS, false).unwrap();
+    assert_eq!(console.hot_code(), bytes);
+    // Bytes that are no lists change nothing
+    assert!(!console.use_hot_code(b"not a list"));
+    assert!(!console.use_hot_code(&bytes[..bytes.len() - 1]));
+    assert_eq!(console.hot_code(), bytes);
+}
