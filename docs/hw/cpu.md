@@ -294,3 +294,37 @@ cycles are counted):
 - **What it costs now, from the counters** (no profile was taken): half of the processor's cycles outside the waits still run in the interpreter, after the slow ways
   (the interpreter goes on to the next block's start) and at places where no block starts (delay slots, other segments); compiling the hot list at the start;
   and the glue of short blocks (each writes the pipeline and the time at its end).
+
+### State on 2026-12-02: milestone 3 (the profile)
+
+**Where the time goes** in the second run of a game (with the hot list), from `perf record -m 16 -e cycles:u --call-graph dwarf` of 900 frames on
+`0aeb408`, each sample put to the part at its leaf, and the processor's to their context. Compiling the hot list at the start is left out: it took the first 18 s
+of Mario's 33 s and 15 s of Banjo's 30 s. Shares of what is left:
+
+| | Super Mario 64 | Banjo-Kazooie |
+|---|---|---|
+| compiled code | 17.2% | 14.6% |
+| the dispatcher (and its directory) | 8.7% | 10.9% |
+| the interpreter's steps from the dispatcher | 4.2% | 9.4% |
+| the interpreter's steps called from compiled code | 4.7% | 5.5% |
+| lines and sources (rechecks), with their hashing | 8 to 10% | 8 to 9% |
+| `attend` at the processor's limit | 2.9% | 0.6% |
+| the RSP / the core / the RDP and the driver | 21% / 14% / 2% | 15% / 11% / 2% |
+
+**The interpreter's steps in runs,** per frame in Mario (Banjo): 19,709 (11,964) inside blocks where no unit starts, after a unit left in their middle; 7,819
+(6,480) right after a unit left there; 15,137 (14,647) at the processor's limit, after `attend`; 5,390 (5,003) in delay slots. Each costs about 49 ns with the
+dispatcher, `attend` and the directory. A recheck cost about 1 µs in Mario (it hashed the whole source of 4 KB).
+
+**What was tried, measured and kept or not** (Mario, second run, user cycles; two runs of one build differ by up to 5%, as other programs ran at the same time):
+
+- **Pieces of units beside the known ones** at keys inside blocks (`n64-jit`'s `entries_beside`/`build_beside`), and **no step after `attend`** where compiled
+  code can start: the steps inside blocks fell from 19,709 to about 1,000 a frame, but slow ways rose from 6,200 to 8,700 a frame (more code ran compiled
+  and met them), blocks that did not fit before the limit from 2,800 to 4,300, and pieces were compiled too: 151 G against 140 G. **Not kept:** each slow way still
+  costs an exit, a step, `attend` and a whole block head; this needs blocks that resume after a slow way in compiled code.
+- **Rechecks of only the block's lines, the source found by its words, cheap hashing:** kept; no difference could be measured (138 and 141 G against 146 and
+  138 G, alternating).
+- **Units of at most 96 instructions** (768 before): 131.9 and 130.5 G, and 13.9 s of compiling at the start against 15.7 to 16.1 s. Kept. Still 10,286 units of
+  about 6.5 KB of machine code each, about 1.4 ms of compiling each: **the code of a block is too large,** with its stores at each end (three times, for the waits of
+  its first instruction), its head that reads everything from memory, and two fetches for each branch.
+- **Next:** blocks whose boundary state stays in variables, written only when the unit leaves (`Emit::end_block_by`), entered from the block before without a
+  head; blocks that resume after a slow way in compiled code (a step of the interpreter and `attend` as calls); then fewer units of the same code.
