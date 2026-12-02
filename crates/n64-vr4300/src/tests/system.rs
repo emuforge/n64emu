@@ -24,7 +24,7 @@ fn registers_of_cp0_keep_the_bits_that_can_be_written() {
         (register::STATUS, 0xFFFF_FFFF_FF57_FFFF, 0),
         (register::CAUSE, 0x300, 0),
         (register::EPC, u64::MAX, 0),
-        (register::PRID, 0x0B00, 0x0B00),
+        (register::PRID, 0x0B10, 0x0B10),
         (register::CONFIG, 0x7F06_E46F, 0x7006_6460),
         (register::LL_ADDR, u64::MAX, 0),
         (register::WATCH_LO, 0xFFFF_FFFF_FFFF_FFFB, 0),

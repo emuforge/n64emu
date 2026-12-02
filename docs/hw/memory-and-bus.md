@@ -100,8 +100,32 @@ were not made by us, and we do not know with which console, and with what else w
 | Repeated writes of 128 bytes: 3.80 ms | within 3% | the same |
 | The RSP's DMA: 2.58 ms | within 3% | 1 cycle between two bursts of 128 bytes |
 
-A test (`the_memory_takes_as_long_as_n64brew_measured`) checks all three. A read has 4 cycles from SysAD to its request, and 2 from its
-data to SysAD, which are guesses with no measurement behind them. **How long the RSP's DMA really takes is on the list for the owner's console.**
+A test (`the_memory_takes_as_long_as_n64brew_measured`) checks all three. No read is in them. **How long the RSP's DMA really takes is on the
+list for the owner's console.**
+
+**A read is fitted to our own measurement on one console, the owner's** (a US console, NTSC, with the Expansion Pak:
+`n64-bench/console/m1-2026-12-01.txt`, from our program [`tools/console/m1.c`](../../tools/console/m1.c)). The program times one load in Count
+ticks (one each 2 cycles of the processor), 64 times at each of three phases (0, 1 and 2 NOPs between reading Count and the load), and keeps
+the least, the most and the sum. n64emu runs the same ROM (`n64emu-dev --isviewer`), and its record is decoded by the same `decode.py`. The
+least times are the ones that were fitted:
+
+| Least, in Count ticks, at phases 0, 1, 2 | The console | n64emu before | n64emu now |
+|---|---|---|---|
+| A load that hits the data cache | 2, 2, 3 | 2, 2, 3 | 2, 2, 3 |
+| A load that misses it (a line of 16 bytes) | 18, 19, 19 | 14, 15, 15 | 18, **18**, 19 |
+| An uncached load (4 bytes) | 17, 18, 18 | 13, 14, 14 | 17, 18, 18 |
+
+Before, both kinds were 4 ticks short, the same for 16 bytes as for 4, so what was missing is in the way there and back and not in the transfer.
+**The fit: 7 cycles of the RCP from the data to SysAD, in place of 2** (`READ_ANSWER`). It still has 4 from SysAD to the request
+(`READ_REQUEST`). The record gives only their sum: 9 and 2 give the same least times, so how the 11 cycles are split is a guess. With one cycle
+less (6 in all more) or more (8), fewer of the six figures come out. **One figure is not explained:** the miss at phase 1 is 18 in n64emu and 19
+on the console. No whole number of cycles in these guesses gives all six, and no mechanism for it is assumed here. The hits, which do not use the
+memory, were right before and are now. PRId (`0B10h`) and FCR0 (`0A00h`) are also this console's, and the processor's crate has them.
+
+**The spread** (the most of the 64 trials, up to 55 ticks on the console) is not fitted. n64emu gives one of the same size with the fit: the
+most are 57, 32 and 46 ticks for a miss and 33, 44 and 32 for an uncached load, where the console had 44, 55 and 35, and 45, 40 and 40, and the
+sums are within 6% (n64emu 1,223, 1,232 and 1,250 for a miss, the console 1,231, 1,305 and 1,297). In n64emu, what comes between is the
+refresh and the VI's bursts. Which of them it is on the console, the record does not say.
 
 ### Who gets the memory
 

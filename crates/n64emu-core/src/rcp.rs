@@ -157,6 +157,79 @@ pub(crate) struct Rcp<P: Parts> {
     /// The frame has ended, and the next one has not begun.
     pub(crate) frame_ended: bool,
     pub(crate) activity: Activity,
+    /// **For developers:** IS-Viewer 64, while this is there. It is in no state.
+    pub(crate) isviewer: Option<IsViewer>,
+}
+
+/// **For developers, and only for test programs:** IS-Viewer 64 in the cartridge's space, as `docs/development.md` proposes it (from
+/// nemu64-test's README): 512 bytes at `13FF0020h` that read back what was written (a guess), and a word written to `13FF0014h` that gives that
+/// many bytes of them as text. It goes over what the cartridge has there.
+#[derive(Clone, Debug)]
+pub(crate) struct IsViewer {
+    buffer: [u8; ISVIEWER_SIZE as usize],
+    /// What was given as text and not taken yet, up to [`ISVIEWER_KEPT`] bytes.
+    pub(crate) text: Vec<u8>,
+}
+
+const ISVIEWER_LENGTH: u32 = 0x13FF_0014;
+const ISVIEWER_BUFFER: u32 = 0x13FF_0020;
+const ISVIEWER_SIZE: u32 = 0x200;
+const ISVIEWER_KEPT: usize = 1 << 20;
+
+impl Default for IsViewer {
+    fn default() -> Self {
+        Self { buffer: [0; ISVIEWER_SIZE as usize], text: Vec::new() }
+    }
+}
+
+impl IsViewer {
+    fn place(address: u32) -> Option<usize> {
+        let at = address.wrapping_sub(ISVIEWER_BUFFER);
+        (at < ISVIEWER_SIZE).then_some(at as usize)
+    }
+}
+
+/// Reads from the cartridge's bus, and from IS-Viewer where it is there.
+fn cartridge_read<C: Cartridge>(
+    cartridge: &mut C,
+    isviewer: &Option<IsViewer>,
+    at: u64,
+    (latched, offset): (u32, u32),
+    data: &mut [u8],
+) {
+    cartridge.read(at, latched, offset, data);
+    if let Some(viewer) = isviewer {
+        for (i, byte) in data.iter_mut().enumerate() {
+            let address = latched.wrapping_add(offset).wrapping_add(i as u32);
+            if let Some(place) = IsViewer::place(address) {
+                *byte = viewer.buffer[place];
+            }
+        }
+    }
+}
+
+/// Writes to the cartridge's bus, and to IS-Viewer where it is there.
+fn cartridge_write<C: Cartridge>(
+    cartridge: &mut C,
+    isviewer: &mut Option<IsViewer>,
+    at: u64,
+    (latched, offset): (u32, u32),
+    data: &[u8],
+) {
+    cartridge.write(at, latched, offset, data);
+    let Some(viewer) = isviewer else { return };
+    let first = latched.wrapping_add(offset);
+    for (i, &byte) in data.iter().enumerate() {
+        if let Some(place) = IsViewer::place(first.wrapping_add(i as u32)) {
+            viewer.buffer[place] = byte;
+        }
+    }
+    if let (ISVIEWER_LENGTH, &[a, b, c, d]) = (first, data) {
+        let length = (u32::from_be_bytes([a, b, c, d]).min(ISVIEWER_SIZE)) as usize;
+        if viewer.text.len() + length <= ISVIEWER_KEPT {
+            viewer.text.extend_from_slice(&viewer.buffer[..length]);
+        }
+    }
 }
 
 /// What the RDP's command interface needs, while it runs.
@@ -225,6 +298,7 @@ impl<P: Parts> Rcp<P> {
             sound_on: true,
             frame_ended: false,
             activity: Activity::default(),
+            isviewer: None,
         };
         new.begin_frame(0);
         new.find_events();
@@ -471,10 +545,12 @@ impl<P: Parts> Rcp<P> {
             let part = &mut data[(skipped + done) as usize..][..piece.bytes as usize];
             match direction {
                 Direction::ToMemory => {
-                    self.cartridge.read(cycle, piece.latched, piece.offset, part);
+                    let place = (piece.latched, piece.offset);
+                    cartridge_read(&mut self.cartridge, &self.isviewer, cycle, place, part);
                 }
                 Direction::ToBus => {
-                    self.cartridge.write(cycle, piece.latched, piece.offset, part);
+                    let place = (piece.latched, piece.offset);
+                    cartridge_write(&mut self.cartridge, &mut self.isviewer, cycle, place, part);
                 }
             }
             done += piece.bytes;
@@ -501,7 +577,7 @@ impl<P: Parts> Rcp<P> {
         }
         let address = address & !1;
         let mut data = [0; 4];
-        self.cartridge.read(cycle, address, 0, &mut data);
+        cartridge_read(&mut self.cartridge, &self.isviewer, cycle, (address, 0), &mut data);
         (u32::from_be_bytes(data), Some(self.devices.pi.direct(address)))
     }
 
@@ -511,7 +587,8 @@ impl<P: Parts> Rcp<P> {
         let cycle = self.cycle();
         if self.devices.pi.writing(cycle).is_none() {
             let address = address & !1;
-            self.cartridge.write(cycle, address, 0, &word.to_be_bytes());
+            let data = word.to_be_bytes();
+            cartridge_write(&mut self.cartridge, &mut self.isviewer, cycle, (address, 0), &data);
             self.devices.pi.write_direct(cycle, address, word);
         }
     }

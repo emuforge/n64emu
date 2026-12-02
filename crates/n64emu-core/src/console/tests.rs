@@ -193,3 +193,37 @@ fn two_runs_with_the_same_options_are_the_same_also_with_a_clock() {
     };
     assert!(run() == run());
 }
+
+#[test]
+fn status_at_the_boot_code_s_start_has_cu1_and_fr_and_after_a_reset_also_sr() {
+    let console = Console::new(&file(&end_boot()), &options()).unwrap();
+    assert_eq!(console.machine.processor.processor.system(12), 0x2440_0004);
+    let mut cpu = crate::joined::Cpu::default();
+    let start = crate::parts::Start {
+        pc: 0xFFFF_FFFF_A400_0040,
+        registers: [0; 32],
+        cop0: Unknown::default().cop0,
+    };
+    <crate::joined::Cpu as crate::parts::Processor<crate::joined::Joined>>::start(
+        &mut cpu, &start, true,
+    );
+    assert_eq!(cpu.processor.system(12), 0x2450_0004);
+}
+
+#[test]
+fn isviewer_gives_what_a_program_wrote_and_only_while_it_is_on() {
+    // "hi\n" in its buffer, then its length, with time between them for the PI's write to end
+    let wait = vec![NOP; 300];
+    let program =
+        [store(0xB3FF_0020, 0x6869_0A00), wait.clone(), store(0xB3FF_0014, 3), wait, end_boot()]
+            .concat();
+    let game = file(&program);
+    let run = |on: bool| {
+        let mut console = Console::new(&game, &options()).unwrap();
+        console.isviewer(on);
+        (0..3).for_each(|_| console.run_frame(NO_PADS, true).unwrap());
+        console.isviewer_text()
+    };
+    assert_eq!(run(true), b"hi\n");
+    assert_eq!(run(false), b"");
+}

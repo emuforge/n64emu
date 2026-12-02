@@ -162,9 +162,17 @@ fn the_control_registers_keep_their_bits() {
     // CTC1 and CFC1. FCR0 is read-only.
     let words = [cop(1, 6, 1, 31), cop(1, 6, 1, 0), NOP, cop(1, 2, 2, 31), cop(1, 2, 3, 0), NOP];
     let rig = run(STATUS, &words, &[], &[(1, 0xFE7C_0FFF)]);
-    assert_eq!((rig.cpu.register(2), rig.cpu.register(3)), (0xFFF, 0x0B00));
+    assert_eq!((rig.cpu.register(2), rig.cpu.register(3)), (0xFFF, 0x0A00));
     let rig = run(STATUS, &words, &[], &[(1, 0xFF83_F07F & !0x3_F000)]);
     assert_eq!(rig.cpu.register(2), 0x0180_007F);
+}
+
+/// PRId and FCR0 as they were read on one console, the owner's (n64-bench/console/m1-2026-12-01.txt), with MFC0 and CFC1.
+#[test]
+fn prid_and_fcr0_are_those_of_the_console_that_was_measured() {
+    let words = [mfc0(2, register::PRID), cop(1, 2, 3, 0), NOP];
+    let rig = run(STATUS, &words, &[], &[]);
+    assert_eq!((rig.cpu.register(2), rig.cpu.register(3)), (0x0B10, 0x0A00));
 }
 
 /// Runs an instruction that raises an exception, with a control register, and gives the one after it.
