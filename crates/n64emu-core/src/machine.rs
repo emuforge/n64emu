@@ -74,12 +74,15 @@ impl<P: Parts> Machine<P> {
             rsp.write(cycle, at, u32::from_be_bytes(*bytes), rcp);
         }
         rcp.devices.pi.domains[0] = boot.domain;
+        if let Some(own) = &boot.own {
+            rcp.own_start(own);
+        }
         self.bus.look_at_rsp();
         self.processor.start(&boot.start, nmi);
     }
 
     /// Does what the PIF did to the processor.
-    fn for_processor(&mut self) {
+    pub(crate) fn for_processor(&mut self) {
         while !self.bus.rcp.for_processor.is_empty() {
             match self.bus.rcp.for_processor.remove(0) {
                 // The line is looked at by itself

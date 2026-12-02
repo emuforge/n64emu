@@ -205,7 +205,12 @@ impl App for Game {
         let (cic, by) = self.console.cic();
         let region = self.console.region();
         let chip = match by {
-            n64emu_core::ChosenBy::Nobody => "no chip started it".into(),
+            n64emu_core::ChosenBy::Nobody if !self.console.own_start() => {
+                "no chip started it".into()
+            }
+            _ if self.console.own_start() => {
+                format!("chip {}, our own start", cic.name(region.into()))
+            }
             _ => format!("chip {}", cic.name(region.into())),
         };
         ("Region", format!("{region:?}, {chip}"))

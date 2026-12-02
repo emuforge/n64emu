@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use forge_state::{StateIo, Stateful};
 
-use crate::batch::{Batch, Overlaps, Registers, Taken, take};
-use crate::memory::Rdram;
-use crate::renderer::{Renderer, TMEM, pages, ranges};
+use crate::batch::{Batch, Overlaps, Registers, Taken, Target, take};
+use crate::memory::{PageSet, Rdram};
+use crate::renderer::{Renderer, TMEM};
 use crate::vi::Vi;
 use crate::{Error, Gpu, Memory, Picture, ViRegisters, length};
 
@@ -64,10 +64,18 @@ pub struct Rdp {
     renderer: Renderer,
     vi: Vi,
     /// Pages that batches since the last `finish` could use, and those that they could write. The batch above is not in them.
-    used: Vec<usize>,
-    written: Vec<usize>,
+    used: PageSet,
+    written: PageSet,
+    /// The same for the batch above, and what they were worked out from. They change only when that does.
+    batch_used: PageSet,
+    batch_written: PageSet,
+    batch_key: Option<BatchKey>,
+    /// Counts batches that were given to the renderer or dropped, so that a new batch is never taken for the last one.
+    generation: u64,
     pending: Vec<Range<u32>>,
     pending_writes: Vec<Range<u32>>,
+    /// The pages of `written`, as numbers, for the renderer. It keeps its room.
+    written_pages: Vec<usize>,
     /// No part of the state.
     overlaps: Overlaps,
     /// The first error. Nothing is done after it.
@@ -85,11 +93,15 @@ impl std::fmt::Debug for Rdp {
     }
 }
 
-/// Adds pages to a list that stays in order, each once.
-fn add(list: &mut Vec<usize>, more: Vec<usize>) {
-    list.extend(more);
-    list.sort_unstable();
-    list.dedup();
+/// What the pages of a batch depend on. Within one batch, its target stays, its height and loads only grow, and depth once written stays so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchKey {
+    generation: u64,
+    draws: bool,
+    target: Target,
+    height: u32,
+    writes_depth: bool,
+    loads: usize,
 }
 
 impl Rdp {
@@ -112,10 +124,15 @@ impl Rdp {
             batch: Batch::default(),
             renderer: Renderer::new(gpu, rdram_size)?,
             vi: Vi::default(),
-            used: Vec::new(),
-            written: Vec::new(),
+            used: PageSet::new(rdram_size),
+            written: PageSet::new(rdram_size),
+            batch_used: PageSet::new(rdram_size),
+            batch_written: PageSet::new(rdram_size),
+            batch_key: None,
+            generation: 0,
             pending: Vec::new(),
             pending_writes: Vec::new(),
+            written_pages: Vec::new(),
             overlaps: Overlaps::default(),
             failed: None,
         };
@@ -143,39 +160,71 @@ impl Rdp {
         result
     }
 
-    /// The pages that a batch could use, and those that it could write.
-    fn pages(&self) -> (Vec<usize>, Vec<usize>) {
-        let (mut used, mut written) = (Vec::new(), Vec::new());
-        if self.batch.draws() {
-            let (target, height) = (self.batch.target, self.batch.height);
-            written.push(target.color_bytes(height));
-            if self.batch.writes_depth() {
-                written.push(target.depth_bytes(height));
+    /// Works out the pages that the batch could use, and those that it could write, if what they depend on changed. Gives whether it did.
+    fn batch_pages(&mut self) -> bool {
+        let batch = &self.batch;
+        let key = BatchKey {
+            generation: self.generation,
+            draws: batch.draws(),
+            target: batch.target,
+            height: batch.height,
+            writes_depth: batch.writes_depth(),
+            loads: batch.loads.len(),
+        };
+        let Some(old) = self.batch_key.replace(key) else {
+            return self.mark_batch();
+        };
+        if old == key {
+            return false;
+        }
+        // Only loads were added: their pages are added.
+        if (BatchKey { loads: old.loads, ..key }) == old && old.loads < key.loads {
+            for load in &batch.loads[old.loads..] {
+                self.batch_used.add(load, self.size);
+            }
+            return true;
+        }
+        self.mark_batch()
+    }
+
+    /// Marks all pages of the batch, again.
+    fn mark_batch(&mut self) -> bool {
+        let (batch, size) = (&self.batch, self.size);
+        self.batch_used.clear();
+        self.batch_written.clear();
+        if batch.draws() {
+            let (target, height) = (batch.target, batch.height);
+            self.batch_written.add(&target.color_bytes(height), size);
+            if batch.writes_depth() {
+                self.batch_written.add(&target.depth_bytes(height), size);
             }
             // Depth is always read.
-            used.push(target.depth_bytes(height));
+            self.batch_used.add(&target.depth_bytes(height), size);
+            self.batch_used.add_all(&self.batch_written);
         }
-        used.extend(written.iter().cloned());
-        used.extend(self.batch.loads.iter().cloned());
-        (pages(&used, self.size), pages(&written, self.size))
+        for load in &batch.loads {
+            self.batch_used.add(load, size);
+        }
+        true
     }
 
     /// Gives the batch to the renderer, and begins a new one.
     fn run_batch(&mut self, memory: &mut Rdram) -> Result<(), Error> {
-        let (used, written) = self.pages();
-        add(&mut self.used, used);
-        add(&mut self.written, written);
+        self.batch_pages();
+        self.used.add_all(&self.batch_used);
+        self.written.add_all(&self.batch_written);
         let batch = std::mem::take(&mut self.batch);
+        self.generation += 1;
         let first = self.registers.primitives.wrapping_sub(batch.primitives() as u32);
         self.renderer.run(&batch, first, memory)
     }
 
     fn list_pending(&mut self) {
-        let (mut used, mut written) = self.pages();
-        add(&mut used, self.used.clone());
-        add(&mut written, self.written.clone());
-        self.pending = ranges(&used);
-        self.pending_writes = ranges(&written);
+        // The pages of a batch that was run are in `used` and `written` now, so the lists change only with the batch.
+        if self.batch_pages() {
+            self.used.ranges(&self.batch_used, &mut self.pending);
+            self.written.ranges(&self.batch_written, &mut self.pending_writes);
+        }
     }
 
     /// Takes whole commands, in order. The console cuts them with [`length`]. What is left at the end, if it is no whole command, is ignored.
@@ -224,8 +273,10 @@ impl Rdp {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let result =
-            self.run_batch(memory).and_then(|()| self.renderer.finish(&self.written, memory));
+        let result = self.run_batch(memory).and_then(|()| {
+            self.written.pages(&mut self.written_pages);
+            self.renderer.finish(&self.written_pages, memory)
+        });
         if result.is_ok() {
             self.forget();
         }
@@ -237,6 +288,9 @@ impl Rdp {
         self.written.clear();
         self.pending.clear();
         self.pending_writes.clear();
+        // The batch is empty now, and its pages are worked out again.
+        self.generation += 1;
+        self.batch_key = None;
     }
 
     /// Whole pages of RDRAM that commands since the last [`Rdp::finish`] could read or write. It may be too much, and never too little.
@@ -342,6 +396,13 @@ impl Rdp {
     #[doc(hidden)]
     pub fn copy_all(&mut self, all: bool) {
         self.renderer.copy_all = all;
+    }
+
+    /// For tests: fills each buffer that holds only the work of one batch or one picture with `value` before it. A result that changes with it
+    /// read something that the batch or the picture did not write.
+    #[doc(hidden)]
+    pub fn poison(&mut self, value: Option<u32>) {
+        self.renderer.poison = value;
     }
 }
 

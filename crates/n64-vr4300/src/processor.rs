@@ -405,6 +405,14 @@ impl Vr4300 {
         self.pipe.pc
     }
 
+    /// Does nothing until this cycle, as if it had waited for the bus all the time, and goes on from there. Count goes on with the time. An
+    /// earlier cycle changes nothing. It is for a start that leaves the processor as a program that took this long would.
+    pub const fn wait_until(&mut self, cycle: u64) {
+        if cycle > self.now {
+            self.now = cycle;
+        }
+    }
+
     /// Goes to an address. Nothing that was fetched is used. It is for starting a program, and takes no time.
     pub const fn set_pc(&mut self, address: u64) {
         self.go_to(address, 0);

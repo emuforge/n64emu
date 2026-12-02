@@ -279,6 +279,12 @@ impl Vi {
         let needed = pages(&needed, renderer.size());
         let upload = renderer.changed(memory, &needed, &needed);
         let mut recorder = renderer.recorder()?;
+        if let Some(value) = renderer.poison {
+            for buffer in [&raw, &aa, &divot, &result, &lines] {
+                recorder.fill(buffer, value)?;
+            }
+            recorder.barrier();
+        }
         renderer.copy_up(&mut recorder, &upload, &data, &lines)?;
 
         let numbers = |list: &[i32]| list.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();

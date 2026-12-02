@@ -182,6 +182,40 @@ pub(crate) struct Bus<P: Parts> {
     pub(crate) exact_rsp: bool,
     /// The processor is not run for the RSP's stops while it waits ([`crate::machine::Machine`]'s `parked`). Nothing may differ but the speed.
     pub(crate) parks: bool,
+    /// For the trials: whether the processor reads a word of IMEM that nothing wrote before. It is in no state.
+    pub(crate) imem_watch: Option<ImemWatch>,
+}
+
+/// **Whether the processor reads a word of IMEM before anything wrote it,** for the trials ([`crate::trial`]). On the console, IMEM then has the
+/// PIF's own boot program (IPL2), which n64emu does not have (n64brew's PIF-NUS: IPL1 copies IPL2 to IMEM, and IPL2 starts the cartridge's
+/// boot code). The processor's writes are followed word by word. **Once the processor starts any DMA of the RSP, nothing more counts,** as such
+/// a DMA could have written IMEM. It is a comparison of addresses only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ImemWatch {
+    written: [u64; 16],
+    dma: bool,
+    /// A word of IMEM was read before anything wrote it.
+    pub(crate) read_unknown: bool,
+}
+
+impl ImemWatch {
+    fn word(address: u32) -> Option<usize> {
+        (address & 0xFFFF_F000 == 0x0400_1000).then_some((address as usize & 0xFFF) >> 2)
+    }
+
+    fn read(&mut self, address: u32) {
+        if let Some(word) = Self::word(address) {
+            self.read_unknown |= !self.dma && self.written[word / 64] >> (word % 64) & 1 == 0;
+        }
+    }
+
+    fn write(&mut self, address: u32) {
+        if let Some(word) = Self::word(address) {
+            self.written[word / 64] |= 1 << (word % 64);
+        }
+        // SP_DMA_RDLEN and SP_DMA_WRLEN start a DMA (n64brew, Reality Signal Processor/Interface)
+        self.dma |= matches!(address, 0x0404_0008 | 0x0404_000C);
+    }
 }
 
 /// Folds bytes into a number, for a probe.
@@ -202,6 +236,7 @@ impl<P: Parts> Bus<P> {
             guesses: crate::Guesses::default(),
             exact_rsp: false,
             parks: true,
+            imem_watch: None,
         };
         new.look_at_rsp();
         new
@@ -467,6 +502,9 @@ impl<P: Parts> Bus<P> {
     fn read_device(&mut self, at: u64, start: u64, address: u32) -> (u32, u32) {
         match address >> 20 {
             0x040 if address & 0xF_FFFF < 0xC_0000 => {
+                if let Some(watch) = &mut self.imem_watch {
+                    watch.read(address);
+                }
                 self.run_rsp();
                 let cycle = self.rcp.cycle();
                 let word = self.rsp.read(cycle, address, &mut self.rcp);
@@ -493,6 +531,9 @@ impl<P: Parts> Bus<P> {
     fn write_device(&mut self, address: u32, word: u32) -> u32 {
         match address >> 20 {
             0x040 if address & 0xF_FFFF < 0xC_0000 => {
+                if let Some(watch) = &mut self.imem_watch {
+                    watch.write(address);
+                }
                 self.run_rsp();
                 let cycle = self.rcp.cycle();
                 let halted = self.rsp.halted();

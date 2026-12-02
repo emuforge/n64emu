@@ -4,8 +4,14 @@ What works today, and what does not. `ROADMAP.md` says what comes next.
 
 **Games start, and the first pictures are there,** and nobody has played one yet. All parts are joined. Nothing was compared with a console.
 
-- **Starting games:** in a fixed random sample of 40 of a person's own games (seed 20261201), 38 ended their boot, with the CIC found by trial, and ran
-  their RSP, DMAs, sound and RDP. **Games with the 6105 CIC do not start yet** (two in that sample): their boot code stops early, and why is not known.
+- **Starting games:** in a fixed random sample of 40 of a person's own games (seed 20261201), 39 ended their boot and ran their RSP, DMAs, sound and
+  RDP: 38 with their own boot code and the CIC found by trial, and Zelda: Ocarina of Time with our own start. The other one is a Virtual Console
+  dump whose header's checksum does not fit its data, as its own boot code finds.
+- **Games with the 6105 CIC begin with [our own start](hw/controllers-and-pif.md#our-own-start),** as their boot code needs the console's own
+  program in IMEM: n64emu does what a boot code leaves, by what the 6102's leaves in n64emu, with three named guesses for the 6105. Of the owner's 43 files with the 6105's boot code, 39 end their boot, and 29 of them
+  use the RSP and the RDP for 1,200 frames (Zelda: Ocarina of Time and Majora's Mask, Jet Force Gemini, Mickey's Speedway USA, Star Twins).
+  Perfect Dark does not end its boot, Banjo-Tooie draws nothing, and Donkey Kong 64 and Conker's Bad Fur Day stop after their boot. The 6105's
+  challenge is not answered. Nobody has looked at their pictures or played them yet.
   Super Mario 64 (USA) showed its title screen and Mario's face in the app, on a hidden screen, with the RDP on llvmpipe.
 - Values that no source gives, and with which games start, are named guesses: the stack pointer at the start of the boot code, and what a 32-bit write
   in MI's normal mode puts on the other half of the bus ([memory and the bus](hw/memory-and-bus.md), [the PIF](hw/controllers-and-pif.md)).

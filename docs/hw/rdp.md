@@ -7,7 +7,7 @@ their depth into RDRAM. The VI (Video Interface) reads a finished image from RDR
 (MIT), with thanks. [Its credits](../../crates/n64-rdp/ATTRIBUTION.md) name the commit, what was ported and how its author says that it was
 made. The rest of n64emu is written from scratch. The noise, the Vulkan code and the way that memory is shared are n64emu's own.
 
-**What works now:** drawing and loads, saving them in a state, and the VI's picture. The VI has only run on llvmpipe so far.
+**What works now:** drawing and loads, saving them in a state, and the VI's picture, on llvmpipe and on an Arc A750.
 
 ## How a list is drawn
 
@@ -72,6 +72,10 @@ the divot filter takes out single pixels that stand out, and at last it is scale
 there before it, and all of its color is written before its depth. **That order is a guess,** and such drawing is slow. `Rdp::overlaps` counts these primitives.
 In the base, the result depends on the order in which the GPU runs. The tests with broken commands found that this was so here too, before it was changed.
 
+**When they start at the same address and a color pixel has 8 or 32 bits,** the depth of a pixel is in the color of other pixels, which the same batch draws. In the base,
+the result depends on the order in which the GPU runs here too (a test showed it in n64emu before it was changed). Now each pixel reads memory as it was before its batch,
+which is what the base gives where it does not depend on that order. With 16-bit pixels, a pixel's color and depth are the same bytes, and the base has a rule for that.
+
 Where the base has no defined result, n64emu has one. **Each of these is a guess** until it is measured on a console:
 
 | When | What happens |
@@ -82,6 +86,8 @@ Where the base has no defined result, n64emu has one. **Each of these is a guess
 | a load would read before its first texel | nothing is written there |
 | the VI's filter reads past the right edge of its image | it reads 0 |
 | copy mode with a 32-bit image (a setting that the base leaves unset) | the setting is the one that the pass for depth and blending has |
+| color and depth at the same address, with 8 or 32-bit color | depth is read from memory as it was before the batch |
+| the mode that looks at the next line, on the last line of a primitive with all 1,024 lines | that line is worked out as for any other primitive |
 
 In the base, these could give different bytes on two drivers. In three of the test lists they did, and after the first row of this table was defined,
 two drivers agreed there. For one of the three, it was not checked that this is the only cause.
@@ -105,16 +111,27 @@ The lists are made by [the tests](../../crates/n64-rdp/tests/lists/mod.rs), and 
 the base on the same ones and gives checksums of RDRAM, the ninth bits and TMEM. **Agreement with the base shows only that the port is right:** what the base has
 wrong has to be found on a console.
 
-- **54 lists without noise** (three of each kind) give the same bytes as the base without any change, with the port on an Arc A750 and the base on llvmpipe. With
-  both on the Arc, and the base waiting for its shaders, 52 of them are the same. The other two use a palette with a YUV texture, which the base does not define.
+- **54 lists without noise** (three of each kind) give the same bytes as the base without any change, with the port on an Arc A750 or on llvmpipe and the
+  base on llvmpipe. With both on the Arc, and the base waiting for its shaders, 52 of them are the same. The other two use a palette with a YUV texture, which
+  the base does not define. With that defined as here, and with this crate's noise, the base gives the same as the port in all 63 lists on both drivers.
 - All 63 lists, those with noise too, were run twice on the Arc, with an empty shader cache and then with a full one. All results were the same.
-- **Random and broken commands** run on llvmpipe only, with one process for each seed. Each seed runs three times, and has to give the same each time. No
-  page outside of `pending_writes` may change. No failure is no proof.
-- **Pictures:** 42 pictures of 9 lists, with random registers of the VI, are the same as the base's, on llvmpipe. The VI has not run on another device.
+- **Pictures:** 42 pictures of 9 lists, with random registers of the VI, are the same as the base's, on llvmpipe and on the Arc.
+- **Random and broken commands** ([`broken`](../../crates/n64-rdp/tests/broken/mod.rs)) come in ten kinds: mixed commands of every kind, many primitives and
+  states up to each limit of a batch, primitives on all 1,024 lines and columns, loads of every kind, color and depth that overlap or start at one address, and
+  pictures with random registers of the VI. Most seeds keep color and depth apart. Each seed runs in a process of its own, with a time limit, in three ways that
+  have to give the same: a plain one; one that copies all of RDRAM, fills the buffers of each batch with ones first, has no robust buffer access and
+  calculates with 32-bit numbers only; and one that fills them with another pattern and goes on from a saved state in a new RDP. On llvmpipe, a second process
+  does the plain run on one thread, so in another order. No page outside of `pending_writes` may change.
+  On 2026-12-01, 6,000 seeds passed on llvmpipe with none failing and none at the time limit of 300 s: seeds 0 to 4,999 as the generator was at
+  `6f398c5`, and 5,000 to 5,999 as it is now, where most seeds share their shader states (which changed what seeds 0 to 4,999 make). In 90 % of them, color
+  and depth never overlapped at different addresses. The same 5,000 earlier seeds then passed on the Arc A750, one process at a time, without a Vulkan error.
+- These found two faults before they were fixed, and each has a test of its own now: the line after the last one of a primitive on all 1,024 lines was not
+  worked out, and color and depth at one address with 8-bit pixels gave results that depended on the order of work. With both faults put back, the random
+  commands found them in 5 of 200 seeds of the kinds that make such cases. No failure is no proof.
 - Two drivers cannot show that others agree.
 
-**Tests take a CPU device such as llvmpipe, and never the first GPU that they find.** A real GPU needs its exact name in `N64_RDP_TEST_DEVICE` for that run, and
-random lists never run on one for now. `MESA_SHADER_CACHE_DIR` has to name a folder for the run, or no device is used:
+**Tests take a CPU device such as llvmpipe, and never the first GPU that they find.** A real GPU needs its exact name in `N64_RDP_TEST_DEVICE` for that run.
+Random lists run on it only when its exact name is in `N64_RDP_RANDOM_DEVICE` too, and only seeds that passed on a CPU device first. `MESA_SHADER_CACHE_DIR` has to name a folder for the run, or no device is used:
 
 ```
 MESA_SHADER_CACHE_DIR=target/shader-cache cargo test -p n64-rdp

@@ -56,6 +56,8 @@ pub(crate) struct Start {
     pub(crate) registers: [u64; 32],
     /// COP0's registers that are given. The others are as the processor has them.
     pub(crate) cop0: [Option<u64>; 32],
+    /// How many cycles the processor does nothing before it begins, as if a program that took so long had run: our own start's.
+    pub(crate) wait: u64,
 }
 
 /// **The state in which a game's own boot code begins,** after power-on or a reset. It comes from `n64-pif`, which
@@ -67,6 +69,24 @@ pub(crate) struct Boot {
     pub(crate) rsp: Box<[u8; 0x2000]>,
     /// The PI's settings for domain 1.
     pub(crate) domain: Domain,
+    /// **Our own start** ([`n64_pif::boot::OwnStart`]): what the core puts into the memory and the RCP before the game, in place of its boot code.
+    pub(crate) own: Option<std::sync::Arc<OwnBoot>>,
+}
+
+/// What our own start puts into the memory, as the core does it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnBoot {
+    /// The bytes that are copied from the ROM, and the physical address where they go.
+    pub(crate) copy: Vec<u8>,
+    pub(crate) copy_to: u32,
+    /// Other words of RDRAM, with their physical addresses.
+    pub(crate) words: Vec<(u32, u32)>,
+    /// How RDRAM is set up.
+    pub(crate) rdram: n64_pif::boot::Rdram,
+    /// The MI's count of bytes for repeated writes, minus one.
+    pub(crate) mi_repeat: u32,
+    /// `PI_DRAM_ADDR` and `PI_CART_ADDR`.
+    pub(crate) pi_addresses: (u32, u32),
 }
 
 /// The processor. **It leads:** it calls [`Bus`] for each access that leaves its caches.
