@@ -7,7 +7,7 @@ use forge_state::{StateIo, Stateful};
 
 use crate::batch::{Batch, Overlaps, Registers, Taken, Target, take};
 use crate::memory::{PageSet, Rdram};
-use crate::renderer::{Renderer, TMEM};
+use crate::renderer::{Renderer, TMEM, Work};
 use crate::vi::{Slot, Vi};
 use crate::{Error, Gpu, Memory, Picture, ViRegisters, length};
 
@@ -69,6 +69,11 @@ pub struct Rdp {
     /// The same for the batch above, and what they were worked out from. They change only when that does.
     batch_used: PageSet,
     batch_written: PageSet,
+    /// **The bytes that batches since the last `finish` could write,** whole 8 at a time, in order and apart, and those of the batch above.
+    /// Only these come back from the GPU, and [`Rdp::pending_writes`] is made of them. A page has 1,024 bytes, and a game keeps its own
+    /// data next to an image on the same page.
+    written_bytes: Vec<Range<u32>>,
+    batch_written_bytes: Vec<Range<u32>>,
     batch_key: Option<BatchKey>,
     /// Counts batches that were given to the renderer or dropped, so that a new batch is never taken for the last one.
     generation: u64,
@@ -102,8 +107,25 @@ struct BatchKey {
     draws: bool,
     target: Target,
     height: u32,
+    top: Option<u32>,
     writes_depth: bool,
     loads: usize,
+}
+
+/// Adds the bytes of `range`, which can go past the end of RDRAM (`size`), to `list` (in order and apart), whole 8 bytes at a time.
+fn add_bytes(list: &mut Vec<Range<u32>>, range: &Range<u32>, size: u32) {
+    for part in crate::batch::wrapped(range, size) {
+        let part = part.start & !7..part.end.next_multiple_of(8).min(size);
+        let at = list.partition_point(|r| r.end < part.start);
+        let mut merged = part;
+        while let Some(next) = list.get(at)
+            && next.start <= merged.end
+        {
+            merged = merged.start.min(next.start)..merged.end.max(next.end);
+            list.remove(at);
+        }
+        list.insert(at, merged);
+    }
 }
 
 impl Rdp {
@@ -130,6 +152,8 @@ impl Rdp {
             written: PageSet::new(rdram_size),
             batch_used: PageSet::new(rdram_size),
             batch_written: PageSet::new(rdram_size),
+            written_bytes: Vec::new(),
+            batch_written_bytes: Vec::new(),
             batch_key: None,
             generation: 0,
             pending: Vec::new(),
@@ -171,6 +195,7 @@ impl Rdp {
             draws: batch.draws(),
             target: batch.target,
             height: batch.height,
+            top: batch.top,
             writes_depth: batch.writes_depth(),
             loads: batch.loads.len(),
         };
@@ -195,11 +220,15 @@ impl Rdp {
         let (batch, size) = (&self.batch, self.size);
         self.batch_used.clear();
         self.batch_written.clear();
+        self.batch_written_bytes.clear();
         if batch.draws() {
             let (target, height) = (batch.target, batch.height);
+            let [color, depth] = target.rows(batch.top.unwrap_or(0), height);
             self.batch_written.add(&target.color_bytes(height), size);
+            add_bytes(&mut self.batch_written_bytes, &color, size);
             if batch.writes_depth() {
                 self.batch_written.add(&target.depth_bytes(height), size);
+                add_bytes(&mut self.batch_written_bytes, &depth, size);
             }
             // Depth is always read.
             self.batch_used.add(&target.depth_bytes(height), size);
@@ -219,14 +248,21 @@ impl Rdp {
         let batch = std::mem::take(&mut self.batch);
         self.generation += 1;
         let first = self.registers.primitives.wrapping_sub(batch.primitives() as u32);
-        self.renderer.run(&batch, first, memory)
+        let result = self.renderer.run(&batch, first, memory, &self.written_bytes);
+        for range in std::mem::take(&mut self.batch_written_bytes) {
+            add_bytes(&mut self.written_bytes, &range, self.size);
+        }
+        result
     }
 
     fn list_pending(&mut self) {
         // The pages of a batch that was run are in `used` and `written` now, so the lists change only with the batch.
         if self.batch_pages() {
             self.used.ranges(&self.batch_used, &mut self.pending);
-            self.written.ranges(&self.batch_written, &mut self.pending_writes);
+            self.pending_writes.clone_from(&self.written_bytes);
+            for range in &self.batch_written_bytes {
+                add_bytes(&mut self.pending_writes, range, self.size);
+            }
             self.batch_used.ranges(&self.batch_used, &mut self.unsent);
         }
     }
@@ -237,8 +273,10 @@ impl Rdp {
     /// Vulkan failed, now or before, or `memory` belongs to another [`Rdp`].
     pub fn commands(&mut self, words: &[u64], memory: &mut Rdram) -> Result<(), Error> {
         self.check(memory)?;
+        self.renderer.profile.enter();
         let result = self.take_all(words, memory);
         self.list_pending();
+        self.renderer.profile.exit(Work::Commands);
         self.keep(result)
     }
 
@@ -279,7 +317,7 @@ impl Rdp {
         }
         let result = self.run_batch(memory).and_then(|()| {
             self.written.pages(&mut self.written_pages);
-            self.renderer.finish(&self.written_pages, memory)
+            self.renderer.finish(&self.written_pages, &self.written_bytes, memory)
         });
         if result.is_ok() {
             self.forget();
@@ -290,6 +328,8 @@ impl Rdp {
     fn forget(&mut self) {
         self.used.clear();
         self.written.clear();
+        self.written_bytes.clear();
+        self.batch_written_bytes.clear();
         self.pending.clear();
         self.pending_writes.clear();
         self.unsent.clear();
@@ -387,7 +427,9 @@ impl Rdp {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
+        self.renderer.profile.enter();
         let result = self.vi.take(&mut self.renderer, rgba, slot);
+        self.renderer.profile.exit(Work::Take);
         if result.is_err() {
             rgba.clear();
         }
@@ -410,7 +452,11 @@ impl Rdp {
         } else {
             self.send(memory)?;
         }
-        let result = self.vi.start(&mut self.renderer, registers, field, memory, scaled, slot);
+        let written = &self.written_bytes;
+        self.renderer.profile.enter();
+        let result =
+            self.vi.start(&mut self.renderer, (registers, field), memory, scaled, slot, written);
+        self.renderer.profile.exit(Work::Picture);
         self.keep(result)
     }
 
@@ -549,9 +595,24 @@ impl Rdp {
         self.renderer.waits
     }
 
-    /// **For developers:** measures the host's time in each wait of [`Rdp::waits`] from now on, or stops. It changes no result.
+    /// **For developers:** measures the host's time in each wait of [`Rdp::waits`] and in each part of [`Rdp::host_times`] from now on, or
+    /// stops. It changes no result.
     pub fn time_waits(&mut self, on: bool) {
         self.renderer.time_waits = on;
+        self.renderer.profile.on = on;
+    }
+
+    /// **For developers:** the host's time in each part of the RDP's work on the caller's thread, each without the parts inside of it:
+    /// its name, calls and nanoseconds, while [`Rdp::time_waits`] is on. Waits are the part "wait".
+    #[must_use]
+    pub fn host_times(&self) -> Vec<(&'static str, u64, u64)> {
+        Work::ALL
+            .iter()
+            .map(|(part, name)| {
+                let (calls, nanos) = self.renderer.profile.parts[*part as usize];
+                (*name, calls, nanos)
+            })
+            .collect()
     }
 
     /// For tests: gives the binning shader room for fewer squares, so that a batch can have too many.
@@ -630,6 +691,48 @@ mod tests {
             kept.state(&mut io);
             assert!(io.failed().is_some());
             assert_eq!(kept, state(0x40_0000));
+        }
+    }
+
+    #[test]
+    fn written_bytes_stay_in_order_apart_and_whole_8_bytes_and_have_every_byte_that_was_added() {
+        let size = 0x1_0000u32;
+        let mut seed = 7u64;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+            (seed >> 33) as u32 % below
+        };
+        for _ in 0..300 {
+            let (mut list, mut bytes) = (Vec::new(), vec![false; size as usize]);
+            for _ in 0..next(12) {
+                let start = next(size + 0x800);
+                let range = start..start + next(0x3000);
+                add_bytes(&mut list, &range, size);
+                for byte in range {
+                    bytes[(byte % size) as usize] = true;
+                }
+            }
+            for pair in list.windows(2) {
+                assert!(pair[0].end < pair[1].start, "{list:x?}");
+            }
+            for range in &list {
+                assert!(
+                    range.start % 8 == 0
+                        && range.end % 8 == 0
+                        && range.end <= size
+                        && range.start < range.end
+                );
+            }
+            for (byte, added) in bytes.iter().enumerate() {
+                let listed = list.iter().any(|r| r.contains(&(byte as u32)));
+                // Each listed byte is in an 8 that has an added byte.
+                assert!(!added || listed, "{byte:#x} {list:x?}");
+                let eight = byte & !7;
+                assert!(
+                    !listed || bytes[eight..eight + 8].iter().any(|b| *b),
+                    "{byte:#x} {list:x?}"
+                );
+            }
         }
     }
 

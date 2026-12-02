@@ -615,7 +615,14 @@ impl Console {
         crate::parts::Rdp::waits(&self.machine.bus.rcp.memory.rdp)
     }
 
-    /// **For developers:** measures the host's time in each of the RDP's waits for the GPU, or stops. It changes no result.
+    /// **For developers:** the host's time in each part of the RDP's work on the core's thread, while [`Console::time_rdp_waits`] is on:
+    /// name, calls and nanoseconds, each without the parts inside of it.
+    #[must_use]
+    pub fn rdp_host_times(&self) -> Vec<(&'static str, u64, u64)> {
+        crate::parts::Rdp::host_times(&self.machine.bus.rcp.memory.rdp)
+    }
+
+    /// **For developers:** measures the host's time in each of the RDP's waits for the GPU, and in its work, or stops. It changes no result.
     pub fn time_rdp_waits(&mut self, on: bool) {
         crate::parts::Rdp::time_waits(&mut self.machine.bus.rcp.memory.rdp, on);
     }

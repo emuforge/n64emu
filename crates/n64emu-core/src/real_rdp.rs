@@ -284,6 +284,10 @@ impl parts::Rdp for RealRdp {
         self.rdp.waits().all().iter().map(|(name, wait)| (*name, wait.count, wait.nanos)).collect()
     }
 
+    fn host_times(&self) -> Vec<(&'static str, u64, u64)> {
+        self.rdp.host_times()
+    }
+
     fn waited_nanos(&self) -> u64 {
         self.rdp.waits().nanos()
     }

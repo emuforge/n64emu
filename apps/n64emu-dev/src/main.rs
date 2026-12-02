@@ -854,6 +854,13 @@ fn main() -> ExitCode {
     );
     if run.rdp_waits {
         waits.print(frames);
+        for (name, calls, nanos) in console.rdp_host_times() {
+            println!(
+                "rdp_host {name} calls {calls} ms {:.1} ms_per_frame {:.3}",
+                nanos as f64 / 1e6,
+                nanos as f64 / 1e6 / frames.max(1) as f64
+            );
+        }
     }
     let users = USERS;
     for (user, [read, write, all]) in users.iter().zip(rdp.finishes) {

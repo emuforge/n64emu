@@ -269,17 +269,18 @@ impl Vi {
     }
 
     /// Starts a picture on the GPU, and does not wait for it: [`Vi::take`] gives it. The GPU's copy of RDRAM has to have everything that came
-    /// before it, so all commands are given to the GPU first. What the console changed is copied to the GPU here, from `memory`.
+    /// before it, so all commands are given to the GPU first. What the console changed is copied to the GPU here, from `memory`, but not
+    /// over `written`, the bytes that commands which the GPU has could write.
     /// With `scaled`, it is made from the upscaled copy of RDRAM, at its scale, if there is one: every size and place is that many
     /// times larger, and the fetch bug is not emulated, as in the base at a larger scale. **Without it, nothing here changes.**
     pub(crate) fn start(
         &mut self,
         renderer: &mut Renderer,
-        registers: &ViRegisters,
-        field: u64,
+        (registers, field): (&ViRegisters, u64),
         memory: &mut Rdram,
         scaled: bool,
         slot: Slot,
+        written: &[std::ops::Range<u32>],
     ) -> Result<(), Error> {
         let slot = slot as usize;
         self.started[slot] = None;
@@ -325,7 +326,7 @@ impl Vi {
 
         let needed: Vec<_> = wrapped(&frame.reads(renderer.size()), renderer.size()).collect();
         let needed = pages(&needed, renderer.size());
-        let upload = renderer.changed(memory, &needed, &needed);
+        let upload = renderer.changed(memory, &needed, &needed, written);
         let mut recorder = renderer.recorder()?;
         recorder.mark("between");
         if let Some(value) = renderer.poison {
