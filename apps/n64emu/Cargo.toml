@@ -1,0 +1,22 @@
+[package]
+name = "n64emu"
+description = "n64emu's standalone mode: what forge needs to know of the Nintendo 64."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The same commit as forge-state's in the workspace.
+forge-app = { git = "https://github.com/emuforge/forge", rev = "226274a7f5a54308e66028ca9803d1413347c443" }
+forge-state.workspace = true
+# forge-app's own, for its log.
+log = "0.4.29"
+n64-cart.workspace = true
+n64emu-core = { path = "../../crates/n64emu-core" }
