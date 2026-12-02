@@ -219,7 +219,7 @@ fn a_picture_one_frame_later_is_the_one_that_picture_gave_then_and_changes_nothi
         for frame in 0..12 {
             now.run_frame(NO_PADS, true).unwrap();
             later.run_frame(NO_PADS, true).unwrap();
-            let given = later.previous_picture(&mut rgba).unwrap();
+            let given = later.previous_picture(&mut rgba, false).unwrap();
             assert_eq!(given.map(|picture| (picture, rgba.clone())), kept, "{seed} {frame}");
             // `picture` in between changes nothing
             later.picture(&mut Vec::new()).unwrap();

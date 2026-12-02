@@ -302,6 +302,10 @@ pub(crate) trait Rdp: Kept {
     fn start_picture(&mut self, _registers: &[u32; 14], _field: u64) -> Result<(), String> {
         Ok(())
     }
+    /// The same at the render scale, as [`Rdp::picture_scaled`] would make it now. Without one, it is [`Rdp::start_picture`].
+    fn start_picture_scaled(&mut self, registers: &[u32; 14], field: u64) -> Result<(), String> {
+        self.start_picture(registers, field)
+    }
     /// The picture that was started last, after the GPU is done with it, or nothing. Without a GPU, it is [`Rdp::picture`]'s blank one.
     fn take_picture(&mut self, rgba: &mut Vec<u8>) -> Result<Option<Picture>, String> {
         rgba.clear();

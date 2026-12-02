@@ -260,6 +260,13 @@ impl parts::Rdp for RealRdp {
         self.note(started)
     }
 
+    fn start_picture_scaled(&mut self, registers: &[u32; 14], field: u64) -> Result<(), String> {
+        self.failed()?;
+        let started =
+            self.rdp.start_picture_scaled(&ViRegisters(*registers), field, &mut self.rdram);
+        self.note(started)
+    }
+
     fn take_picture(&mut self, rgba: &mut Vec<u8>) -> Result<Option<Picture>, String> {
         self.failed()?;
         let taken = self.rdp.take_picture(rgba);

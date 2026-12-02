@@ -373,10 +373,10 @@ impl Game {
 
     /// The picture through memory: the late one, read back from the GPU, woven, and written where forge-app gives it.
     fn present_pixels(&mut self, screen: &mut Screen<'_>, of_frame: u64) -> Result<(), String> {
-        let (picture, of_frame) = if self.scale > 1 {
-            (self.console.picture_scaled(&mut self.field)?, self.frame)
+        let picture = if self.scale > 1 {
+            self.console.previous_picture_scaled(&mut self.field)?
         } else {
-            (self.console.previous_picture(&mut self.field)?, of_frame)
+            self.console.previous_picture(&mut self.field)?
         };
         self.shape = shape(&picture);
         let (woven, (width, height)) = self.weaver.weave(picture, of_frame, &self.field);

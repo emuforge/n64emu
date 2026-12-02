@@ -335,6 +335,7 @@ impl<P: Parts> Machine<P> {
     pub(crate) fn previous_picture(
         &mut self,
         rgba: &mut Vec<u8>,
+        scaled: bool,
     ) -> Result<Option<Picture>, String> {
         self.check()?;
         let rcp = &mut self.bus.rcp;
@@ -352,6 +353,7 @@ impl<P: Parts> Machine<P> {
                 let (registers, field) = rcp.devices.vi.for_picture();
                 match rcp.memory.error() {
                     Some(why) => Err(why.to_string()),
+                    None if scaled => rcp.memory.rdp.start_picture_scaled(&registers, field),
                     None => rcp.memory.rdp.start_picture(&registers, field),
                 }
             }

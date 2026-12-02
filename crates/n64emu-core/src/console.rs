@@ -286,6 +286,15 @@ impl Console {
         Ok(picture.unwrap_or_else(|| black(self.machine.bus.region(), rgba)))
     }
 
+    /// As [`Console::previous_picture`], at the render scale ([`Console::set_render_scale`]): one frame later, without waiting.
+    ///
+    /// # Errors
+    /// As [`Console::run_frame`].
+    pub fn previous_picture_scaled(&mut self, rgba: &mut Vec<u8>) -> Result<Picture, String> {
+        let picture = self.machine.previous_picture(rgba, true)?;
+        Ok(picture.unwrap_or_else(|| black(self.machine.bus.region(), rgba)))
+    }
+
     /// The RDP's GPU and its driver, by their UUIDs (`VkPhysicalDeviceIDProperties`), for a front end that shares pictures with it
     /// ([`Console::shared_picture`]). None without a GPU.
     #[must_use]
@@ -325,7 +334,7 @@ impl Console {
     /// # Errors
     /// As [`Console::run_frame`].
     pub fn previous_picture(&mut self, rgba: &mut Vec<u8>) -> Result<Picture, String> {
-        let picture = self.machine.previous_picture(rgba)?;
+        let picture = self.machine.previous_picture(rgba, false)?;
         Ok(picture.unwrap_or_else(|| black(self.machine.bus.region(), rgba)))
     }
 
