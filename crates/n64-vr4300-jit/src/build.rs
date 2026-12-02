@@ -241,6 +241,7 @@ pub fn unit(
     for (block, owners) in owners.iter().enumerate().take(plan.blocks.len()) {
         c.block(block, owners);
     }
+    c.fill_interpret();
     Ok(())
 }
 
@@ -437,17 +438,23 @@ impl<'a> Compiler<'_, 'a> {
         if let Some(&block) = self.interpret.get(&index) {
             return block;
         }
-        let here = self.b().current_block();
+        // It is filled at the end, as the builder fills one block at a time.
         let block = self.b().create_block();
-        self.b().switch_to_block(block);
-        self.note(Reason::NotCompiled);
-        let next = self.key_at(index);
-        self.emit.exit_at(Stop::Fallback, next);
-        if let Some(here) = here {
-            self.b().switch_to_block(here);
-        }
         self.interpret.insert(index, block);
         block
+    }
+
+    /// Fills the blocks that exit for the interpreter.
+    fn fill_interpret(&mut self) {
+        let mut blocks: Vec<(usize, Ir)> =
+            self.interpret.iter().map(|(&index, &block)| (index, block)).collect();
+        blocks.sort_unstable_by_key(|&(index, _)| index);
+        for (index, block) in blocks {
+            self.b().switch_to_block(block);
+            self.note(Reason::NotCompiled);
+            let next = self.key_at(index);
+            self.emit.exit_at(Stop::Fallback, next);
+        }
     }
 
     /// Where `end_block` goes for a target in the window.
