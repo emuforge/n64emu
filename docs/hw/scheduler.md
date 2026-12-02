@@ -113,8 +113,8 @@ REASON`), apart for calls under 16 cycles (`short`) and the others (`long`). `ca
 - **A lead (`rsp_run_to_call`)** ends at the end of its window, or just before the RSP's next call of the bus, which is seen when the RSP
   makes it (its kind, and for the RDP's registers which one). A lead that is undone first is "given up", with what undid it. When the
   RSP's next call comes later than the cycle after the lead's end, "no call at its end".
-- **`rsp_run_to_signal`** ends at its bound, or before a call of the bus as a lead does. "no call at its end": it stopped at a step that
-  could have signalled, and that did not.
+- **`rsp_run_to_signal`** ends at its bound, or right after its own signal (a write of the RDP's registers or its interrupt), which it
+  makes inside the call. (Until `37666c4`, the counters looked for that signal after the call, and called these "no call at its end".)
 
 Build `d4252b0`, the same runs as the baseline (900 frames, no `--hashes`). Calls per frame, under 16 cycles / 16 or more; rows under
 half a call per frame are left out (among them, a lead reached the end of its window 0 to 0.04 times a frame, and was given up 0 to 0.8
@@ -181,7 +181,8 @@ times):
   sync", the same number, all short).
 - **In Banjo-Kazooie the RSP runs mostly by the processor's accesses to RDRAM** (9,200 a frame, most of 16 to 255 cycles). Its leads are
   short there (48% under 16 cycles), so leading is skipped for a while after four short ones in a row (`SKIPPED_LEADS`).
-- **`rsp_run_to_signal` mostly ends at a step that could have signalled and did not** (340 to 640 a frame, of 390 to 700).
+- **`rsp_run_to_signal` mostly ends right after the RSP writes DPC_END** (340 to 640 a frame, of 390 to 700): the table above calls
+  these "no call at its end", which was wrong (see the reasons above).
 
 ## The idle RSP
 
@@ -199,6 +200,76 @@ Almost all of these are in the boot: 389,000 in the first 20 frames of Mario. **
 cycles:u`, 900 frames, two rounds alternating with `d4252b0`, mean): Mario 39.83G before and 40.50G after, GoldenEye 32.30G and 32.45G,
 Banjo 39.11G and 39.80G, Mario Kart 64 26.66G and 26.05G. The two rounds of one build differ by up to 2.5%, and the differences go both
 ways: the calls that it leaves out were cheap.
+
+## The design for long calls (milestone 3, 2026-12-02)
+
+`modern/PLAN.md` part 2 asks for long calls: thousands of cycles per call of the RSP, and fewer runs of the processor. The tables above
+say why they are short. Four counters were added first (`37666c4`, `--calls`), to see what each step would remove before it is built.
+They count only; build `37666c4`, the same 900 frames as above, per frame:
+
+| What a step would remove | Mario | GoldenEye | Banjo | MK64 |
+|---|---|---|---|---|
+| A waiting processor not parked at another event (`processor_waits`) | 436 | 761 | 324 | 855 |
+| of them, its pins stay, and no frame ends | 434 | 758 | 322 | 850 |
+| Leads that end before a row of the RSP's DMA starts (`rsp_lead_dma`) | 668 | 468 | 405 | 148 |
+| of them, the RDRAM channel is as at the lead's start | 212 | 146 | 153 | 31 |
+| Catch-ups of the RSP that the console asked for and did not need (`rsp_far`) | 2,266 | 2,007 | 11,989 | 635 |
+| of them, `n64_rsp::Rsp::far_event` says that it makes no call of the bus by then | 238 | 379 | 225 | 365 |
+
+### 1. A waiting processor stays parked across every event that it cannot see
+
+**What it rests on:** a loop that waits uses nothing of the bus (`n64-vr4300`'s `wait.rs`: no access around the caches, no miss, no write
+that leaves the buffer, no CACHE or TLB instruction, no read of Count or Random). So until `Processor::waits_until`, it sees only its
+interrupt pins (the MI's line after its mask, and the reset button's warning), the PIF's NMI and freeze, and nothing else. **An event that
+leaves these as they were cannot change what it does,** so it can happen while the processor stays behind, as the RSP's stops already
+do (`Machine::parked`).
+
+**How:** `parked` goes on over all events in their order with `Bus::advance`, not only the RSP's: an RDP full sync, a line of the picture,
+the PI, SI, AI and the frame's limit. It stops, as now, at the first of: an event at or after `waits_until`, a change of the pins, something
+for the processor from the PIF, or the end of a frame. Then `run_held` catches the processor up to the last event with the pins as they
+were, and it goes on as usual from there. **No other part sees a difference:** the events happen at the same times and in the same order,
+and only the processor's own run is cut otherwise. The RSP's stops inside it go on as before (`run_to_signal` up to the next other event).
+
+**Checked by:** the tests that compare a parked processor with one that is not (`Bus::parks`), with the programs whose processor waits
+for the RSP, the VI and the RDP; hashcmp on the four games; and `--each-rsp-step` against a plain run on one game. Counters: the
+processor's runs per frame, and `processor_waits` should fall to the cases where the pins change.
+
+### 2. The RSP's lead goes on across its reads of the RDP's registers, where they are known ahead
+
+**What it rests on:** `Dpc::steady_until` (the core's): the first time after now at which these registers could read otherwise, if only
+the interface's own steps happen. It can be too early and never too late. What can make them change earlier: a write of the processor
+(which undoes a lead already: `Bus::behind`) and a write of the RSP itself. The processor's accesses to RDRAM can only delay the
+RDP's fetches (the channel is first come, first served), never bring them earlier.
+
+**How:** at a lead's start, the RDP's interface is brought up to now (as before any use of the memory), and the lead is run with a bus of
+its own. It answers a read of the RDP's registers at a cycle before their steady time with their value now, and `dpc_steady_until` with
+that steady time, so that the RSP's loops that wait for the RDP are passed as when it does not lead. **Every other call ends the lead
+before it,** as now. The lead is undone as before.
+
+**This needs two things of n64-rsp that its public interface does not have** (side R):
+- `run_to_call` that lets some calls through: before each call of the bus, it asks the bus whether this one may be made now (its kind,
+  the RDP's register for `read_dpc`, its cycle), and stops before it, as now, when not. For example a provided method of `n64_rsp::Bus`,
+  `fn may_call_ahead(&mut self, call: CallKind, at: u64) -> bool { false }`, which `run_to_call` asks.
+- `rewind` that stays right after such calls (`read_dpc` and `dpc_steady_until`), which change only the registers and what is found
+  of loops that wait. Today it is "only right if the RSP made no call of the Bus".
+
+**What is not done, and why:**
+- **A row of the DMA cannot be timed ahead.** Its time comes from the RDRAM channel, which serves whoever asks first, in the order of
+  the calls (`rdram.rs`, a guess). While the RSP leads, the processor's accesses at earlier times have not been made yet. At only 22 to
+  38% of the leads that end before a row was the channel as it was at the lead's start (the table above). That is too few to guess and
+  undo, so a row still ends a lead. Changing that order is a change of the memory's model (a guess), which is the owner's, not this.
+- **The RSP's writes of DPC_END and DPC_START are not kept for later:** right after them the RDP fetches, so the reads that follow are not
+  steady and would end the lead at once (the short leads before reads of DPC_CURRENT follow those writes). It would remove one short
+  lead of each such pair, with all that undoing a kept write needs.
+
+### 3. Banjo-Kazooie
+
+In Banjo-Kazooie the RSP runs mostly in catch-ups at the processor's accesses to RDRAM (9,200 a frame), as its leads are left out: after four
+short leads in a row, 64 chances to lead are skipped (`SHORT_LEAD`, `SKIPPED_LEADS`). **Its short leads end before reads of DPC_STATUS and
+DPC_CURRENT,** a loop that waits for the RDP. A catch-up at an access can only be left out where the RSP makes no call of the bus of any
+kind by then (a read of the RDP's registers at an earlier time, made later, would see the interface at a later time). `far_event` is
+such a bound, and allows only 225 of the 11,989 a frame. **So the step for Banjo is step 2:** leads that pass that loop are long, and
+are not skipped. No other change is planned for it; `far_event` is not used.
 
 ## What is not counted
 
