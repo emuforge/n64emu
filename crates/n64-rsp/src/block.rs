@@ -21,24 +21,27 @@ const ROOM: usize = 4096;
 /// Instructions in IMEM.
 const COUNT: usize = 1024;
 
-/// A step that was found ahead.
+/// A step that was found ahead. The pipeline after it is apart, in [`Blocks::pipelines`], as it is only needed where a block is left.
 #[derive(Clone, Copy, Debug, Default)]
 struct Planned {
     first: Op,
     second: Op,
-    /// Whether there are two.
-    paired: bool,
-    /// Whether one of them is a branch, a jump or BREAK.
-    branch: bool,
-    /// How many of them have [`UNSEEN`].
-    unseen: u8,
+    /// [`PAIRED`] and the others, and how many of its instructions have [`UNSEEN`] in the lowest bits.
+    flags: u8,
     /// Its cycles, if no branch was taken before it.
     cycles: u8,
     first_word: u32,
     second_word: u32,
-    /// The pipeline after it, if no branch was taken before it.
-    pipeline: Pipeline,
 }
+
+/// How many of a step's instructions have [`UNSEEN`]: 0 to 2.
+const UNSEEN_COUNT: u8 = 3;
+/// There are two.
+const PAIRED: u8 = 4;
+/// One of them is a branch, a jump or BREAK.
+const BRANCH_STEP: u8 = 8;
+/// One of them can halt the RSP or start a DMA: BREAK or MTC0.
+const SEEN_STEP: u8 = 16;
 
 /// Where a block is, and what it is for.
 #[derive(Clone, Copy, Debug, Default)]
@@ -56,6 +59,8 @@ struct Header {
 pub(crate) struct Blocks {
     headers: Box<[Header]>,
     steps: Box<[Planned]>,
+    /// The pipeline after each step, if no branch was taken before it.
+    pipelines: Box<[Pipeline]>,
     /// The first step that is not used.
     used: usize,
     /// It goes on when IMEM changes. 0 is never valid.
@@ -73,6 +78,7 @@ impl Default for Blocks {
         Self {
             headers: vec![Header::default(); COUNT].into_boxed_slice(),
             steps: vec![Planned::default(); ROOM].into_boxed_slice(),
+            pipelines: vec![Pipeline::default(); ROOM].into_boxed_slice(),
             used: 0,
             generation: 1,
             plain: false,
@@ -150,24 +156,50 @@ impl Rsp {
                 (start, start + usize::from(header.length))
             }
         };
-        for n in start..end {
-            let step = self.blocks.steps[n];
+        let mut limit = at.saturating_add(1).min(self.dma.due);
+        let mut n = start;
+        loop {
+            let Planned { first, second, flags, cycles, first_word, second_word } =
+                self.blocks.steps[n];
             let now = self.clock;
-            let mut target = self.execute_word(step.first, step.first_word, now, bus);
-            if step.paired {
-                self.advance(target);
-                target = self.execute_word(step.second, step.second_word, now, bus);
+            let mut target = self.execute_word(first, first_word, now, bus);
+            if flags & PAIRED != 0 {
+                // The first one is no branch, and this is no delay slot, so this only goes on to the second one.
+                self.advance(None);
+                target = self.execute_word(second, second_word, now, bus);
             }
-            self.wait.unseen = self.wait.unseen.wrapping_add(u32::from(step.unseen));
-            self.pipeline = step.pipeline;
-            let cycles = u32::from(step.cycles) + self.advance(target);
+            self.wait.unseen = self.wait.unseen.wrapping_add(u32::from(flags & UNSEEN_COUNT));
+            // Only a delay slot after a branch that was taken changes the pipeline here, so it has to be there first.
+            let delayed = self.scalar.delay;
+            if delayed {
+                self.pipeline = self.blocks.pipelines[n];
+            }
+            let cycles = u32::from(cycles) + self.advance(target);
             self.clock = now.saturating_add(u64::from(cycles));
-            if step.branch && self.scalar.delay && self.scalar.next_pc < self.scalar.pc {
-                self.arrive(at.saturating_add(1).min(self.dma.due), bus);
+            n += 1;
+            // The pipeline is only seen where a loop that waits is checked, and after the block.
+            if flags & BRANCH_STEP != 0 && self.scalar.delay && self.scalar.next_pc < self.scalar.pc
+            {
+                if !delayed {
+                    self.pipeline = self.blocks.pipelines[n - 1];
+                }
+                self.arrive(limit, bus);
             }
-            if self.status.halted || self.clock > at || self.clock >= self.dma.due {
-                if n + 1 < end && !self.status.halted {
-                    self.blocks.resume = Some((self.scalar.pc, n + 1, end));
+            if flags & SEEN_STEP != 0 {
+                if self.status.halted {
+                    if !delayed {
+                        self.pipeline = self.blocks.pipelines[n - 1];
+                    }
+                    return;
+                }
+                limit = at.saturating_add(1).min(self.dma.due);
+            }
+            if self.clock >= limit || n == end {
+                if !delayed {
+                    self.pipeline = self.blocks.pipelines[n - 1];
+                }
+                if n < end {
+                    self.blocks.resume = Some((self.scalar.pc, n, end));
                 }
                 return;
             }
@@ -202,17 +234,20 @@ impl Rsp {
             }
             let flags = first.flags | second.flags;
             let cycles = pipeline.finish(&step);
+            let seen = |instruction: &Instruction| matches!(instruction.op, Op::Break | Op::Mtc0);
             self.blocks.steps[start + length] = Planned {
                 first: first.op,
                 second: second.op,
-                paired,
-                branch: flags & BRANCH != 0,
-                unseen: u8::from(first.has(UNSEEN)) + u8::from(paired && second.has(UNSEEN)),
+                flags: u8::from(first.has(UNSEEN))
+                    + u8::from(paired && second.has(UNSEEN))
+                    + if paired { PAIRED } else { 0 }
+                    + if flags & BRANCH != 0 { BRANCH_STEP } else { 0 }
+                    + if seen(&first) || paired && seen(&second) { SEEN_STEP } else { 0 },
                 cycles: cycles as u8,
                 first_word: first.word,
                 second_word: second.word,
-                pipeline,
             };
+            self.blocks.pipelines[start + length] = pipeline;
             length += 1;
             pc = (pc + if paired { 8 } else { 4 }) & 0xfff;
             // The delay slot was the last one.
