@@ -98,6 +98,44 @@ impl HotList {
     }
 }
 
+impl HotList {
+    /// What the bytes of several lists begin with ([`HotList::join`]).
+    pub const MAGIC_OF_LISTS: [u8; 8] = *b"n64jhots";
+
+    /// **The bytes of several lists in one,** one for each front end, for one file per game: [`HotList::MAGIC_OF_LISTS`], the
+    /// [`HotList::VERSION`] (4 bytes), how many lists (4), and for each its length (4) and its [`HotList::to_bytes`]. Little-endian.
+    #[must_use]
+    pub fn join(lists: &[Self]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(Self::MAGIC_OF_LISTS);
+        bytes.extend(Self::VERSION.to_le_bytes());
+        let count = u32::try_from(lists.len()).unwrap_or(u32::MAX);
+        bytes.extend(count.to_le_bytes());
+        for list in lists.iter().take(count as usize) {
+            let list = list.to_bytes();
+            bytes.extend(u32::try_from(list.len()).unwrap_or(u32::MAX).to_le_bytes());
+            bytes.extend(list);
+        }
+        bytes
+    }
+
+    /// **The lists in bytes of [`HotList::join`].** `None` when they are not of this version, or not whole, or have more after the
+    /// lists. A list in them that cannot be read is left out, and the others are kept. It never panics.
+    #[must_use]
+    pub fn split(bytes: &[u8]) -> Option<Vec<Self>> {
+        let mut read = Reader(bytes);
+        if read.take(8)? != Self::MAGIC_OF_LISTS || read.u32()? != Self::VERSION {
+            return None;
+        }
+        let mut lists = Vec::new();
+        for _ in 0..read.u32()? {
+            let list = read.counted(1)?;
+            lists.extend(Self::from_bytes(list));
+        }
+        read.0.is_empty().then_some(lists)
+    }
+}
+
 /// Reads numbers from the front of bytes, and gives `None` where they end.
 struct Reader<'a>(&'a [u8]);
 

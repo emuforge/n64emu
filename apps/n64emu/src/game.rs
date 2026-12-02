@@ -6,9 +6,15 @@
 //! - **A save of an older build** had the paks in the game's save. Such a pak becomes the player's own for its port when that port has
 //!   none yet. When it has one that differs, the console does not start, and both files are left as they are, so that the player chooses.
 //! - The console is made once, with all of them ([`Start`]).
+//! - **The recompilers' hot code** ([`Console::hot_code`]) is kept in one file for each game, `hot/<game id>.hot` in forge-app's default
+//!   data folder for n64emu ([`default_data_dir`]). It is read before the first frame, and written when the game is closed if it changed. A
+//!   file that cannot be read or written is only logged: it changes no result, only how soon code runs compiled. **A data folder given to
+//!   forge-app with `--data-dir` is not seen here,** as forge-app does not give it to the emulator; the default is used then too.
 
 use forge_app::clock::local_time;
-use forge_app::files::game_id;
+use std::path::{Path, PathBuf};
+
+use forge_app::files::{default_data_dir, game_id, replace};
 use forge_app::standalone::{AXES, Axis, Console as App, Input, PLAYERS, Start};
 use forge_state::{StateIo, Stateful};
 use n64_cart::Rom;
@@ -107,6 +113,8 @@ pub(crate) struct Game {
     pub(crate) frame: u64,
     /// The reset button is let go after the next frame.
     let_go: bool,
+    /// Where the game's hot code is kept, and the bytes that were read from there.
+    hot: Option<(PathBuf, Vec<u8>)>,
     /// How many challenges of the 6105 the core had not answered when it was last looked at. It is looked at once a second, and each new one is
     /// logged, as a game that gets no answer may stop working later (`docs/hw/controllers-and-pif.md`).
     unanswered: u64,
@@ -120,7 +128,44 @@ impl Game {
         options.game = game_id(&data);
         // The player's time, which only a cartridge with a clock uses
         options.power_on.time = Some(LocalTime(local_time().try_into().unwrap_or(i64::MAX)));
-        Self::with(file, data, options, start)
+        let id = options.game.clone();
+        let mut game = Self::with(file, data, options, start)?;
+        if let Some(folder) = default_data_dir(crate::NAME) {
+            game.read_hot(hot_path(&folder, &id));
+        }
+        Ok(game)
+    }
+
+    /// Gives the console the hot code in this file, if it is there, and keeps where it is for [`Game::write_hot`].
+    pub(crate) fn read_hot(&mut self, path: PathBuf) {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) if self.console.use_hot_code(&bytes) => bytes,
+            Ok(_) => {
+                log::warn!(target: "core", "the hot code in {} cannot be read, and is made again", path.display());
+                Vec::new()
+            }
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(why) => {
+                log::warn!(target: "core", "the hot code in {} cannot be read: {why}", path.display());
+                Vec::new()
+            }
+        };
+        self.hot = Some((path, bytes));
+    }
+
+    /// Writes the console's hot code to the file that it was read from, if it changed.
+    pub(crate) fn write_hot(&mut self) {
+        let Some((path, before)) = &mut self.hot else { return };
+        let now = self.console.hot_code();
+        if now == *before {
+            return;
+        }
+        match replace(path, &now) {
+            Ok(()) => *before = now,
+            Err(why) => {
+                log::warn!(target: "core", "the hot code could not be written to {}: {why}", path.display())
+            }
+        }
     }
 
     /// The same, with these options.
@@ -168,6 +213,7 @@ impl Game {
             sound: Vec::new(),
             frame: 0,
             let_go: false,
+            hot: None,
             unanswered: 0,
         })
     }
@@ -198,6 +244,18 @@ impl Game {
             self.battery = self.console.battery();
             self.changes = changes;
         }
+    }
+}
+
+/// **Where a game's hot code is kept** in a data folder: `hot/<game id>.hot`.
+pub(crate) fn hot_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("hot").join(format!("{id}.hot"))
+}
+
+impl Drop for Game {
+    /// The hot code is kept when the game is closed.
+    fn drop(&mut self) {
+        self.write_hot();
     }
 }
 

@@ -27,7 +27,7 @@
 //! | `--ninth-bits odd-byte\|own-byte` | what a write that is not the RDP's puts in the ninth bits of the bytes that it stores: bit 0 of the second byte of their 16 bits (`odd-byte`, the default), or each byte's own bit 0, for both bytes of the 16 bits that it touches |
 //! | `--odd-register-writes both\|zeros\|before` | what a write to an RDRAM register at 4 in its 8 bytes gives the chip in the MI's normal mode: the word (`both`, the default), zeros, or what the last such write had in that half |
 //! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
-//! | `--calls` | counts how long the scheduler's calls into each part run, and prints at the end for each part with calls: `calls PART clock CLOCK calls N per_frame F mean_cycles M`, and `calls_by_length PART` with the calls in each power of two of cycles per call (`LOW:COUNT`, for LOW up to 2·LOW−1 cycles; `0:` is for none). CLOCK is `processor` (93.75 MHz) or `rcp` (62.5 MHz). It changes nothing that comes out (`docs/hw/scheduler.md`) |
+//! | `--calls` | counts how long the scheduler's calls into each part run, and prints at the end for each part with calls: `calls PART clock CLOCK calls N per_frame F mean_cycles M`, and `calls_by_length PART` with the calls in each power of two of cycles per call (`LOW:COUNT`, for LOW up to 2·LOW−1 cycles; `0:` is for none). CLOCK is `processor` (93.75 MHz) or `rcp` (62.5 MHz). Then `calls_ended PART short N long M REASON`: what ended the calls of the processor and the RSP, for calls under 16 cycles and the others. It changes nothing that comes out (`docs/hw/scheduler.md`) |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--rsp-spins` | estimates how many of the RSP's cycles are spent going around a loop with the same scalar registers, and how many of them while its DMA runs (slower) |
 //! | `--exact-waits` | runs each step of the processor's loops that wait, and passes none. Only the speed may differ |
@@ -49,6 +49,7 @@
 //! | `--rdp-waits` | counts, for each frame, how often the emulator waited for the GPU and why, with the host's time, and prints `rdp_wait` lines at the end |
 //! | `--gpu-times` | measures the GPU's time in each of the RDP's passes with timestamps, and prints `gpu_pass NAME MS COUNT` at the end |
 //! | `--scaled-pictures` | makes the picture at that scale after each frame, to time it |
+//! | `--hot PATH` | the hot code of the recompilers ([`Console::hot_code`]): read before the first frame if the file is there (`hot read BYTES` or `hot unreadable`), and written at the end (`hot written BYTES`, or `hot not_written` and why). No recompiler is on yet, so it writes back what it read |
 //! | `--shader-list PATH` | compiles the RDP's shaders in that file ahead, if it is there, and writes the list of those that the run used to it at the end |
 //! | `--entry` | runs to that place first, prints its `entry` line, and goes on from there |
 //! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size). Then the same for COP0's registers, each against the processor's own value after a cold reset |
@@ -106,6 +107,7 @@ struct Run {
     entry: bool,
     screenshots: Vec<(u64, String)>,
     shader_list: Option<String>,
+    hot: Option<String>,
     scale: u32,
     gpu_times: bool,
     pictures: bool,
@@ -125,7 +127,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --hot PATH  --scale 1|2|4  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -165,6 +167,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         entry: false,
         screenshots: Vec::new(),
         shader_list: None,
+        hot: None,
         scale: 1,
         gpu_times: false,
         pictures: false,
@@ -185,6 +188,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--seconds" => run.seconds = number(&value(&mut at, argument)?)?,
             "--hashes" => run.hashes = true,
             "--shader-list" => run.shader_list = Some(value(&mut at, argument)?),
+            "--hot" => run.hot = Some(value(&mut at, argument)?),
             "--scale" => run.scale = number(&value(&mut at, argument)?)? as u32,
             "--scaled-pictures" => run.scaled_pictures = true,
             "--gpu-times" => run.gpu_times = true,
@@ -626,6 +630,15 @@ fn main() -> ExitCode {
     console.time_rdp_passes(run.gpu_times);
     console.time_rdp_waits(run.rdp_waits);
     let mut waits = RdpWaits::default();
+    if let Some(path) = &run.hot
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        if console.use_hot_code(&bytes) {
+            println!("hot read {}", bytes.len());
+        } else {
+            println!("hot unreadable");
+        }
+    }
     if let Err(why) = console.set_render_scale(run.scale) {
         println!("result scale {why}");
         return ExitCode::from(1);
@@ -783,6 +796,13 @@ fn main() -> ExitCode {
     {
         println!("shader_list not written: {why}");
     }
+    if let Some(path) = &run.hot {
+        let bytes = console.hot_code();
+        match std::fs::write(path, &bytes) {
+            Ok(()) => println!("hot written {}", bytes.len()),
+            Err(why) => println!("hot not_written {why}"),
+        }
+    }
     let [led, undone] = console.lead_counts();
     println!("rsp_leads {led} undone {undone}");
     for stop in console.stops().iter().filter(|stop| stop.count > 0) {
@@ -848,6 +868,16 @@ fn main() -> ExitCode {
     }
     for part in console.calls().unwrap_or_default() {
         print_calls(&part, frames);
+    }
+    for ended in console.calls_ended().unwrap_or_default() {
+        println!(
+            "calls_ended {} short {} long {} {}{}",
+            ended.part,
+            ended.short,
+            ended.long,
+            ended.reason,
+            if ended.waits { " (it waits)" } else { "" }
+        );
     }
     println!("result {result}");
     ExitCode::SUCCESS

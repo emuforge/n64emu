@@ -94,12 +94,111 @@ A frame has about 1.56 million of the processor's cycles and 1.04 million of the
   `rsp_run_to` comes up to now before the processor's accesses: about 2,000 calls a frame of 1 or 2 cycles each, and in Banjo 12,000 of
   about 33. A recompiled RSP whose calls end where the interpreter's do would spend these short pieces in the glue of each call, as
   `part-rsp-run` did; it has to go on over its own accesses (as calls into Rust) and leave only where the console has to see it.
-- **The RSP is called 2,700 to 8,500 times a frame while it is halted,** which runs nothing (`rsp_halted`). Each such call is cheap, and
-  could be left out by the scheduler; not measured.
+- **The RSP was called 2,700 to 8,500 times a frame while it was halted,** which runs nothing (`rsp_halted`). It is not any more: see
+  [the idle RSP](#the-idle-rsp).
 - **The processor's calls run about 900 to 1,500 cycles on average,** but 20 to 30% of them run fewer than 16: stops that come right after
   another (the RDP's full syncs, a line of the picture, the RSP's signals). The long ones (4096 and up, 11 to 22% of the calls) have at least
   46 to 59% of its cycles.
 - The RDP's command interface comes up to now about 750 to 1,400 times a frame, mostly 16 to 255 cycles after its call before.
+
+## Why calls end (2026-12-02)
+
+`n64emu-dev --calls` also prints what ended each call of the processor and of the RSP's program (`calls_ended PART short N long M
+REASON`), apart for calls under 16 cycles (`short`) and the others (`long`). `calls.rs` says how each reason is found:
+
+- **The processor's run** ends at the first event in the scheduler's list when it returns. The RSP's event is its next call of the bus
+  while it leads, and its next signal otherwise. "(it waits)": the processor was in a loop that waits then.
+- **`rsp_run_to`** ends at the time that its caller asked for: an access of the processor (by what it reaches), an event, a catch-up, or
+  the way back after a lead was undone (by what undid it).
+- **A lead (`rsp_run_to_call`)** ends at the end of its window, or just before the RSP's next call of the bus, which is seen when the RSP
+  makes it (its kind, and for the RDP's registers which one). A lead that is undone first is "given up", with what undid it. When the
+  RSP's next call comes later than the cycle after the lead's end, "no call at its end".
+- **`rsp_run_to_signal`** ends at its bound, or before a call of the bus as a lead does. "no call at its end": it stopped at a step that
+  could have signalled, and that did not.
+
+Build `d4252b0`, the same runs as the baseline (900 frames, no `--hashes`). Calls per frame, under 16 cycles / 16 or more; rows under
+half a call per frame are left out (among them, a lead reached the end of its window 0 to 0.04 times a frame, and was given up 0 to 0.8
+times):
+
+### `processor`: calls per frame, under 16 cycles / 16 or more
+
+| What ended it | Mario | GoldenEye | Banjo | MK64 |
+|---|---|---|---|---|
+| event: the RDP's full sync (it waits) | 226 / 75 | 358 / 191 | 191 / 24 | 349 / 281 |
+| event: the RSP's next call of the bus (it leads) (it waits) | 5 / 249 | 5 / 405 | 8 / 225 | 7 / 384 |
+| event: the RDP's full sync | 6 / 422 | 3 / 250 | 1 / 116 | 0 / 19 |
+| event: a line of the picture (it waits) | 29 / 91 | 55 / 152 | 48 / 54 | 49 / 167 |
+| event: a line of the picture | 2 / 144 | 1 / 59 | 1 / 165 | 0 / 50 |
+| event: PI | 1 / 22 | 0 / 12 | 0 / 13 | 0 / 13 |
+| event: PI (it waits) | 0 / 14 | 0 / 4 | 0 / 7 | 0 / 6 |
+| event: the RSP's signal (it waits) | 1 / 0 | 1 / 0 | 5 / 1 | 3 / 1 |
+| event: SI (it waits) | 0 / 1 | 0 / 1 | 0 / 0 | 0 / 1 |
+| **all** | **269 / 1,019** | **423 / 1,075** | **253 / 607** | **409 / 924** |
+
+### `rsp_run_to`: calls per frame, under 16 cycles / 16 or more
+
+| What ended it | Mario | GoldenEye | Banjo | MK64 |
+|---|---|---|---|---|
+| access: RDRAM | 4 / 0 | 7 / 1 | 609 / 8,580 | 3 / 0 |
+| event: the RSP | 2,026 / 1 | 1,624 / 1 | 2,411 / 1 | 268 / 0 |
+| event: the RDP's full sync | 226 / 0 | 357 / 0 | 191 / 0 | 348 / 0 |
+| event: a line of the picture | 10 / 0 | 18 / 0 | 50 / 64 | 16 / 0 |
+| access: MI, VI, AI, PI, RI or SI | 0 / 0 | 0 / 0 | 15 / 64 | 0 / 0 |
+| event: PI | 0 / 0 | 0 / 0 | 1 / 2 | 0 / 0 |
+| **all** | **2,265 / 2** | **2,005 / 2** | **3,277 / 8,714** | **634 / 1** |
+
+### `rsp_run_to_call`: calls per frame, under 16 cycles / 16 or more
+
+| What ended it | Mario | GoldenEye | Banjo | MK64 |
+|---|---|---|---|---|
+| its call: reads DPC_STATUS | 1 / 440 | 1 / 597 | 305 / 373 | 3 / 349 |
+| its call: a row of its DMA starts | 2 / 666 | 3 / 465 | 4 / 401 | 2 / 146 |
+| its call: reads DPC_CURRENT | 281 / 0 | 259 / 0 | 527 / 0 | 14 / 0 |
+| its call: a row of its DMA is written | 2 / 345 | 2 / 300 | 2 / 248 | 2 / 46 |
+| its call: writes DPC_END | 280 / 0 | 258 / 0 | 207 / 0 | 15 / 0 |
+| its call: a row of its DMA is read | 1 / 241 | 1 / 110 | 1 / 117 | 0 / 62 |
+| its call: raises its interrupt | 0 / 1 | 0 / 1 | 0 / 0 | 0 / 1 |
+| **all** | **568 / 1,693** | **526 / 1,471** | **1,047 / 1,141** | **38 / 604** |
+
+### `rsp_run_to_signal`: calls per frame, under 16 cycles / 16 or more
+
+| What ended it | Mario | GoldenEye | Banjo | MK64 |
+|---|---|---|---|---|
+| no call at its end | 5 / 337 | 5 / 378 | 6 / 629 | 8 / 491 |
+| its bound | 2 / 51 | 3 / 63 | 3 / 59 | 3 / 59 |
+| **all** | **7 / 388** | **9 / 441** | **9 / 689** | **11 / 550** |
+
+### What it says
+
+- **The RSP's leads end at its own calls of the bus,** nearly never at their window. Long leads end before it reads DPC_STATUS (a loop
+  that waits for the RDP), before a row of its DMA, and before it raises its interrupt. **The short ones (under 16 cycles; 530 to 1,050 a
+  frame in Mario, GoldenEye and Banjo, and 40 in Mario Kart 64) end mostly at the RSP's work with the RDP's registers:** reads of
+  DPC_CURRENT, writes of DPC_END and DPC_START, reads of DPC_END and writes of DPC_STATUS, and in Banjo also reads of DPC_STATUS. Each is a lead of a few cycles, then a catch-up of 1 or 2 cycles to make
+  the call (`rsp_run_to` "event: the RSP", 270 to 2,400 a frame).
+- **The processor's short runs are mostly in a loop that waits, ended by the RDP's full sync** (190 to 360 a frame). Its run ends at
+  the next full sync that the RDP's command interface finds ahead, which comes again a few cycles later, while the processor is not
+  parked (it is parked only for the RSP's stops). Each such stop also brings the RSP up to it (`rsp_run_to` "event: the RDP's full
+  sync", the same number, all short).
+- **In Banjo-Kazooie the RSP runs mostly by the processor's accesses to RDRAM** (9,200 a frame, most of 16 to 255 cycles). Its leads are
+  short there (48% under 16 cycles), so leading is skipped for a while after four short ones in a row (`SKIPPED_LEADS`).
+- **`rsp_run_to_signal` mostly ends at a step that could have signalled and did not** (340 to 640 a frame, of 390 to 700).
+
+## The idle RSP
+
+**While the RSP is halted and nothing of it happens by itself** (`Rsp::next_event` is `None`), it is not run for the processor's accesses
+to anything but itself and the RDP's registers, nor for events (`Bus::run_rsp_to`, `rsp_idle`). n64-rsp's `run_to` gives the same result
+in any pieces, and its `next_event` is `None` until something is written to it (its public docs), so the next run that is needed gives the
+same: before the processor uses its memories or registers or writes the RDP's registers, after a lead, at the end of a frame, and before a
+state. Only a call of the RSP can end it, and each is followed by `Bus::look_at_rsp`, which looks again.
+
+Checked: a test runs four programs with it on and off, parked and not, leading and not, and compares the state and sound after each
+frame. `modern/hashcmp.sh` gave the same hashes as the reference build `23ec1b7` in all 900 frames of the four games (build `24bbd22`).
+
+The calls while it is halted fell from 2,700–8,500 a frame to about 465, nearly all of them the processor's accesses to the RSP itself.
+Almost all of these are in the boot: 389,000 in the first 20 frames of Mario. **No change in user cycles could be measured** (`perf stat -e
+cycles:u`, 900 frames, two rounds alternating with `d4252b0`, mean): Mario 39.83G before and 40.50G after, GoldenEye 32.30G and 32.45G,
+Banjo 39.11G and 39.80G, Mario Kart 64 26.66G and 26.05G. The two rounds of one build differ by up to 2.5%, and the differences go both
+ways: the calls that it leaves out were cheap.
 
 ## What is not counted
 

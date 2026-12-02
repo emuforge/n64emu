@@ -124,3 +124,30 @@ fn random_and_changed_bytes_never_make_reading_panic() {
     bytes.extend(u32::MAX.to_le_bytes());
     assert_eq!(HotList::from_bytes(&bytes), None);
 }
+
+#[test]
+fn several_lists_come_back_from_their_bytes_and_one_that_cannot_be_read_is_left_out() {
+    let mut numbers = Numbers(4242);
+    for _ in 0..100 {
+        let lists: Vec<HotList> = (0..numbers.below(4)).map(|_| list(&mut numbers)).collect();
+        let bytes = HotList::join(&lists);
+        assert_eq!(HotList::split(&bytes), Some(lists.clone()));
+        for end in 0..bytes.len() {
+            assert_eq!(HotList::split(&bytes[..end]), None);
+        }
+    }
+    // A list of another version among them
+    let lists = [list(&mut numbers), list(&mut numbers)];
+    let mut bytes = HotList::join(&lists);
+    bytes[16 + 4 + 8] = 9;
+    assert_eq!(HotList::split(&bytes), Some(vec![lists[1].clone()]));
+    // Random bytes with the right beginning
+    for _ in 0..20_000 {
+        let mut bytes: Vec<u8> = (0..numbers.below(120)).map(|_| numbers.next() as u8).collect();
+        if bytes.len() >= 12 {
+            bytes[..8].copy_from_slice(b"n64jhots");
+            bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let _ = HotList::split(&bytes);
+    }
+}

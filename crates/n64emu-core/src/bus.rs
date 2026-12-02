@@ -4,7 +4,7 @@
 
 use crate::{
     Region,
-    calls::Part,
+    calls::{Cause, Part, Why},
     memory::Bank,
     parts::{Parts, Pif, Rsp, RspBus, RspCounts, RspSpins},
     rcp::Rcp,
@@ -218,6 +218,12 @@ pub(crate) struct Bus<P: Parts> {
     lead_skip: u32,
     /// How many leads in a row were short.
     short_leads: u32,
+    /// **The RSP is halted, and nothing of it happens by itself** ([`Rsp::next_event`] is `None`): until something is written to it, a
+    /// run up to a time changes nothing that a later one would not, so the catch-ups at other accesses and events wait for the next run
+    /// that is needed ([`Bus::run_rsp_to`]). Only a call of the RSP can change it, and each is followed by [`Bus::look_at_rsp`].
+    rsp_idle: bool,
+    /// The RSP is not run while it is idle. Nothing may differ but the speed.
+    pub(crate) skips_idle_rsp: bool,
 }
 
 /// **Whether the processor reads a word of IMEM before anything wrote it,** for the trials ([`crate::trial`]). On the console, IMEM then has the
@@ -253,11 +259,13 @@ impl ImemWatch {
 }
 
 /// **Calls the RSP, and counts the call** ([`crate::calls`]) while the counters are on: its cycles by its own clock, and as
-/// [`Part::RspHalted`] when it began halted.
+/// [`Part::RspHalted`] when it began halted. For [`Part::RspRunTo`], `why` is what asked for it; the callers of the others note why they
+/// ended themselves, from [`crate::calls::SchedulerCalls::last_rsp`].
 pub(crate) fn count_rsp<P: Parts, R>(
     rsp: &mut P::Rsp,
     rcp: &mut Rcp<P>,
     part: Part,
+    why: Why,
     call: impl FnOnce(&mut P::Rsp, &mut Rcp<P>) -> R,
 ) -> R {
     if rcp.calls.is_none() {
@@ -266,8 +274,13 @@ pub(crate) fn count_rsp<P: Parts, R>(
     let (halted, clock) = (rsp.halted(), rsp.clock());
     let result = call(rsp, rcp);
     if let Some(calls) = &mut rcp.calls {
-        let part = if halted { Part::RspHalted } else { part };
-        calls.add(part, rsp.clock().saturating_sub(clock));
+        let cycles = rsp.clock().saturating_sub(clock);
+        calls.add(if halted { Part::RspHalted } else { part }, cycles);
+        calls.last_rsp = (halted, cycles);
+        if part == Part::RspRunTo {
+            let part = if halted { Part::RspHalted } else { part };
+            calls.reason(part, why.name(), false, cycles);
+        }
     }
     result
 }
@@ -301,6 +314,8 @@ impl<P: Parts> Bus<P> {
             quantum: 0,
             lead_skip: 0,
             short_leads: 0,
+            rsp_idle: false,
+            skips_idle_rsp: true,
         };
         new.look_at_rsp();
         new
@@ -337,15 +352,28 @@ impl<P: Parts> Bus<P> {
 
     /// Every call to the RSP can change that time.
     pub(crate) fn look_at_rsp(&mut self) {
+        self.rsp_idle = self.rsp.halted() && self.rsp.next_event().is_none();
         let time = self.rsp_time();
         self.rcp.set_event(Event::Rsp, time);
     }
 
     /// **The RSP runs up to a time, and at it.** While it does, [`Rcp::now`](crate::rcp::Devices::now) is the time of each of its calls,
     /// so that what else runs late sees them in their order. It never runs past the time.
-    fn run_rsp_to(&mut self, time: u64) {
+    ///
+    /// **While it is idle** (halted, and nothing of it happens by itself: [`Bus::rsp_idle`]), it is not run for accesses that do not reach
+    /// it or the RDP's registers, nor for events: n64-rsp's `run_to` gives the same in any pieces, and until something is written to it, its
+    /// next run is the one that is needed. That is before the processor uses its memories or registers or writes the RDP's, at the end
+    /// of a frame, and before a state ([`Why::CatchUp`]).
+    fn run_rsp_to(&mut self, time: u64, why: Why) {
         let now = &mut self.rcp.devices.now;
-        if time / RCP <= self.rsp_ran && self.rsp_spins.is_none() {
+        let needed = match why {
+            Why::Access(address) => matches!(address >> 20, 0x040 | 0x041),
+            Why::Event(_) | Why::Stop => false,
+            Why::Back(_) | Why::CatchUp | Why::Boot => true,
+        };
+        if time / RCP <= self.rsp_ran && self.rsp_spins.is_none()
+            || self.rsp_idle && self.skips_idle_rsp && !needed
+        {
             *now = time.max(*now);
             return;
         }
@@ -355,7 +383,7 @@ impl<P: Parts> Bus<P> {
             self.lead_window = (self.lead_window * 2).min(LEAD);
         }
         let counts = &mut self.rsp_counts;
-        count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunTo, |rsp, rcp| match counts {
+        count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunTo, why, |rsp, rcp| match counts {
             None => rsp.run_to(time / RCP, rcp),
             Some(counts) => rsp.run_to_counted(time / RCP, rcp, counts),
         });
@@ -392,9 +420,19 @@ impl<P: Parts> Bus<P> {
             return;
         }
         let to = from + self.lead_window;
-        let reached = count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToCall, |rsp, rcp| {
-            rsp.run_to_call(to, rcp)
-        });
+        let reached =
+            count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToCall, Why::Stop, |rsp, rcp| {
+                rsp.run_to_call(to, rcp)
+            });
+        if let Some(calls) = &mut self.rcp.calls
+            && let (false, cycles) = calls.last_rsp
+        {
+            if reached >= to {
+                calls.reason(Part::RspRunToCall, "the end of its window", false, cycles);
+            } else {
+                calls.pend(Part::RspRunToCall, reached, cycles);
+            }
+        }
         if reached < from + SHORT_LEAD {
             self.short_leads += 1;
             if self.short_leads >= SHORT_IN_A_ROW {
@@ -412,8 +450,13 @@ impl<P: Parts> Bus<P> {
         self.look_at_rsp();
     }
 
+    /// Whether the RSP leads now, for the counters.
+    pub(crate) const fn leads_now(&self) -> bool {
+        self.lead.is_some()
+    }
+
     /// **The RSP is brought back to now, if it leads,** and is no longer ahead. It makes no call of the bus on its way.
-    pub(crate) fn behind(&mut self) {
+    pub(crate) fn behind(&mut self, cause: Cause) {
         let Some(from) = self.lead.take() else { return };
         let cycle = self.rcp.cycle();
         if self.rsp_ran > cycle {
@@ -421,9 +464,18 @@ impl<P: Parts> Bus<P> {
             self.lead_window = (self.lead_window / 4).max(1);
             let rewound = self.rsp.rewind();
             debug_assert!(rewound, "the RSP lost its mark while it led");
-            count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunTo, |rsp, rcp| {
-                rsp.run_to(cycle.max(from), rcp);
-            });
+            if let Some(calls) = &mut self.rcp.calls {
+                calls.given_up(cause);
+            }
+            count_rsp(
+                &mut self.rsp,
+                &mut self.rcp,
+                Part::RspRunTo,
+                Why::Back(cause),
+                |rsp, rcp| {
+                    rsp.run_to(cycle.max(from), rcp);
+                },
+            );
             self.rsp_ran = cycle.max(from);
         }
         self.look_at_rsp();
@@ -436,9 +488,19 @@ impl<P: Parts> Bus<P> {
     pub(crate) fn run_rsp_to_signal(&mut self, bound: u64) -> u64 {
         self.lead = None;
         // At the start of a cycle, so that a signal in the last one is at the time given too
-        let cycle = count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToSignal, |rsp, rcp| {
-            rsp.run_to_signal(bound / RCP, rcp)
-        });
+        let cycle =
+            count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToSignal, Why::Stop, |rsp, rcp| {
+                rsp.run_to_signal(bound / RCP, rcp)
+            });
+        if let Some(calls) = &mut self.rcp.calls
+            && let (false, cycles) = calls.last_rsp
+        {
+            if cycle >= bound / RCP {
+                calls.reason(Part::RspRunToSignal, "its bound", false, cycles);
+            } else {
+                calls.pend(Part::RspRunToSignal, cycle, cycles);
+            }
+        }
         let time = of_rcp(cycle);
         let stops = &mut self.stops[Event::Rsp as usize];
         stops.count += 1;
@@ -459,7 +521,7 @@ impl<P: Parts> Bus<P> {
 
     /// The RSP comes up to now.
     fn run_rsp(&mut self) {
-        self.run_rsp_to(self.rcp.devices.now);
+        self.run_rsp_to(self.rcp.devices.now, Why::CatchUp);
     }
 
     /// **Does everything that is due up to a time, in order,** and then it is that time. The RSP comes up to each event first, as it goes
@@ -471,7 +533,7 @@ impl<P: Parts> Bus<P> {
             stops.count += 1;
             stops.cycles += at.saturating_sub(self.last_stop) / PROCESSOR;
             self.last_stop = at;
-            self.run_rsp_to(at);
+            self.run_rsp_to(at, Why::Event(event));
             // The RSP can only bring events in by its signals, which are events too. Its own one has moved on now, and only
             // what is still due at this time happens.
             if self.rcp.events.next() == at && self.rcp.events.first() != Event::Rsp {
@@ -482,7 +544,7 @@ impl<P: Parts> Bus<P> {
                 self.rcp.happen(event);
             }
         }
-        self.run_rsp_to(time);
+        self.run_rsp_to(time, Why::Stop);
         self.lead();
     }
 
@@ -513,7 +575,7 @@ impl<P: Parts> Bus<P> {
 
     /// Brings everything up to now that is left behind. It changes nothing that follows.
     pub(crate) fn catch_up(&mut self) {
-        self.behind();
+        self.behind(Cause::CatchUp);
         self.run_rsp();
         self.rcp.catch_up();
     }
@@ -557,7 +619,7 @@ impl<P: Parts> Bus<P> {
         let time = at * PROCESSOR;
         debug_assert!(time < self.rcp.events.next(), "an access at or after the stop");
         debug_assert!(time >= self.rcp.devices.now, "an access before the last event or access");
-        self.run_rsp_to(time);
+        self.run_rsp_to(time, Why::Access(address));
         // An access to the RSP or the RDP's registers would only undo it
         if !matches!(address >> 20, 0x040 | 0x041) {
             self.lead();
@@ -723,8 +785,8 @@ impl<P: Parts> Bus<P> {
                 if let Some(watch) = &mut self.imem_watch {
                     watch.read(address);
                 }
-                self.behind();
-                self.run_rsp();
+                self.behind(Cause::ReadsRsp);
+                self.run_rsp_to(self.rcp.devices.now, Why::Access(address));
                 let cycle = self.rcp.cycle();
                 let word = self.rsp.read(cycle, address, &mut self.rcp);
                 self.look_at_rsp();
@@ -753,8 +815,8 @@ impl<P: Parts> Bus<P> {
                 if let Some(watch) = &mut self.imem_watch {
                     watch.write(address);
                 }
-                self.behind();
-                self.run_rsp();
+                self.behind(Cause::WritesRsp);
+                self.run_rsp_to(self.rcp.devices.now, Why::Access(address));
                 let cycle = self.rcp.cycle();
                 let halted = self.rsp.halted();
                 self.rsp.write(cycle, address, word, &mut self.rcp);
@@ -763,8 +825,8 @@ impl<P: Parts> Bus<P> {
             }
             0x041 => {
                 // Commands can be in DMEM, as the RSP left it until now. It is only read where the write takes it.
-                self.behind();
-                self.run_rsp();
+                self.behind(Cause::WritesDpc);
+                self.run_rsp_to(self.rcp.devices.now, Why::Access(address));
                 let cycle = self.rcp.cycle();
                 let register = (address >> 2 & 7) as u8;
                 let mut dmem = [0; 4096];

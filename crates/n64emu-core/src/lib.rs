@@ -49,7 +49,7 @@ use forge_state::state_enum;
 
 pub use ai::SOUND_RATE;
 pub use bus::{Access, Chip, Probe, Stops};
-pub use calls::PartCalls;
+pub use calls::{CallsEnded, PartCalls};
 pub use console::{
     ChosenBy, Cic, Console, GENERAL, Graphics, Guesses, Loaded, NinthBits, OddRegisterWrites,
     Options, Snapshot, StartError,

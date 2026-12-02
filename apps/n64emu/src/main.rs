@@ -52,6 +52,9 @@ pub(crate) static DEVICES: OnceLock<Vec<String>> = OnceLock::new();
 /// run on the CPU. Without any of these, the CPU's device.
 pub(crate) static BEST: OnceLock<Option<String>> = OnceLock::new();
 
+/// The emulator's name, which is also the name of forge-app's data folder for it.
+pub(crate) const NAME: &str = "n64emu";
+
 /// The GPU's setting comes after all of the core's.
 pub(crate) const GPU: usize = SETTINGS.len();
 
@@ -110,7 +113,7 @@ fn main() -> ExitCode {
     let _ = BEST.set(best);
     let devices: Vec<String> = all.into_iter().map(|device| device.name).collect();
     let emulator: &'static Emulator = Box::leak(Box::new(Emulator {
-        name: "n64emu",
+        name: NAME,
         version: env!("CARGO_PKG_VERSION"),
         commit: option_env!("EMUFORGE_BUILD_COMMIT"),
         files: &["z64", "n64", "v64"],
