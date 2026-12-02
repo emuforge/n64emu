@@ -54,6 +54,8 @@ impl<T: Stateful + Clone> Kept for T {
 pub(crate) struct Start {
     pub(crate) pc: u64,
     pub(crate) registers: [u64; 32],
+    /// COP0's registers that are given. The others are as the processor has them.
+    pub(crate) cop0: [Option<u64>; 32],
 }
 
 /// **The state in which a game's own boot code begins,** after power-on or a reset. It comes from `n64-pif`, which

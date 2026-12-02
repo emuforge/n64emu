@@ -148,6 +148,38 @@ fn a_state_gives_back_all_the_saves_that_it_replaced() {
 }
 
 #[test]
+fn exceptions_are_noted_with_what_the_processor_s_registers_say_and_watching_changes_nothing() {
+    use crate::programs::{T0, T1, lw, set};
+    // A load of a word from an address that is not a multiple of 4: AdEL, with BEV still on after the reset
+    let program = [&set(T0, 0xA400_0F01)[..], &[lw(T1, 0, T0)], &end_boot()].concat();
+    let game = file(&program);
+    let mut watched = Console::new(&game, &options()).unwrap();
+    let mut plain = Console::new(&game, &options()).unwrap();
+    watched.watch_exceptions(true);
+    for _ in 0..3 {
+        watched.run_frame(NO_PADS, true).unwrap();
+        plain.run_frame(NO_PADS, true).unwrap();
+    }
+    assert!(watched.save_state().unwrap() == plain.save_state().unwrap());
+    let noted = watched.watch_exceptions(false).unwrap();
+    let first = noted[0];
+    assert_eq!((first.name, first.code), ("AdEL", Some(4)));
+    // The load is the third instruction, at 40h of DMEM
+    assert_eq!(first.epc, 0xFFFF_FFFF_A400_0048);
+    assert_eq!(first.bad_vaddr, Some(0xFFFF_FFFF_A400_0F01));
+    assert_eq!(first.vector, 0xFFFF_FFFF_BFC0_0380);
+    assert!(first.bev && first.exl && !first.delay_slot);
+}
+
+#[test]
+fn a_value_of_cop0_s_that_is_given_is_where_the_boot_code_begins() {
+    let mut options = options();
+    options.unknown.cop0[11] = Some(0x1234);
+    let console = Console::new(&file(&end_boot()), &options).unwrap();
+    assert_eq!(console.machine.processor.processor.system(11), 0x1234);
+}
+
+#[test]
 fn two_runs_with_the_same_options_are_the_same_also_with_a_clock() {
     let mut program = store(0xA430_000C, 0xAAA);
     program.extend(end_boot());

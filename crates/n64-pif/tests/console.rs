@@ -181,7 +181,13 @@ fn the_boot_code_begins_where_it_was_copied_to_with_the_flags_and_the_seed() {
 
 #[test]
 fn what_is_not_known_comes_from_one_place_and_never_changes_what_is() {
-    let unknown = Unknown { registers: [7; 32], dmem: [8; 64], imem: [9; 4096], pif_ram: [10; 64] };
+    let unknown = Unknown {
+        registers: [7; 32],
+        dmem: [8; 64],
+        imem: [9; 4096],
+        pif_ram: [10; 64],
+        ..Unknown::default()
+    };
     let begin = begin(Cic::C6105, Region::Pal, false, &rom(), &unknown);
     assert_eq!(begin.registers[18..24], [7, 0, 0, 0, 0x91, 7]);
     assert_eq!((begin.registers[0], begin.registers[1]), (0, 7));

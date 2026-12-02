@@ -363,7 +363,7 @@ fn the_layout_of_a_state_is_as_it_is_recorded() {
 }
 
 /// Of all devices, with two chips of memory.
-const LAYOUT: u64 = 0x1706_0e2a_e5b1_5b85;
+const LAYOUT: u64 = 0xa527_e1d1_a031_c4c9;
 
 #[test]
 fn a_gpu_that_fails_stops_the_console_until_a_whole_state_is_loaded() {

@@ -157,6 +157,10 @@ pub struct Unknown {
     pub imem: [u8; 4096],
     /// The PIF's RAM. n64brew says that the region and the seeds are at 24h to 27h, but not how.
     pub pif_ram: [u8; 64],
+    /// The processor's COP0 registers, by their numbers. **`None` leaves one as the processor's crate has it after a cold reset,** which is
+    /// what NEC's manual gives, or 0 where it says that it is undefined. That this is what IPL3 finds is a guess: the PIF's own boot program
+    /// runs before it, and none of it is known. It is for trying values.
+    pub cop0: [Option<u64>; 32],
 }
 
 /// **The stack pointer (register 29) at the start of IPL3: a guess, `A4001FF0`, near the end of IMEM.** No source gives it. The only evidence:
@@ -169,7 +173,7 @@ impl Default for Unknown {
     fn default() -> Self {
         let mut registers = [0; 32];
         registers[29] = STACK;
-        Self { registers, dmem: [0; 64], imem: [0; 4096], pif_ram: [0; 64] }
+        Self { registers, dmem: [0; 64], imem: [0; 4096], pif_ram: [0; 64], cop0: [None; 32] }
     }
 }
 
@@ -205,6 +209,8 @@ pub struct Begin {
     /// The PIF's RAM, for [`crate::PowerOn::ram`]. After a reset, it is not known what is there, so it
     /// is left as it was (a guess).
     pub pif_ram: [u8; 64],
+    /// COP0's registers, where [`Unknown::cop0`] has a value for one.
+    pub cop0: [Option<u64>; 32],
 }
 
 /// The start of a game's boot code, after power-on or a reset (the NMI). `rom` is the game's data, of which the first 1000h
@@ -232,6 +238,7 @@ pub fn begin(cic: Cic, region: Region, reset: bool, rom: &[u8], unknown: &Unknow
         dmem: std::array::from_fn(|n| unknown.dmem.get(n).copied().unwrap_or_else(|| byte(n))),
         imem: unknown.imem,
         pif_ram: unknown.pif_ram,
+        cop0: unknown.cop0,
     }
 }
 

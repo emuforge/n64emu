@@ -5,7 +5,8 @@
 //! ```
 //!
 //! `GAME` is a file, `-` for standard input, or `program:NAME` for one of the core's own test programs (`end-boot`, `rsp-rounds`,
-//! `rdram-registers`).
+//! `rdram-registers`, and `rdram-steps-08` and `rdram-steps-04`, the RDRAM page's steps with Delay at 08 or at 04, and `rdram-steps-normal`, the same with Delay at 08
+//! and the writes to all chips in the MI's normal mode).
 //!
 //! | Option | What it does |
 //! |---|---|
@@ -15,17 +16,24 @@
 //! | `--unknown-register N=VALUE` | a value for a processor register at the start of the boot code that no source gives. It is for the search of what it has to be, and never a setting for players |
 //! | `--gpu NAME` | the Vulkan device of the RDP, by its name or a part of it that only one device has. Without it, a device of the CPU type (llvmpipe) |
 //! | `--hashes` | prints the hashes of the memory, the sound, the state and the picture, with the picture's size, after each frame |
-//! | `--accesses N` | prints the first N accesses of the processor before the game ends its boot, to devices, the PIF and RDRAM's registers: the time, the address, the size, whether it is a write, and for RDRAM which chip the model chose (`chip 0`, `chip all`, `chip none`) |
+//! | `--accesses N` | prints the first N accesses of the processor before the game ends its boot, to devices, the PIF and RDRAM's registers: the time, the address, the size, whether it is a write, and for RDRAM which chip the model chose (`chip 0`, `chip all`, `chip none`). For RDRAM's registers, also which register the model reaches (`register Delay`), and the MI's modes then (`modes repeat+upper`) |
 //! | `--accesses-memory` | the same list also has the accesses to RDRAM itself |
 //! | `--registers-without-chip zero\|hang` | what a read of an RDRAM chip's register gives that no chip answers. `zero` is the default, from what the pages make likelier |
+//! | `--late-writes own\|next` | where a write goes that an RDRAM chip takes late, as its Delay is still that after a reset: to the register at its address (`own`, the default), or to the next one (`next`) |
+//! | `--chips` | prints the model's state of each RDRAM chip when the boot ends, or at the end: its id (bits 35 to 20 of its addresses, which is its MiB), whether it is on, whether it can be read, and how late it takes writes. No values of registers |
+//! | `--odd-register-writes both\|zeros\|before` | what a write to an RDRAM register at 4 in its 8 bytes gives the chip in the MI's normal mode: the word (`both`, the default), zeros, or what the last such write had in that half |
 //! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
-//! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size) |
+//! | `--exceptions` | prints each exception that the processor takes before the boot ends: its cycle, its kind (Cause's ExcCode and its name), the vector, EPC (ErrorEPC for an NMI), BadVAddr for the exceptions of addresses and the TLB, whether it was in a delay slot, Cause's interrupt pins, and Status's IE, EXL, ERL and BEV. The processor runs one instruction at a time then, which is slower and changes nothing else |
+//! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size). Then the same for COP0's registers, each against the processor's own value after a cold reset |
 //!
 //! **It never prints a value that was read or written,** nor anything of IMEM, DMEM, the game's code or data: the core's [`Probe`] does
 //! not keep values, and this program prints only counts, times, addresses, sizes and hashes. Hashes are 64-bit FNV-1a, which cannot be
 //! turned back into what they were made from in any useful way.
+//!
+//! Before the boot ends, it also notes the processor's accesses, and prints `imem reads N writes M first_reads … first_writes …`: how many
+//! different addresses of IMEM were read and written, and the first 16 of each. Only addresses.
 //!
 //! The last line is `result` with why it ended: `frames`, `seconds`, `error` and what it was, or `game`, `save` or `graphics` when it could not start.
 
@@ -37,7 +45,9 @@ use std::{
 
 use n64emu_core::{
     Chip, Console, Options, Pad, Probe, SETTINGS, StartError,
-    programs::{end_boot, file, rdram_registers_first, rsp_rounds},
+    programs::{
+        end_boot, file, rdram_registers_first, rdram_steps, rdram_steps_normal, rsp_rounds,
+    },
 };
 
 const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];
@@ -54,6 +64,8 @@ struct Run {
     rsp_counts: bool,
     each_rsp_step: bool,
     accesses_memory: bool,
+    chips: bool,
+    exceptions: bool,
 }
 
 fn usage() -> String {
@@ -66,7 +78,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang\n  --unknown-register N=VALUE\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --chips  --exceptions\n  --unknown-register N=VALUE\n{}",
         settings.join("\n")
     )
 }
@@ -91,6 +103,8 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         rsp_counts: false,
         each_rsp_step: false,
         accesses_memory: false,
+        chips: false,
+        exceptions: false,
     };
     let mut at = 0;
     let value = |at: &mut usize, name: &str| {
@@ -108,6 +122,24 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--rsp-counts" => run.rsp_counts = true,
             "--each-rsp-step" => run.each_rsp_step = true,
             "--accesses-memory" => run.accesses_memory = true,
+            "--chips" => run.chips = true,
+            "--exceptions" => run.exceptions = true,
+            "--odd-register-writes" => {
+                run.options.guesses.odd_register_writes = match value(&mut at, argument)?.as_str() {
+                    "both" => n64emu_core::OddRegisterWrites::Both,
+                    "zeros" => n64emu_core::OddRegisterWrites::Zeros,
+                    "before" => n64emu_core::OddRegisterWrites::Before,
+                    other => return Err(format!("both, zeros or before, not {other}")),
+                };
+            }
+            "--late-writes" => {
+                let next = match value(&mut at, argument)?.as_str() {
+                    "own" => false,
+                    "next" => true,
+                    other => return Err(format!("own or next, not {other}")),
+                };
+                run.options.guesses.late_writes_take_next_register = next;
+            }
             "--registers-without-chip" => {
                 let hang = match value(&mut at, argument)?.as_str() {
                     "zero" => false,
@@ -162,6 +194,9 @@ fn read_game(name: &str) -> Result<Vec<u8>, String> {
         "program:end-boot" => Ok(file(&end_boot())),
         "program:rsp-rounds" => Ok(file(&rsp_rounds())),
         "program:rdram-registers" => Ok(file(&rdram_registers_first())),
+        "program:rdram-steps-08" => Ok(file(&rdram_steps(0x08))),
+        "program:rdram-steps-04" => Ok(file(&rdram_steps(0x04))),
+        "program:rdram-steps-normal" => Ok(file(&rdram_steps_normal())),
         _ => std::fs::read(name).map_err(|why| format!("{name}: {why}")),
     }
 }
@@ -218,31 +253,113 @@ fn boot_trace(game: &[u8], options: &Options, frames: u64) -> Option<Probe> {
 }
 
 /// For each register that no source gives, the first access that differs with another value.
+/// COP0's registers that a program can write, with their names (NEC's manual, chapter 5).
+const COP0: [(usize, &str); 21] = [
+    (0, "Index"),
+    (1, "Random"),
+    (2, "EntryLo0"),
+    (3, "EntryLo1"),
+    (4, "Context"),
+    (5, "PageMask"),
+    (6, "Wired"),
+    (8, "BadVAddr"),
+    (9, "Count"),
+    (10, "EntryHi"),
+    (11, "Compare"),
+    (12, "Status"),
+    (13, "Cause"),
+    (14, "EPC"),
+    (16, "Config"),
+    (17, "LLAddr"),
+    (18, "WatchLo"),
+    (19, "WatchHi"),
+    (20, "XContext"),
+    (28, "TagLo"),
+    (30, "ErrorEPC"),
+];
+
+/// Prints the first access that two runs do not have in common.
+fn compare(what: &str, one: &Probe, other: &Probe) {
+    let first = one.accesses.iter().zip(&other.accesses).position(|(a, b)| a != b);
+    match first {
+        Some(at) => {
+            let access = one.accesses[at];
+            println!(
+                "{what} first_difference_at_access {at} cycle {} address {:#010x} bytes {} write {}",
+                access.at, access.address, access.bytes, access.write
+            );
+        }
+        None if one.hash == other.hash => println!("{what} no_difference"),
+        None => println!("{what} difference_after {} accesses", one.accesses.len()),
+    }
+}
+
+/// For each register that no source gives, the first access that differs with another value: the processor's general registers, and then
+/// COP0's, which are otherwise as the processor has them after a cold reset.
 fn registers(game: &[u8], run: &Run) {
-    let begin = |value: u64, register: usize| {
+    let frames = run.frames.min(300);
+    let general = |value: u64, register: usize| {
         let mut options = run.options.clone();
         options.unknown.registers[register] = value;
-        boot_trace(game, &options, run.frames.min(300))
+        boot_trace(game, &options, frames)
     };
     for register in 1..32 {
-        let (Some(one), Some(other)) = (begin(0, register), begin(0x5555_5555_AAAA_AAAA, register))
+        let (Some(one), Some(other)) =
+            (general(0, register), general(0x5555_5555_AAAA_AAAA, register))
         else {
             return;
         };
-        let first = one.accesses.iter().zip(&other.accesses).position(|(a, b)| a != b);
-        match first {
-            Some(at) => {
-                let access = one.accesses[at];
-                println!(
-                    "register {register} first_difference_at_access {at} cycle {} address {:#010x} bytes {} write {}",
-                    access.at, access.address, access.bytes, access.write
-                );
-            }
-            None if one.hash == other.hash => println!("register {register} no_difference"),
-            None => {
-                println!("register {register} difference_after {} accesses", one.accesses.len())
-            }
+        compare(&format!("register {register}"), &one, &other);
+    }
+    let system = |value: Option<u64>, register: usize| {
+        let mut options = run.options.clone();
+        options.unknown.cop0[register] = value;
+        boot_trace(game, &options, frames)
+    };
+    for (register, name) in COP0 {
+        // The processor's own value against 0, and against another one
+        let Some(own) = system(None, register) else { return };
+        for value in [0, 0x5555_5555_AAAA_AAAA] {
+            let Some(other) = system(Some(value), register) else { return };
+            compare(&format!("cop0 {register} {name} value {value:#x}"), &own, &other);
         }
+    }
+}
+
+/// How many different addresses of IMEM were read and written, and the first of them. Only addresses.
+fn imem(probe: &Probe) {
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for access in probe.accesses.iter().filter(|access| access.address & 0xFFFF_F000 == 0x0400_1000)
+    {
+        let list = if access.write { &mut writes } else { &mut reads };
+        if !list.contains(&access.address) {
+            list.push(access.address);
+        }
+    }
+    let first = |list: &[u32]| {
+        let shown: Vec<String> =
+            list.iter().take(16).map(|address| format!("{address:#010x}")).collect();
+        shown.join(",")
+    };
+    println!(
+        "imem reads {} writes {} first_reads {} first_writes {}",
+        reads.len(),
+        writes.len(),
+        first(&reads),
+        first(&writes)
+    );
+}
+
+/// The exceptions that the processor took: only what its own registers say.
+fn print_exceptions(exceptions: &[n64emu_core::Exception]) {
+    for e in exceptions {
+        let code = e.code.map_or("none".into(), |code| code.to_string());
+        let bad = e.bad_vaddr.map_or("none".into(), |address| format!("{address:#018x}"));
+        println!(
+            "exception cycle {} name {} code {code} vector {:#018x} epc {:#018x} badvaddr {bad} delay_slot {} pins {:#04x} ie {} exl {} erl {} bev {}",
+            e.cycle, e.name, e.vector, e.epc, e.delay_slot, e.pins, e.ie, e.exl, e.erl, e.bev
+        );
     }
 }
 
@@ -280,9 +397,11 @@ fn main() -> ExitCode {
     };
     console.count_rsp(run.rsp_counts);
     console.stop_for_each_rsp_step(run.each_rsp_step);
-    if run.accesses > 0 {
-        let memory = run.accesses_memory;
-        console.probe(Some(Probe { room: run.accesses, memory, ..Probe::default() }));
+    // Until the boot ends, for the list of accesses and IMEM's
+    let memory = run.accesses_memory;
+    console.probe(Some(Probe { room: run.accesses.max(1 << 20), memory, ..Probe::default() }));
+    if run.exceptions {
+        console.watch_exceptions(true);
     }
     let limit = Duration::from_secs(run.seconds);
     let began = Instant::now();
@@ -304,7 +423,14 @@ fn main() -> ExitCode {
             boot_ended = true;
             println!("boot_ended frame {frames} cycle {}", console.cycle());
             if let Some(probe) = console.probe(None) {
-                print_accesses(&probe);
+                print_accesses(&probe, run.accesses);
+                imem(&probe);
+            }
+            if let Some(exceptions) = console.watch_exceptions(false) {
+                print_exceptions(&exceptions);
+            }
+            if run.chips {
+                print_chips(&console);
             }
         }
         if run.hashes {
@@ -324,7 +450,14 @@ fn main() -> ExitCode {
     if !boot_ended {
         println!("boot_ended never");
         if let Some(probe) = console.probe(None) {
-            print_accesses(&probe);
+            print_accesses(&probe, run.accesses);
+            imem(&probe);
+        }
+        if let Some(exceptions) = console.watch_exceptions(false) {
+            print_exceptions(&exceptions);
+        }
+        if run.chips {
+            print_chips(&console);
         }
     }
     println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
@@ -345,9 +478,19 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The model's state of each RDRAM chip.
+fn print_chips(console: &Console) {
+    for (at, chip) in console.rdram_chips().iter().enumerate() {
+        println!(
+            "rdram_chip {at} id {} on {} readable {} late_bytes {}",
+            chip.place, chip.on, chip.readable, chip.delay_late
+        );
+    }
+}
+
 /// The accesses to devices and the PIF before the boot ended: never their values.
-fn print_accesses(probe: &Probe) {
-    for access in &probe.accesses {
+fn print_accesses(probe: &Probe, count: usize) {
+    for access in probe.accesses.iter().take(count) {
         let kind = if access.write { "write" } else { "read" };
         let chip = match access.chip {
             Chip::NotRdram => String::new(),
@@ -355,8 +498,16 @@ fn print_accesses(probe: &Probe) {
             Chip::All => " chip all".into(),
             Chip::One(chip) => format!(" chip {chip}"),
         };
+        let register = access.register.map(|name| format!(" register {name}")).unwrap_or_default();
+        let modes: Vec<&str> = [(1, "repeat"), (2, "upper"), (4, "ebus")]
+            .iter()
+            .filter(|(bit, _)| access.modes & bit != 0)
+            .map(|(_, name)| *name)
+            .collect();
+        let modes =
+            if modes.is_empty() { String::new() } else { format!(" modes {}", modes.join("+")) };
         println!(
-            "access cycle {} address {:#010x} bytes {} {kind}{chip}",
+            "access cycle {} address {:#010x} bytes {} {kind}{chip}{register}{modes}",
             access.at, access.address, access.bytes
         );
     }
