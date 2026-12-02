@@ -28,9 +28,9 @@ mod vulkan;
 pub use batch::Overlaps;
 pub use memory::{Memory, PAGE, Rdram};
 pub use rdp::{Rdp, RdpState};
+use renderer::Why;
 #[cfg(unix)]
 pub use share::{Shared, SharedBuffer, SharedPicture};
-use renderer::Why;
 pub use vulkan::{Device, FrontEnd, Gpu};
 
 /// The VI's registers, in their order from 04400000.

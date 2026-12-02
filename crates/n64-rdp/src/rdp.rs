@@ -8,7 +8,7 @@ use forge_state::{StateIo, Stateful};
 use crate::batch::{Batch, Overlaps, Registers, Taken, Target, take};
 use crate::memory::{PageSet, Rdram};
 use crate::renderer::{Renderer, TMEM, Work};
-use crate::vi::{Slot, Vi};
+use crate::vi::{Out, Slot, Vi};
 use crate::{Error, Gpu, Memory, Picture, ViRegisters, length};
 
 /// The two sizes of RDRAM that a console can have.
@@ -85,6 +85,12 @@ pub struct Rdp {
     written_pages: Vec<usize>,
     /// No part of the state.
     overlaps: Overlaps,
+    /// Pictures that a front end reads from the GPU's memory, while that is on. No part of the state.
+    #[cfg(unix)]
+    sharing: Option<crate::share::Sharing>,
+    /// The number of the next shared buffer, so that none is used twice.
+    #[cfg(unix)]
+    next_shared: u32,
     /// The first error. Nothing is done after it.
     failed: Option<Error>,
 }
@@ -161,6 +167,10 @@ impl Rdp {
             unsent: Vec::new(),
             written_pages: Vec::new(),
             overlaps: Overlaps::default(),
+            #[cfg(unix)]
+            sharing: None,
+            #[cfg(unix)]
+            next_shared: 0,
             failed: None,
         };
         Ok((rdp, Rdram::new(rdram_size, owner)))
@@ -413,7 +423,22 @@ impl Rdp {
         self.start(registers, field, memory, false, Slot::Later)
     }
 
-    /// The picture that [`Rdp::start_picture`] started last, in `rgba`, or nothing when none was started since the last one was taken.
+    /// Starts the VI's picture as [`Rdp::picture_scaled`] makes it, from RDRAM as it is now, and **does not wait for the GPU:** as
+    /// [`Rdp::start_picture`], at the scale of [`Rdp::set_render_scale`]. The two share one picture: what either of them started last is
+    /// the one that [`Rdp::take_picture`] gives.
+    ///
+    /// # Errors
+    /// As [`Rdp::picture`].
+    pub fn start_picture_scaled(
+        &mut self,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+    ) -> Result<(), Error> {
+        self.start(registers, field, memory, true, Slot::Later)
+    }
+
+    /// The picture that [`Rdp::start_picture`] or [`Rdp::start_picture_scaled`] started last, in `rgba`, or nothing when none was started since the last one was taken.
     /// It waits for the GPU only while that picture is not done yet.
     ///
     /// # Errors
@@ -454,8 +479,14 @@ impl Rdp {
         }
         let written = &self.written_bytes;
         self.renderer.profile.enter();
-        let result =
-            self.vi.start(&mut self.renderer, (registers, field), memory, scaled, slot, written);
+        let result = self.vi.start(
+            &mut self.renderer,
+            (registers, field),
+            memory,
+            scaled,
+            Out::Host(slot),
+            written,
+        );
         self.renderer.profile.exit(Work::Picture);
         self.keep(result)
     }
@@ -468,8 +499,17 @@ impl Rdp {
     /// front end gave its device without them), or Vulkan failed, now or before.
     #[cfg(unix)]
     pub fn share(&mut self, on: bool) -> Result<(), Error> {
-        let _ = on;
-        todo!()
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        if !on {
+            if let Some(sharing) = self.sharing.take() {
+                self.next_shared = sharing.next_id();
+            }
+        } else if self.sharing.is_none() {
+            self.sharing = Some(crate::share::Sharing::new(self.renderer.gpu(), self.next_shared)?);
+        }
+        Ok(())
     }
 
     /// Starts this frame's picture as [`Rdp::start_picture`] does (as [`Rdp::picture_scaled`] when `scaled`), into a shared buffer that the
@@ -487,8 +527,43 @@ impl Rdp {
         scaled: bool,
         follows: bool,
     ) -> Result<crate::Shared, Error> {
-        let _ = (registers, field, memory, scaled, follows);
-        todo!()
+        self.check(memory)?;
+        let Some(mut sharing) = self.sharing.take() else {
+            return Err(Error { device_lost: false, message: "sharing is off".into() });
+        };
+        let result = self.share_one(&mut sharing, registers, field, memory, scaled, follows);
+        self.sharing = Some(sharing);
+        self.keep(result)
+    }
+
+    #[cfg(unix)]
+    fn share_one(
+        &mut self,
+        sharing: &mut crate::share::Sharing,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<crate::Shared, Error> {
+        if self.renderer.copy_all {
+            self.finish(memory)?;
+        } else {
+            self.send(memory)?;
+        }
+        let Some(picture) = Vi::shape(&self.renderer, registers, scaled) else {
+            return Ok(sharing.hand_out(None));
+        };
+        let log2 = if scaled { self.renderer.upscaled.as_ref().map_or(0, |up| up.log2) } else { 0 };
+        let (plan, buffers) = sharing.plan(picture, log2, follows)?;
+        let written = &self.written_bytes;
+        self.renderer.profile.enter();
+        let target = Out::Shared(sharing.target(&plan));
+        let result =
+            self.vi.start(&mut self.renderer, (registers, field), memory, scaled, target, written);
+        self.renderer.profile.exit(Work::Picture);
+        result?;
+        Ok(sharing.hand_out(Some((plan, buffers, picture))))
     }
 
     /// Sets the scale of the upscaled picture, an extra beside the exact one: 1 (none, at power-on), 2 or 4. **Nothing exact changes:** RDRAM,

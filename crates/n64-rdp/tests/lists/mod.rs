@@ -923,7 +923,7 @@ fn long(seed: u64) -> Scene {
 }
 
 /// The VI's registers for a whole picture.
-fn registers(
+pub fn registers(
     control: u32,
     origin: u32,
     width: u32,
