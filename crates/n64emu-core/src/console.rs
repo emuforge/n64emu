@@ -377,6 +377,12 @@ impl Console {
         self.machine.counters()
     }
 
+    /// **For developers:** notes each exception that the processor takes from now on, or stops that and gives what was noted. It runs one
+    /// instruction at a time then, which is slower and changes nothing else.
+    pub fn watch_exceptions(&mut self, on: bool) -> Option<Vec<crate::Exception>> {
+        std::mem::replace(&mut self.machine.processor.watch, on.then(Vec::new))
+    }
+
     /// **For developers:** counts how often the RSP would stop the processor with each of its bounds, from now on. It makes the console slower,
     /// and changes nothing else.
     pub fn count_rsp(&mut self, on: bool) {

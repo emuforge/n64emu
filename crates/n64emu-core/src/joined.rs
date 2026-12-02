@@ -86,7 +86,7 @@ pub(crate) fn boot(begin: &Begin) -> Boot {
     rsp[0x1000..].copy_from_slice(&begin.imem);
     let boot::PiSettings { latency, pulse, page, release } = begin.pi;
     Boot {
-        start: parts::Start { pc: begin.pc, registers: begin.registers },
+        start: parts::Start { pc: begin.pc, registers: begin.registers, cop0: begin.cop0 },
         rsp,
         domain: Domain { latency, pulse, page, release },
     }
@@ -179,12 +179,123 @@ fn cic(value: usize) -> Option<Cic> {
 pub(crate) struct Cpu {
     pub(crate) processor: Vr4300,
     frozen: bool,
+    /// **For developers:** the exceptions that it took, while this is there. It is in no state.
+    pub(crate) watch: Option<Vec<Exception>>,
 }
 
 impl Default for Cpu {
     fn default() -> Self {
-        Self { processor: Vr4300::new(), frozen: false }
+        Self { processor: Vr4300::new(), frozen: false, watch: None }
     }
+}
+
+/// Where the processor goes for an exception: with BEV 0 and 1, at 0, 80h and 180h, and the reset's and the NMI's vector (NEC's manual, 6.4).
+fn is_vector(pc: u64) -> bool {
+    let reset = 0xFFFF_FFFF_BFC0_0000;
+    let bases = [0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_BFC0_0200];
+    pc == reset || bases.iter().any(|&base| [0, 0x80, 0x180].iter().any(|&at| pc == base + at))
+}
+
+/// The names of Cause's exception codes (NEC's manual, the table of Cause's ExcCode).
+fn code_name(code: u8) -> &'static str {
+    match code {
+        0 => "Int",
+        1 => "Mod",
+        2 => "TLBL",
+        3 => "TLBS",
+        4 => "AdEL",
+        5 => "AdES",
+        6 => "IBE",
+        7 => "DBE",
+        8 => "Sys",
+        9 => "Bp",
+        10 => "RI",
+        11 => "CpU",
+        12 => "Ov",
+        13 => "Tr",
+        15 => "FPE",
+        23 => "WATCH",
+        _ => "reserved",
+    }
+}
+
+impl Cpu {
+    /// What the processor's own registers say of an exception that it has just taken.
+    fn exception(&self) -> Exception {
+        use n64_vr4300::register::{BAD_VADDR, CAUSE, EPC, ERROR_EPC, STATUS};
+        let processor = &self.processor;
+        let (cause, status) = (processor.system(CAUSE), processor.system(STATUS));
+        let vector = processor.pc();
+        let code = (cause >> 2 & 0x1F) as u8;
+        // The reset's vector is for an NMI here, which has its address in ErrorEPC
+        let nmi = vector == 0xFFFF_FFFF_BFC0_0000;
+        let addressed = matches!(code, 1..=5);
+        Exception {
+            cycle: processor.now(),
+            vector,
+            code: if nmi { None } else { Some(code) },
+            name: if nmi { "NMI" } else { code_name(code) },
+            epc: processor.system(if nmi { ERROR_EPC } else { EPC }),
+            bad_vaddr: (addressed && !nmi).then(|| processor.system(BAD_VADDR)),
+            delay_slot: cause >> 31 & 1 != 0,
+            pins: (cause >> 8) as u8,
+            ie: status & 1 != 0,
+            exl: status & 2 != 0,
+            erl: status & 4 != 0,
+            bev: status >> 22 & 1 != 0,
+        }
+    }
+
+    /// Runs one instruction at a time, and notes each time that it goes to an exception's vector from elsewhere. **How a run is cut makes no
+    /// difference** to the processor, so this changes nothing but the speed.
+    fn run_watched<P: Parts>(&mut self, bus: &mut Bus<P>) {
+        loop {
+            let (before, pc, now) =
+                (self.processor.instructions(), self.processor.pc(), self.processor.now());
+            self.processor.run(bus, now + 1);
+            let went =
+                self.processor.pc() != pc && is_vector(self.processor.pc()) && !is_vector(pc);
+            if went {
+                let exception = self.exception();
+                if let Some(watch) = &mut self.watch {
+                    watch.push(exception);
+                }
+            }
+            let progress = self.processor.instructions() != before || self.processor.now() != now;
+            if !progress || self.processor.now() >= bus.stop_at() {
+                return;
+            }
+        }
+    }
+}
+
+/// An exception that the processor took, as its own registers say. **There is nothing of the memory in it.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exception {
+    /// The processor's cycle when it was at the vector.
+    pub cycle: u64,
+    /// The vector's address.
+    pub vector: u64,
+    /// Cause's ExcCode, or none for an NMI.
+    pub code: Option<u8>,
+    /// Its name, as NEC's manual has it.
+    pub name: &'static str,
+    /// EPC, or ErrorEPC for an NMI: where the processor was.
+    pub epc: u64,
+    /// BadVAddr, for the exceptions of addresses and the TLB.
+    pub bad_vaddr: Option<u64>,
+    /// Cause's BD: it was in the slot after a branch.
+    pub delay_slot: bool,
+    /// Cause's interrupt pins IP7 to IP0.
+    pub pins: u8,
+    /// Status's IE after it.
+    pub ie: bool,
+    /// Status's EXL after it.
+    pub exl: bool,
+    /// Status's ERL after it.
+    pub erl: bool,
+    /// Status's BEV after it.
+    pub bev: bool,
 }
 
 impl Stateful for Cpu {
@@ -204,11 +315,21 @@ impl<P: Parts> Processor<P> for Cpu {
         for (number, &value) in start.registers.iter().enumerate() {
             self.processor.set_register(number, value);
         }
+        for (number, value) in start.cop0.iter().enumerate() {
+            if let Some(value) = *value {
+                self.processor.set_system(number, value);
+            }
+        }
         self.processor.set_pc(start.pc);
     }
 
     fn run(&mut self, bus: &mut Bus<P>) {
-        if !self.frozen {
+        if self.frozen {
+            return;
+        }
+        if self.watch.is_some() {
+            self.run_watched(bus);
+        } else {
             self.processor.run(bus, u64::MAX);
         }
     }

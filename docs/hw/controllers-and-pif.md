@@ -286,6 +286,8 @@ other values can be tried:
 
 - s7, which has a version. libdragon's IPL3 uses it, but does not say its value.
 - All other registers.
+- COP0's registers. `Unknown::cop0` has none by default, so that they are as the processor's crate has them after a cold reset, which is what
+  NEC's manual gives, or 0 where it says that they are undefined. That IPL3 finds them so is a guess: the PIF's own boot program runs before it.
 - DMEM before 40h, and all of IMEM. On the console, IMEM has the PIF's own boot program, and **none of it is here**. If a cartridge's boot
   code reads it, the result is different. CIC-NUS says that the 6105's protection uses the RSP at boot.
 - The PIF's RAM. PIF-NUS says that it has the region and the seeds at 24h to 27h, but not in which form.
