@@ -33,8 +33,6 @@ pub(crate) struct Cache {
     jump_writes: Box<[u32; COUNT]>,
     /// What [`Cache::signal_cycles`] needs of each instruction, found from the tables and the slack in one place.
     ahead: Box<[Ahead; COUNT]>,
-    /// A hash of IMEM, while it is known.
-    hash: Option<u64>,
     /// For developers: how often each kind of instruction was the bound of [`Rsp::next_signal`](crate::Rsp::next_signal) at a stop.
     pub(crate) bounds: [u64; 6],
     /// Whether IMEM changed after `quiet` was found.
@@ -50,7 +48,6 @@ impl Default for Cache {
             quiet: Box::new([0; COUNT]),
             halt: Box::new([0; COUNT]),
             jump: Box::new([NEVER; COUNT]),
-            hash: None,
             ahead: Box::new([Ahead::default(); COUNT]),
             jump_writes: Box::new([0; COUNT]),
             dpc: Box::new([0; COUNT]),
@@ -159,25 +156,12 @@ impl Cache {
     pub(crate) fn changed(&mut self, address: usize) {
         self.decoded[address / 4 % COUNT].op = Op::Stale;
         self.stale = true;
-        self.hash = None;
     }
 
     /// Any of IMEM may have changed.
     pub(crate) fn forget(&mut self) {
         self.decoded.fill(Instruction::default());
         self.stale = true;
-        self.hash = None;
-    }
-
-    /// A hash of IMEM, found again after it changed.
-    pub(crate) fn hash(&mut self, imem: &Memory) -> u64 {
-        *self.hash.get_or_insert_with(|| {
-            imem.as_chunks::<8>().0.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, word| {
-                (hash ^ u64::from_le_bytes(*word))
-                    .wrapping_mul(0x0000_0100_0000_01b3)
-                    .rotate_left(29)
-            })
-        })
     }
 
     /// How often [`Cache::look_ahead`] had something to do.

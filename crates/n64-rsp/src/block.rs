@@ -68,6 +68,8 @@ pub(crate) struct Blocks {
     used: usize,
     /// It goes on when IMEM changes. 0 is never valid.
     generation: u32,
+    /// It goes on whenever IMEM may have changed, and never wraps: [`Rsp::code_epoch`].
+    pub(crate) epoch: u64,
     /// Each step runs in the plain way, for comparing.
     pub(crate) plain: bool,
     /// Where a block was left before its end, as the time was up: the address, the step in [`Blocks::steps`] that comes next, and
@@ -84,6 +86,7 @@ impl Default for Blocks {
             pipelines: vec![Pipeline::default(); ROOM].into_boxed_slice(),
             used: 0,
             generation: 1,
+            epoch: 0,
             plain: false,
             resume: None,
         }
@@ -115,6 +118,7 @@ impl Blocks {
     #[inline]
     pub(crate) fn forget(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
+        self.epoch += 1;
         self.used = 0;
         self.resume = None;
     }
@@ -166,7 +170,7 @@ impl Rsp {
         let mut limit = at.saturating_add(1).min(self.dma.due);
         let mut n = start;
         loop {
-            let Planned { first, second, flags, cycles, first_word, second_word, .. } =
+            let Planned { first, second, flags, cycles, first_word, second_word } =
                 self.blocks.steps[n];
             if MODE == QUIET
                 && flags & CALL_STEP != 0

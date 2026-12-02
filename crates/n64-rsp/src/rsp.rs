@@ -112,11 +112,13 @@ impl Rsp {
     ///
     /// **Halting does not stop a DMA,** as in the base.
     pub fn reset(&mut self, at: u64) {
-        let (exact, plain) = (self.wait.exact, self.blocks.plain);
+        let (exact, plain, epoch) = (self.wait.exact, self.blocks.plain, self.blocks.epoch);
         let recompiler = core::mem::take(&mut self.recompiler);
         *self = Self { clock: at, recompiler, ..Self::default() };
         self.wait.exact = exact;
         self.blocks.plain = plain;
+        // IMEM changed, for a recompiler that stays.
+        self.blocks.epoch = epoch + 1;
     }
 
     /// Forgets what it knows of IMEM, which was changed by something else. **Call it too after any field was changed

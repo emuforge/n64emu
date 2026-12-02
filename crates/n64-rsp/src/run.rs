@@ -71,6 +71,7 @@ impl Rsp {
     #[inline(always)]
     fn run<const MODE: u8, B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) -> Option<u64> {
         let mut stop = None;
+        let (start, running) = (self.clock, !self.status.halted);
         'run: loop {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
                 let pc = self.scalar.pc;
@@ -116,10 +117,13 @@ impl Rsp {
         }
         self.cache.set_slack(bus.dpc_write_slack(), bus.dma_start_slack());
         self.look_ahead();
+        if running && self.recompiler.is_some() {
+            self.recompiler.called(self.clock.saturating_sub(start));
+        }
         stop
     }
 
-    /// Runs compiled code from here, if the recompiler has some. Whether it ran any.
+    /// Runs compiled code from here, if the recompiler has some, up to `at` and not at or after the DMA row's end. Whether it ran any.
     #[inline(never)]
     fn run_region(&mut self, at: u64) -> bool {
         let Some(mut recompiler) = self.recompiler.take() else { return false };
