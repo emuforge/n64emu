@@ -75,8 +75,8 @@ pub trait FrontEnd: Sized {
     }
 
     /// **What a unit at `key` would be made of now,** if one can be made: the words that the console has there (IMEM, or the instruction
-    /// cache's lines). `None` keeps that key in the interpreter. It may mark in the state what it checked (as the processor's front end
-    /// gives the lines that it compared a number of its own).
+    /// cache's lines). `None` keeps that key in the interpreter. It may mark in the state what it checked (a front end for the processor
+    /// could give the lines that it compared a number of its own).
     fn source(&mut self, state: &mut Self::State, key: u64) -> Option<Source>;
 
     /// The keys where a unit made from `source` can be entered, in the order of its entries, **with `wanted` among them.** The unit's

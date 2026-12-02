@@ -1,9 +1,9 @@
 //! **Units kept by their contents,** and where each key enters one.
 //!
 //! A unit is made from a [`Source`]: the words of guest code that it runs, where they are, and the mode they run in. It is found again by
-//! the same source, compared word by word: the RSP's microcode by IMEM's words, the processor's code by the instruction cache's words. So
-//! a unit is never used for other code, and code that comes back (the same microcode loaded again, a line filled again with the same
-//! words) uses the unit that was made before.
+//! the same source, compared word by word: the RSP's microcode by IMEM's words (and the processor's code would be by the instruction
+//! cache's words). So a unit is never used for other code, and code that comes back (the same microcode loaded again, a line filled again
+//! with the same words) uses the unit that was made before.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
