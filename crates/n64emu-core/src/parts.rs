@@ -117,6 +117,10 @@ pub(crate) trait Processor<P: Parts>: Kept {
     }
     /// Whether a state that was read can be from this time, in its own cycles.
     fn fits(read: &Self::Read, at: u64) -> bool;
+    /// **For developers:** its time, in its own cycles, for the scheduler's counters ([`crate::calls`]). A part without one gives 0.
+    fn now(&self) -> u64 {
+        0
+    }
 }
 
 /// The RSP, with its memories, registers and DMA. It uses [`RspBus`], which [`Rcp`] is.
@@ -174,6 +178,10 @@ pub(crate) trait Rsp<P: Parts>: Kept {
     fn fits(read: &Self::Read, at: u64) -> bool;
     /// It runs no program.
     fn halted(&self) -> bool;
+    /// **For developers:** its time, in its own cycles, for the scheduler's counters ([`crate::calls`]). A part without one gives 0.
+    fn clock(&self) -> u64 {
+        0
+    }
     /// **The RDP's registers changed otherwise than [`RspBus::dpc_steady_until`] foresaw,** as the processor wrote one, or a state was loaded.
     /// It has been run up to then, and its signal is looked at again after this.
     fn dpc_changed(&mut self) {}

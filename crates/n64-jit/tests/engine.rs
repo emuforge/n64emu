@@ -9,7 +9,7 @@ use n64_jit::{
 };
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Toy {
     acc: u64,
     time: u64,

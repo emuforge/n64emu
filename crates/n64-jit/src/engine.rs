@@ -228,6 +228,20 @@ impl Engine {
         calls: &Calls<F>,
         left: i64,
     ) -> Exit {
+        self.enter_moved(unit, entry, state, host, calls, left).0
+    }
+
+    /// The same, and how many cycles calls into Rust moved the limit earlier ([`Call::stop_within`](crate::Call::stop_within)), for
+    /// the dispatcher, which keeps the limit for the rest of its run.
+    pub(crate) fn enter_moved<F: FrontEnd>(
+        &self,
+        unit: Unit,
+        entry: u32,
+        state: &mut F::State,
+        host: &mut F::Host,
+        calls: &Calls<F>,
+        left: i64,
+    ) -> (Exit, u64) {
         assert_eq!(unit.engine, self.id, "a unit of another engine");
         let regions = F::regions(state, host);
         let mut frame = RawFrame {
@@ -252,6 +266,7 @@ impl Engine {
         };
         let stop = Stop::from_u32(stop).expect("a unit returned no stop");
         let cycles = u64::try_from(left - frame.left - frame.moved).unwrap_or(0);
-        Exit { stop, next: frame.next, cycles }
+        let moved = u64::try_from(frame.moved).unwrap_or(0);
+        (Exit { stop, next: frame.next, cycles }, moved)
     }
 }
