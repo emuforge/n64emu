@@ -247,7 +247,7 @@ cycles are counted):
 - **Counters, Super Mario 64, 900 frames:**
   - The console runs the processor 1,289 times a frame (1,097 cycles on average); the processor's own limits cut that into **15,856 runs of `n64-jit` a frame, of 88
     cycles on average**, with 2.6 units entered per run. Most runs are 32 to 127 cycles; 67,117 runs of 4,096 cycles or more.
-  - Of the processor's 1,410 M cycles, 649 M ran in compiled code and 602 M in the interpreter (the rest are rounds of loops that wait, which are passed).
+  - Of the processor's 1,410 M cycles, 649 M ran in compiled code and 602 M in the interpreter inside `n64-jit`'s runs. Neither counts the rest: the runs while the processor waits in a loop that was found (the interpreter runs them, as the recompiler is made for the bus's own type), and the part of a block before it leaves in its middle.
   - **Exits for the interpreter, per frame:** 23,916 at instructions that are not compiled (floating point 9,407, LWC1/SWC1/LDC1/SDC1 6,763, compiled instructions whose
     next words the cache did not have when the unit was made 7,505, CACHE 764, CP0 156, MULT/DIV 110, LWL and the like 3), 5,793 slow ways (loads 3,399, stores 1,533,
     branches 767, overflows 94), and 791 delay slots that are not compiled. In all, 30,508 a frame.
