@@ -182,6 +182,11 @@ pub(crate) trait Rsp<P: Parts>: Kept {
     fn clock(&self) -> u64 {
         0
     }
+    /// **For developers:** a bound before which [`Rsp::run_to`] makes no call of the bus, further than [`Rsp::next_event`] where it can
+    /// be found (`n64_rsp::Rsp::far_event`). `None`: not known.
+    fn far_event(&mut self) -> Option<u64> {
+        None
+    }
     /// **The RDP's registers changed otherwise than [`RspBus::dpc_steady_until`] foresaw,** as the processor wrote one, or a state was loaded.
     /// It has been run up to then, and its signal is looked at again after this.
     fn dpc_changed(&mut self) {}

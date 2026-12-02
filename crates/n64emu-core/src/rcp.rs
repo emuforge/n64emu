@@ -900,6 +900,9 @@ impl<P: Parts> RspBus for Rcp<P> {
         self.run_rdp();
         self.activity.rsp_rows += 1;
         let start = at + crate::timing::RSP_DMA_START;
+        if let Some(calls) = &mut self.calls {
+            calls.lead_dma(start, &self.devices.bank.channel);
+        }
         let until = self.devices.bank.channel.long(start, address & 0xFF_FFFF, bytes as u32, write);
         let time = u32::try_from(until - at).unwrap_or(u32::MAX);
         self.traced(

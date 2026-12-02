@@ -607,6 +607,9 @@ impl<P: Parts> Rsp<P> for RealRsp {
     fn clock(&self) -> u64 {
         self.clock
     }
+    fn far_event(&mut self) -> Option<u64> {
+        Self::far_event(self)
+    }
     fn run_to_signal(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
         Self::run_to_signal(self, at, bus)
     }

@@ -192,6 +192,8 @@ pub(crate) struct Bus<P: Parts> {
     pub(crate) exact_rsp: bool,
     /// The processor is not run for the RSP's stops while it waits ([`crate::machine::Machine`]'s `parked`). Nothing may differ but the speed.
     pub(crate) parks: bool,
+    /// **It is not run for the other events either,** while what it sees stays the same. Nothing may differ but the speed.
+    pub(crate) parks_at_events: bool,
     /// **The processor does not return for a stop that is only the RSP's** ([`Bus::pass_stop`]). Nothing may differ but the speed.
     pub(crate) passes_stops: bool,
     /// **For developers:** what is counted of the RSP's loops, while it is there.
@@ -303,6 +305,7 @@ impl<P: Parts> Bus<P> {
             guesses: crate::Guesses::default(),
             exact_rsp: false,
             parks: true,
+            parks_at_events: true,
             passes_stops: true,
             rsp_spins: None,
             imem_watch: None,
@@ -377,6 +380,19 @@ impl<P: Parts> Bus<P> {
             *now = time.max(*now);
             return;
         }
+        if !needed
+            && self.rcp.calls.is_some()
+            && !self.rsp.halted()
+            && let Some(far) = self.rsp.far_event()
+            && let Some(calls) = &mut self.rcp.calls
+        {
+            let why = if far > time / RCP {
+                "no call of the bus by then"
+            } else {
+                "a call of the bus could come by then"
+            };
+            calls.reason(Part::RspFar, why, false, crate::calls::SHORT);
+        }
         self.rsp_ran = time / RCP;
         // It can call the bus now, which ends what it can undo
         if self.lead.take().is_some() {
@@ -420,6 +436,9 @@ impl<P: Parts> Bus<P> {
             return;
         }
         let to = from + self.lead_window;
+        if let Some(calls) = &mut self.rcp.calls {
+            calls.lead_channel = Some(self.rcp.devices.bank.channel.clone());
+        }
         let reached =
             count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToCall, Why::Stop, |rsp, rcp| {
                 rsp.run_to_call(to, rcp)
@@ -487,6 +506,9 @@ impl<P: Parts> Bus<P> {
     /// left behind then.
     pub(crate) fn run_rsp_to_signal(&mut self, bound: u64) -> u64 {
         self.lead = None;
+        if let Some(calls) = &mut self.rcp.calls {
+            calls.last_signal = None;
+        }
         // At the start of a cycle, so that a signal in the last one is at the time given too
         let cycle =
             count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToSignal, Why::Stop, |rsp, rcp| {
@@ -495,11 +517,12 @@ impl<P: Parts> Bus<P> {
         if let Some(calls) = &mut self.rcp.calls
             && let (false, cycles) = calls.last_rsp
         {
-            if cycle >= bound / RCP {
-                calls.reason(Part::RspRunToSignal, "its bound", false, cycles);
-            } else {
-                calls.pend(Part::RspRunToSignal, cycle, cycles);
-            }
+            let why = match calls.last_signal {
+                _ if cycle >= bound / RCP => "its bound",
+                Some(signal) => signal.signal_name(),
+                None => "before its bound, with no signal",
+            };
+            calls.reason(Part::RspRunToSignal, why, false, cycles);
         }
         let time = of_rcp(cycle);
         let stops = &mut self.stops[Event::Rsp as usize];

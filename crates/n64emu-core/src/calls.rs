@@ -64,10 +64,17 @@ pub(crate) enum Part {
     Line,
     /// A frame that has no end by itself ends.
     Frame,
+    /// **Counts only, no calls:** what happened when a processor that waits was not parked, as the next event was not the RSP's.
+    ProcessorWaits,
+    /// **Counts only:** at the end of a lead before a row of the RSP's DMA starts, whether the RDRAM channel was as at the lead's start.
+    LeadDma,
+    /// **Counts only:** at a run of the RSP that the console asked for and did not need, whether the RSP's far bound
+    /// (`n64_rsp::Rsp::far_event`) said that it makes no call of the bus by then.
+    RspFar,
 }
 
 /// How many parts there are.
-const PARTS: usize = 13;
+const PARTS: usize = 16;
 
 /// Each part's name and the clock that its cycles are in, by [`Part`].
 const NAMES: [(&str, &str); PARTS] = [
@@ -84,6 +91,9 @@ const NAMES: [(&str, &str); PARTS] = [
     ("ai", "rcp"),
     ("vi_line", "rcp"),
     ("frame_limit", "rcp"),
+    ("processor_waits", "processor"),
+    ("rsp_lead_dma", "rcp"),
+    ("rsp_far", "rcp"),
 ];
 
 /// What was counted for one part ([`crate::Console::calls`]).
@@ -195,6 +205,19 @@ pub(crate) enum RspCall {
 }
 
 impl RspCall {
+    /// Its name in the table, for a run up to a signal that ended right after it.
+    pub(crate) fn signal_name(self) -> &'static str {
+        match self {
+            Self::WriteDpc(1) => "its signal: writes DPC_END",
+            Self::WriteDpc(0) => "its signal: writes DPC_START",
+            Self::WriteDpc(3) => "its signal: writes DPC_STATUS",
+            Self::WriteDpc(_) => "its signal: writes another of the RDP's registers",
+            Self::SetInterrupt(true) => "its signal: raises its interrupt",
+            Self::SetInterrupt(false) => "its signal: clears its interrupt",
+            _ => "its signal: another call",
+        }
+    }
+
     /// Its name in the table. The RDP's registers are by their numbers, with n64brew's names (Reality Display Processor/Interface).
     fn name(self) -> &'static str {
         const READS: [&str; 8] = [
@@ -272,6 +295,12 @@ pub(crate) struct SchedulerCalls {
     pending: Option<Pending>,
     /// The last call of the RSP: whether it began halted, and its cycles.
     pub(crate) last_rsp: (bool, u64),
+    /// The RSP's last signal of the bus (an interrupt or a write of the RDP's registers), for what ended a run up to one.
+    pub(crate) last_signal: Option<RspCall>,
+    /// The RDRAM channel when the lead that is pending began ([`Part::LeadDma`]).
+    pub(crate) lead_channel: Option<crate::rdram::Channel>,
+    /// A lead just ended at a row of the DMA that starts.
+    lead_dma_due: bool,
 }
 
 impl SchedulerCalls {
@@ -296,8 +325,14 @@ impl SchedulerCalls {
 
     /// The RSP calls the bus at this cycle: the reason of the pending call, if it is at its end.
     pub(crate) fn rsp_call(&mut self, call: RspCall, at: u64) {
+        if matches!(call, RspCall::WriteDpc(_) | RspCall::SetInterrupt(_)) {
+            self.last_signal = Some(call);
+        }
         if let Some(pending) = self.pending {
-            self.settle(if at <= pending.end + 1 { call.name() } else { "no call at its end" });
+            let at_end = at <= pending.end + 1;
+            self.lead_dma_due =
+                at_end && pending.part == Part::RspRunToCall && call == RspCall::DmaTime;
+            self.settle(if at_end { call.name() } else { "no call at its end" });
         }
     }
 
@@ -353,6 +388,24 @@ impl SchedulerCalls {
             (ended.part, std::cmp::Reverse(ended.short + ended.long), ended.reason, ended.waits)
         });
         all
+    }
+
+    /// At a row of the RSP's DMA that ends a lead (after the RDP's interface came up to it), whether the channel is as it was when the
+    /// lead began. `start` is when the row asks the channel.
+    pub(crate) fn lead_dma(&mut self, start: u64, channel: &crate::rdram::Channel) {
+        let Some(mut before) = self.lead_channel.take() else { return };
+        if !std::mem::take(&mut self.lead_dma_due) {
+            return;
+        }
+        let mut now = channel.clone();
+        before.picture_to(start);
+        now.picture_to(start);
+        let why = if before == now {
+            "the channel is as at the lead's start"
+        } else {
+            "others used the channel"
+        };
+        self.reason(Part::LeadDma, why, false, SHORT);
     }
 
     /// What was counted, for each part.
