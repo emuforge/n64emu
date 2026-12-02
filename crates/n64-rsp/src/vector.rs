@@ -297,10 +297,16 @@ impl Vector {
         self.add(&Parts::of_doubles(Parts::products(vs, vt, signed, signed)));
     }
 
-    /// VMULF.
+    /// VMULF. As whole arrays, as [`Vector::vmudh`]: the same as [`Vector::multiply_rounded`] and then [`Vector::clamp_mid`].
     pub fn vmulf(&mut self, vs: &Lanes, vt: &Lanes) -> Lanes {
-        self.multiply_rounded(vs, vt);
-        self.clamp_mid()
+        let products: [i32; 8] =
+            core::array::from_fn(|n| signed(vs.0[n]) * signed(vt.0[n]) + 0x4000);
+        self.low = Lanes(products.map(|product| (product << 1) as u16));
+        self.mid = Lanes(products.map(|product| (product >> 15) as u16));
+        self.high = Lanes(products.map(|product| (product >> 31) as u16));
+        Lanes(core::array::from_fn(|n| {
+            clamp((u32::from(self.high.0[n]) << 16 | u32::from(self.mid.0[n])).cast_signed())
+        }))
     }
 
     /// VMULU.
@@ -394,21 +400,33 @@ impl Vector {
         self.mid
     }
 
-    /// VMUDN.
+    /// VMUDN. As whole arrays of 16 bits, as [`Vector::vmudh`]: the same as setting the accumulators to [`Parts::of`] the products
+    /// of VS without a sign and VT with one. The upper half of that product is the one of both with a sign, plus VT where VS's
+    /// top bit is set.
     pub fn vmudn(&mut self, vs: &Lanes, vt: &Lanes) -> Lanes {
-        self.set(&Parts::of(Parts::products(vs, vt, unsigned, signed)));
+        let low: [u16; 8] = core::array::from_fn(|n| vs.0[n].wrapping_mul(vt.0[n]));
+        let mid: [u16; 8] = core::array::from_fn(|n| {
+            let high = ((signed(vs.0[n]) * signed(vt.0[n])) >> 16) as u16;
+            high.wrapping_add(vt.0[n] & mask(vs.0[n] & 0x8000 != 0))
+        });
+        self.low = Lanes(low);
+        self.mid = Lanes(mid);
+        self.high = Lanes(mid.map(|mid| mask(mid & 0x8000 != 0)));
         self.low
     }
 
-    /// VMUDH.
+    /// VMUDH. Written as whole arrays of 16 bits, so that LLVM uses eight lanes at once: the accumulator's bits 16 to 47 are the
+    /// product, and the result is the product clamped, as [`Vector::clamp_mid`] would give it.
     pub fn vmudh(&mut self, vs: &Lanes, vt: &Lanes) -> Lanes {
-        for n in 0..8 {
-            let product = signed(vs.0[n]) * signed(vt.0[n]);
-            self.mid.0[n] = product as u16;
-            self.high.0[n] = (product >> 16) as u16;
-        }
+        let low: [u16; 8] = core::array::from_fn(|n| vs.0[n].wrapping_mul(vt.0[n]));
+        let high: [u16; 8] =
+            core::array::from_fn(|n| ((signed(vs.0[n]) * signed(vt.0[n])) >> 16) as u16);
+        self.mid = Lanes(low);
+        self.high = Lanes(high);
         self.low = Lanes::ZERO;
-        self.clamp_mid()
+        Lanes(core::array::from_fn(|n| {
+            clamp((u32::from(high[n]) << 16 | u32::from(low[n])).cast_signed())
+        }))
     }
 
     /// VMADL.
