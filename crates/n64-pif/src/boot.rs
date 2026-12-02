@@ -146,7 +146,7 @@ impl PiSettings {
 }
 
 /// **Everything at the start of IPL3 that no source gives, in one place.** It is fixed, so that each start is the same.
-/// The default is 0 for all of it but the stack pointer ([`STACK`]) and Status ([`STATUS`]), which are guesses. Other values can be tried here.
+/// The default is 0 for all of it but t3 ([`T3`]), the stack pointer ([`STACK`]) and Status ([`STATUS`]), which are guesses. Other values can be tried here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unknown {
     /// The processor's registers. Those that are known are not taken from here ([`Begin::known`]).
@@ -163,11 +163,30 @@ pub struct Unknown {
     pub cop0: [Option<u64>; 32],
 }
 
-/// **The stack pointer (register 29) at the start of IPL3: a guess, `A4001FF0`, near the end of IMEM.** No source gives it. The only evidence:
-/// one game's own boot code (Super Mario 64, USA) uses it at its 12th access. With 0, the access misses the TLB and the processor goes to the
-/// vector at `1FC00200`. With `A4000FF0`, `A4001FF0` and `A4001FFC`, it goes on, so any value in DMEM or IMEM did for that game. The developer program
-/// found this on the owner's file (`--registers` and `--unknown-register`), by addresses and counts only.
+/// Where the boot code starts: [`Begin::pc`]. A guess, which that field explains.
+pub const ENTRY: u64 = 0xFFFF_FFFF_A400_0040;
+
+/// **The stack pointer (register 29) at the start of IPL3: a guess, `A4001FF0`, near the end of IMEM.** No source gives it. The evidence,
+/// found by the developer program on the owner's files (`--registers` and `--unknown-register`), by addresses and counts only:
+/// - One game's own boot code (Super Mario 64, USA) uses it at its 12th access. With 0, the access misses the TLB and the processor goes to the
+///   vector at `1FC00200`. With `A4000FF0`, `A4001FF0` and `A4001FFC`, it goes on, so any value in DMEM or IMEM did for that game.
+/// - **The boot code of the 6105** (the same in 43 of the owner's files, Zelda: Ocarina of Time among them) reads at sp − FF0h in its second
+///   instruction, and then walks on from there word by word. With `A4001FF0`, that is IMEM's first word, `04001000`. With `A4001FFC`,
+///   `A4001FE0`, `A4001F00` and `A4000FF0`, the first read was at `0400100C`, `04000FF0`, `04000F10` and `04000000`. That the walk
+///   begins at the start of a memory with this value, and nowhere near one with the others, speaks for it. It is not proof.
 pub const STACK: u64 = 0xFFFF_FFFF_A400_1FF0;
+
+/// **t3 (register 11) at the start of IPL3: a guess, the boot code's own address, [`ENTRY`].** No source gives it, and only the boot code of
+/// the 6105 was seen to use it before it sets it. The evidence, from the developer program on the owner's files, by addresses only:
+/// - With 0, that boot code's third instruction misses the TLB at `BadVAddr` 44h, so it reads at t3 + 44h. `--registers` names t3 as the
+///   register that changes its first access.
+/// - With `A4000040`, that read is at DMEM 84h. The boot code's instructions that ran are those from 40h to 80h, and its loop then reads
+///   on from 84h, one word for each word of IMEM that it reads. So the data that it reads begins right after its own code, which is what
+///   code that finds its data by its own address would do.
+/// - The boot code of the 6102, which most games have, gives the same accesses with any value: t3 is not used there before it is set.
+///
+/// It does not make a 6105 game start: that boot code needs what is in IMEM (`docs/hw/controllers-and-pif.md`).
+pub const T3: u64 = ENTRY;
 
 /// **Status (COP0 register 12) at the start of IPL3: `34000000h`, CU0, CU1 and FR set, and all else clear (BEV and ERL too).** It is what
 /// our own program 2 (`tools/console/m2.c`) read at its own start on one console, the owner's (n64-bench/console/m2-2026-12-01.txt), after
@@ -181,6 +200,7 @@ pub const STATUS: u64 = 0x3400_0000;
 impl Default for Unknown {
     fn default() -> Self {
         let mut registers = [0; 32];
+        registers[11] = T3;
         registers[29] = STACK;
         let mut cop0 = [None; 32];
         cop0[12] = Some(STATUS);
@@ -242,7 +262,7 @@ pub fn begin(cic: Cic, region: Region, reset: bool, rom: &[u8], unknown: &Unknow
     }
     let byte = |n: usize| rom.get(n).copied().unwrap_or(0);
     Begin {
-        pc: 0xFFFF_FFFF_A400_0040,
+        pc: ENTRY,
         registers,
         known,
         pi: PiSettings::from_rom([byte(0), byte(1), byte(2), byte(3)]),
