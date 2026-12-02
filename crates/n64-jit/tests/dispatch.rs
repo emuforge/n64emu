@@ -2,35 +2,59 @@
 //! same limits, a source whose words changed is not entered, units are found again by their words, the hot list compiles them at the
 //! start, keys without a unit stay cheap, and lockstep finds a fault that was put into the front end's compiler.
 //!
-//! The made-up machine has four 64-bit registers, 256 bytes of data in its state, and 256 words of code in the host. A unit is a page of
-//! 16 words. Its instructions take 1 to 3 cycles; `OUT` calls the host, which can ask the run to stop or bring its limit earlier, and
-//! `SLOW` is never compiled.
+//! The made-up machine has four 64-bit registers, 256 bytes of data and 256 words of code in its state. A unit is a page of 16 words.
+//! Its instructions take 1 to 3 cycles; `OUT` calls the host, which can ask the run to stop or bring its limit earlier, `SLOW` is never
+//! compiled, and `MARK` is not either, and makes the state forget which page its front end checked last (as the processor's front end
+//! loses a line's owner when the line is written). It runs on two types of host, one of them with a lifetime.
 
 use std::collections::HashMap;
 use std::mem::offset_of;
 
 use n64_jit::ir::{Block, InstBuilder, types};
 use n64_jit::{
-    Call, Calls, Check, Emit, Error, FrontEnd, HotList, Jit, REGIONS, RawRegion, RegionId, RunEnd,
-    Settings, Source, Stop,
+    Call, CallFn, Check, Emit, Error, FrontEnd, HotList, Jit, OnHost, REGIONS, RawRegion, RegionId,
+    RunEnd, Settings, Source, Stop,
 };
 
 const CODE: u64 = 256;
 const PAGE: u64 = 16;
 
 #[repr(C)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Toy {
     r: [u64; 4],
     pc: u64,
     time: u64,
+    /// The page whose words the front end checked last, plus 1: 0 for none. The interpreter alone never sets it, so it is not compared.
+    owner: u64,
+    /// How often [`FrontEnd::place`] was called, which the interpreter alone never does either.
+    placed: u64,
     data: [u8; 256],
+    /// The code, 4 bytes for each word, little-endian.
+    code: Vec<u8>,
+}
+
+impl PartialEq for Toy {
+    fn eq(&self, other: &Self) -> bool {
+        (self.r, self.pc, self.time, self.data, &self.code)
+            == (other.r, other.pc, other.time, other.data, &other.code)
+    }
+}
+
+impl Toy {
+    fn word(&self, at: u64) -> u32 {
+        let at = (at % CODE) as usize * 4;
+        u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap())
+    }
+
+    fn set_word(&mut self, at: u64, word: u32) {
+        let at = (at % CODE) as usize * 4;
+        self.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 struct Host {
-    /// The code, 4 bytes for each word, little-endian.
-    code: Vec<u8>,
     /// What `OUT` gave.
     log: Vec<u64>,
     /// Every so many `OUT`s, the run has to stop.
@@ -41,16 +65,6 @@ struct Host {
 }
 
 impl Host {
-    fn word(&self, at: u64) -> u32 {
-        let at = (at % CODE) as usize * 4;
-        u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap())
-    }
-
-    fn set_word(&mut self, at: u64, word: u32) {
-        let at = (at % CODE) as usize * 4;
-        self.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-    }
-
     /// What `OUT` does: it notes the value, says whether the run has to stop, and whether the limit comes 5 cycles after it.
     fn out(&mut self, value: u64) -> (bool, bool) {
         self.log.push(value);
@@ -69,6 +83,7 @@ enum Op {
     Jump(u64),
     Out(usize),
     Slow(usize),
+    Mark,
     Nop,
 }
 
@@ -76,7 +91,7 @@ impl Op {
     fn of(word: u32) -> Self {
         let (a, b, imm) =
             ((word >> 16) as usize & 3, (word >> 8) as usize & 3, u64::from(word & 0xFF));
-        match (word >> 24) % 10 {
+        match (word >> 24) % 11 {
             0 => Self::AddI(a, imm),
             1 => Self::Add(a, b),
             2 => Self::XorShift(a, b),
@@ -86,6 +101,7 @@ impl Op {
             6 => Self::Jump(imm),
             7 => Self::Out(a),
             8 => Self::Slow(a),
+            9 => Self::Mark,
             _ => Self::Nop,
         }
     }
@@ -105,16 +121,52 @@ fn index(base: u64, imm: u64) -> usize {
 }
 
 struct Front {
-    calls: Calls<Front>,
     /// A fault in the compiler, for lockstep to find: `ADD` subtracts.
     fault: bool,
     /// How often [`FrontEnd::source`] was asked.
     sources: u64,
+    /// Whether it compares a unit's words again at [`Stop::Changed`] ([`FrontEnd::recheck`]).
+    rechecks: bool,
+    /// Exits with a note, which only `SLOW`'s and `MARK`'s fallbacks have.
+    notes: u64,
+    /// More entries than the wanted one: the page's words 0, 4, 8 and 12.
+    more_entries: bool,
+    /// Pieces that were made beside others ([`FrontEnd::build_beside`]).
+    beside: u64,
+}
+
+/// What the note of a fallback is.
+const NOTE: u32 = 7;
+
+/// **The two types of host:** the host itself, and one that borrows it, as the console's bus that holds the pins while the processor waits.
+trait AsHost {
+    fn host(&mut self) -> &mut Host;
+    fn host_ref(&self) -> &Host;
+}
+
+impl AsHost for Host {
+    fn host(&mut self) -> &mut Host {
+        self
+    }
+    fn host_ref(&self) -> &Host {
+        self
+    }
+}
+
+struct Borrowed<'a>(&'a mut Host);
+
+impl AsHost for Borrowed<'_> {
+    fn host(&mut self) -> &mut Host {
+        self.0
+    }
+    fn host_ref(&self) -> &Host {
+        self.0
+    }
 }
 
 /// `OUT`'s call: the host notes the value, the cycle is spent here, and the run stops or its limit comes earlier, as the host says.
-fn out(call: &mut Call<'_, Front>, value: u64, _: u64) -> u64 {
-    let (stop, pull) = call.host.out(value);
+fn out<H: AsHost + ?Sized>(call: &mut Call<'_, Front, H>, value: u64, _: u64) -> u64 {
+    let (stop, pull) = call.host.host().out(value);
     call.spend(1);
     if pull {
         call.stop_within(5);
@@ -131,7 +183,45 @@ fn register(n: usize) -> usize {
 
 impl Front {
     fn new(fault: bool) -> Self {
-        Self { calls: Calls::new(&[out]), fault, sources: 0 }
+        Self { fault, sources: 0, rechecks: false, notes: 0, more_entries: false, beside: 0 }
+    }
+
+    /// **The interpreter's step,** on the host itself.
+    fn step_on(&mut self, state: &mut Toy, host: &mut Host) {
+        (host.contact, host.pull) = (false, None);
+        let op = Op::of(state.word(state.pc));
+        let mut next = state.pc + 1;
+        let r = &mut state.r;
+        match op {
+            Op::AddI(a, imm) => r[a] = r[a].wrapping_add(imm),
+            Op::Add(a, b) => r[a] = r[a].wrapping_add(r[b]),
+            Op::XorShift(a, b) => r[a] ^= r[b] << 3,
+            Op::Load(a, b, imm) => {
+                let at = index(r[b], imm);
+                r[a] = u64::from_le_bytes(state.data[at..at + 8].try_into().unwrap());
+            }
+            Op::Store(a, b, imm) => {
+                let at = index(r[b], imm);
+                state.data[at..at + 8].copy_from_slice(&r[a].to_le_bytes());
+            }
+            Op::BranchNotZero(a, to) => {
+                r[a] = r[a].wrapping_sub(1);
+                if r[a] != 0 {
+                    next = to;
+                }
+            }
+            Op::Jump(to) => next = to,
+            Op::Out(a) => {
+                let (stop, pull) = host.out(r[a]);
+                host.contact = stop;
+                host.pull = pull.then_some(state.time + 1 + 5);
+            }
+            Op::Slow(a) => r[a] = r[a].rotate_left(7),
+            Op::Mark => state.owner = 0,
+            Op::Nop => {}
+        }
+        state.pc = next % CODE;
+        state.time += u64::from(op.cycles());
     }
 
     /// One block of guest code from `start`, up to a branch, a jump, an `OUT`, a `SLOW` or the end of the page.
@@ -146,15 +236,20 @@ impl Front {
             }
             let op = Op::of(emit_word(blocks, at));
             match op {
-                Op::Out(_) | Op::Slow(_) if at != start => break None,
-                Op::BranchNotZero(..) | Op::Jump(_) | Op::Out(_) | Op::Slow(_) => break Some(op),
+                Op::Out(_) | Op::Slow(_) | Op::Mark if at != start => break None,
+                Op::BranchNotZero(..) | Op::Jump(_) | Op::Out(_) | Op::Slow(_) | Op::Mark => {
+                    break Some(op);
+                }
                 _ => ops.push(op),
             }
             at += 1;
         };
         let cycles = ops.iter().map(|op| op.cycles()).sum::<u32>()
-            + end.map_or(0, |op| if matches!(op, Op::Slow(_)) { 0 } else { op.cycles() });
-        if let Some(Op::Slow(_)) = end {
+            + end
+                .map_or(0, |op| if matches!(op, Op::Slow(_) | Op::Mark) { 0 } else { op.cycles() });
+        if let Some(Op::Slow(_) | Op::Mark) = end {
+            let note = emit.builder().ins().iconst(types::I32, i64::from(NOTE));
+            emit.note(note);
             emit.exit_at(Stop::Fallback, start);
             return;
         }
@@ -259,8 +354,8 @@ fn emit_word(blocks: &Blocks, at: u64) -> u32 {
 
 impl FrontEnd for Front {
     type State = Toy;
-    type Host = Host;
     const REGIONS: usize = 2;
+    const CALL_COUNT: usize = 1;
     const NAME: [u8; 4] = *b"TOY ";
 
     fn key(state: &Toy) -> u64 {
@@ -275,27 +370,36 @@ impl FrontEnd for Front {
         state.time += cycles;
     }
 
-    fn regions(state: &mut Toy, host: &mut Host) -> [RawRegion; REGIONS] {
-        let mut regions = [RawRegion::none(); REGIONS];
-        regions[0] = RawRegion::of(&mut state.data).unwrap();
-        regions[1] = RawRegion::of(&mut host.code).unwrap();
-        regions
+    /// Compiled code writes the key itself; this checks that the exit says the same.
+    fn place(state: &mut Toy, next: u64) {
+        assert_eq!(state.pc, next);
+        state.placed += 1;
     }
 
-    /// The page of the key, but none for the last page, which the interpreter always runs.
-    fn source(&mut self, _: &Toy, host: &Host, key: u64) -> Option<Source> {
+    /// The page of the key, but none for the last page, which the interpreter always runs. It marks the page as checked.
+    fn source(&mut self, state: &mut Toy, key: u64) -> Option<Source> {
         self.sources += 1;
         let page = key / PAGE * PAGE;
-        (page < CODE - PAGE).then(|| Source {
+        if page >= CODE - PAGE {
+            return None;
+        }
+        state.owner = page + 1;
+        Some(Source {
             space: 0,
             address: page,
             mode: 0,
-            words: (page..page + PAGE).map(|at| host.word(at)).collect(),
+            words: (page..page + PAGE).map(|at| state.word(at)).collect(),
         })
     }
 
-    fn entries(&mut self, _: &Source, wanted: u64) -> Vec<u64> {
-        vec![wanted]
+    fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
+        let mut keys = vec![wanted];
+        if self.more_entries {
+            keys.extend(
+                (0..PAGE).step_by(4).map(|at| source.address + at).filter(|&key| key != wanted),
+            );
+        }
+        keys
     }
 
     fn build(
@@ -312,10 +416,15 @@ impl FrontEnd for Front {
             to_fill: Vec::new(),
         };
         for (n, &key) in entries.iter().enumerate() {
-            // The words are still the source's, or the unit is not entered
+            // The words are still the source's, and the front end checked this page last, or the unit is not entered
             let entry = emit.entries()[n];
             emit.builder().switch_to_block(entry);
-            let mut differs = emit.builder().ins().iconst(types::I32, 0);
+            let owner = emit.load_state(types::I64, offset_of!(Toy, owner));
+            let owner = emit.builder().ins().bxor_imm(owner, (page + 1) as i64);
+            let mut differs = emit.builder().ins().ireduce(types::I32, owner);
+            let high = emit.builder().ins().ushr_imm(owner, 32);
+            let high = emit.builder().ins().ireduce(types::I32, high);
+            differs = emit.builder().ins().bor(differs, high);
             for (at, &word) in source.words.iter().enumerate() {
                 let index = emit.builder().ins().iconst(types::I64, (page + at as u64) as i64 * 4);
                 let now = emit.load_region(RegionId(1), types::I32, index);
@@ -336,62 +445,76 @@ impl FrontEnd for Front {
         Ok(())
     }
 
-    fn interpret(&mut self, state: &mut Toy, host: &mut Host) {
-        (host.contact, host.pull) = (false, None);
-        let op = Op::of(host.word(state.pc));
-        let mut next = state.pc + 1;
-        let r = &mut state.r;
-        match op {
-            Op::AddI(a, imm) => r[a] = r[a].wrapping_add(imm),
-            Op::Add(a, b) => r[a] = r[a].wrapping_add(r[b]),
-            Op::XorShift(a, b) => r[a] ^= r[b] << 3,
-            Op::Load(a, b, imm) => {
-                let at = index(r[b], imm);
-                r[a] = u64::from_le_bytes(state.data[at..at + 8].try_into().unwrap());
-            }
-            Op::Store(a, b, imm) => {
-                let at = index(r[b], imm);
-                state.data[at..at + 8].copy_from_slice(&r[a].to_le_bytes());
-            }
-            Op::BranchNotZero(a, to) => {
-                r[a] = r[a].wrapping_sub(1);
-                if r[a] != 0 {
-                    next = to;
-                }
-            }
-            Op::Jump(to) => next = to,
-            Op::Out(a) => {
-                let (stop, pull) = host.out(r[a]);
-                host.contact = stop;
-                host.pull = pull.then_some(state.time + 1 + 5);
-            }
-            Op::Slow(a) => r[a] = r[a].rotate_left(7),
-            Op::Nop => {}
+    /// A piece has only the wanted entry, and its code goes on at the others' entries by leaving for them.
+    fn entries_beside(&mut self, source: &Source, wanted: u64, known: &[u64]) -> Vec<u64> {
+        assert!(!known.is_empty() && !known.contains(&wanted));
+        let _ = source;
+        vec![wanted]
+    }
+
+    fn build_beside(
+        &mut self,
+        source: &Source,
+        entries: &[u64],
+        known: &[u64],
+        emit: &mut Emit<'_>,
+    ) -> Result<(), Error> {
+        assert!(!known.is_empty());
+        self.beside += 1;
+        self.build(source, entries, emit)
+    }
+
+    /// The words of the page are compared again, and it is marked again, if it rechecks at all.
+    fn recheck(&mut self, state: &mut Toy, _: u64, source: &Source) -> bool {
+        let page = source.address;
+        let same =
+            (page..page + PAGE).zip(source.words.iter()).all(|(at, &word)| state.word(at) == word);
+        if self.rechecks && same {
+            state.owner = page + 1;
         }
-        state.pc = next % CODE;
-        state.time += u64::from(op.cycles());
+        self.rechecks && same
     }
 
-    fn calls(&self) -> &Calls<Self> {
-        &self.calls
+    fn noted(&mut self, stop: Stop, note: u32) {
+        assert_eq!((stop, note), (Stop::Fallback, NOTE));
+        self.notes += 1;
+    }
+}
+
+impl<H: AsHost + ?Sized> OnHost<H> for Front {
+    fn call(_: usize) -> CallFn<Self, H> {
+        out::<H>
     }
 
-    fn after_step(&mut self, _: &Toy, host: &Host, limit: u64) -> Option<u64> {
+    fn regions(state: &mut Toy, _: &mut H) -> [RawRegion; REGIONS] {
+        let mut regions = [RawRegion::none(); REGIONS];
+        regions[0] = RawRegion::of(&mut state.data).unwrap();
+        regions[1] = RawRegion::of(&mut state.code).unwrap();
+        regions
+    }
+
+    fn interpret(&mut self, state: &mut Toy, host: &mut H) {
+        self.step_on(state, host.host());
+    }
+
+    fn after_step(&mut self, _: &Toy, host: &H, limit: u64) -> Option<u64> {
+        let host = host.host_ref();
         (!host.contact).then(|| host.pull.map_or(limit, |pull| pull.min(limit)))
     }
 
-    /// The interpreter from `before` for the same cycles, with a host of its own that has the same code.
+    /// The interpreter from `before` for the same cycles, with a host of its own.
     fn compare(
         &mut self,
         before: &Toy,
         after: &Toy,
-        host: &mut Host,
+        host: &mut H,
         cycles: u64,
     ) -> Result<(), String> {
+        let host = host.host();
         let mut state = before.clone();
         let mut own = Host { log: Vec::new(), ..host.clone() };
         while state.time < before.time + cycles {
-            self.interpret(&mut state, &mut own);
+            self.step_on(&mut state, &mut own);
         }
         let logged = &host.log[host.log.len().saturating_sub(own.log.len())..];
         if state != *after || own.log != logged {
@@ -404,8 +527,8 @@ impl FrontEnd for Front {
 /// The interpreter alone, as a run of the dispatcher with no units.
 fn interpreter(front: &mut Front, state: &mut Toy, host: &mut Host, mut limit: u64) -> RunEnd {
     while state.time < limit {
-        front.interpret(state, host);
-        match front.after_step(state, host, limit) {
+        front.step_on(state, host);
+        match OnHost::<Host>::after_step(front, state, host, limit) {
             Some(earlier) => limit = earlier,
             None => return RunEnd::Contact,
         }
@@ -444,7 +567,8 @@ fn program(numbers: &mut Numbers) -> Vec<u8> {
             72..76 => 6,
             76..82 => 7,
             82..85 => 8,
-            _ => 9,
+            85..88 => 9,
+            _ => 10,
         };
         let target = if numbers.below(4) == 0 {
             numbers.below(CODE)
@@ -459,13 +583,20 @@ fn program(numbers: &mut Numbers) -> Vec<u8> {
 }
 
 fn start(numbers: &mut Numbers) -> (Toy, Host) {
-    let mut toy =
-        Toy { r: [0; 4], pc: numbers.below(CODE), time: numbers.below(1000), data: [0; 256] };
+    let mut toy = Toy {
+        r: [0; 4],
+        pc: numbers.below(CODE),
+        time: numbers.below(1000),
+        owner: 0,
+        placed: 0,
+        data: [0; 256],
+        code: Vec::new(),
+    };
     // Small counters, so that loops end
     toy.r = [numbers.below(9), numbers.below(9), numbers.below(30), numbers.next()];
     toy.data.iter_mut().for_each(|byte| *byte = numbers.next() as u8);
-    let host =
-        Host { code: program(numbers), contact_every: 1 + numbers.below(20), ..Host::default() };
+    toy.code = program(numbers);
+    let host = Host { contact_every: 1 + numbers.below(20), ..Host::default() };
     (toy, host)
 }
 
@@ -498,6 +629,8 @@ fn runs_give_what_the_interpreter_alone_gives_for_the_same_limits() {
     }
     let counts = jit.counts();
     eprintln!("{counts:#?}");
+    // Units grew by pieces, and each exit had its key placed
+    assert!(counts.pieces > 10 && jit.front.beside == counts.pieces, "{counts:?}");
     // Units ran, the interpreter ran keys without one and SLOW, and units chained and stopped before the limit
     assert!(counts.compiled_in_play > 50 && counts.compiled_cycles > 100_000, "{counts:?}");
     assert!(
@@ -531,8 +664,8 @@ fn lockstep_finds_a_fault_in_the_front_end_s_compiler() {
     // ADD r0, r1 with r1 not 0, then a jump back
     toy.pc = 0;
     toy.r[1] = 3;
-    host.set_word(0, 1 << 24 | 1 << 8);
-    host.set_word(1, 6 << 24);
+    toy.set_word(0, 1 << 24 | 1 << 8);
+    toy.set_word(1, 6 << 24);
     let limit = toy.time + 100;
     let end = jit.run(&mut toy, &mut host, limit);
     assert!(matches!(&end, RunEnd::Differs(why) if why.contains("0x0")), "{end:?}");
@@ -541,20 +674,27 @@ fn lockstep_finds_a_fault_in_the_front_end_s_compiler() {
     let (mut toy, mut host) = start(&mut Numbers(5));
     toy.pc = 0;
     toy.r[1] = 3;
-    host.set_word(0, 1 << 24 | 1 << 8);
-    host.set_word(1, 6 << 24);
+    toy.set_word(0, 1 << 24 | 1 << 8);
+    toy.set_word(1, 6 << 24);
     let limit = toy.time + 100;
     assert_eq!(jit.run(&mut toy, &mut host, limit), RunEnd::Limit);
 }
 
 /// A loop in page 0 that adds r1 to r0 a hundred times, with a word after it that can be changed.
 fn loop_program() -> (Toy, Host) {
-    let mut host =
-        Host { code: vec![0; CODE as usize * 4], contact_every: u64::MAX, ..Host::default() };
-    host.set_word(0, 1 << 24 | 1 << 8); // ADD r0, r1
-    host.set_word(1, 5 << 24 | 2 << 16); // BNZ r2, 0
-    host.set_word(2, 6 << 24 | 2); // JMP 2
-    let mut toy = Toy { r: [0; 4], pc: 0, time: 0, data: [0; 256] };
+    let host = Host { contact_every: u64::MAX, ..Host::default() };
+    let mut toy = Toy {
+        r: [0; 4],
+        pc: 0,
+        time: 0,
+        owner: 0,
+        placed: 0,
+        data: [0; 256],
+        code: vec![0; CODE as usize * 4],
+    };
+    toy.set_word(0, 1 << 24 | 1 << 8); // ADD r0, r1
+    toy.set_word(1, 5 << 24 | 2 << 16); // BNZ r2, 0
+    toy.set_word(2, 6 << 24 | 2); // JMP 2
     toy.r = [0, 1, 100, 0];
     (toy, host)
 }
@@ -568,7 +708,7 @@ fn a_unit_whose_words_changed_is_not_entered_and_the_new_words_get_their_own() {
     let compiled = jit.counts().compiled_in_play;
     assert!(compiled >= 1);
     // ADD r0, r1 becomes XORSH r0, r1: the unit at 0 must not run the old code
-    host.set_word(0, 2 << 24 | 1 << 8);
+    toy.set_word(0, 2 << 24 | 1 << 8);
     let (mut alone, mut alone_host) = (toy.clone(), host.clone());
     for state in [&mut toy, &mut alone] {
         state.pc = 0;
@@ -582,7 +722,7 @@ fn a_unit_whose_words_changed_is_not_entered_and_the_new_words_get_their_own() {
     let compiled = counts.compiled_in_play;
     assert!(compiled > 1, "{counts:?}");
     // Back to the first words: the first unit is found again, and nothing is compiled
-    host.set_word(0, 1 << 24 | 1 << 8);
+    toy.set_word(0, 1 << 24 | 1 << 8);
     toy.pc = 0;
     toy.r[2] = 10;
     let before = toy.r[0];
@@ -619,7 +759,8 @@ fn a_hot_list_compiles_its_units_at_the_start_and_nothing_is_compiled_in_play() 
     let (a, b) = (first.counts(), second.counts());
     assert_eq!(b.compiled_at_start, hot.units.len() as u64);
     assert_eq!(b.compiled_in_play, 0);
-    assert_eq!(b.compiled_cycles, a.compiled_cycles, "{a:?} {b:?}");
+    // Its units ran (not always at the same keys, as the front end's mark of the page it checked last comes in another order)
+    assert!(a.entries > 0 && b.entries > 0, "{a:?} {b:?}");
     // Its list has the same units again
     assert_eq!(second.hot_list(), hot);
     // A list of another front end is refused, and compiles nothing
@@ -632,8 +773,8 @@ fn a_hot_list_compiles_its_units_at_the_start_and_nothing_is_compiled_in_play() 
 fn a_key_without_a_unit_asks_for_its_source_ever_more_rarely() {
     // A loop in the last page, which has no source, and only the interpreter
     let (mut toy, mut host) = loop_program();
-    host.set_word(CODE - PAGE, 1 << 24 | 1 << 8);
-    host.set_word(CODE - PAGE + 1, 5 << 24 | 2 << 16 | (CODE - PAGE) as u32);
+    toy.set_word(CODE - PAGE, 1 << 24 | 1 << 8);
+    toy.set_word(CODE - PAGE + 1, 5 << 24 | 2 << 16 | (CODE - PAGE) as u32);
     toy.pc = CODE - PAGE;
     toy.r[2] = 1 << 40;
     let mut jit = jit(false, Check::Off);
@@ -680,8 +821,8 @@ fn timing_of_the_hot_path() {
     use std::time::Instant;
     // Keys without a unit: the interpreter in a loop in the last page
     let (mut toy, mut host) = loop_program();
-    host.set_word(CODE - PAGE, 1 << 24 | 1 << 8);
-    host.set_word(CODE - PAGE + 1, 5 << 24 | 2 << 16 | (CODE - PAGE) as u32);
+    toy.set_word(CODE - PAGE, 1 << 24 | 1 << 8);
+    toy.set_word(CODE - PAGE + 1, 5 << 24 | 2 << 16 | (CODE - PAGE) as u32);
     toy.pc = CODE - PAGE;
     toy.r[2] = 1 << 40;
     let mut front = Front::new(false);
@@ -698,8 +839,8 @@ fn timing_of_the_hot_path() {
     );
     // Units: a loop of one block, which leaves at each end as its next key is in the last page; the dispatcher enters it again each time
     let (mut toy, mut host) = loop_program();
-    host.set_word(1, 6 << 24 | (CODE - PAGE) as u32); // JMP to the last page
-    host.set_word(CODE - PAGE, 6 << 24); // which jumps back
+    toy.set_word(1, 6 << 24 | (CODE - PAGE) as u32); // JMP to the last page
+    toy.set_word(CODE - PAGE, 6 << 24); // which jumps back
     let mut jit = self::jit(false, Check::Off);
     let began = Instant::now();
     jit.run(&mut toy, &mut host, 10_000_000);
@@ -710,4 +851,103 @@ fn timing_of_the_hot_path() {
         elapsed / counts.entries as f64,
         counts.entries
     );
+}
+
+#[test]
+fn one_jit_runs_on_two_types_of_host_with_the_same_units() {
+    let mut numbers = Numbers(0xB0B);
+    let mut jit = jit(false, Check::Off);
+    for program in 0..20 {
+        let (mut toy, mut host) = start(&mut numbers);
+        let (mut alone, mut alone_host) = (toy.clone(), host.clone());
+        let mut reference = Front::new(false);
+        for run in 0..40 {
+            let limit = toy.time + 1 + numbers.below(400);
+            // Every other run on a host that borrows the host
+            let end = if run % 2 == 0 {
+                jit.run(&mut toy, &mut host, limit)
+            } else {
+                jit.run(&mut toy, &mut Borrowed(&mut host), limit)
+            };
+            let expected = interpreter(&mut reference, &mut alone, &mut alone_host, limit);
+            assert_eq!(end, expected, "{program} {run}");
+            assert_eq!(toy, alone, "{program} {run}");
+            assert_eq!(host.log, alone_host.log, "{program} {run}");
+        }
+    }
+    let counts = jit.counts();
+    assert!(counts.compiled_cycles > 10_000 && counts.found_again > 0, "{counts:?}");
+}
+
+#[test]
+fn a_front_end_that_rechecks_enters_the_same_unit_again_without_resolving_its_key() {
+    // A loop in page 0 with MARK in it: each round, the front end's mark is lost, and the unit finds it changed at its entry
+    let (mut toy, mut host) = loop_program();
+    toy.set_word(1, 9 << 24); // MARK, not compiled
+    toy.set_word(2, 5 << 24 | 2 << 16); // BNZ r2, 0
+    toy.r[2] = 200;
+    let (mut alone, mut alone_host) = (toy.clone(), host.clone());
+    let mut plain = jit(false, Check::Off);
+    let mut rechecking = jit(false, Check::Off);
+    rechecking.front.rechecks = true;
+    let mut again = toy.clone();
+    let mut again_host = host.clone();
+    plain.run(&mut toy, &mut host, 5000);
+    rechecking.run(&mut again, &mut again_host, 5000);
+    interpreter(&mut Front::new(false), &mut alone, &mut alone_host, 5000);
+    assert_eq!(toy, alone);
+    assert_eq!(again, alone);
+    let (p, r) = (plain.counts(), rechecking.counts());
+    // Without a recheck, each Changed drops the key and asks for its source again; with it, the unit is entered again at once
+    assert!(r.rechecked >= 150 && p.rechecked == 0, "{p:?} {r:?}");
+    assert!(
+        rechecking.front.sources * 10 < plain.front.sources,
+        "{} {}",
+        rechecking.front.sources,
+        plain.front.sources
+    );
+    // Each MARK's fallback had its note
+    assert!(rechecking.front.notes >= 150, "{}", rechecking.front.notes);
+}
+
+#[test]
+fn the_directory_learns_every_entry_of_a_unit_when_it_is_made() {
+    // Page 0: 0: JMP 16; 4: ADDI r0, 1; 5: JMP 16. Page 1: 16: BNZ r2, 4; 17: JMP 17
+    let (mut toy, mut host) = loop_program();
+    toy.set_word(0, 6 << 24 | 16);
+    toy.set_word(1, 0);
+    toy.set_word(2, 0);
+    toy.set_word(4, 1);
+    toy.set_word(5, 6 << 24 | 16);
+    toy.set_word(16, 5 << 24 | 2 << 16 | 4);
+    toy.set_word(17, 6 << 24 | 17);
+    toy.r[2] = 100;
+    let (mut alone, mut alone_host) = (toy.clone(), host.clone());
+    let mut jit = jit(false, Check::Off);
+    jit.front.more_entries = true;
+    // So that the mark of the page checked last does not send keys back to their sources
+    jit.front.rechecks = true;
+    jit.run(&mut toy, &mut host, 5000);
+    interpreter(&mut Front::new(false), &mut alone, &mut alone_host, 5000);
+    assert_eq!(toy, alone);
+    // Key 4 was learned when page 0's unit was made at key 0, so only the two pages were asked for
+    assert_eq!(jit.front.sources, 2);
+    assert!(jit.counts().entries > 100);
+}
+
+#[test]
+fn a_host_that_is_not_sized_works_as_any_other() {
+    let mut numbers = Numbers(0x5EED);
+    let mut jit = jit(false, Check::Off);
+    let (mut toy, mut host) = start(&mut numbers);
+    let (mut alone, mut alone_host) = (toy.clone(), host.clone());
+    let mut reference = Front::new(false);
+    for run in 0..60 {
+        let limit = toy.time + 1 + numbers.below(400);
+        let unsized_host: &mut dyn AsHost = &mut host;
+        let end = jit.run(&mut toy, unsized_host, limit);
+        let expected = interpreter(&mut reference, &mut alone, &mut alone_host, limit);
+        assert_eq!((end, &toy, &host.log), (expected, &alone, &alone_host.log), "{run}");
+    }
+    assert!(jit.counts().entries > 0 && toy.placed == jit.counts().entries);
 }

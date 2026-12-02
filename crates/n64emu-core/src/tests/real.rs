@@ -464,3 +464,37 @@ fn a_processor_parked_across_all_events_does_the_same_as_one_parked_only_for_the
     }
     assert!(all_parked > 100, "{all_parked}");
 }
+
+#[test]
+fn a_lead_that_reads_the_rdp_s_registers_ahead_does_the_same_as_one_that_stops_before_them() {
+    use crate::programs::{rsp_runs_vi_interrupts, rsp_waits_for_dpc};
+    let programs =
+        [rsp_rounds(), rsp_waits_for_dpc(40), rsp_waits_for_dpc(900), rsp_runs_vi_interrupts()];
+    let mut longer = 0;
+    for (number, program) in programs.iter().enumerate() {
+        for parks in [true, false] {
+            let mut ahead = console(program);
+            let mut before = console(program);
+            before.bus.reads_ahead = false;
+            for console in [&mut ahead, &mut before] {
+                console.bus.parks = parks;
+                console.bus.rcp.calls = Some(Box::default());
+            }
+            for frame in 0..4 {
+                ahead.run_frame(NO_PADS, true).unwrap();
+                before.run_frame(NO_PADS, true).unwrap();
+                let same = ahead.save_state().unwrap() == before.save_state().unwrap();
+                assert!(same, "{number} {parks} {frame}");
+                assert_eq!(ahead.sound(), before.sound());
+            }
+            let leads = |console: &Machine<Joined>| {
+                let parts = console.bus.rcp.calls.as_ref().unwrap().parts();
+                parts.iter().find(|part| part.name == "rsp_run_to_call").unwrap().stats
+            };
+            let (a, b) = (leads(&ahead), leads(&before));
+            longer += u64::from(a.calls > 0 && b.calls > 0 && a.mean() > b.mean());
+        }
+    }
+    // In the programs whose RSP waits for the RDP, leads go on over the reads
+    assert!(longer >= 2, "{longer}");
+}
