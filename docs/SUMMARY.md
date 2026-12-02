@@ -22,3 +22,4 @@
   - [Memory and the bus](hw/memory-and-bus.md)
   - [PI, SI and AI](hw/pi-si-ai.md)
   - [The VI and the RDP's command interface](hw/vi-and-dpc.md)
+  - [The scheduler](hw/scheduler.md)

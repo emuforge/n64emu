@@ -9,7 +9,7 @@
 //! At each key, the [`Directory`] says what to do: enter a unit at an entry, let the interpreter do one step (a key without a unit), or
 //! ask the front end for the key's [`Source`]. A source is looked for in the [`CodeCache`] by its words; when no unit has it, one is
 //! compiled (unless compiling during play is off), and when there is no source, the interpreter runs the key. A key that the interpreter
-//! runs is asked about again only after 16 visits, then 32, and so on up to 4096 ([`Directory::interpret`]), so that a key without a unit
+//! runs is asked about again only after 16 visits, then 32, and so on up to 4096, so that a key without a unit
 //! costs a look in the directory and no more, and words that come later (a unit of the hot list whose microcode was loaded) are still found.
 //!
 //! - **The limit:** a run ends when the state's time is at the limit or past it. A call into Rust can bring the limit earlier

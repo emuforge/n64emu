@@ -14,3 +14,4 @@ is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 - [Memory and the bus](memory-and-bus.md): RDRAM, MI, RI, the map, and how long accesses take
 - [PI, SI and AI](pi-si-ai.md): the cartridge's bus, the serial bus, and sound
 - [The VI and the RDP's command interface](vi-and-dpc.md): lines, fields and pictures, and how commands reach the RDP
+- [The scheduler](scheduler.md): who runs when, and how long its calls into each part run, with the counts of four games

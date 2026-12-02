@@ -98,7 +98,7 @@ impl CodeCache {
 /// **A hasher for keys and buckets,** which are numbers already: one multiplication (Fibonacci hashing). It is fixed, so nothing depends
 /// on the run, and much cheaper than the standard library's, which guards against chosen keys that cannot come from a game here.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct KeyHasher(u64);
+pub(crate) struct KeyHasher(u64);
 
 impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
@@ -117,7 +117,7 @@ impl Hasher for KeyHasher {
 }
 
 /// [`KeyHasher`] for a map.
-pub type BuildKeyHasher = BuildHasherDefault<KeyHasher>;
+pub(crate) type BuildKeyHasher = BuildHasherDefault<KeyHasher>;
 
 /// How many places the direct table has: a power of two. Each has 16 bytes, so it is 64 KiB.
 const DIRECT: usize = 1 << 12;
@@ -156,7 +156,7 @@ pub(crate) enum Looked {
 /// **It is found in a few nanoseconds:** a direct-mapped table of 4096 places in front of a map. A key's place is chosen by one
 /// multiplication of the key (Fibonacci hashing), which spreads both the processor's addresses, whose low two bits are always 0, and keys
 /// with the mode in their high or low bits; the map has every key, and the table those that were found last. It also keeps the keys that
-/// the interpreter runs ([`Directory::interpret`]), so that a key without a unit costs no more than one with a unit.
+/// the interpreter runs, so that a key without a unit costs no more than one with a unit.
 #[derive(Debug)]
 pub struct Directory {
     table: Box<[Place; DIRECT]>,
