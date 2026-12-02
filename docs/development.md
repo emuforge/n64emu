@@ -20,3 +20,152 @@ cargo install --locked --git https://github.com/emuforge/forge forge-docs
 
 It is the Markdown in `docs/`, and emuforge.org makes the pages. The harness says
 [how it is written](https://github.com/emuforge/harness/blob/main/guides/documentation.md).
+
+## Test programs
+
+Other people's test programs run on `n64emu-dev` as closed boxes: their source is not where any rule of n64emu
+comes from. A program may run only when its license and everything that it bundles allow it, and when it boots
+with libdragon's own IPL3 (Unlicense): any other boot program could be the console maker's.
+[`tools/tests/ipl3.py`](../tools/tests/ipl3.py) checks that by hashes, and never shows a byte of a ROM.
+
+```
+export N64_TESTS=/path/to/tests       # outside the repository; nothing in it is committed
+tools/tests/fetch.sh                  # downloads or builds them at the commits below
+tools/tests/run.sh                    # runs them; --details also prints what they printed
+```
+
+`run.sh` gives each test one verdict: `missing`, `refused` (not libdragon's IPL3), `could_not_start`, `failed`,
+`passed`, `record` (our measurement programs) or `no_verdict`, and ends with `run: finished`. It exits 1 when a
+test failed and 3 when none failed but one could not start. Logs are in `$N64_TESTS/logs/`.
+
+| Program | Commit | License | What it bundles | Results from a console | May |
+|---|---|---|---|---|---|
+| [nemu64-test](https://github.com/thelemmy/nemu64-test) | `9a8b9f7d94ee` | MIT | libdragon's IPL3 r7 through nust64 0.4.1 (MIT; its three IPL3 files are the same git blobs as libdragon's r6 and r7). Rust crates. `src/tests/arithmetic/nemu_port.rs` ("Port Nemu's arithmetic tests over", code-generated from another test framework) and `src/tests/rsp/op_vmov_vrcp.rs` (said to use tables ported from ares, ISC) | not stated; its `Cargo.toml` names tests that are unstable on hardware | run, here and in CI. Those two files are never opened, and their tests' expected values are no source |
+| [snapper64](https://github.com/HailToDodongo/snapper64) | release v1.0.0, `b39ee7e2657d` | MIT | libdragon preview with its IPL3 r10. 7,094 reference pictures | yes: its README says that they are dumped on a console | run, here and in CI |
+| [N64-CPU-Tests](https://github.com/Thar0/N64-CPU-Tests) | `fca9f40600f3` | CC BY-SA 4.0 | data only: code, a first and a final memory state for each case. The source that made them is not published | yes, the final states, by its README | use as data, with credit; it needs a loader of ours |
+| [rsp_inval_instrs](https://github.com/sauraen/rsp_inval_instrs) | `25b99a467149` | Unlicense | libdragon. Its README: "does not contain or depend on any Nintendo code" | its findings, by its README | run when built here |
+| [SaveTest-N64](https://github.com/meeq/SaveTest-N64) | `74235925e30d` | Unlicense | libdragon. Its prebuilt `savetest.z64` is from 2022, before libdragon had its own IPL3 | run on flashcarts, by its README | run only when built again here; the prebuilt ROM is never used |
+| [RDP-Timing-Tests](https://github.com/Thar0/RDP-Timing-Tests) | `a81ced93b28d` | MIT | libdragon | `sample_results.txt`, from the author's console | run when built here. It measures, and sends its numbers over a flashcart's USB |
+| libdragon's `tests/` | preview `f26e1c16145e` | Unlicense | libdragon and the third-party code in it, whose licenses were not all checked | no | run when built here; CI after those licenses are checked |
+| [n64-systemtest](https://github.com/lemmy-64/n64-systemtest) | `196f54211732` | MIT | as nemu64-test | as nemu64-test | not needed: its README says that nemu64-test replaces it |
+| [n64_pi_dma_test](https://github.com/rasky/n64_pi_dma_test) | `fea460b063f6` | none found | | yes, by its README | **not used:** no license |
+
+Five other collections of tests have boot code files of unknown origin, some of them named like the maker's
+(PeterLemon/N64, Dillonb/n64-tests, bigbass1997/n64-tests, N64-Cache-Emulation-Tests, n64-asm-timing): they are
+not used, and nothing of them is built or run. Repositories with an emulator's code in them are not used either.
+
+**Building.** nemu64-test's own CI builds of that commit (GitHub run 34256763312) can be downloaded until
+2026-12-07, and `fetch.sh` keeps them. After that it builds nemu64-test with its pinned Rust
+(`nightly-2026-07-16` with `rust-src`) and `nust64` 0.4.1. snapper64 is its release. The programs made with
+libdragon need libdragon's toolchain and libdragon (preview `f26e1c16145e`) in `$N64_INST`. `fetch.sh` says what
+is missing, and installs nothing.
+
+**How they report.** nemu64-test shows its results on the screen and writes the same text to IS-Viewer 64 (a
+512-byte buffer at PI `13FF0020h`, and a length register at `13FF0014h` that prints it, by its README), to
+SummerCart64's USB, or to an emulator interface called emux, whichever it finds first. It ends with a line like
+`Done! Tests: 262. Failed: 0`. snapper64 waits for a button press, and shows its results in its menu.
+rsp_inval_instrs and SaveTest-N64 show theirs on the screen, and RDP-Timing-Tests sends numbers over USB.
+
+### What n64emu-dev needs
+
+A proposal; nothing of it is built yet.
+
+1. **`--isviewer`:** IS-Viewer 64 as a device in the cartridge's space: 512 bytes at `13FF0020h` that read back
+   what was written (nemu64-test looks for the device before it uses it; that it reads the buffer back is a
+   guess), and a write to `13FF0014h` that prints that many bytes of the buffer as lines that start with
+   `isviewer `. `run.sh` reads its verdicts from those lines. Off by default: it prints what a program wrote, which
+   `n64emu-dev` otherwise never does, so it is only for test programs and never for games in a sweep.
+2. **emux,** later: an interface for emulators that lets a test print, ask for full speed, and end the run with
+   its own result. Its description is a page of n64brew that has not been saved yet.
+3. **Buttons by frame,** such as `--press FRAME:A`, so that snapper64 can start.
+4. **SummerCart64's registers** (optional): the unlock sequence, its identifier, its 8 KiB buffer and its USB
+   command, printed like IS-Viewer text, so that a measurement program takes the same path as on the console.
+   Without them, our programs fall back to IS-Viewer.
+5. **N64-CPU-Tests** need no ROM: a test of `n64-vr4300` that reads `$N64_TESTS/n64-cpu-tests`, loads each case's
+   code and first state, runs it until it returns to an address of ours, and compares the final state.
+
+## Measurement programs on the console
+
+Small programs of ours measure what no document says, on a console with a SummerCart64 flashcart. They are in
+[`tools/console/`](../tools/console/). **They never read, save, print or show the PIF's ROM, PIF RAM, IMEM, or
+anything else of the console maker's.** Each source file says so, and names the addresses that it touches. A
+result is that console's, and nothing is a measurement before it was run there.
+
+**Building** needs no N64 toolchain: clang and ld.lld 19 (MIPS III, big-endian) and python3.
+
+```
+tools/tests/fetch.sh libdragon-ipl3   # libdragon's prebuilt IPL3 files, into $N64_TESTS
+tools/console/build.sh m1             # target/console/m1.z64
+```
+
+The ROM is libdragon's prebuilt production IPL3 (release r10; its md5 sum is the one in libdragon's
+`boot/README.md`), then our ELF file at a 256-byte boundary. libdragon's README says that its prebuilt IPL3
+files are signed for CIC 6102, that the IPL3 loads the ELF's segments and jumps to it, and that it leaves boot
+flags in the first 16 bytes of DMEM (the amount of memory, and the ROM, TV, reset and console types). The IPL3 is
+not in this repository. The build refuses any other IPL3, and a program that uses the FPU by itself (clang 19
+did that for 64-bit integers in C).
+
+**Starting it on the console.** SummerCart64's documentation (commit `a1e7996d2cbe`): `sc64deployer upload
+ROM` puts a ROM into the cart, and its bootloader starts it, with the CIC seed found from the ROM's IPL3. Its
+state reset sets the CIC to 6102/7101, which fits libdragon's IPL3, and its README says that it switches the
+region by itself. So **no boot program of the flashcart's own is needed** beyond that bootloader, which is the
+cart's default. `--direct` skips it, so that the console's own boot checks the IPL3: that is for later measurements
+of what an IPL3 sees at its start. Not known: whether a PAL console (7101) takes libdragon's IPL3 as it is, as the
+documents that were read speak of 6102 only.
+
+**Results come back over USB first.** The program unlocks SummerCart64's registers, puts its text in the cart's
+8 KiB buffer and gives the USB write command. It sends the same text every two seconds, and shows it on the
+screen. On the computer, `sc64deployer debug` prints it, or:
+
+```
+tools/console/receive.py --device /dev/ttyUSB0 --out m1-console.txt   # stops at a complete record
+tools/console/decode.py m1-console.txt                                # names and values
+```
+
+`receive.py` needs only Python's standard library, and reads the cart's packets as its `03_usb_interface.md`
+describes them. It cannot run while `sc64deployer` has the device open. Without a SummerCart64, the programs
+write the text to IS-Viewer 64 instead, for emulators.
+
+**The record** is a list of 32-bit words. Its first word starts with `4E36h`, followed by a byte for the program and one for the format (`4E360101h` is program 1, format 1). Each
+line has a number, three words and a CRC-8 of them (polynomial 07h), and the last line, `FF`, has the number of
+words and a CRC-32 of all of them:
+
+```
+00 4E360101 WWWWWWWW WWWWWWWW CC
+01 WWWWWWWW WWWWWWWW WWWWWWWW CC
+...
+FF 00000022 RRRRRRRR 00000000 CC
+```
+
+**Without USB, a photo of the screen works too:** the screen shows only these lines, in a font of our own whose
+0, 8, B and D look different, inside the part of the picture that a TV shows. Type the lines into a file, and
+`decode.py` says which line has a wrong checksum, so that only that line is read again.
+
+**Program 1 (`m1`):** PRId, FCR0, MI_VERSION and libdragon's boot flags, which name the console and its TV type.
+Then the time of one load, in Count ticks, at three phases (0, 1 or 2 NOPs after Count is read): from the data
+cache, after the line is put out of the cache, and uncached. Each case runs 64 times, with interrupts off, and
+the least, the most and the sum are kept. A hit's time is the baseline to subtract. It was built, and has not run
+anywhere yet.
+
+### What the owner installs
+
+Nothing is installed without the owner's word. Each step says what it allows and how it is undone.
+
+1. **sc64deployer** (GPL-3.0), from SummerCart64's release v2.20.2: unpack
+   `sc64-deployer-linux-v2.20.2.tar.gz` into a folder of its own. It is not installed anywhere. Its
+   documentation says that it refuses firmware that it does not support: `./sc64deployer list` shows whether it
+   finds the cart. Undo: delete the folder.
+2. **Access to the cart's serial device.** SummerCart64's build guide says that on Linux it is `/dev/ttyUSBx`,
+   with the `ftdi_sio` and `usbserial` modules. Either `sudo usermod -aG dialout USER` and a new login, which
+   allows every serial device (undo: `sudo gpasswd -d USER dialout`), or a udev rule for this device only, with
+   the vendor and product that `lsusb` shows for it (undo: delete the rule and run `sudo udevadm control
+   --reload`).
+3. **Optional, for the tests made with libdragon:** libdragon's toolchain, as its wiki's "Installing libdragon"
+   says: `sudo dpkg -i gcc-toolchain-mips64-x86_64.deb` from its `toolchain-continuous-prerelease` release (it
+   installs into `/opt/libdragon` and sets `N64_INST` in `/etc/profile.d`), then libdragon at preview
+   `f26e1c16145e` with its `./build.sh`. Undo: `sudo dpkg -r` with the package's name (`dpkg-deb -f FILE
+   Package`), and remove `/opt/libdragon`.
+4. **Optional, to build nemu64-test after 2026-12-07:**
+   `rustup toolchain install nightly-2026-07-16 --profile minimal --component rust-src --component rustfmt` and
+   `cargo +stable install nust64 --version 0.4.1 --locked`. Undo: `rustup toolchain uninstall
+   nightly-2026-07-16` and `cargo uninstall nust64`.
