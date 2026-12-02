@@ -147,12 +147,6 @@ impl Game {
             game.read_hot(hot_path(&folder, &id));
             game.read_shaders(shaders_path(&folder, &id));
         }
-        // **For developers, with the feature `rsp-jit`:** the RSP's recompiler, on in such a build, after the hot code was read so that
-        // it compiles that list now. Off in the standard build.
-        #[cfg(feature = "rsp-jit")]
-        if let Err(why) = game.console.use_rsp_recompiler(false) {
-            log::warn!(target: "core", "the RSP's recompiler cannot run: {why}");
-        }
         Ok(game)
     }
 

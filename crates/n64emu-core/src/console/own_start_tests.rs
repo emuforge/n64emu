@@ -140,7 +140,9 @@ fn after_a_reset_our_own_start_begins_the_game_again() {
 #[test]
 fn hot_code_that_was_given_is_given_back_and_bytes_that_are_none_are_ignored() {
     use n64_jit::{HotList, Source};
-    let mut console = Console::new(&game(), &options(1)).unwrap();
+    // Without a recompiler, the lists only pass through
+    let options = Options { rsp_recompiler: false, ..options(1) };
+    let mut console = Console::new(&game(), &options).unwrap();
     assert_eq!(n64_jit::HotList::split(&console.hot_code()), Some(Vec::new()));
     let source = Source { space: 0, address: 0x1000, mode: 0, words: [1, 2, 3].into() };
     let lists = vec![

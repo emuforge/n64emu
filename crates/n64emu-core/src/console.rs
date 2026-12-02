@@ -45,6 +45,9 @@ pub struct Options {
     /// **For developers, and never a setting for players:** parts of our own start with other values, by their names
     /// ([`n64_pif::boot::OwnStart::try_value`]), to find what the boot code of other chips leaves.
     pub own_start_tries: Vec<(String, u64)>,
+    /// **The RSP's recompiler** (`n64-rsp-jit`): on by default. It changes nothing that comes out, only the speed. Off runs the RSP's
+    /// interpreter alone, for developers.
+    pub rsp_recompiler: bool,
 }
 
 impl Default for Options {
@@ -60,6 +63,7 @@ impl Default for Options {
             guesses: Guesses::default(),
             own_start_wait: None,
             own_start_tries: Vec::new(),
+            rsp_recompiler: true,
         }
     }
 }
@@ -236,6 +240,10 @@ impl Console {
             own_start: own,
             hot: Vec::new(),
         };
+        // Where Cranelift cannot compile for the host, the interpreter runs alone
+        if options.rsp_recompiler {
+            let _ = new.use_rsp_recompiler(false);
+        }
         new.plug(0, true);
         // All paks are looked at first, so that a bad one is not found after something has run
         for (port, data) in options.paks.iter().enumerate() {
@@ -465,14 +473,13 @@ impl Console {
         std::mem::take(&mut self.machine.processor.statuses)
     }
 
-    /// **For developers, with the feature `rsp-jit`:** the RSP's program runs with its recompiler (`n64-rsp-jit`) from now on, between the
+    /// The RSP's program runs with its recompiler (`n64-rsp-jit`) from now on, between the
     /// steps that use the rest of the console, which its interpreter still runs. Nothing may differ but the speed. With `lockstep`, each
     /// block of compiled code is compared with the interpreter, which is much slower; the first difference stops the recompiler and is in
     /// [`Console::rsp_recompiler_report`]. Off by default.
     ///
     /// # Errors
     /// The recompiler cannot run on this host.
-    #[cfg(feature = "rsp-jit")]
     pub fn use_rsp_recompiler(&mut self, lockstep: bool) -> Result<(), String> {
         let check = if lockstep { n64_jit::Check::Lockstep } else { n64_jit::Check::Off };
         let jit = n64_rsp_jit::RspJit::new(n64_rsp_jit::Options { check, verify: lockstep })

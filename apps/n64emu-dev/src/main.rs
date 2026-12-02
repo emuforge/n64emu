@@ -34,7 +34,7 @@
 //! | `--quantum N` | **inexact:** the RSP stops the processor no earlier than N RCP cycles after the last stop or access, whatever its signals say, so that both run in longer pieces. Games run otherwise. For measuring what longer pieces could give |
 //! | `--no-lead` | the RSP does not lead the processor up to its next call of the bus. Only the speed may differ |
 //! | `--trace FROM-TO` | a hash of the RSP's calls, the processor's accesses and the events after each frame (`trace frame N count C hash H`), and for the RCP's cycles from FROM to before TO each of them as a line: its cycle, what it is, the place, a hash of its value, and the hash so far. No value |
-//! | `--rsp-jit` | the RSP's program runs with its recompiler (`n64-rsp-jit`), and at the end the lines `rsp_jit` (its counters) and `rsp_accesses` (what the program accessed of the RSP's and the RDP's registers, and the RSP's cycles between its calls of the rest of the console) are printed. Needs the build's feature `rsp-jit`. Only the speed may differ |
+//! | `--no-rsp-jit` | runs the RSP's interpreter alone. **The RSP's recompiler (`n64-rsp-jit`) is on by default,** and at the end the lines `rsp_jit` (its counters) and `rsp_accesses` (what the program accessed of the RSP's and the RDP's registers, and the RSP's cycles between its calls of the rest of the console) are printed; only the speed may differ. `--rsp-jit` is still taken, and changes nothing |
 //! | `--rsp-jit-lockstep` | the same, and each block of compiled code is compared with the interpreter (much slower). A difference ends the run with `result rsp-jit-differs`, and a fault of the recompiler (such as a full code heap) with `result rsp-jit-failed` |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--isviewer` | IS-Viewer 64 in the cartridge's space (`docs/development.md`): what a program gives it is printed as lines that start with `isviewer `, with `?` for each byte that is not printable ASCII. **It prints what the program wrote: only for our test programs, never for games** |
@@ -133,7 +133,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --no-rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -216,6 +216,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--calls" => run.calls = true,
             "--each-rsp-step" => run.each_rsp_step = true,
             "--rsp-jit" => run.rsp_jit = 1,
+            "--no-rsp-jit" => run.options.rsp_recompiler = false,
             "--rsp-jit-lockstep" => run.rsp_jit = 2,
             "--exact-waits" => run.exact_waits = true,
             "--quantum" => run.quantum = number(&value(&mut at, argument)?)?,
@@ -657,17 +658,12 @@ fn main() -> ExitCode {
     if run.entry {
         to_entry(&mut console);
     }
-    if run.rsp_jit > 0 {
-        #[cfg(feature = "rsp-jit")]
-        if let Err(why) = console.use_rsp_recompiler(run.rsp_jit == 2) {
-            println!("result rsp-jit {why}");
-            return ExitCode::from(1);
-        }
-        #[cfg(not(feature = "rsp-jit"))]
-        {
-            println!("result rsp-jit this build has no feature rsp-jit");
-            return ExitCode::from(1);
-        }
+    // The recompiler is on by default; lockstep puts in one that compares each block with the interpreter
+    if run.rsp_jit == 2
+        && let Err(why) = console.use_rsp_recompiler(true)
+    {
+        println!("result rsp-jit {why}");
+        return ExitCode::from(1);
     }
     console.count_rsp(run.rsp_counts);
     console.count_calls(run.calls);
