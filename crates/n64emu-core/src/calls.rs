@@ -15,11 +15,27 @@
 //!   that begins while it is halted runs no program, and is counted in [`Part::RspHalted`] whatever its kind.
 //! - **The other devices** that events advance: the RCP's cycles since the device's call before. The RDP's command interface is counted
 //!   where it runs ([`crate::rcp::Rcp::run_rdp`]), which is also before uses of the memory, and the AI where it runs too.
+//!
+//! # Why calls end
+//! For the processor's runs and the RSP's runs, it also counts **what ended each call** ([`Reasons`]), apart for calls under 16 cycles:
+//! - **The processor's run** ends at the next event ([`Event`]), which is the first in the scheduler's list when it returns. The RSP's
+//!   event is its next call of the bus while it leads, and its next signal otherwise. Whether the processor then waits in a loop is noted.
+//! - **`rsp_run_to`** ends at the time that its caller asked for: an access of the processor (by what it reaches), an event, the
+//!   processor's stop, a catch-up at a frame's end or a state, or the way back after a lead was given up (by what gave it up).
+//! - **A lead (`rsp_run_to_call`)** ends at the end of its window, or just before the RSP's next call of the bus ([`crate::parts::RspBus`]),
+//!   which is seen when the RSP makes it: its kind, and for the RDP's registers which one. A lead that is undone before that call is
+//!   "given up", with what gave it up. When the RSP's next call comes later than the cycle after the lead's end, nothing that the core sees
+//!   ended it: "no call at its end".
+//! - **`rsp_run_to_signal`** ends at its bound, or before a call of the bus, as a lead does.
+
+use std::collections::HashMap;
 
 use n64_jit::CallStats;
 
+use crate::time::Event;
+
 /// The parts that the scheduler calls, in the order in which they are reported.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub(crate) enum Part {
     /// The processor runs up to the next stop ([`crate::parts::Processor::run`]).
@@ -81,15 +97,234 @@ pub struct PartCalls {
     pub stats: CallStats,
 }
 
+/// **What asked the RSP to run up to a time** ([`Part::RspRunTo`]), or what ended a call of another part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// An access of the processor, at this physical address.
+    Access(u32),
+    /// This event came due.
+    Event(Event),
+    /// The processor's stop, after the events that were due.
+    Stop,
+    /// After a lead was undone, back to now, for this.
+    Back(Cause),
+    /// Everything comes up to now: a frame's end, a state.
+    CatchUp,
+    /// The game's boot code begins.
+    Boot,
+}
+
+/// What undid a lead of the RSP ([`crate::bus::Bus::behind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// The processor reads the RSP's memories or registers.
+    ReadsRsp,
+    /// It writes them.
+    WritesRsp,
+    /// It writes the RDP's registers, which the RSP could have read.
+    WritesDpc,
+    /// A frame's end or a state.
+    CatchUp,
+    /// A reset.
+    Reset,
+    /// A developer's setting changed.
+    Developer,
+}
+
+/// An event's name, as a reason.
+const fn event_name(event: Event) -> &'static str {
+    match event {
+        Event::Rsp => "event: the RSP",
+        Event::Rdp => "event: the RDP's full sync",
+        Event::Pi => "event: PI",
+        Event::Si => "event: SI",
+        Event::Pif => "event: PIF",
+        Event::Ai => "event: AI",
+        Event::Line => "event: a line of the picture",
+        Event::Frame => "event: the limit of a frame",
+    }
+}
+
+impl Why {
+    /// Its name in the table.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Access(address) => match address >> 20 {
+                0x000..0x03F => "access: RDRAM",
+                0x03F => "access: RDRAM's registers",
+                0x040 => "access: the RSP",
+                0x041 => "access: the RDP's registers",
+                0x042..=0x048 => "access: MI, VI, AI, PI, RI or SI",
+                0x1FC => "access: the PIF",
+                0x050..=0x7FF => "access: the cartridge's bus",
+                _ => "access: nothing",
+            },
+            Self::Event(event) => event_name(event),
+            Self::Stop => "the processor's stop",
+            Self::Back(cause) => match cause {
+                Cause::ReadsRsp => "back after a lead: the processor reads the RSP",
+                Cause::WritesRsp => "back after a lead: the processor writes the RSP",
+                Cause::WritesDpc => "back after a lead: the processor writes the RDP's registers",
+                Cause::CatchUp => "back after a lead: a frame's end or a state",
+                Cause::Reset => "back after a lead: a reset",
+                Cause::Developer => "back after a lead: a developer's setting",
+            },
+            Self::CatchUp => "catch-up: a frame's end or a state",
+            Self::Boot => "the boot",
+        }
+    }
+}
+
+/// **A call of the RSP to the rest of the console** ([`crate::parts::RspBus`]), as a reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RspCall {
+    /// A row of its DMA starts.
+    DmaTime,
+    /// A row of its DMA is read from RDRAM.
+    DmaRead,
+    /// One is written to it.
+    DmaWrite,
+    /// It reads one of the RDP's registers.
+    ReadDpc(u8),
+    /// It writes one.
+    WriteDpc(u8),
+    /// It raises or clears its interrupt.
+    SetInterrupt(bool),
+    /// It asks until when the RDP's registers stay as they are.
+    DpcSteadyUntil,
+}
+
+impl RspCall {
+    /// Its name in the table. The RDP's registers are by their numbers, with n64brew's names (Reality Display Processor/Interface).
+    fn name(self) -> &'static str {
+        const READS: [&str; 8] = [
+            "its call: reads DPC_START",
+            "its call: reads DPC_END",
+            "its call: reads DPC_CURRENT",
+            "its call: reads DPC_STATUS",
+            "its call: reads DPC_CLOCK",
+            "its call: reads DPC_BUFBUSY",
+            "its call: reads DPC_PIPEBUSY",
+            "its call: reads DPC_TMEM",
+        ];
+        const WRITES: [&str; 8] = [
+            "its call: writes DPC_START",
+            "its call: writes DPC_END",
+            "its call: writes DPC_CURRENT",
+            "its call: writes DPC_STATUS",
+            "its call: writes DPC_CLOCK",
+            "its call: writes DPC_BUFBUSY",
+            "its call: writes DPC_PIPEBUSY",
+            "its call: writes DPC_TMEM",
+        ];
+        match self {
+            Self::DmaTime => "its call: a row of its DMA starts",
+            Self::DmaRead => "its call: a row of its DMA is read",
+            Self::DmaWrite => "its call: a row of its DMA is written",
+            Self::ReadDpc(register) => READS[register as usize & 7],
+            Self::WriteDpc(register) => WRITES[register as usize & 7],
+            Self::SetInterrupt(true) => "its call: raises its interrupt",
+            Self::SetInterrupt(false) => "its call: clears its interrupt",
+            Self::DpcSteadyUntil => "its call: asks until when the RDP's registers stay",
+        }
+    }
+}
+
+/// A call whose cycles are under this many is short.
+pub(crate) const SHORT: u64 = 16;
+
+/// **Why the calls of each part ended:** for each part, reason and whether the processor waited after it (for the processor's runs), how
+/// many calls were short ([`SHORT`]) and how many were not.
+pub(crate) type Reasons = HashMap<(Part, &'static str, bool), [u64; 2]>;
+
+/// A lead or a run up to a signal that ended before a call of the RSP to the bus: the call is waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pending {
+    part: Part,
+    /// The RSP's cycle that it reached.
+    end: u64,
+    short: bool,
+}
+
+/// How many calls of a part ended for one reason ([`crate::Console::calls_ended`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallsEnded {
+    /// The part, as [`PartCalls::name`] has it.
+    pub part: &'static str,
+    /// What ended them.
+    pub reason: &'static str,
+    /// For the processor: it waited in a loop then, so that it could be parked.
+    pub waits: bool,
+    /// Those under 16 cycles.
+    pub short: u64,
+    /// The others.
+    pub long: u64,
+}
+
 /// The counters of all parts, while they are on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SchedulerCalls {
     stats: [CallStats; PARTS],
     /// For the devices: the RCP's cycle of the call before.
     last: [u64; PARTS],
+    /// Why the calls ended.
+    reasons: Reasons,
+    pending: Option<Pending>,
+    /// The last call of the RSP: whether it began halted, and its cycles.
+    pub(crate) last_rsp: (bool, u64),
 }
 
 impl SchedulerCalls {
+    /// A call of `part` that ran `cycles` ended for this reason.
+    pub(crate) fn reason(&mut self, part: Part, why: &'static str, waits: bool, cycles: u64) {
+        let counts = self.reasons.entry((part, why, waits)).or_default();
+        counts[usize::from(cycles >= SHORT)] += 1;
+    }
+
+    /// A lead or a run up to a signal ended at this cycle of the RSP, for a reason that its next call of the bus says.
+    pub(crate) fn pend(&mut self, part: Part, end: u64, cycles: u64) {
+        self.settle("no call at its end");
+        self.pending = Some(Pending { part, end, short: cycles < SHORT });
+    }
+
+    /// The pending call ends for this reason, if there is one.
+    fn settle(&mut self, why: &'static str) {
+        if let Some(Pending { part, short, .. }) = self.pending.take() {
+            self.reason(part, why, false, if short { 0 } else { SHORT });
+        }
+    }
+
+    /// The RSP calls the bus at this cycle: the reason of the pending call, if it is at its end.
+    pub(crate) fn rsp_call(&mut self, call: RspCall, at: u64) {
+        if let Some(pending) = self.pending {
+            self.settle(if at <= pending.end + 1 { call.name() } else { "no call at its end" });
+        }
+    }
+
+    /// The lead was undone before its call.
+    pub(crate) fn given_up(&mut self, cause: Cause) {
+        if matches!(self.pending, Some(Pending { part: Part::RspRunToCall, .. })) {
+            self.settle(match cause {
+                Cause::ReadsRsp => "given up: the processor reads the RSP",
+                Cause::WritesRsp => "given up: the processor writes the RSP",
+                Cause::WritesDpc => "given up: the processor writes the RDP's registers",
+                Cause::CatchUp => "given up: a frame's end or a state",
+                Cause::Reset => "given up: a reset",
+                Cause::Developer => "given up: a developer's setting",
+            });
+        }
+    }
+
+    /// The processor's run ended at this event, as the first in the list; the RSP's while it leads or not.
+    pub(crate) fn processor_ended(&mut self, event: Event, leads: bool, waits: bool, cycles: u64) {
+        let why = match event {
+            Event::Rsp if leads => "event: the RSP's next call of the bus (it leads)",
+            Event::Rsp => "event: the RSP's signal",
+            event => event_name(event),
+        };
+        self.reason(Part::Processor, why, waits, cycles);
+    }
+
     /// Counts a call of `part` that ran these cycles.
     pub(crate) fn add(&mut self, part: Part, cycles: u64) {
         self.stats[part as usize].add(cycles);
@@ -99,6 +334,25 @@ impl SchedulerCalls {
     pub(crate) fn device(&mut self, part: Part, cycle: u64) {
         let last = std::mem::replace(&mut self.last[part as usize], cycle);
         self.add(part, cycle.saturating_sub(last));
+    }
+
+    /// Why the calls ended, for each part and reason, with the most first.
+    pub(crate) fn why(&self) -> Vec<CallsEnded> {
+        let mut all: Vec<CallsEnded> = self
+            .reasons
+            .iter()
+            .map(|(&(part, reason, waits), &[short, long])| CallsEnded {
+                part: NAMES[part as usize].0,
+                reason,
+                waits,
+                short,
+                long,
+            })
+            .collect();
+        all.sort_by_key(|ended| {
+            (ended.part, std::cmp::Reverse(ended.short + ended.long), ended.reason, ended.waits)
+        });
+        all
     }
 
     /// What was counted, for each part.

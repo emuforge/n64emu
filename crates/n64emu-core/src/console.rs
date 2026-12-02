@@ -481,7 +481,7 @@ impl Console {
     /// to be undone. Nothing may differ but the speed.
     pub fn lead_rsp(&mut self, on: bool) {
         self.machine.bus.leads = on;
-        self.machine.bus.behind();
+        self.machine.bus.behind(crate::calls::Cause::Developer);
     }
 
     /// **For developers:** how often the RSP led, and how often that was undone.
@@ -494,6 +494,12 @@ impl Console {
     /// (`docs/hw/scheduler.md`). It changes nothing that comes out. Turned on again, it starts from nothing.
     pub fn count_calls(&mut self, on: bool) {
         self.machine.bus.rcp.calls = on.then(Box::default);
+    }
+
+    /// **Why the calls of the processor and the RSP ended,** while the counters are on (`docs/hw/scheduler.md`).
+    #[must_use]
+    pub fn calls_ended(&self) -> Option<Vec<crate::CallsEnded>> {
+        self.machine.bus.rcp.calls.as_ref().map(|calls| calls.why())
     }
 
     /// What was counted, for each part, while it is on.

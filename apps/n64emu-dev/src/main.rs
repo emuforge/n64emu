@@ -27,7 +27,7 @@
 //! | `--ninth-bits odd-byte\|own-byte` | what a write that is not the RDP's puts in the ninth bits of the bytes that it stores: bit 0 of the second byte of their 16 bits (`odd-byte`, the default), or each byte's own bit 0, for both bytes of the 16 bits that it touches |
 //! | `--odd-register-writes both\|zeros\|before` | what a write to an RDRAM register at 4 in its 8 bytes gives the chip in the MI's normal mode: the word (`both`, the default), zeros, or what the last such write had in that half |
 //! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
-//! | `--calls` | counts how long the scheduler's calls into each part run, and prints at the end for each part with calls: `calls PART clock CLOCK calls N per_frame F mean_cycles M`, and `calls_by_length PART` with the calls in each power of two of cycles per call (`LOW:COUNT`, for LOW up to 2·LOW−1 cycles; `0:` is for none). CLOCK is `processor` (93.75 MHz) or `rcp` (62.5 MHz). It changes nothing that comes out (`docs/hw/scheduler.md`) |
+//! | `--calls` | counts how long the scheduler's calls into each part run, and prints at the end for each part with calls: `calls PART clock CLOCK calls N per_frame F mean_cycles M`, and `calls_by_length PART` with the calls in each power of two of cycles per call (`LOW:COUNT`, for LOW up to 2·LOW−1 cycles; `0:` is for none). CLOCK is `processor` (93.75 MHz) or `rcp` (62.5 MHz). Then `calls_ended PART short N long M REASON`: what ended the calls of the processor and the RSP, for calls under 16 cycles and the others. It changes nothing that comes out (`docs/hw/scheduler.md`) |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--rsp-spins` | estimates how many of the RSP's cycles are spent going around a loop with the same scalar registers, and how many of them while its DMA runs (slower) |
 //! | `--exact-waits` | runs each step of the processor's loops that wait, and passes none. Only the speed may differ |
@@ -808,6 +808,16 @@ fn main() -> ExitCode {
     }
     for part in console.calls().unwrap_or_default() {
         print_calls(&part, frames);
+    }
+    for ended in console.calls_ended().unwrap_or_default() {
+        println!(
+            "calls_ended {} short {} long {} {}{}",
+            ended.part,
+            ended.short,
+            ended.long,
+            ended.reason,
+            if ended.waits { " (it waits)" } else { "" }
+        );
     }
     println!("result {result}");
     ExitCode::SUCCESS

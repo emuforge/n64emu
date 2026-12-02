@@ -52,7 +52,7 @@ fn the_rsp_works_again_and_again_for_the_processor_with_its_dma_and_interrupt() 
 /// What DMEM has at an address, as the processor would read it.
 fn dmem(console: &mut Machine<Joined>, address: u32) -> u32 {
     use crate::parts::Rsp;
-    console.bus.behind();
+    console.bus.behind(crate::calls::Cause::CatchUp);
     let cycle = console.bus.rcp.cycle();
     Rsp::read(&mut console.bus.rsp, cycle, address & 0x1FFF | 0x0400_0000, &mut console.bus.rcp)
 }
@@ -358,6 +358,17 @@ fn the_scheduler_s_counters_change_nothing_and_count_each_part_s_calls() {
             assert!(rsp_ran > 100, "{number} {parks} {rsp_ran}");
             // The VI is off, so each frame ends at its limit
             assert!(part("frame_limit").calls >= 3, "{number} {parks}");
+            // Each call of the processor and of the RSP's program has one reason; a lead's can still wait for its call
+            let ended = counted.bus.rcp.calls.as_ref().unwrap().why();
+            for name in ["processor", "rsp_run_to", "rsp_run_to_call", "rsp_run_to_signal"] {
+                let reasons: u64 =
+                    ended.iter().filter(|e| e.part == name).map(|e| e.short + e.long).sum();
+                let calls = part(name).calls;
+                assert!(
+                    reasons == calls || reasons + 1 == calls,
+                    "{number} {parks} {name} {reasons} {calls}"
+                );
+            }
             for part in &parts {
                 assert_eq!(
                     part.stats.by_length.iter().sum::<u64>(),

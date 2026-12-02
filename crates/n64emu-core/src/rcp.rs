@@ -7,7 +7,7 @@ use forge_state::{StateIo, Stateful};
 use crate::{
     Counter, Pad, Region,
     ai::Ai,
-    calls::{Part, SchedulerCalls},
+    calls::{Part, RspCall, SchedulerCalls},
     dpc::{Dpc, Fetch},
     memory::{Bank, Memory, User},
     mi::{Interrupt, Mi},
@@ -884,7 +884,11 @@ impl<P: Parts> Rcp<P> {
         }
     }
 
-    fn rsp_calls(&mut self, at: u64) {
+    /// The RSP calls the bus at this cycle: the time is that call's, and the counters see what it was.
+    fn rsp_calls(&mut self, at: u64, call: RspCall) {
+        if let Some(calls) = &mut self.calls {
+            calls.rsp_call(call, at);
+        }
         let now = &mut self.devices.now;
         *now = of_rcp(at).max(*now);
     }
@@ -892,7 +896,7 @@ impl<P: Parts> Rcp<P> {
 
 impl<P: Parts> RspBus for Rcp<P> {
     fn dma_time(&mut self, at: u64, address: u32, bytes: usize, write: bool) -> u32 {
-        self.rsp_calls(at);
+        self.rsp_calls(at, RspCall::DmaTime);
         self.run_rdp();
         self.activity.rsp_rows += 1;
         let start = at + crate::timing::RSP_DMA_START;
@@ -908,21 +912,21 @@ impl<P: Parts> RspBus for Rcp<P> {
     }
 
     fn dma_read(&mut self, at: u64, address: u32, data: &mut [u8]) {
-        self.rsp_calls(at);
+        self.rsp_calls(at, RspCall::DmaRead);
         self.dma_from_memory(User::RspDma, address, data);
         let sum = data.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte));
         self.traced(at, "dma_read", u64::from(address), sum);
     }
 
     fn dma_write(&mut self, at: u64, address: u32, data: &[u8]) {
-        self.rsp_calls(at);
+        self.rsp_calls(at, RspCall::DmaWrite);
         let sum = data.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte));
         self.traced(at, "dma_write", u64::from(address), sum);
         self.dma_to_memory(User::RspDma, address, data);
     }
 
     fn read_dpc(&mut self, at: u64, register: u8) -> u32 {
-        self.rsp_calls(at);
+        self.rsp_calls(at, RspCall::ReadDpc(register));
         self.run_rdp();
         let value = self.devices.dpc.read(self.cycle(), register);
         let counts = &mut self.memory.counts;
@@ -936,7 +940,7 @@ impl<P: Parts> RspBus for Rcp<P> {
     }
 
     fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]) {
-        self.rsp_calls(at);
+        self.rsp_calls(at, RspCall::WriteDpc(register));
         self.traced(at, "write_dpc", u64::from(register), u64::from(value));
         self.run_rdp();
         let cycle = self.cycle();
@@ -945,13 +949,13 @@ impl<P: Parts> RspBus for Rcp<P> {
     }
 
     fn set_interrupt(&mut self, at: u64, on: bool) {
-        self.rsp_calls(at);
+        self.rsp_calls(at, RspCall::SetInterrupt(on));
         self.traced(at, "set_interrupt", 0, u64::from(on));
         self.devices.mi.set(Interrupt::Sp, on);
     }
 
     fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
-        self.rsp_calls(at);
+        self.rsp_calls(at, RspCall::DpcSteadyUntil);
         self.run_rdp();
         let until = self.devices.dpc.steady_until(self.cycle(), registers);
         self.traced(at, "steady", u64::from(registers), until);

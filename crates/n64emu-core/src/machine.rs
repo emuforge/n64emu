@@ -5,7 +5,7 @@ use forge_state::{StateIo, Stateful};
 use crate::{
     Counter, Pad, Pak, Picture, Region, Stops,
     bus::{Bus, count_rsp},
-    calls::Part,
+    calls::{Cause, Part, Why},
     parts::{Boot, Cartridge, Kept, Parts, Pif, PifEvent, Processor, Rdp, Rsp},
     rcp::{Devices, Rcp},
     time::{Event, PROCESSOR, RCP, to_processor},
@@ -68,10 +68,10 @@ impl<P: Parts> Machine<P> {
     /// The game's boot code begins. **The RCP is not reset** (n64brew's PIF-NUS page says so for a reset): only the
     /// RSP's memories and the PI's settings are as the boot before it left them.
     fn start(&mut self, boot: &Boot, nmi: bool) {
-        self.bus.behind();
+        self.bus.behind(Cause::Reset);
         let Bus { rsp, rcp, rsp_ran, .. } = &mut self.bus;
         let cycle = rcp.cycle();
-        count_rsp(rsp, rcp, Part::RspRunTo, |rsp, rcp| rsp.run_to(cycle, rcp));
+        count_rsp(rsp, rcp, Part::RspRunTo, Why::Boot, |rsp, rcp| rsp.run_to(cycle, rcp));
         *rsp_ran = (*rsp_ran).max(cycle);
         for (bytes, at) in boot.rsp.as_chunks::<4>().0.iter().zip((0x0400_0000..).step_by(4)) {
             rsp.write(cycle, at, u32::from_be_bytes(*bytes), rcp);
@@ -111,8 +111,11 @@ impl<P: Parts> Machine<P> {
         let before = self.processor.now();
         self.processor.run(&mut self.bus);
         let cycles = self.processor.now().saturating_sub(before);
+        let (event, leads) = (self.bus.rcp.events.first(), self.bus.leads_now());
+        let waits = self.processor.waits_until().is_some();
         if let Some(calls) = &mut self.bus.rcp.calls {
             calls.add(Part::Processor, cycles);
+            calls.processor_ended(event, leads, waits, cycles);
         }
     }
 
