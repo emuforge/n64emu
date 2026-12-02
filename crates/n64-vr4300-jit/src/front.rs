@@ -8,9 +8,9 @@
 //!   for all others. A key where a block of a unit that was made before starts gets that unit's source again while the cache has that
 //!   block's lines with the same words, so that `n64-jit` finds the unit by its words and enters it there, instead of making another one
 //!   that overlaps it. The unit's other blocks check their own lines when they run.
-//! - **Lines are checked by their words:** each line's words get a number of this recompiler's own ([`Owners`]). When a unit is looked for,
-//!   the lines of its window are compared with the cache again before the next step of the interpreter, and get their numbers in the
-//!   processor ([`Vr4300::set_line_owner`]). A line that is written loses it, and its blocks leave with [`Stop::Changed`] until it has
+//! - **Lines are checked by their words:** each line's words get a number of this recompiler's own ([`Owners`]). When a unit is looked for, and
+//!   when one of its blocks found a line with another owner ([`FrontEnd::recheck`]), the lines of its source are compared with the cache,
+//!   and those with the same words get their numbers in the processor ([`Vr4300::set_line_owner`]). A line that is written loses it, and its blocks leave with [`Stop::Changed`] until it has
 //!   the same words again.
 //! - **The time:** compiled code writes the processor's time and count of instructions itself, as it needs them when it leaves in the
 //!   middle of a block, so [`FrontEnd::spend`] adds nothing.
@@ -25,6 +25,9 @@ use crate::build::{self, CALL_BRANCHED_BACK, Reason};
 use crate::plan::{
     Kind, NOT_CACHED, Op, Unit, WINDOW, WINDOW_WORDS, classify, from_key, key, kseg0,
 };
+
+/// The front end's name in a list of hot code ([`n64_jit::HotList`]).
+pub const NAME: [u8; 4] = *b"VR43";
 
 /// The key of a place where compiled code may not start.
 pub const NOWHERE: u64 = u64::MAX;
@@ -52,19 +55,11 @@ impl Owners {
     }
 }
 
-/// A line that gets its owner at the next step, if the cache has its words then.
-#[derive(Clone, Copy, Debug)]
-struct Pending {
-    physical: u32,
-    words: [u32; 8],
-    owner: u64,
-}
-
 /// **For developers:** what the front end counted, besides `n64-jit`'s counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrontCounts {
     /// Exits for the interpreter, by [`Reason`] (by its number less 1).
-    pub reasons: [u64; 5],
+    pub reasons: [u64; 6],
     /// Instructions that are not compiled, by [`Kind`], where a unit exited for one (also in a delay slot).
     pub kinds: [u64; 9],
     /// Compiled instructions that took the interpreter's slow way: arithmetic (an overflow), loads, stores and branches (a fetch that the
@@ -80,12 +75,17 @@ pub struct FrontCounts {
 #[derive(Default)]
 pub struct Front {
     owners: Owners,
-    pending: Vec<Pending>,
     /// The sources that were made, and for each key where one of their blocks starts, those that have it.
     sources: Vec<Source>,
+    /// The number of each of them.
+    known: HashMap<Source, usize>,
     starts: HashMap<u64, Vec<(usize, Vec<usize>)>>,
     /// The keys inside blocks of those units, but for their starts.
     inside: std::collections::HashSet<u64>,
+    /// The `until` of the console's run of the processor.
+    pub until: u64,
+    /// The processor reached the end of its run in the last step.
+    ended: bool,
     /// What it counted.
     pub counts: FrontCounts,
 }
@@ -109,6 +109,28 @@ fn branched_back<B: Bus>(call: &mut Call<'_, Front, B>, _: u64, _: u64) -> u64 {
         call.stop_now();
     }
     0
+}
+
+/// **The interpreter's step from compiled code,** for an instruction that is not compiled ([`build::CALL_STEP`]): `steps` steps, the
+/// second (a branch's delay slot) only if the first left the processor at the start of the slot at `slot`, before its limit, as the
+/// interpreter's run would only go on then. Their time is spent. It gives where the processor is at the start of an instruction outside a
+/// delay slot, or [`build::NOT_AT_START`].
+fn step<B: Bus>(call: &mut Call<'_, Front, B>, steps: u64, slot: u64) -> u64 {
+    let before = call.state.now();
+    call.state.block_step(call.host);
+    let ok = steps < 2
+        || call.state.at_start() == Some(true)
+            && call.state.pc() == slot
+            && call.state.now() < call.state.limit();
+    if steps >= 2 && ok {
+        call.state.block_step(call.host);
+    }
+    let passed = call.state.now() - before;
+    call.spend(passed);
+    match call.state.at_start() {
+        Some(false) if ok => call.state.pc(),
+        _ => build::NOT_AT_START,
+    }
 }
 
 /// The window's words that the cache has, with [`NOT_CACHED`] for the others.
@@ -138,11 +160,54 @@ const fn window_of(source: &Source) -> (u32, bool) {
     (source.address as u32 & !(WINDOW - 1), source.mode & 1 != 0)
 }
 
+impl Front {
+    /// **The lines of a source that the cache has with its words get their owners** in the processor, compared word by word.
+    fn own_lines(&mut self, state: &mut Vr4300, source: &Source) {
+        let (window, _) = window_of(source);
+        for (line, chunk) in source.words.chunks(8).enumerate() {
+            if chunk.iter().all(|&word| word == NOT_CACHED) {
+                continue;
+            }
+            let physical = window + 32 * line as u32;
+            let words: [u32; 8] = chunk.try_into().unwrap_or([0; 8]);
+            if state.cached_line(kseg0(physical), physical) == Some(&words) {
+                let owner = self.owners.of(physical, words);
+                state.set_line_owner((physical >> 5 & 511) as usize, owner);
+                self.counts.owned += 1;
+            } else {
+                self.counts.not_owned += 1;
+            }
+        }
+    }
+
+    /// Keeps a source, once, for the keys where its blocks start, with the lines that each block needs, and the keys inside its blocks.
+    fn remember(&mut self, plan: &Unit, source: &Source) {
+        if self.known.contains_key(source) {
+            return;
+        }
+        let (window, wide) = window_of(source);
+        let at = self.sources.len();
+        for block in &plan.blocks {
+            let mut lines = block.lines.clone();
+            lines.extend([block.start / 8, (block.start + 1) / 8]);
+            lines.sort_unstable();
+            lines.dedup();
+            let place = key(window + 4 * block.start as u32, wide);
+            self.starts.entry(place).or_default().push((at, lines));
+            for inside in block.start + 1..block.start + block.length {
+                self.inside.insert(key(window + 4 * inside as u32, wide));
+            }
+        }
+        self.known.insert(source.clone(), at);
+        self.sources.push(source.clone());
+    }
+}
+
 impl FrontEnd for Front {
     type State = Vr4300;
     const REGIONS: usize = 4;
-    const CALL_COUNT: usize = 1;
-    const NAME: [u8; 4] = *b"VR43";
+    const CALL_COUNT: usize = 2;
+    const NAME: [u8; 4] = NAME;
 
     fn key(state: &Vr4300) -> u64 {
         state.block_entry().map_or(NOWHERE, |entry| key(entry.physical, entry.wide))
@@ -181,33 +246,22 @@ impl FrontEnd for Front {
                 let root = (physical - window) as usize / 4;
                 let plan = Unit::new(window, window_words(state, window), &[root])?;
                 let source = plan.source(wide);
-                let at = self.sources.len();
-                for block in &plan.blocks {
-                    let mut lines = block.lines.clone();
-                    lines.extend([block.start / 8, (block.start + 1) / 8]);
-                    lines.sort_unstable();
-                    lines.dedup();
-                    let place = key(window + 4 * block.start as u32, wide);
-                    self.starts.entry(place).or_default().push((at, lines));
-                    for inside in block.start + 1..block.start + block.length {
-                        self.inside.insert(key(window + 4 * inside as u32, wide));
-                    }
-                }
-                self.sources.push(source.clone());
+                self.remember(&plan, &source);
                 source
             }
         };
-        // Its lines get their owners before the next step, if the cache still has them then.
-        self.pending.clear();
-        for (line, chunk) in source.words.chunks(8).enumerate() {
-            if chunk.iter().any(|&word| word != NOT_CACHED) {
-                let physical = window + 32 * line as u32;
-                let words: [u32; 8] = chunk.try_into().unwrap_or([0; 8]);
-                let owner = self.owners.of(physical, words);
-                self.pending.push(Pending { physical, words, owner });
-            }
-        }
+        self.own_lines(state, &source);
         Some(source)
+    }
+
+    /// **A block found a line with another owner:** the source's lines that the cache has with the same words get their owners again,
+    /// and the block goes on if all of its own are among them.
+    fn recheck(&mut self, state: &mut Vr4300, key: u64, source: &Source) -> bool {
+        self.own_lines(state, source);
+        let Some(&at) = self.known.get(source) else { return false };
+        let lines =
+            self.starts.get(&key).and_then(|known| known.iter().find(|(other, _)| *other == at));
+        lines.is_some_and(|(_, lines)| lines_are_cached(state, source, lines))
     }
 
     fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
@@ -216,6 +270,8 @@ impl FrontEnd for Front {
         let root = (source.address as u32).wrapping_sub(window) as usize / 4;
         let mut keys = vec![wanted];
         if let Some(plan) = Unit::new(window, source.words.to_vec(), &[index(wanted), root]) {
+            // A source of a hot list, which `source` has not seen: its keys find it from now on.
+            self.remember(&plan, source);
             keys.extend(
                 plan.blocks
                     .iter()
@@ -273,8 +329,11 @@ impl FrontEnd for Front {
 }
 
 impl<B: Bus> OnHost<B> for Front {
-    fn call(_: usize) -> CallFn<Self, B> {
-        branched_back::<B>
+    fn call(number: usize) -> CallFn<Self, B> {
+        match number as u32 {
+            CALL_BRANCHED_BACK => branched_back::<B>,
+            _ => step::<B>,
+        }
     }
 
     fn regions(state: &mut Vr4300, _: &mut B) -> [RawRegion; REGIONS] {
@@ -290,17 +349,10 @@ impl<B: Bus> OnHost<B> for Front {
         regions
     }
 
+    /// When the time has reached the processor's limit, it first looks at everything as the interpreter's run does
+    /// ([`Vr4300::block_attend`]); if the processor has reached the end of its run then, the run of `n64-jit` ends after this
+    /// ([`FrontEnd::after_step`]).
     fn interpret(&mut self, state: &mut Vr4300, host: &mut B) {
-        if !self.pending.is_empty() {
-            for line in std::mem::take(&mut self.pending) {
-                if state.cached_line(kseg0(line.physical), line.physical) == Some(&line.words) {
-                    state.set_line_owner((line.physical >> 5 & 511) as usize, line.owner);
-                    self.counts.owned += 1;
-                } else {
-                    self.counts.not_owned += 1;
-                }
-            }
-        }
         if let Some(reason) = Reason::of(state.take_exit_note()) {
             self.counts.reasons[reason as usize - 1] += 1;
             let word = state.current_word();
@@ -319,14 +371,19 @@ impl<B: Bus> OnHost<B> for Front {
                     };
                     self.counts.slow[at] += 1;
                 }
-                Reason::Words | Reason::NoBlock => {}
+                Reason::Words | Reason::NoBlock | Reason::NearLimit => {}
             }
+        }
+        if state.now() >= state.limit() && !state.block_attend(host, self.until) {
+            self.ended = true;
+            return;
         }
         state.block_step(host);
     }
 
-    fn after_step(&mut self, state: &Vr4300, _: &B, limit: u64) -> Option<u64> {
-        Some(limit.min(state.limit()))
+    /// The run ends where the processor's does, which its step finds.
+    fn after_step(&mut self, _: &Vr4300, _: &B, limit: u64) -> Option<u64> {
+        (!std::mem::take(&mut self.ended)).then_some(limit)
     }
 
     /// The interpreter from `before`, step by step until it has run as many instructions as compiled code did, with a bus that only has

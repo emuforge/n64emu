@@ -661,7 +661,17 @@ impl Console {
     /// they were given.
     #[must_use]
     pub fn hot_code(&self) -> Vec<u8> {
-        let mut lists = self.hot.clone();
+        // The processor's list is its recompiler's, in the place of the one it was given, or after the others.
+        let processor = n64_vr4300_jit::NAME;
+        let mut own = self.machine.processor.recompiler.hot_list();
+        let mut lists: Vec<n64_jit::HotList> = self
+            .hot
+            .iter()
+            .filter_map(
+                |list| if list.front_end == processor { own.take() } else { Some(list.clone()) },
+            )
+            .collect();
+        lists.extend(own);
         // The RSP's recompiler, if it is on, has its own list of this run.
         if let Some(list) = self
             .machine
@@ -682,6 +692,10 @@ impl Console {
     pub fn use_hot_code(&mut self, bytes: &[u8]) -> bool {
         match n64_jit::HotList::split(bytes) {
             Some(lists) => {
+                let processor = n64_vr4300_jit::NAME;
+                if let Some(list) = lists.iter().find(|list| list.front_end == processor) {
+                    self.machine.processor.recompiler.use_hot(list.clone());
+                }
                 self.hot = lists;
                 // The RSP's recompiler, if it is on already, compiles its list now.
                 if let Some(list) = self.hot.iter().find(|list| list.front_end == *b"RSP ") {

@@ -8,7 +8,8 @@
 //! - [`layout`] has where the fields are that compiled code reads and writes itself, and [`Vr4300::caches`] where the caches' arrays are.
 //!   Compiled code is a sequence of whole steps, so between two steps it leaves these fields as the interpreter would.
 //! - [`Vr4300::set_line_owner`]: **compiled code is checked by the words that it was made from.** A recompiler that compared a line of the
-//!   instruction cache with those words writes its own number for them to the line; any write of the line, and loading a state, sets it to 0.
+//!   instruction cache with those words writes its own number for them to the line; a write that changes the line's tag or words, and loading a state, sets it to 0;
+//!   a fill with the same words at the same address keeps it.
 //!
 //! **Compiled code only runs where nothing can stop it:** its fixed cycles end before [`Vr4300::limit`], which is when the interpreter
 //! would next look at interrupts, the write buffer and the bus's stop.
@@ -73,6 +74,8 @@ pub struct Layout {
     pub direct: usize,
     /// The same for instruction fetches.
     pub fetch_direct: usize,
+    /// [`Vr4300::limit`].
+    pub limit: usize,
     /// `[u64; 512]`: [`Vr4300::line_owner`].
     pub code_owner: usize,
     /// [`Vr4300::take_exit_note`].
@@ -106,6 +109,7 @@ pub const fn layout() -> Layout {
         filled_at: offset_of!(Vr4300, pipe.filled_at),
         direct: offset_of!(Vr4300, scratch.direct),
         fetch_direct: offset_of!(Vr4300, scratch.fetch_direct),
+        limit: offset_of!(Vr4300, scratch.limit),
         code_owner: offset_of!(Vr4300, scratch.code_owner),
         exit_note: offset_of!(Vr4300, scratch.exit_note),
         watch_skip: offset_of!(Vr4300, scratch.watch.skip),
@@ -125,6 +129,19 @@ pub struct Caches {
     pub code_words: (*mut u8, usize),
     /// Its tags, `[u32; 512]`, with the physical address from bit 12 on and [`DATA_VALID`].
     pub code_tags: (*mut u8, usize),
+}
+
+/// **For a recompiler's counters:** the parts of the processor's limit ([`Vr4300::limit`]), to find what ended a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitParts {
+    /// Where the processor has to stop for the bus, or for the end of its run.
+    pub stop: u64,
+    /// When the timer's interrupt comes (Count reaches Compare).
+    pub timer: u64,
+    /// When the oldest write that waits in the write buffer is due.
+    pub writes: u64,
+    /// When the bus was last used.
+    pub used_at: u64,
 }
 
 /// **The caches' arrays, borrowed,** for a recompiler that gives them to compiled code as regions (`n64_jit::RawRegion::of_words`), which
@@ -189,10 +206,43 @@ impl Vr4300 {
         })
     }
 
+    /// Whether the processor is at the start of an instruction, with nothing to do first (no access that waits, no fault of a fetch),
+    /// and whether that instruction is in a delay slot.
+    #[must_use]
+    pub fn at_start(&self) -> Option<bool> {
+        (self.pipe.stage == Stage::Start && self.pipe.fault == Fault::None)
+            .then_some(self.pipe.delayed)
+    }
+
     /// The current instruction's word, which was fetched already.
     #[must_use]
     pub const fn current_word(&self) -> u32 {
         self.pipe.word
+    }
+
+    /// **Where the console's run of the processor ends now:** its `until`, or the bus's stop if that is earlier ([`Vr4300::run`]). Before
+    /// it, the processor's own limit ([`Vr4300::limit`]) is only where it looks at everything ([`Vr4300::block_attend`]) and goes on.
+    #[must_use]
+    pub fn run_end<B: Bus>(&self, bus: &B) -> u64 {
+        self.stop(bus)
+    }
+
+    /// **What the interpreter does when the time has reached [`Vr4300::limit`]:** it makes the writes that are due, looks at the bus's stop,
+    /// the interrupt pins, the timer and NMIs, and finds the next limit, as [`Vr4300::run`] does between instructions. Whether the next
+    /// instruction can start: if not, the processor has reached the end of its run.
+    pub fn block_attend<B: Bus>(&mut self, bus: &mut B, until: u64) -> bool {
+        self.attend(bus, until)
+    }
+
+    /// The parts of the limit now, with the bus's stop.
+    #[must_use]
+    pub fn limit_parts<B: Bus>(&self, bus: &B) -> LimitParts {
+        LimitParts {
+            stop: self.stop(bus),
+            timer: self.cop0.timer_at,
+            writes: self.buffer.due(),
+            used_at: self.scratch.used_at,
+        }
     }
 
     /// Until when nothing has to be looked at: interrupts, the timer, the write buffer and the bus's stop. It can be too early, and never too
@@ -210,7 +260,7 @@ impl Vr4300 {
     }
 
     /// What a recompiler wrote to a line of the instruction cache after it compared its words ([`Vr4300::set_line_owner`]), or 0 if the
-    /// line was written since, or a state was loaded.
+    /// line's tag or words changed since, or a state was loaded.
     #[must_use]
     pub const fn line_owner(&self, line: usize) -> u64 {
         self.scratch.code_owner[line & 511]

@@ -929,15 +929,24 @@ fn main() -> ExitCode {
 
 /// The lines of `--jit`: the processor's recompiler's counters, each starting with "counter" so that comparisons of hashes leave them out.
 fn print_jit(counts: &n64emu_core::RecompilerCounts, frames: u64) {
-    let n64emu_core::RecompilerCounts { console_runs, jit, front, failed } = counts;
+    let n64emu_core::RecompilerCounts { console_runs, jit, front, run_ends, failed, failed_hot } =
+        counts;
     let per_frame = |count: u64| count as f64 / frames.max(1) as f64;
+    let named = |names: &[&str], counts: &[u64]| -> String {
+        names
+            .iter()
+            .zip(counts)
+            .map(|(name, &count)| format!("{name} {count} ({:.1}/frame)", per_frame(count)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let stops: Vec<String> = ["limit", "leave", "contact", "fallback", "changed"]
         .iter()
         .zip(jit.stops)
         .map(|(name, count)| format!("{name} {count}"))
         .collect();
     println!(
-        "counter jit console_runs {console_runs} runs {} runs_per_frame {:.1} mean_cycles {:.1} entries {} entries_per_run {:.2} compiled_cycles {} interpreted_cycles {} fallbacks {} fallbacks_per_frame {:.1} not_compiled {} limit_steps {} compiled_in_play {} found_again {} compile_ms {:.1} code_bytes {} compared {} failed {failed}",
+        "counter jit console_runs {console_runs} runs {} runs_per_frame {:.1} mean_cycles {:.1} entries {} entries_per_run {:.2} compiled_cycles {} interpreted_cycles {} fallbacks {} fallbacks_per_frame {:.1} not_compiled {} limit_steps {} compiled_in_play {} found_again {} compile_ms {:.1} code_bytes {} compared {} failed {failed} failed_hot {failed_hot} compiled_at_start {}",
         jit.runs,
         per_frame(jit.runs),
         jit.run_cycles.mean(),
@@ -954,8 +963,10 @@ fn print_jit(counts: &n64emu_core::RecompilerCounts, frames: u64) {
         jit.compile_nanos as f64 / 1e6,
         jit.code_bytes,
         jit.compared,
+        jit.compiled_at_start,
     );
     println!("counter jit_stops {}", stops.join(" "));
+    println!("counter jit_run_ends {}", named(&n64emu_core::RECOMPILER_RUN_ENDS, run_ends));
     let buckets: Vec<String> = jit
         .run_cycles
         .by_length
@@ -967,14 +978,6 @@ fn print_jit(counts: &n64emu_core::RecompilerCounts, frames: u64) {
         })
         .collect();
     println!("counter jit_runs_by_length {}", buckets.join(" "));
-    let named = |names: &[&str], counts: &[u64]| -> String {
-        names
-            .iter()
-            .zip(counts)
-            .map(|(name, &count)| format!("{name} {count} ({:.1}/frame)", per_frame(count)))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
     let reasons: Vec<&str> =
         n64emu_core::RecompilerReason::ALL.iter().map(|reason| reason.name()).collect();
     let kinds: Vec<&str> =

@@ -223,12 +223,22 @@ pub enum End {
     Fall(Target),
     /// Its last instructions are a branch or jump and its delay slot. The slot is compiled, or the unit exits there for the interpreter.
     Branch {
-        /// Whether the slot is compiled.
+        /// Whether the slot is compiled; if not, the interpreter's step runs it from compiled code.
         slot: bool,
         /// Where it goes when taken, if known when compiling.
         taken: Option<Target>,
         /// Where it goes when not taken, for one that can be not taken.
         not_taken: Option<Target>,
+    },
+    /// **The instruction after its last one is not compiled:** compiled code calls the interpreter's own step for it (and for its delay
+    /// slot, if it is a branch), and goes on where that left the processor.
+    Step {
+        /// Whether it is a branch, so that its delay slot is stepped too.
+        branch: bool,
+        /// Where a branch goes when taken, if known when compiling.
+        taken: Option<Target>,
+        /// The instruction after it, or after the delay slot of a branch.
+        not_taken: Target,
     },
 }
 
@@ -237,8 +247,8 @@ pub enum End {
 pub struct Block {
     /// The index of its first word in the window.
     pub start: usize,
-    /// How many instructions it runs: with the delay slot for one that ends with a branch whose slot is compiled, and without it when the
-    /// unit exits at the slot.
+    /// How many instructions it runs in compiled code: with the delay slot for one that ends with a branch whose slot is compiled, and
+    /// without it when the slot is stepped, or the instructions that [`End::Step`] steps.
     pub length: usize,
     /// How it ends.
     pub end: End,
@@ -286,6 +296,19 @@ struct Scan {
     next: Vec<usize>,
 }
 
+impl Scan {
+    /// Whether a block runs anything: compiled instructions, or a step of the interpreter.
+    const fn runs(&self) -> bool {
+        self.length != 0 || matches!(self.end, End::Step { .. })
+    }
+}
+
+/// Whether an instruction that is not compiled is a branch: its delay slot is stepped with it.
+const fn is_stepped_branch(word: u32) -> bool {
+    let i = Instruction(word);
+    matches!(classify(word), Op::Branch) || (i.opcode() & 0x3C == 0x10 && i.rs() == 8)
+}
+
 impl Unit {
     /// **The plan of a unit** whose roots are at `roots` (indexes in the window), from the window's words. `None` if nothing at any root
     /// can be compiled. A root that cannot is left out.
@@ -295,7 +318,7 @@ impl Unit {
         let roots: Vec<usize> = roots
             .iter()
             .copied()
-            .filter(|&root| root < WINDOW_WORDS && plan.scan(root, &BTreeSet::new()).length != 0)
+            .filter(|&root| root < WINDOW_WORDS && plan.scan(root, &BTreeSet::new()).runs())
             .collect();
         if roots.is_empty() {
             return None;
@@ -310,7 +333,7 @@ impl Unit {
             size += scan.length;
             for next in scan.next {
                 if size < LARGEST_UNIT
-                    && plan.scan(next, &BTreeSet::new()).length != 0
+                    && plan.scan(next, &BTreeSet::new()).runs()
                     && starts.insert(next)
                 {
                     work.push(next);
@@ -384,30 +407,31 @@ impl Unit {
         let mut next = Vec::new();
         let mut at = start;
         loop {
-            if at >= WINDOW_WORDS || !self.can_run(at) {
-                // An instruction that is not compiled: the interpreter runs it, and the program goes on after it, but for a branch.
-                if at < WINDOW_WORDS && self.word(at) != NOT_CACHED {
-                    if Instruction(self.word(at)).opcode() & 0x3C == 0x10
-                        && Instruction(self.word(at)).rs() == 8
-                    {
-                        // A branch on a coprocessor's condition: the interpreter runs it and its slot; both of its ends start code.
-                        if let Some(target) = static_target(self.word(at), self.address(at))
-                            .and_then(|t| self.index(t))
-                        {
-                            next.push(target);
-                        }
-                        next.push(at + 2);
-                    } else if classify(self.word(at)) != Op::Branch {
-                        next.push(at + 1);
-                    }
-                }
+            if at > start && starts.contains(&at) && !self.is_slot(at, start) {
                 return Scan { length: at - start, end: End::Fall(Target::Interpret), next };
             }
-            if at > start && starts.contains(&at) && !self.is_slot(at, start) {
+            if at >= WINDOW_WORDS || !self.can_run(at) {
+                // Not compiled, or what it fetches is not known: the interpreter's step runs it from compiled code, if its word and the
+                // next one, which the processor has fetched before it, are known. The program goes on after it, or after a branch's slot.
+                let word = self.word(at);
+                if at + 1 < WINDOW_WORDS && word != NOT_CACHED && self.word(at + 1) != NOT_CACHED {
+                    let branch = is_stepped_branch(word);
+                    if branch {
+                        next.extend(
+                            static_target(word, self.address(at)).and_then(|t| self.index(t)),
+                        );
+                        next.push(at + 2);
+                    } else {
+                        next.push(at + 1);
+                    }
+                    let end = End::Step { branch, taken: None, not_taken: Target::Interpret };
+                    return Scan { length: at - start, end, next };
+                }
                 return Scan { length: at - start, end: End::Fall(Target::Interpret), next };
             }
             let word = self.word(at);
             if classify(word) == Op::Branch {
+                // A slot that is not compiled is stepped; one that is a branch too, as the interpreter does it.
                 let slot = at + 1;
                 let slot_runs = classify(self.word(slot)) != Op::Branch
                     && classify(self.word(slot)) != Op::Interpret;
@@ -465,6 +489,14 @@ impl Unit {
                 let not_taken = (!is_unconditional(word)).then(|| self.target_at(at + 2));
                 End::Branch { slot, taken, not_taken }
             }
+            End::Step { branch: false, .. } => {
+                End::Step { branch: false, taken: None, not_taken: self.target_at(last + 1) }
+            }
+            End::Step { branch: true, .. } => {
+                let word = self.word(last);
+                let taken = static_target(word, self.address(last)).map(|t| self.target_of(t));
+                End::Step { branch: true, taken, not_taken: self.target_at(last + 2) }
+            }
         }
     }
 
@@ -472,7 +504,7 @@ impl Unit {
     fn lines(&self, block: &Block) -> Vec<usize> {
         // The last word that one of its instructions but a branch and a delay slot fetches.
         let last = match block.end {
-            End::Fall(_) => block.start + block.length + 1,
+            End::Fall(_) | End::Step { .. } => block.start + block.length + 1,
             End::Branch { slot: true, .. } => block.start + block.length - 1,
             End::Branch { slot: false, .. } => block.start + block.length,
         };

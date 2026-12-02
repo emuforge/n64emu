@@ -60,12 +60,20 @@ pub enum Reason {
     Slot = 4,
     /// A unit's entry that has no block: its words there are not what it was made for.
     NoBlock = 5,
+    /// The block's cycles do not all end before the processor's limit ([`Vr4300::limit`](n64_vr4300::Vr4300::limit)).
+    NearLimit = 6,
 }
 
 impl Reason {
     /// All of them, by their numbers less 1.
-    pub const ALL: [Self; 5] =
-        [Self::NotCompiled, Self::SlowPath, Self::Words, Self::Slot, Self::NoBlock];
+    pub const ALL: [Self; 6] = [
+        Self::NotCompiled,
+        Self::SlowPath,
+        Self::Words,
+        Self::Slot,
+        Self::NoBlock,
+        Self::NearLimit,
+    ];
 
     /// The reason of a note ([`Vr4300::take_exit_note`](n64_vr4300::Vr4300::take_exit_note)), if it has one.
     #[must_use]
@@ -82,12 +90,19 @@ impl Reason {
             Self::Words => "words",
             Self::Slot => "slot",
             Self::NoBlock => "no_block",
+            Self::NearLimit => "near_limit",
         }
     }
 }
 
 /// The number of the call into Rust for a branch back ([`crate::front`]).
 pub const CALL_BRANCHED_BACK: u32 = 0;
+/// The number of the call into Rust that runs the interpreter's step for an instruction that is not compiled: its arguments are how
+/// many steps (1, or 2 for a branch and its delay slot) and, for 2, the address of the slot. It gives the address where the processor
+/// is at the start of an instruction that is not in a delay slot then, or [`NOT_AT_START`].
+pub const CALL_STEP: u32 = 1;
+/// What [`CALL_STEP`] gives when the processor is not at the start of an instruction outside a delay slot.
+pub const NOT_AT_START: u64 = u64::MAX;
 
 /// The cycles of a block when nothing is waited for at its start, and what may be waited for there: the interlock, and the wait after a
 /// store.
@@ -99,6 +114,8 @@ pub struct Cycles {
     pub may_interlock: bool,
     /// Whether its first instruction uses the data cache, so that it can wait after a store.
     pub may_wait: bool,
+    /// Whether it ends with a step of the interpreter, which has to start before the processor's limit too.
+    pub steps: bool,
 }
 
 /// What the instruction at `k` of a block gives too late for the next one: the register of a load.
@@ -123,10 +140,12 @@ pub fn cycles(plan: &Unit, block: usize) -> Cycles {
             fixed += u32::from(matches!(classify(before), Op::Store(_)) && uses_data(word));
         }
     }
+    let compiled = block.length != 0;
     Cycles {
         fixed,
-        may_interlock: Instruction(first).needs(true) & !1 != 0,
-        may_wait: uses_data(first),
+        may_interlock: compiled && Instruction(first).needs(true) & !1 != 0,
+        may_wait: compiled && uses_data(first),
+        steps: matches!(block.end, End::Step { .. } | End::Branch { slot: false, .. }),
     }
 }
 
@@ -553,10 +572,16 @@ impl<'a> Compiler<'_, 'a> {
         let extra = self.b().ins().iadd(interlock, wait);
         // 3. The time: as `Emit::begin_block` does, with what the first instruction waits for, which is known only now.
         let left = self.emit.left();
-        let need = self.b().ins().iadd_imm(extra, i64::from(cycles.fixed));
+        let need =
+            self.b().ins().iadd_imm(extra, i64::from(cycles.fixed + u32::from(cycles.steps)));
         let fits = self.b().ins().icmp(IntCC::SignedGreaterThanOrEqual, left, need);
         self.or_exit_plain(fits, Stop::Limit, here, None);
+        // And before the processor's own limit, where the interpreter looks at interrupts, the timer, the write buffer and the bus.
         let now = self.load(l.now);
+        let limit = self.load(l.limit);
+        let end = self.b().ins().iadd(now, need);
+        let fits = self.b().ins().icmp(IntCC::UnsignedLessThanOrEqual, end, limit);
+        self.or_exit_plain(fits, Stop::Fallback, here, Some(Reason::NearLimit));
         let count = self.load(l.instructions);
         self.set_var(self.now, now);
         self.set_var(self.instructions, count);
@@ -566,7 +591,7 @@ impl<'a> Compiler<'_, 'a> {
         let branch_at = match block.end {
             End::Branch { slot: true, .. } => Some(s + block.length - 2),
             End::Branch { slot: false, .. } => Some(s + block.length - 1),
-            End::Fall(_) => None,
+            End::Fall(_) | End::Step { .. } => None,
         };
         let mut waited = zero;
         let mut needed: Needs = 0;
@@ -599,16 +624,34 @@ impl<'a> Compiler<'_, 'a> {
             self.count_step();
         }
         let Some(at) = branch_at else {
-            // It falls through.
-            let End::Fall(target) = block.end else {
-                unreachable!("a block without a branch falls through")
-            };
             let after = s + block.length;
-            let pipe = self.pipe_at(after);
-            self.store_end(pipe, needed, waited);
-            let next = self.constant(self.key_at(after));
-            let then = self.then_at(target, Some(after));
-            self.end(cycles, extra, next, then);
+            match block.end {
+                End::Step { branch, taken, not_taken } => {
+                    // The boundary before the instruction that is stepped; at the block's start, memory has it already.
+                    if block.length != 0 {
+                        let pipe = self.pipe_at(after);
+                        self.store_end(pipe, needed, waited);
+                    }
+                    let mut targets = vec![(after + if branch { 2 } else { 1 }, not_taken)];
+                    if branch {
+                        targets.extend(
+                            taken
+                                .zip(static_index(plan, plan.word(after), after))
+                                .map(|(t, at)| (at, t)),
+                        );
+                    }
+                    let slot = plan.address(after + 1);
+                    self.step(cycles, extra, after, if branch { 2 } else { 1 }, slot, &targets);
+                }
+                End::Fall(target) => {
+                    let pipe = self.pipe_at(after);
+                    self.store_end(pipe, needed, waited);
+                    let next = self.constant(self.key_at(after));
+                    let then = self.then_at(target, Some(after));
+                    self.end(cycles, extra, next, then);
+                }
+                End::Branch { .. } => unreachable!("a branch has its index"),
+            }
             return;
         };
         let End::Branch { slot, taken, not_taken } = block.end else { unreachable!("a branch") };
@@ -635,14 +678,12 @@ impl<'a> Compiler<'_, 'a> {
         self.branched_back(at, &branch, at_slot);
         self.set_boundary(0, zero);
         if !slot {
-            // The interpreter runs the slot.
+            // The interpreter's step runs the slot.
             self.store_end(at_slot, 0, zero);
-            let next = self.constant(self.key_at(at + 1));
-            let exit = self.b().create_block();
-            self.end(cycles, extra, next, Some(exit));
-            self.b().switch_to_block(exit);
-            self.note(Reason::Slot);
-            self.emit.exit(Stop::Fallback, next);
+            let mut targets: Vec<(usize, Target)> =
+                not_taken.map(|t| (at + 2, t)).into_iter().collect();
+            targets.extend(taken.zip(static_index(plan, word, at)).map(|(t, index)| (index, t)));
+            self.step(cycles, extra, at + 1, 1, 0, &targets);
             return;
         }
         let slot_word = plan.word(at + 1);
@@ -710,6 +751,51 @@ impl<'a> Compiler<'_, 'a> {
                 finish(self, slot_needed, not_taken_end.0, not_taken_end.1);
             }
         }
+    }
+
+    /// **The interpreter's step** for the instruction at `at` (and its delay slot, with `steps` 2), whose boundary memory has. Then the
+    /// block ends: it goes on in the block of one of `targets` (an index of the window, and where it goes) that the processor is at, or
+    /// leaves for the dispatcher. In lockstep, the unit leaves for the interpreter before the step instead, so that only compiled code is
+    /// compared.
+    fn step(
+        &mut self,
+        cycles: Cycles,
+        extra: Value,
+        at: usize,
+        steps: u64,
+        slot: u64,
+        targets: &[(usize, Target)],
+    ) {
+        if self.emit.lockstep() {
+            let next = self.constant(self.key_at(at));
+            // A block of no compiled instruction leaves for the interpreter at once, and does not end with no cycles, which would
+            // leave to itself.
+            if cycles.fixed != 0 {
+                let exit = self.b().create_block();
+                self.end(cycles, extra, next, Some(exit));
+                self.b().switch_to_block(exit);
+            }
+            self.note(Reason::NotCompiled);
+            self.emit.exit(Stop::Fallback, next);
+            return;
+        }
+        let steps = self.constant(steps);
+        let slot = self.constant(slot);
+        let pc = self.emit.call(CALL_STEP, steps, slot, None);
+        for &(index, target) in targets {
+            let Target::Block(block) = target else { continue };
+            let (there, elsewhere) = (self.b().create_block(), self.b().create_block());
+            let address = self.plan.address(index);
+            let same = self.b().ins().icmp_imm(IntCC::Equal, pc, address.cast_signed());
+            self.b().ins().brif(same, there, &[], elsewhere, &[]);
+            self.b().switch_to_block(there);
+            let next = self.constant(self.key_at(index));
+            let head = self.heads[block];
+            self.end(cycles, extra, next, Some(head));
+            self.b().switch_to_block(elsewhere);
+        }
+        // Anywhere else, or not at the start of an instruction: the dispatcher finds where.
+        self.emit.exit(Stop::Leave, pc);
     }
 
     /// The word at an address from the instruction cache, if the interpreter's fetch would find it there without a call: in kseg0 with the
