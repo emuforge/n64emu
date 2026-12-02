@@ -10,8 +10,8 @@
 //!   written back once, at the node's end and before a call that reads it. The vector unit is `i16x8`.
 //! - **Its end** writes back what changed, adds the count of instructions for loops that wait, and ends the block for `n64-jit`
 //!   ([`Emit::end_block`]) with the node's cycles, known when compiling: it goes on in the next node of the unit, or leaves with the key of
-//!   where the program goes on. **The program counter and pipeline are not written:** the key has them, and is written to the state
-//!   ([`Rsp::compiled_key`]), from which Rust puts them into their fields.
+//!   where the program goes on. **The program counter and pipeline are not written:** the key has them, and `n64-jit` gives it to the
+//!   front end after the exit (`FrontEnd::place`), which puts them into their fields.
 //! - **A branch back that is taken** calls the interpreter's check for loops that wait first ([`calls::ARRIVE`]).
 //! - **A jump to an address in a register** goes on in a node of the unit that starts there with the same pipeline, through a table, or
 //!   leaves.
@@ -208,18 +208,6 @@ impl<'a> Gen<'_, 'a> {
         self.flush();
         let unseen = self.c.unseen;
         self.c = Cache { unseen, ..Cache::default() };
-    }
-
-    /// Writes where the program goes on when the unit leaves at the end of this block ([`Rsp::compiled_key`]): `n64-jit` wants the state's
-    /// key current at every exit.
-    fn store_key(&mut self, key: Value) {
-        self.e.store_state(Rsp::offsets().key, key);
-    }
-
-    /// The same, for a key known when compiling.
-    fn store_key_at(&mut self, key: u64) {
-        let key = self.u64(key);
-        self.store_key(key);
     }
 
     /// Adds the instructions with `UNSEEN` to the state's count.
@@ -581,7 +569,6 @@ fn tail(g: &mut Gen<'_, '_>, end: &Ending<'_>, taken: bool, spent: u32, dynamic:
     if !taken {
         let Some(next) = key::encode(slot.next_pc(), &slot.after) else { return };
         let then = end.head(next);
-        g.store_key_at(next);
         g.e.end_block(cycles, next, then);
         return;
     }
@@ -589,7 +576,6 @@ fn tail(g: &mut Gen<'_, '_>, end: &Ending<'_>, taken: bool, spent: u32, dynamic:
         (Target::Known(target), _) => {
             let Some(next) = key::encode(target, &slot.after.jumped(target)) else { return };
             let then = end.head(next);
-            g.store_key_at(next);
             g.e.end_block(cycles, next, then);
         }
         (Target::Register, Some(target)) => {
@@ -600,7 +586,6 @@ fn tail(g: &mut Gen<'_, '_>, end: &Ending<'_>, taken: bool, spent: u32, dynamic:
             let table = g.b().create_block();
             let variable = g.target;
             g.b().def_var(variable, target);
-            g.store_key(next);
             g.e.end_block_to(cycles, next, Some(table));
             g.b().switch_to_block(table);
             let target = g.b().use_var(variable);
@@ -663,7 +648,6 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             g.flush();
             g.sync_unseen();
             let then = end.head(next);
-            g.store_key_at(next);
             g.e.end_block(node.cycles(), next, then);
         }
         End::Branch { target, .. } => {

@@ -20,26 +20,29 @@ pub const WRITE: u32 = 3;
 /// end of the step that were not spent yet.
 pub const ARRIVE: u32 = 4;
 
+/// How many there are.
+pub const COUNT: usize = 5;
+
 /// The table, in the order of the numbers above.
-pub fn table() -> [CallFn<Front>; 5] {
+pub fn table() -> [CallFn<Front, ()>; COUNT] {
     [store, execute, read, write, arrive]
 }
 
-fn store(call: &mut Call<'_, Front>, address: u64, _: u64) -> u64 {
+fn store(call: &mut Call<'_, Front, ()>, address: u64, _: u64) -> u64 {
     call.state.store_follows(address as u32);
     0
 }
 
-fn execute(call: &mut Call<'_, Front>, word: u64, _: u64) -> u64 {
+fn execute(call: &mut Call<'_, Front, ()>, word: u64, _: u64) -> u64 {
     call.state.execute_alone(word as u32);
     0
 }
 
-fn read(call: &mut Call<'_, Front>, register: u64, _: u64) -> u64 {
+fn read(call: &mut Call<'_, Front, ()>, register: u64, _: u64) -> u64 {
     u64::from(call.state.read_own_register(register as u8))
 }
 
-fn write(call: &mut Call<'_, Front>, register: u64, value: u64) -> u64 {
+fn write(call: &mut Call<'_, Front, ()>, register: u64, value: u64) -> u64 {
     call.state.write_own_register(register as u8, value as u32);
     0
 }
@@ -51,7 +54,7 @@ fn write(call: &mut Call<'_, Front>, register: u64, value: u64) -> u64 {
 /// was reached by passing rounds), it asks the unit to stop now, in the delay slot ([`Call::stop_now`]): the state is then left as the
 /// interpreter's is there (the program counter in the delay slot, the target next, the pipeline after the step), and the unit leaves with
 /// [`Stop::Contact`](n64_jit::Stop::Contact) at [`key::NONE`].
-fn arrive(call: &mut Call<'_, Front>, slot: u64, packed: u64) -> u64 {
+fn arrive(call: &mut Call<'_, Front, ()>, slot: u64, packed: u64) -> u64 {
     let pending = packed >> 16 & 0xffff;
     let target = (packed & key::PC_MASK) as u16;
     let entry = call.state.clock;
@@ -60,8 +63,6 @@ fn arrive(call: &mut Call<'_, Front>, slot: u64, packed: u64) -> u64 {
     let limit = entry + spent + u64::try_from(call.left()).unwrap_or(0);
     let now = entry + spent + pending;
     let rsp = &mut *call.state;
-    // The fields are the state from here; a later end of a block writes its key again.
-    rsp.set_compiled_key(key::NONE);
     key::place(rsp, slot);
     rsp.scalar.next_pc = target;
     rsp.scalar.delay = true;
