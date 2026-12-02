@@ -35,6 +35,21 @@ pub trait Recompiler {
     fn report(&self) -> String {
         String::new()
     }
+
+    /// **Compiles the code that was hot in an earlier run** (the bytes of [`Recompiler::hot_code`]), before the game runs. It changes no
+    /// result. An error says why nothing (or not all) was made; what was made stays.
+    ///
+    /// # Errors
+    /// The bytes are no list of this recompiler, or it could not compile them.
+    fn prepare(&mut self, list: &[u8]) -> Result<(), String> {
+        let _ = list;
+        Err("this recompiler keeps no hot code".into())
+    }
+
+    /// **The code that was hot in this run,** as bytes for the app to keep for the game and give to [`Recompiler::prepare`] next time.
+    fn hot_code(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Where the recompiler is kept. A copy of the RSP has none, and it is not in a state.
@@ -149,8 +164,6 @@ pub struct Offsets {
     /// The lines of DMEM that a mark has copied, one bit for each 64 bytes (`u64`): before a store to a line whose bit is not set,
     /// [`Rsp::store_follows`] has to be called.
     pub copied: usize,
-    /// Where a recompiler writes the key of where the program goes on when its code leaves (`u64`, [`Rsp::compiled_key`]).
-    pub key: usize,
 }
 
 impl Rsp {
@@ -163,6 +176,23 @@ impl Rsp {
     #[must_use]
     pub fn recompiler_report(&self) -> Option<String> {
         self.recompiler.0.as_ref().map(|recompiler| recompiler.report() + &self.accesses.report())
+    }
+
+    /// **Compiles the recompiler's hot code of an earlier run** ([`Recompiler::prepare`]). An error if there is no recompiler.
+    ///
+    /// # Errors
+    /// What [`Recompiler::prepare`] says, or that there is no recompiler.
+    pub fn prepare_recompiler(&mut self, list: &[u8]) -> Result<(), String> {
+        match &mut self.recompiler.0 {
+            Some(recompiler) => recompiler.prepare(list),
+            None => Err("no recompiler".into()),
+        }
+    }
+
+    /// The recompiler's hot code of this run ([`Recompiler::hot_code`]), if there is a recompiler that keeps it.
+    #[must_use]
+    pub fn recompiler_hot_code(&self) -> Option<Vec<u8>> {
+        self.recompiler.0.as_ref().and_then(|recompiler| recompiler.hot_code())
     }
 
     /// For a recompiler: does what one instruction does that calls no [`Bus`](crate::Bus) and is no branch, as the interpreter does,
@@ -232,8 +262,6 @@ impl Rsp {
                 + core::mem::offset_of!(crate::wait::Wait, unseen),
             copied: core::mem::offset_of!(Rsp, mark)
                 + core::mem::offset_of!(crate::mark::Mark, copied),
-            key: core::mem::offset_of!(Rsp, blocks)
-                + core::mem::offset_of!(crate::block::Blocks, key),
         }
     }
 
@@ -242,19 +270,6 @@ impl Rsp {
     #[must_use]
     pub fn code_epoch(&self) -> u64 {
         self.blocks.epoch
-    }
-
-    /// **Where the program goes on, as a recompiler's key, when its code left and did not write the program counter and pipeline
-    /// themselves,** or `u64::MAX`. It is the recompiler's to write ([`Offsets::key`]) and to put into the fields before anything else
-    /// runs; the RSP only keeps it. It is in no state; a copy has it too.
-    #[must_use]
-    pub fn compiled_key(&self) -> u64 {
-        self.blocks.key
-    }
-
-    /// Sets it.
-    pub fn set_compiled_key(&mut self, key: u64) {
-        self.blocks.key = key;
     }
 
     /// For a recompiler: something else than the interpreter moved the program on, so a block of the interpreter that was left before its

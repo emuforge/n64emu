@@ -266,13 +266,23 @@ impl Plan {
 /// Plans a unit with these entries.
 #[must_use]
 pub fn unit(imem: &Memory, entries: &[u64]) -> Plan {
+    beside(imem, entries, &HashSet::new())
+}
+
+/// **Plans a piece of a unit** with these entries, beside other pieces that have entries at the keys `known`: code that goes on at
+/// such a key leaves for it, and is not planned here again (but where it is one of `entries`).
+#[must_use]
+pub fn beside(imem: &Memory, entries: &[u64], known: &HashSet<u64>) -> Plan {
     let mut plan = Plan::default();
     let mut queue: Vec<u64> = entries.to_vec();
     let mut at = 0;
     while at < queue.len() {
         let key = queue[at];
         at += 1;
-        if plan.by_key.contains_key(&key) || plan.interpreter.contains(&key) {
+        if plan.by_key.contains_key(&key)
+            || plan.interpreter.contains(&key)
+            || at > entries.len() && known.contains(&key)
+        {
             continue;
         }
         if plan.nodes.len() >= MOST_NODES {

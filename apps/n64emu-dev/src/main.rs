@@ -37,7 +37,7 @@
 //! | `--no-lead` | the RSP does not lead the processor up to its next call of the bus. Only the speed may differ |
 //! | `--trace FROM-TO` | a hash of the RSP's calls, the processor's accesses and the events after each frame (`trace frame N count C hash H`), and for the RCP's cycles from FROM to before TO each of them as a line: its cycle, what it is, the place, a hash of its value, and the hash so far. No value |
 //! | `--rsp-jit` | the RSP's program runs with its recompiler (`n64-rsp-jit`), and at the end the lines `rsp_jit` (its counters) and `rsp_accesses` (what the program accessed of the RSP's and the RDP's registers, and the RSP's cycles between its calls of the rest of the console) are printed. Needs the build's feature `rsp-jit`. Only the speed may differ |
-//! | `--rsp-jit-lockstep` | the same, and each block of compiled code is compared with the interpreter (much slower). A difference ends the run with `result rsp-jit-differs` |
+//! | `--rsp-jit-lockstep` | the same, and each block of compiled code is compared with the interpreter (much slower). A difference ends the run with `result rsp-jit-differs`, and a fault of the recompiler (such as a full code heap) with `result rsp-jit-failed` |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--isviewer` | IS-Viewer 64 in the cartridge's space (`docs/development.md`): what a program gives it is printed as lines that start with `isviewer `, with `?` for each byte that is not printable ASCII. **It prints what the program wrote: only for our test programs, never for games** |
 //! | `--exceptions` | prints each exception that the processor takes before the boot ends: its cycle, its kind (Cause's ExcCode and its name), the vector, EPC (ErrorEPC for an NMI), BadVAddr for the exceptions of addresses and the TLB, whether it was in a delay slot, Cause's interrupt pins, and Status's IE, EXL, ERL and BEV, Cause's CE and Status's CU bits; and before them each change of Status (up to a thousand): its cycle, the address of the instruction and the new value. After a line `after_boot`, the same for the rest of the run, up to a thousand of each. The processor runs one instruction at a time then, which is slower and changes nothing else |
@@ -914,8 +914,12 @@ fn main() -> ExitCode {
     }
     if let Some(report) = console.rsp_recompiler_report() {
         print!("{report}");
-        if report.contains("FAILED") {
+        if report.contains("FAILED lockstep") {
             println!("result rsp-jit-differs");
+            return ExitCode::from(1);
+        }
+        if report.contains("FAILED") {
+            println!("result rsp-jit-failed");
             return ExitCode::from(1);
         }
     }

@@ -495,6 +495,10 @@ impl Console {
         let jit = n64_rsp_jit::RspJit::new(n64_rsp_jit::Options { check, verify: lockstep })
             .map_err(|why| why.to_string())?;
         self.machine.bus.rsp.set_recompiler(Some(Box::new(jit)));
+        // Its list of hot code, from `use_hot_code`, is compiled now, before the next frame.
+        if let Some(list) = self.hot.iter().find(|list| list.front_end == *b"RSP ") {
+            self.machine.bus.rsp.prepare_recompiler(&list.to_bytes())?;
+        }
         Ok(())
     }
 
@@ -653,10 +657,23 @@ impl Console {
     /// **The code that was hot in this game, as bytes for the front end to keep for it** (one file per game), and to give to
     /// [`Console::use_hot_code`] at the next start, so that the recompilers compile it before the first frame (`n64-bench/modern/PLAN.md`:
     /// a load of some seconds is fine, and nothing should be compiled during play). It has a list for each recompiler
-    /// ([`n64_jit::HotList::join`]). **No recompiler is on yet,** so it gives back the lists that it was given.
+    /// ([`n64_jit::HotList::join`]). The RSP's recompiler, when it is on, gives its own list of this run; the other lists are given back as
+    /// they were given.
     #[must_use]
     pub fn hot_code(&self) -> Vec<u8> {
-        n64_jit::HotList::join(&self.hot)
+        let mut lists = self.hot.clone();
+        // The RSP's recompiler, if it is on, has its own list of this run.
+        if let Some(list) = self
+            .machine
+            .bus
+            .rsp
+            .recompiler_hot_code()
+            .and_then(|bytes| n64_jit::HotList::from_bytes(&bytes))
+        {
+            lists.retain(|other| other.front_end != list.front_end);
+            lists.push(list);
+        }
+        n64_jit::HotList::join(&lists)
     }
 
     /// **Takes the bytes that [`Console::hot_code`] gave in an earlier run,** before the first frame: each recompiler that is on compiles its
@@ -666,6 +683,10 @@ impl Console {
         match n64_jit::HotList::split(bytes) {
             Some(lists) => {
                 self.hot = lists;
+                // The RSP's recompiler, if it is on already, compiles its list now.
+                if let Some(list) = self.hot.iter().find(|list| list.front_end == *b"RSP ") {
+                    let _ = self.machine.bus.rsp.prepare_recompiler(&list.to_bytes());
+                }
                 true
             }
             None => false,
