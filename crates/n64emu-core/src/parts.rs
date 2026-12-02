@@ -104,6 +104,11 @@ pub(crate) trait Processor<P: Parts>: Kept {
     fn waits_until(&self) -> Option<u64> {
         None
     }
+    /// Whether it has seen these interrupt pins: [`Processor::waits_until`] holds only while the bus's pins are those that it saw last.
+    fn sees_pins(&self, pins: u8) -> bool {
+        let _ = pins;
+        true
+    }
     /// Runs up to `stop`, which is not after [`Bus::stop_at`], with these interrupt pins in place of the bus's. It is only called while it
     /// waits, before `stop` and [`Processor::waits_until`], so that it uses nothing of the bus.
     fn run_held(&mut self, bus: &mut Bus<P>, pins: u8, stop: u64) {

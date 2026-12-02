@@ -306,3 +306,22 @@ fn an_rsp_that_leads_does_the_same_as_one_that_does_not() {
     // A loop that waits for the RDP leads little, as its leads are short
     assert!(all_led > 1000 && all_undone > 20, "{all_led} {all_undone}");
 }
+
+#[test]
+fn a_parked_processor_sees_an_interrupt_that_came_while_it_was_stopped_however_the_rsp_stops_it() {
+    use crate::programs::rsp_runs_vi_interrupts;
+    let mut plain = console(&rsp_runs_vi_interrupts());
+    let mut each = console(&rsp_runs_vi_interrupts());
+    // At each of the RSP's steps, so that the processor often returns at once after an event
+    each.bus.exact_rsp = true;
+    each.bus.look_at_rsp();
+    for frame in 0..4 {
+        plain.run_frame(NO_PADS, false).unwrap();
+        each.run_frame(NO_PADS, false).unwrap();
+        assert!(plain.save_state().unwrap() == each.save_state().unwrap(), "{frame}");
+    }
+    let memory = plain.memory();
+    let word = |at: usize| u32::from_be_bytes(memory[at..at + 4].try_into().unwrap());
+    assert!(word(0x2000) >= 3 && word(0x3000) != 0, "{}", word(0x2000));
+    assert!(plain.stops()[0].parked > 100 || each.stops()[0].parked > 100);
+}
