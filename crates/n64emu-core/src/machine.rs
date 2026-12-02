@@ -103,8 +103,6 @@ impl<P: Parts> Machine<P> {
         self.bus.rcp.memory.error().map_or(Ok(()), |why| Err(why.into()))
     }
 
-    /// **The processor runs up to the next event, and then everything that is due then happens.** Nothing runs up to
-    /// the processor's own time, which can be later: it can still have writes to do before that.
     /// The processor runs up to the next stop ([`Processor::run`]), and the call is counted while the counters are on.
     pub(crate) fn run_processor(&mut self) {
         if self.bus.rcp.calls.is_none() {
@@ -118,6 +116,8 @@ impl<P: Parts> Machine<P> {
         }
     }
 
+    /// **The processor runs up to the next event, and then everything that is due then happens.** Nothing runs up to
+    /// the processor's own time, which can be later: it can still have writes to do before that.
     pub(crate) fn step(&mut self) {
         self.run_processor();
         // A wait holds only for the pins that the processor saw. They can have changed after it returned, as at an event that came at its
