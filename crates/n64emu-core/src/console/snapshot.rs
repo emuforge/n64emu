@@ -6,7 +6,7 @@
 
 use super::Console;
 use crate::{
-    parts::{Kept, Processor, Rdp, Rsp},
+    parts::{Kept, Rdp, Rsp},
     time::PROCESSOR,
 };
 use forge_state::{StateIo, Stateful};
@@ -141,7 +141,7 @@ impl Console {
         }
         while !machine.processor.arrived && machine.processor.processor.now() < cycles {
             let before = machine.processor.processor.now();
-            machine.processor.run(&mut machine.bus);
+            machine.run_processor();
             if machine.processor.arrived {
                 machine.bus.advance(machine.processor.processor.now() * PROCESSOR);
                 break;

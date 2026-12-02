@@ -1451,6 +1451,7 @@ version = "0.1.0"
 dependencies = [
  "forge-state",
  "n64-cart",
+ "n64-jit",
  "n64-pif",
  "n64-rdp",
  "n64-rsp",
