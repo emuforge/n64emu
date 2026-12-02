@@ -78,8 +78,7 @@ impl Rsp {
             }
             self.finish_row(bus);
         }
-        self.cache.dpc_slack = bus.dpc_write_slack();
-        self.cache.dma_slack = bus.dma_start_slack();
+        self.cache.set_slack(bus.dpc_write_slack(), bus.dma_start_slack());
         self.look_ahead();
     }
 

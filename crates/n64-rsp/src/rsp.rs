@@ -161,11 +161,16 @@ impl Rsp {
         let dma = (into_imem(self.dma.busy, &self.dma.current)
             || into_imem(self.dma.full, &self.dma.pending))
         .then_some(self.dma.due);
+        let straight = usize::from(self.scalar.next_pc >> 2) % 1024
+            == (usize::from(self.scalar.pc >> 2) + 1) % 1024;
         let (program, kind) = if let Some(until) = self.waits_until() {
             (until, 3)
         } else if !self.cache.is_ready() {
             // While nothing is known, it is the next step.
             (Some(self.clock), 5)
+        } else if !COUNTED && straight {
+            let cycles = self.cache.signal_cycles(self.scalar.pc, &self.scalar.r);
+            ((cycles != u32::MAX).then(|| self.clock.saturating_add(u64::from(cycles))), 0)
         } else {
             let times = self.signal_times();
             let time = times[0].min(times[1]).min(times[2]);

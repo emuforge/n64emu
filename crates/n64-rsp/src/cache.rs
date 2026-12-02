@@ -31,6 +31,8 @@ pub(crate) struct Cache {
     jump: Box<[u16; COUNT]>,
     /// The scalar registers that those instructions in between may write.
     jump_writes: Box<[u32; COUNT]>,
+    /// What [`Cache::signal_cycles`] needs of each instruction, found from the tables and the slack in one place.
+    ahead: Box<[Ahead; COUNT]>,
     /// For developers: how often each kind of instruction was the bound of [`Rsp::next_signal`](crate::Rsp::next_signal) at a stop.
     pub(crate) bounds: [u64; 6],
     /// Whether IMEM changed after `quiet` was found.
@@ -46,6 +48,7 @@ impl Default for Cache {
             quiet: Box::new([0; COUNT]),
             halt: Box::new([0; COUNT]),
             jump: Box::new([NEVER; COUNT]),
+            ahead: Box::new([Ahead::default(); COUNT]),
             jump_writes: Box::new([0; COUNT]),
             dpc: Box::new([0; COUNT]),
             dma: Box::new([0; COUNT]),
@@ -75,6 +78,22 @@ impl core::fmt::Debug for Cache {
 fn word(imem: &Memory, index: usize) -> u32 {
     let at = index % COUNT * 4;
     u32::from_be_bytes([imem[at], imem[at + 1], imem[at + 2], imem[at + 3]])
+}
+
+/// For one instruction: at least how many cycles come before a signal, with the slack ([`Rsp::next_signal`](crate::Rsp::next_signal)),
+/// and what is needed to follow a jump to an address in a register from it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ahead {
+    /// The cycles, as the tables say. `u32::MAX` is never.
+    cycles: u32,
+    /// The same, but only for signals before the jump's target: on the straight way to it, or in its delay slot.
+    before_jump: u32,
+    /// What may be written before the jump.
+    writes: u32,
+    /// How many instructions come before the jump, or [`NEVER`].
+    jump: u16,
+    /// The jump's register.
+    rs: u8,
 }
 
 /// Which instructions a table is about.
@@ -208,6 +227,66 @@ impl Cache {
             };
             self.jump[index] = jump;
             self.jump_writes[index] = writes;
+        }
+        self.find_ahead();
+    }
+
+    /// Sets the slack, and finds [`Cache::ahead`] again if it changed.
+    #[inline]
+    pub(crate) fn set_slack(&mut self, dpc: u64, dma: u64) {
+        if (dpc, dma) != (self.dpc_slack, self.dma_slack) {
+            (self.dpc_slack, self.dma_slack) = (dpc, dma);
+            if !self.stale {
+                self.find_ahead();
+            }
+        }
+    }
+
+    /// Finds [`Cache::ahead`] from the tables and the slack.
+    fn find_ahead(&mut self) {
+        let slack = [0, self.dpc_slack, self.dma_slack]
+            .map(|slack| u32::try_from(slack).unwrap_or(u32::MAX - 1));
+        for index in 0..COUNT {
+            let quiet = [self.halt[index], self.dpc[index], self.dma[index]];
+            let jump = self.jump[index];
+            let mut ahead = Ahead {
+                cycles: u32::MAX,
+                before_jump: u32::MAX,
+                writes: self.jump_writes[index],
+                jump,
+                rs: 0,
+            };
+            if jump != NEVER {
+                ahead.rs =
+                    (self.decoded[(index + usize::from(jump)) % COUNT].word >> 21 & 31) as u8;
+            }
+            for (quiet, slack) in quiet.into_iter().zip(slack) {
+                if quiet == NEVER {
+                    continue;
+                }
+                let cycles = (u32::from(quiet) / 2).saturating_add(slack).min(u32::MAX - 1);
+                ahead.cycles = ahead.cycles.min(cycles);
+                if jump == NEVER || quiet < jump + 2 {
+                    ahead.before_jump = ahead.before_jump.min(cycles);
+                }
+            }
+            self.ahead[index] = ahead;
+        }
+    }
+
+    /// **At least how many cycles come from `pc` on before a signal,** with the slack, as [`Rsp::next_signal`](crate::Rsp::next_signal)
+    /// counts them, or `u32::MAX` for never. Not in a delay slot, and only while [`Cache::is_ready`]. Where the program goes on straight to a
+    /// jump to an address in a register that nothing in between writes, it follows the jump to `registers[rs]`, and counts at least
+    /// half of the instructions up to there and what the target has. That is never later than counting them together.
+    #[inline]
+    pub(crate) fn signal_cycles(&self, pc: u16, registers: &[u32; 32]) -> u32 {
+        let ahead = &self.ahead[usize::from(pc >> 2) % COUNT];
+        if ahead.jump != NEVER && ahead.writes & 1 << ahead.rs == 0 {
+            let target = &self.ahead[(registers[usize::from(ahead.rs)] >> 2) as usize % COUNT];
+            let through = (u32::from(ahead.jump) + 2) / 2;
+            ahead.before_jump.min(target.cycles.saturating_add(through))
+        } else {
+            ahead.cycles
         }
     }
 
