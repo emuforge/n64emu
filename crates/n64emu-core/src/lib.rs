@@ -29,6 +29,8 @@ mod mi;
 mod no_rdp;
 mod parts;
 mod pi;
+#[doc(hidden)]
+pub mod programs;
 mod rcp;
 mod rdram;
 mod settings;

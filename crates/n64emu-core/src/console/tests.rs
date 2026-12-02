@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     LocalTime,
+    programs::{NOP, ZERO, beq, end_boot, file, store},
     settings::{CIC, SAVE},
-    tests::assembler::{NOP, ZERO, beq, end_boot, file, store},
 };
 
 const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];

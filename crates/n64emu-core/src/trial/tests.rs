@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::assembler::{
+use crate::programs::{
     BREAK, ERET, K0, NOP, T0, T1, T2, T3, ZERO, addiu, addu, beq, bne, end_boot, file, lui, lw,
     mfc0, mtc0, ori, rom, set, store,
 };
@@ -110,7 +110,7 @@ fn handler(clear: &[u32]) -> Vec<u32> {
     let mut body = [
         &set(K0, MEMORY + 0x2000)[..],
         &[lw(T2, 0, K0), addiu(T2, T2, 1)],
-        &[crate::tests::assembler::sw(T2, 0, K0)],
+        &[crate::programs::sw(T2, 0, K0)],
         clear,
         &[addiu(T3, ZERO, 4), bne(T2, T3, 6), NOP],
     ]
@@ -192,7 +192,7 @@ fn a_loop_that_the_rsp_ends_is_never_taken_for_one_that_cannot_end() {
         bne(T0, ZERO, -2),
         NOP,
         addiu(T1, ZERO, 1),
-        crate::tests::assembler::sw(T1, 0xF00, ZERO),
+        crate::programs::sw(T1, 0xF00, ZERO),
         BREAK,
         NOP,
     ];
@@ -232,7 +232,7 @@ fn a_loop_that_ends_by_itself_is_never_taken_for_one_that_cannot_end() {
     let mut stores = set(T0, DMEM + 0xF00).to_vec();
     stores.extend(set(T3, 900_000));
     stores.extend([lw(T1, 0, T0), addiu(T1, T1, 1)]);
-    stores.extend([crate::tests::assembler::sw(T1, 0, T0), bne(T1, T3, -4), NOP]);
+    stores.extend([crate::programs::sw(T1, 0, T0), bne(T1, T3, -4), NOP]);
     let (result, frames) = end(&then(&[&stores]));
     assert!(result == Trial::Passed && frames > 3, "{result:?} {frames}");
 }
