@@ -1,5 +1,6 @@
-//! **The real parts, each behind its trait in [`crate::parts`],** and how a console is made of them. The RDP is not there yet, so
-//! [`NoRdp`] is in its place.
+//! **The real parts, each behind its trait in [`crate::parts`],** and how a console is made of them. The RDP is `n64-rdp`
+//! ([`RealRdp`]). The trials that find the security chip use [`NoRdp`], and so do the core's own tests that are not about the RDP, so that
+//! they need no GPU.
 
 use std::{marker::PhantomData, sync::Arc};
 
@@ -15,7 +16,7 @@ use n64_vr4300::Vr4300;
 pub use n64_pif::boot::Unknown;
 
 use crate::{
-    BUTTONS, Counter, Options, Pad, Pak, Region, StartError,
+    BUTTONS, Counter, Graphics, Options, Pad, Pak, Region, StartError,
     bus::{self, Bus},
     console::Save,
     machine::Set,
@@ -23,6 +24,7 @@ use crate::{
     parts::{self, Boot, Cartridge, Parts, Pif, PifEvent, Processor, Rdp, Rsp, RspBus, RspCounts},
     pi::Domain,
     rcp::Rcp,
+    real_rdp::{self, RealRdp},
     settings::{CIC, SAVE},
     trial,
 };
@@ -39,7 +41,29 @@ impl<D: Rdp> Parts for Real<D> {
 }
 
 /// The one that a front end gets.
+#[cfg(not(test))]
+pub(crate) type Joined = Real<RealRdp>;
+/// **The core's own tests have the stand-in,** so that they need no GPU. Those of the real RDP make it with [`start`] themselves.
+#[cfg(test)]
 pub(crate) type Joined = Real<NoRdp>;
+
+/// An RDP that a console can be made with.
+pub(crate) trait MadeRdp: Rdp + Sized {
+    /// It is made with this much memory, on the GPU that the option names.
+    fn make(graphics: &Graphics, size: u32) -> Result<Self, String>;
+}
+
+impl MadeRdp for NoRdp {
+    fn make(_: &Graphics, size: u32) -> Result<Self, String> {
+        Ok(Self::new(size))
+    }
+}
+
+impl MadeRdp for RealRdp {
+    fn make(graphics: &Graphics, size: u32) -> Result<Self, String> {
+        Self::new(real_rdp::open(graphics)?, size)
+    }
+}
 
 // How a console is made
 
@@ -93,15 +117,23 @@ pub(crate) fn boot(begin: &Begin) -> Boot {
 }
 
 /// What [`start`] gives.
-pub(crate) struct Start {
-    pub(crate) set: Set<Joined>,
+pub(crate) struct Start<D: Rdp = <Joined as Parts>::Rdp> {
+    pub(crate) set: Set<Real<D>>,
     pub(crate) cic: Cic,
     pub(crate) by: ChosenBy,
     pub(crate) kept: Option<KeptCic>,
 }
 
-/// Opens a game, reads what was kept, finds out which security chip it has, and makes the parts.
+/// Opens a game, reads what was kept, opens the GPU, finds out which security chip it has, and makes the parts.
 pub(crate) fn start(game: &[u8], options: &Options) -> Result<Start, StartError> {
+    start_with(game, options)
+}
+
+/// The same, with this RDP.
+pub(crate) fn start_with<D: MadeRdp>(
+    game: &[u8],
+    options: &Options,
+) -> Result<Start<D>, StartError> {
     let rom = Rom::from_file(game.to_vec()).map_err(|why| StartError::Game(why.0))?;
     let rom = Arc::new(rom);
     let region = options.region().unwrap_or_else(|| boot::Region::auto(rom.region_letter()).into());
@@ -115,6 +147,8 @@ pub(crate) fn start(game: &[u8], options: &Options) -> Result<Start, StartError>
         cartridge.load_battery(&save.cartridge).map_err(StartError::Save)?;
         pif.load_battery(&save.joybus).map_err(StartError::Save)?;
     }
+    // Before the trials, which can take seconds, so that a GPU that cannot be used is said at once
+    let rdp = D::make(&options.graphics, size).map_err(StartError::Graphics)?;
     cartridge.set_choice(save_kind(options.value(SAVE)));
     let setup = n64_cart::setup(&cartridge, found(pif.eeprom_found()));
 
@@ -142,7 +176,7 @@ pub(crate) fn start(game: &[u8], options: &Options) -> Result<Start, StartError>
     let set = Set {
         processor: Cpu::default(),
         rsp: RealRsp::new(),
-        rdp: NoRdp::new(size),
+        rdp,
         cartridge,
         pif,
         region,

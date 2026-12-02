@@ -1,6 +1,6 @@
 [package]
 name = "n64emu-dev"
-description = "Runs n64emu's core for developers, without a picture: how a game starts, what the RCP does, and hashes of each frame."
+description = "Runs n64emu's core for developers, without a window: how a game starts, what the RCP does, and hashes of each frame."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

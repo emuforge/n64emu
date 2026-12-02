@@ -1,0 +1,4 @@
+# The releases that the lab runs (forge-sweep's games.rs has the format). What identifies a
+# cartridge is the SHA-1 of its data in the console's byte order, whatever the file's order was
+# (`n64emu-lab identify FILE`). Retail games only (the harness's guides/rules.md). It has no game data.
+# It is empty until the list is made from the owner's files.

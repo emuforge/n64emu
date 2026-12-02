@@ -33,6 +33,7 @@ mod pi;
 pub mod programs;
 mod rcp;
 mod rdram;
+mod real_rdp;
 mod settings;
 mod si;
 #[cfg(test)]
@@ -53,6 +54,7 @@ pub use console::{
 pub use joined::{Exception, Unknown};
 pub use parts::RspCounts;
 pub use rdram::ChipState;
+pub use real_rdp::{GraphicsDevice, graphics_devices};
 pub use settings::{BUTTONS, Button, SETTINGS, STICK, Setting};
 pub use weaver::Weaver;
 
