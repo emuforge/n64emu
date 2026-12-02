@@ -2,7 +2,7 @@
 # Builds one of our measurement programs into a ROM that boots on a console and in emulators, with tools that need
 # no N64 toolchain: clang and ld.lld (LLVM 19) for MIPS III, big-endian, and python3.
 #
-#   tools/console/build.sh [PROGRAM]       PROGRAM is m1 (the default); writes target/console/PROGRAM.z64
+#   tools/console/build.sh [PROGRAM]       PROGRAM is m1 (the default) or m2; writes target/console/PROGRAM.z64
 #
 # The ROM is libdragon's own IPL3 (Unlicense, prebuilt and signed for CIC 6102 by libdragon), followed by our ELF
 # file at a 256-byte boundary, as libdragon's boot/README.md says. The IPL3 is not in this repository: it is read from
@@ -35,17 +35,19 @@ mkdir -p "$out/$program"
 flags=(--target=mips-unknown-none-elf -march=mips3 -mabi=32 -EB -mno-abicalls -fno-pic -G0 -msoft-float
   -ffreestanding -fno-builtin -fomit-frame-pointer -O2 -Wall -Wextra -Werror)
 objects=()
-for source in start.S timing.S lib.c "$program.c"; do
-  object="$out/$program/${source%.*}.o"
+sources=(start.S timing.S lib.c "$program.c")
+[[ -f "$here/$program.S" ]] && sources+=("$program.S")
+for source in "${sources[@]}"; do
+  object="$out/$program/${source/./_}.o"
   "$clang" "${flags[@]}" -c "$here/$source" -o "$object"
   objects+=("$object")
 done
 elf="$out/$program/$program.elf"
 "$lld" -EB -T "$here/n64.ld" --no-check-sections -o "$elf" "${objects[@]}"
 
-# The FPU is used only by read_fcr0 (CFC1). Any other FPU instruction means that the compiler used the FPU on its own
-# (lib.h says when that was seen), and the program is refused.
-if "$objdump" -d --no-show-raw-insn "$elf" | grep -E $'\t(d?mfc1|d?mtc1|lwc1|swc1|ldc1|sdc1|ctc1|[a-z.]+\\.[sd])\t' ; then
+# Code compiled from C must not use the FPU: if it does, the compiler used it on its own (lib.h says when that was
+# seen), and the program is refused. Assembly (.S) uses the FPU only where a program measures it.
+if "$objdump" -d --no-show-raw-insn "$out/$program/lib_c.o" "$out/$program/${program}_c.o" | grep -E $'\t(d?mfc1|d?mtc1|lwc1|swc1|ldc1|sdc1|ctc1|[a-z.]+\\.[sd])\t' ; then
   echo "build: the program uses the FPU (above): avoid 64-bit and floating-point types in C" >&2
   exit 1
 fi

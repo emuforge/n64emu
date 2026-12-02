@@ -41,7 +41,7 @@ void pi_write(u32 physical, u32 value);
 
 /* The record that a program reports: 32-bit words, shown as lines of text with checksums (see record.c and
    tools/console/decode.py, which reads them back). */
-#define RECORD_MAX 96
+#define RECORD_MAX 320
 struct record {
     u32 words[RECORD_MAX];
     u32 count;
@@ -54,6 +54,10 @@ u32 record_text(const struct record *record, const char *title, char *text, u32 
 void screen_start(u32 tv_type);
 /* Draws the lines of `text` (only 0-9, A-F, space and newline are drawn; other lines are left out). */
 void screen_text(const char *text);
+/* The same for a long text, a page at a time: clears the screen and draws page `page` (from 0) of the drawable
+   lines, SCREEN_LINES of them. Returns how many pages there are. */
+#define SCREEN_LINES 16
+u32 screen_text_page(const char *text, u32 page);
 
 /* Sends text to the computer: over SummerCart64's USB when that cart answers, else to the IS-Viewer buffer for
    emulators. Returns 1 when it went over SummerCart64's USB. */
