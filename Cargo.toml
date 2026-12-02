@@ -22,6 +22,8 @@ n64-cart = { path = "crates/n64-cart" }
 n64-fpu = { path = "crates/n64-fpu" }
 n64-pif = { path = "crates/n64-pif" }
 n64-vr4300 = { path = "crates/n64-vr4300" }
+# The recompiler, which is experimental and off by default (Cranelift, Apache-2.0 WITH LLVM-exception).
+n64-vr4300-jit = { path = "crates/n64-vr4300-jit" }
 n64-rsp = { path = "crates/n64-rsp" }
 n64-rdp = { path = "crates/n64-rdp" }
 

@@ -199,3 +199,45 @@ impl Vr4300 {
         DataCache::line(address)
     }
 }
+
+impl Vr4300 {
+    /// **For developers:** what differs between two processors, part by part, with the small parts written out. Empty if they are the same.
+    #[must_use]
+    pub fn differences(&self, other: &Self) -> String {
+        let mut out = String::new();
+        let mut part = |name: &str, differs: bool, show: &dyn Fn() -> String| {
+            if differs {
+                out.push_str(&format!("{name}: {}\n", show()));
+            }
+        };
+        part("now", self.now != other.now, &|| format!("{} and {}", self.now, other.now));
+        part("instructions", self.instructions != other.instructions, &|| {
+            format!("{} and {}", self.instructions, other.instructions)
+        });
+        part("pipe", self.pipe != other.pipe, &|| format!("{:?}\nand {:?}", self.pipe, other.pipe));
+        part("registers", self.registers != other.registers, &|| {
+            let mut text = String::new();
+            for number in 0..32 {
+                let (a, b) = (self.registers.general[number], other.registers.general[number]);
+                if a != b {
+                    text.push_str(&format!("r{number} {a:X} and {b:X}; "));
+                }
+            }
+            format!("{text} hi/lo {:X?} and {:X?}", self.hi_lo(), other.hi_lo())
+        });
+        part("cop0", self.cop0 != other.cop0, &|| format!("{:?}\nand {:?}", self.cop0, other.cop0));
+        part("cop1", self.cop1 != other.cop1, &|| format!("{:?}\nand {:?}", self.cop1, other.cop1));
+        part("buffer", self.buffer != other.buffer, &|| {
+            format!("{:?}\nand {:?}", self.buffer, other.buffer)
+        });
+        part(
+            "flags",
+            (self.is_stopped, self.has_nmi) != (other.is_stopped, other.has_nmi),
+            &|| "is_stopped or has_nmi".into(),
+        );
+        part("tlb", self.tlb != other.tlb, &|| "the TLB".into());
+        part("data", self.data != other.data, &|| "the data cache".into());
+        part("code", self.code != other.code, &|| "the instruction cache".into());
+        out
+    }
+}

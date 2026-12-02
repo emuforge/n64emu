@@ -43,10 +43,10 @@ mod processor;
 pub mod recompile;
 mod space;
 mod state;
-#[cfg(test)]
-mod tests;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
+#[cfg(test)]
+mod tests;
 mod timing;
 mod tlb;
 mod wait;
