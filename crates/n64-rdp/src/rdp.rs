@@ -343,6 +343,13 @@ impl Rdp {
     pub fn copy_all(&mut self, all: bool) {
         self.renderer.copy_all = all;
     }
+
+    /// For tests: fills each buffer that holds only the work of one batch or one picture with `value` before it. A result that changes with it
+    /// read something that the batch or the picture did not write.
+    #[doc(hidden)]
+    pub fn poison(&mut self, value: Option<u32>) {
+        self.renderer.poison = value;
+    }
 }
 
 #[cfg(test)]

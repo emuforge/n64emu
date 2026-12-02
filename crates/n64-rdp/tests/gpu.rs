@@ -130,7 +130,7 @@ fn each_scene_gives_the_same_when_only_the_pending_pages_are_copied() {
             continue;
         }
         for (name, kind, gpu) in &gpus {
-            if scene.name.starts_with("wild") && !device::random_allowed(*kind) {
+            if scene.name.starts_with("wild") && !device::random_allowed(*kind, name) {
                 println!(
                     "{} was not run on {name}: random commands are for a CPU device only",
                     scene.name
@@ -515,7 +515,7 @@ fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
         .expect("N64_RDP_SEED is a number");
     let mut ran = 0;
     for (name, kind, gpu) in gpus() {
-        if !device::random_allowed(kind) {
+        if !device::random_allowed(kind, &name) {
             println!("not run on {name}: random commands are for a CPU device only");
             continue;
         }
@@ -556,7 +556,7 @@ fn look_at_one_seed() {
     let until = number("N64_RDP_UNTIL").unwrap_or(commands.len() as u64) as usize;
     let list: Vec<u64> = commands[..until.min(commands.len())].concat();
     for (name, kind, gpu) in gpus() {
-        if !device::random_allowed(kind) {
+        if !device::random_allowed(kind, &name) {
             continue;
         }
         let mut results: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -592,7 +592,7 @@ fn look_at_one_seed() {
 #[test]
 fn each_picture_is_the_same_twice() {
     for (name, kind, gpu) in gpus() {
-        if !device::random_allowed(kind) {
+        if !device::random_allowed(kind, &name) {
             println!("not run on {name}: the VI's registers here are random");
             continue;
         }
@@ -698,5 +698,92 @@ fn a_front_end_s_own_device_draws_the_same_and_stays_the_front_end_s() {
         device.device_wait_idle().unwrap();
         device.destroy_device(None);
         instance.destroy_instance(None);
+    }
+}
+
+/// The bytes of an image after `list`, with each kind of poison: a value that every buffer for the work of one batch has before it.
+fn with_poisons(gpu: &Gpu, list: &[u64], setup: &dyn Fn(&mut n64_rdp::Rdram)) -> Vec<Vec<u8>> {
+    [None, Some(0), Some(u32::MAX), Some(0x5A5A_A5A5)]
+        .into_iter()
+        .map(|poison| {
+            let (mut rdp, mut memory) = Rdp::new(gpu, 0x40_0000).unwrap();
+            rdp.poison(poison);
+            setup(&mut memory);
+            rdp.commands(list, &mut memory).unwrap();
+            rdp.finish(&mut memory).unwrap();
+            memory.bytes().to_vec()
+        })
+        .collect()
+}
+
+#[test]
+fn a_primitive_on_all_1024_lines_looks_only_at_lines_that_its_batch_worked_out() {
+    for (name, kind, gpu) in gpus() {
+        if !device::random_allowed(kind, &name) {
+            continue;
+        }
+        let mut r = lists::Random(11);
+        let texture = r.bytes(32 * 32 * 2);
+        let mut list = List::default();
+        list.texture_image(0, 2, 32, 0x10_0000);
+        list.tile(7, [0, 2], 8, 0, 0, [0; 4], [0; 4]);
+        list.tile_area(0x34, 7, [0, 0, 31 * 4, 31 * 4]).pipe_sync();
+        list.tile(0, [0, 2], 8, 0, 0, [0, 0, 5, 0], [0, 0, 5, 0]);
+        list.tile_area(0x32, 0, [0, 0, 31 * 4, 31 * 4]);
+        list.color_image(0, 2, 32, 0x20_0000).depth_image(0x30_0000);
+        // The scissor box ends after line 1,023, so the rectangle has all 1,024 lines.
+        list.scissor(0, 0, 32 * 4, 0xFFF, 0, 0);
+        // One cycle, whose combiner uses texel 1: that is the texel of the next pixel, and at the end of a line, of the next line.
+        list.modes(&Modes::default()).primitive(0, 0, u32::MAX);
+        list.combine_as([2, 15, 3, 7], [2, 7, 3, 7]);
+        // It ends in the middle of pixel 16, which is the last one on each line and is drawn.
+        list.texture_rectangle(false, 0, [0, 0, 16 * 4 + 2, 0xFFF], [0, 0], [3 << 10, 1 << 10]);
+        list.sync_full();
+        let results = with_poisons(&gpu, &list.words, &|memory| {
+            memory.write(0x10_0000..0x10_0800).copy_from_slice(&texture);
+        });
+        let image = 0x20_0000..0x20_0000 + 32 * 1024 * 2;
+        let last = 0x20_0000 + (1023 * 32 + 16) * 2;
+        assert_ne!(results[0][last..last + 2], [0, 0], "{name}: the last pixel was not drawn");
+        for (i, result) in results.iter().enumerate() {
+            let differ: Vec<usize> =
+                image.clone().filter(|at| result[*at] != results[0][*at]).collect();
+            assert!(
+                differ.is_empty(),
+                "{name}: poison {i} changed {} bytes from {:#x?}",
+                differ.len(),
+                differ.first()
+            );
+        }
+    }
+}
+
+#[test]
+fn color_and_depth_at_one_address_with_8_bit_pixels_read_memory_as_it_was_before_the_batch() {
+    for (name, kind, gpu) in gpus() {
+        if !device::random_allowed(kind, &name) {
+            continue;
+        }
+        let (width, rows) = (640, 100);
+        let mut list = List::default();
+        // A pixel's depth is in the color of two other pixels, which the same rectangle draws.
+        list.color_image(4, 1, width, 0x20_0000).depth_image(0x20_0000);
+        list.scissor(0, 0, width * 4, rows * 4, 0, 0);
+        list.modes(&Modes { z_compare: 1, z_primitive: 1, ..Modes::default() });
+        list.primitive_depth(0x1000, 1).push(0x3C << 56);
+        list.fill_rectangle(0, 0, width * 4, rows * 4).sync_full();
+        for _ in 0..8 {
+            let results = with_poisons(&gpu, &list.words, &|memory| {
+                // Depth there is the largest that there is, so that every pixel passes.
+                memory.write(0x20_0000..0x24_0000).fill(0xFF);
+                memory.write_ninth(0x20_0000 / 8..0x24_0000 / 8).fill(0xFF);
+            });
+            for result in &results {
+                let image = &result[0x20_0000..][..(width * rows) as usize];
+                // The rectangle has all 100 lines, as it is drawn in one cycle.
+                let drawn = image.iter().filter(|byte| **byte == 0).count();
+                assert_eq!(drawn, image.len(), "{name}: some pixels failed their depth test");
+            }
+        }
     }
 }

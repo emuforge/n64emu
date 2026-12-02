@@ -739,6 +739,11 @@ impl Recorder {
 
     /// Fills a whole buffer with zeros.
     pub(crate) fn clear(&mut self, buffer: &Arc<Buffer>) -> Result<(), Error> {
+        self.fill(buffer, 0)
+    }
+
+    /// Sets each 32-bit number of a whole buffer to `value`.
+    pub(crate) fn fill(&mut self, buffer: &Arc<Buffer>, value: u32) -> Result<(), Error> {
         self.keep(buffer)?;
         // SAFETY: the buffer is this device's and is kept. With its whole size, what is left past a multiple of 4 is not touched.
         unsafe {
@@ -747,7 +752,7 @@ impl Recorder {
                 buffer.buffer,
                 0,
                 vk::WHOLE_SIZE,
-                0,
+                value,
             )
         };
         Ok(())

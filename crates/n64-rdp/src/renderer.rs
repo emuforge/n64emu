@@ -160,6 +160,9 @@ pub(crate) struct Renderer {
     submitted: Vec<Submitted>,
     /// For tests: copies all of RDRAM each time, and not only what is needed.
     pub(crate) copy_all: bool,
+    /// For tests: a number that every buffer for the work of one batch or picture is filled with before it, so that a value that the
+    /// batch reads without having written it shows.
+    pub(crate) poison: Option<u32>,
 }
 
 /// The shader that finds the squares of the primitives. `limit` is how many squares it can take.
@@ -236,6 +239,7 @@ impl Renderer {
             primitives: 0,
             submitted: Vec::new(),
             copy_all: false,
+            poison: None,
         };
         renderer.begin()?;
         Ok(renderer)
@@ -430,6 +434,7 @@ impl Renderer {
         }
 
         let mut recorder = self.recorder()?;
+        self.fill_with_poison(&mut recorder)?;
         let buffer = self.data.clone();
         self.copy_up(&mut recorder, &upload, &data, &buffer)?;
         let part = |i: usize| Part(&buffer, places[i].clone());
@@ -516,12 +521,20 @@ impl Renderer {
             }
             recorder.barrier();
 
-            let before = if batch.overlaps() {
+            // Pass 1 reads memory as it was before the batch, and writes only color. Pass 2 does the same, and writes only depth.
+            let passes: &[u32] = if batch.overlaps() {
+                &[1, 2]
+            } else if target.same_address_other_size() {
+                // Depth is not written, as it is in the color.
+                &[1]
+            } else {
+                &[0]
+            };
+            let before = if passes[0] != 0 {
                 self.copy_before(&mut recorder, &drawn_pages)?
             } else {
                 [self.rdram.clone(), self.hidden.clone()]
             };
-            let passes: &[u32] = if batch.overlaps() { &[1, 2] } else { &[0] };
             let pipelines = passes
                 .iter()
                 .map(|pass| self.blender(target, *pass))
@@ -582,6 +595,32 @@ impl Renderer {
         if self.batches >= MOST_BATCHES || self.primitives >= MOST_PRIMITIVES {
             self.submit()?;
         }
+        Ok(())
+    }
+
+    /// For tests: fills the buffers that only hold the work of one batch, if [`Renderer::poison`] says so. RDRAM, its ninth bits, TMEM and the
+    /// counts of work are what the batch starts from, and are left alone.
+    fn fill_with_poison(&self, recorder: &mut Recorder) -> Result<(), Error> {
+        let Some(value) = self.poison else { return Ok(()) };
+        for buffer in [
+            &self.tmem_after,
+            &self.spans,
+            &self.bins,
+            &self.bins_coarse,
+            &self.offsets,
+            &self.work,
+            &self.color,
+            &self.depth,
+            &self.alpha,
+            &self.coverage,
+            &self.data,
+        ]
+        .into_iter()
+        .chain(self.before.iter().flatten())
+        {
+            recorder.fill(buffer, value)?;
+        }
+        recorder.barrier();
         Ok(())
     }
 
