@@ -77,4 +77,4 @@ gained from studying the reference implementation". Its overall rendering archit
 
 ## License
 
-n64emu's own code here is MPL-2.0 (`COPYING` of the repository), and what was ported is MIT.
+n64emu's own files here are MPL-2.0 (`COPYING` of the repository). **A file that carries paraLLEl-RDP's notice is MIT as a whole,** with n64emu's changes in it.
