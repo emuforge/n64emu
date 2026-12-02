@@ -1,8 +1,12 @@
-# n64emu
+<p align="center">
+  <img src="assets/logo/n64emu-text.svg" alt="n64emu" width="420">
+</p>
 
-A Nintendo 64 emulator core in Rust, part of [emuforge](https://emuforge.org).
-
-It has only just been started: `docs/status.md` says what works.
+A Nintendo 64 emulator core in Rust, part of [emuforge](https://emuforge.org). It is our own
+implementation, written from scratch from public documentation and tests, with two parts that are
+ported and credited: the RDP, from paraLLEl-RDP, and the RSP, from ares (`ATTRIBUTION.md`). **A game
+is all you need:** n64emu never requires a BIOS, boot ROM or firmware. It is new, and
+`docs/status.md` says what works.
 
 - **Documentation:** <https://emuforge.org/emulators/n64emu/docs/>
 - **What games do on it:** <https://emuforge.org/emulators/n64emu/compatibility/>
@@ -12,4 +16,10 @@ It has only just been started: `docs/status.md` says what works.
 n64emu builds on the work of others, which `ATTRIBUTION.md` credits. You need your
 own games. None are here, and please do not ask for any.
 
-MPL-2.0 (`COPYING`). Two crates also have parts under the MIT and ISC licenses, as `ATTRIBUTION.md` says.
+## License
+
+| | |
+|---|---|
+| **The code here** | the Mozilla Public License 2.0 (`COPYING`). It is our own implementation, written from public documentation and tests, but for the parts that are ported. The core and its crates can be used by others under these terms. [forge](https://github.com/emuforge/forge), which the app and the lab also have, is MPL-2.0 too |
+| **The ported parts** | `crates/n64-rdp` also has code under the MIT license, and `crates/n64-rsp` and `crates/n64-rsp-jit` code under the ISC license. Their own `ATTRIBUTION.md` files and license files have the notices |
+| **Other crates that it is built with** | under licenses that allow this, which `deny.toml` lists and `cargo deny check` checks. Among them is Cranelift (Apache-2.0 WITH LLVM-exception), which the RSP's recompiler uses |
