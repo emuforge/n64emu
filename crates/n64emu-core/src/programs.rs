@@ -107,6 +107,31 @@ pub fn copy(address: u32, words: &[u32]) -> Vec<u32> {
     words.iter().zip(0u32..).flat_map(|(&word, n)| store(address + n * 4, word)).collect()
 }
 
+/// **Sets up the memory's chips, as n64brew's RDRAM page lists the steps** (its "Initialization Sequence", which the project's owner
+/// allowed), but for finding the current: each chip gets one that works. It is for 4 MiB, with two chips. A game's own boot code does this
+/// itself.
+pub fn set_up_memory() -> Vec<u32> {
+    const MI_MODE: u32 = 0xA430_0000;
+    const ALL: u32 = 0xA3F8_0000;
+    // The Delay of all of them, which needs a write of 16 bytes and its halves the other way round
+    let mut words = store(MI_MODE, 0x10F);
+    words.extend(store(ALL + 0x08, 0x1808_2838));
+    // DeviceId and Mode are at 4 in their 8 bytes, which needs the upper mode
+    words.extend(store(MI_MODE, 0x2000));
+    words.extend(store(ALL + 0x04, 0x8000_0000));
+    for chip in 0..2 {
+        // The first one that is off answers at the place where all of them are, and goes to its own. Then it is turned on.
+        words.extend(store(0xA3F0_8004, chip << 27));
+        let place = 0xA3F0_0000 + (chip * 2 << 10);
+        // Its current is set automatically, at 32 of 63
+        words.extend(store(place + 0x0C, 0xC640_C0C0));
+    }
+    words.extend(store(MI_MODE, 0x1000));
+    // Refresh, as the page has it at its end
+    words.extend(store(0xA470_0010, 0x6_3634));
+    words
+}
+
 /// What the RSP does in [`rsp_rounds`]: it adds up the first 256 bytes of DMEM, puts the sum at 800h, and stops with an interrupt.
 const RSP_SUM: [u32; 9] = [
     addiu(T0, ZERO, 0),
@@ -152,7 +177,8 @@ pub fn rsp_rounds() -> Vec<u32> {
     main.extend([ori(T0, ZERO, 0x401), mtc0(T0, 12), NOP, NOP]);
     main.extend([beq(ZERO, ZERO, -1), NOP]);
 
-    let mut boot = store(0xBFC0_07FC, 8);
+    let mut boot = set_up_memory();
+    boot.extend(store(0xBFC0_07FC, 8));
     // KSEG0 is cached (K0 is 3)
     boot.extend([mfc0(T0, 16), ori(T0, T0, 3), mtc0(T0, 16)]);
     boot.extend(copy(0xA400_1000, &RSP_SUM));

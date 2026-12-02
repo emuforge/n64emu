@@ -211,6 +211,30 @@ fn the_same_twice_gives_the_same_state_with_any_gpu_and_with_or_without_sound_an
 }
 
 #[test]
+fn an_rsp_that_runs_late_gives_the_same_as_one_that_stops_the_processor_at_each_of_its_events() {
+    let (mut late_stops, mut exact_stops) = (0, 0);
+    for seed in 1..=8 {
+        let mut late = random::<Late>(seed);
+        let mut exact = random::<Late>(seed);
+        exact.bus.exact_rsp = true;
+        exact.bus.look_at_rsp();
+        for frame in 0..6 {
+            late.run_frame(NO_PADS, true).unwrap();
+            exact.run_frame(NO_PADS, true).unwrap();
+            // The sum has the time, the value and the length of each access, and each change of the interrupt pins
+            assert_eq!(late.processor.sum, exact.processor.sum, "{seed} {frame}");
+            assert!(late.save_state().unwrap() == exact.save_state().unwrap(), "{seed} {frame}");
+            assert_eq!(late.sound(), exact.sound());
+        }
+        let rsp = |console: &Machine<With<Script, Copier, Late>>| console.stops()[0].count;
+        (late_stops, exact_stops) = (late_stops + rsp(&late), exact_stops + rsp(&exact));
+        assert!(late.bus.rcp.devices.mi.has(crate::mi::Interrupt::Sp) || late.processor.sum != 0);
+    }
+    // Rows of a DMA are no signals, and the last one is
+    assert!(exact_stops > late_stops && late_stops > 20, "{late_stops} {exact_stops}");
+}
+
+#[test]
 fn saving_loading_and_catching_up_at_any_time_change_nothing() {
     for seed in 1..=6 {
         let mut numbers = Numbers(seed * 77);
@@ -437,7 +461,7 @@ fn stops_and_counters_are_no_part_of_a_state() {
     other.load_state(&state).unwrap();
     assert!(other.stops().iter().all(|stops| stops.count == 0));
     assert!(other.save_state().unwrap() == state);
-    assert_eq!(console.counters().len(), 2);
+    assert!(console.counters().iter().any(|counter| counter.name == "blocks"));
 }
 
 #[test]

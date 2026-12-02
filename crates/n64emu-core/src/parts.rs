@@ -88,6 +88,9 @@ pub(crate) trait Rsp<P: Parts>: Kept {
     /// The first time at which [`Rsp::run_to`] can use anything of the bus, or what can be seen of it changes by itself. It can be
     /// too early, and never too late. `None` is never. It is after the last call, and every call here can change it.
     fn next_event(&self) -> Option<u64>;
+    /// The first time at which [`Rsp::run_to`] could call [`RspBus::set_interrupt`] or [`RspBus::write_dpc`]: what others can see
+    /// without an access. It is the same as [`Rsp::next_event`] or later. Too early is fine, and too late never.
+    fn next_signal(&self) -> Option<u64>;
     /// What the processor reads from 04000000 to 040BFFFF.
     fn read(&mut self, at: u64, address: u32, bus: &mut Rcp<P>) -> u32;
     /// What it writes there, with all 32 bits as they are on SysAD.

@@ -1,0 +1,16 @@
+[package]
+name = "n64emu-dev"
+description = "Runs n64emu's core for developers, without a picture: how a game starts, what the RCP does, and hashes of each frame."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+n64emu-core = { path = "../../crates/n64emu-core" }

@@ -101,6 +101,7 @@ pub(crate) fn never_goes_on(console: &mut Scratch) -> bool {
     let rcp = &console.bus.rcp;
     let idle = events.iter().all(|&event| rcp.events.time(event) == NEVER)
         && rcp.devices.dpc.next() == NEVER
+        && Rsp::<Real<NoRdp>>::next_event(&console.bus.rsp).is_none()
         && Rsp::<Real<NoRdp>>::halted(&console.bus.rsp)
         && !rcp.memory.rdp.drew()
         && rcp.devices.mi.plain();

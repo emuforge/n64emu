@@ -1,0 +1,286 @@
+//! **Runs n64emu's core for developers, and prints only numbers and states.**
+//!
+//! ```text
+//! n64emu-dev [options] GAME
+//! ```
+//!
+//! `GAME` is a file, `-` for standard input, or `program:NAME` for one of the core's own test programs (`end-boot`, `rsp-rounds`).
+//!
+//! | Option | What it does |
+//! |---|---|
+//! | `--frames N` | runs at most so many frames (600) |
+//! | `--seconds S` | and at most so many seconds of the computer's time (60) |
+//! | `--region R`, `--memory M`, `--save S`, `--cic C` | the settings of the same names, by the ids of their values |
+//! | `--unknown-register N=VALUE` | a value for a processor register at the start of the boot code that no source gives. It is for the search of what it has to be, and never a setting for players |
+//! | `--hashes` | prints the hashes of the memory, the sound and the state after each frame |
+//! | `--accesses N` | prints the first N accesses of the processor to devices and the PIF before the game ends its boot: the time, the address, the size, and whether it is a write |
+//! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size) |
+//!
+//! **It never prints a value that was read or written,** nor anything of IMEM, DMEM, the game's code or data: the core's [`Probe`] does
+//! not keep values, and this program prints only counts, times, addresses, sizes and hashes. Hashes are 64-bit FNV-1a, which cannot be
+//! turned back into what they were made from in any useful way.
+//!
+//! The last line is `result` with why it ended: `frames`, `seconds`, `error` and what it was, or `game` or `save` when it could not start.
+
+use std::{
+    io::Read,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+use n64emu_core::{
+    Console, Options, Pad, Probe, SETTINGS, StartError,
+    programs::{end_boot, file, rsp_rounds},
+};
+
+const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];
+
+/// What the command line says.
+struct Run {
+    game: String,
+    options: Options,
+    frames: u64,
+    seconds: u64,
+    hashes: bool,
+    accesses: usize,
+    registers: bool,
+}
+
+fn usage() -> String {
+    let settings: Vec<String> = SETTINGS
+        .iter()
+        .filter(|setting| ["region", "memory", "save", "cic"].contains(&setting.id))
+        .map(|setting| {
+            let values: Vec<&str> = setting.values.iter().map(|value| value.0).collect();
+            format!("  --{} {}", setting.id, values.join("|"))
+        })
+        .collect();
+    format!(
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds\n  --frames N  --seconds S  --hashes  --accesses N  --registers\n  --unknown-register N=VALUE\n{}",
+        settings.join("\n")
+    )
+}
+
+fn number(text: &str) -> Result<u64, String> {
+    let parsed = match text.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    parsed.map_err(|_| format!("not a number: {text}"))
+}
+
+fn parse(arguments: &[String]) -> Result<Run, String> {
+    let mut run = Run {
+        game: String::new(),
+        options: Options { game: String::new(), ..Options::default() },
+        frames: 600,
+        seconds: 60,
+        hashes: false,
+        accesses: 0,
+        registers: false,
+    };
+    let mut at = 0;
+    let mut value = |at: &mut usize, name: &str| {
+        *at += 1;
+        arguments.get(*at).cloned().ok_or(format!("{name} needs a value"))
+    };
+    while at < arguments.len() {
+        let argument = arguments[at].as_str();
+        match argument {
+            "--frames" => run.frames = number(&value(&mut at, argument)?)?,
+            "--seconds" => run.seconds = number(&value(&mut at, argument)?)?,
+            "--hashes" => run.hashes = true,
+            "--registers" => run.registers = true,
+            "--accesses" => run.accesses = number(&value(&mut at, argument)?)? as usize,
+            "--unknown-register" => {
+                let given = value(&mut at, argument)?;
+                let (register, value) = given.split_once('=').ok_or("N=VALUE")?;
+                let register = number(register)? as usize;
+                let slot = run.options.unknown.registers.get_mut(register);
+                *slot.ok_or("there are 32 registers")? = number(value)?;
+            }
+            _ if argument.starts_with("--") => {
+                let id = &argument[2..];
+                let place = SETTINGS.iter().position(|setting| setting.id == id);
+                let place = place.ok_or(format!("not an option: {argument}"))?;
+                let wanted = value(&mut at, argument)?;
+                let values = SETTINGS[place].values;
+                let found = values.iter().position(|value| value.0 == wanted);
+                run.options.settings[place] = found.ok_or(format!("not a value: {wanted}"))?;
+            }
+            _ if run.game.is_empty() => run.game = argument.into(),
+            _ => return Err(format!("only one game: {argument}")),
+        }
+        at += 1;
+    }
+    if run.game.is_empty() {
+        return Err("which game?".into());
+    }
+    Ok(run)
+}
+
+fn read_game(name: &str) -> Result<Vec<u8>, String> {
+    match name {
+        "-" => {
+            let mut data = Vec::new();
+            std::io::stdin().read_to_end(&mut data).map_err(|why| why.to_string())?;
+            Ok(data)
+        }
+        "program:end-boot" => Ok(file(&end_boot())),
+        "program:rsp-rounds" => Ok(file(&rsp_rounds())),
+        _ => std::fs::read(name).map_err(|why| format!("{name}: {why}")),
+    }
+}
+
+/// 64-bit FNV-1a.
+fn hash(data: &[u8]) -> u64 {
+    data.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3))
+}
+
+fn sound_hash(sound: &[i16]) -> u64 {
+    let bytes: Vec<u8> = sound.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+    hash(&bytes)
+}
+
+/// Starts a console, and says how it went. `None` when it cannot start: then the result has been printed.
+fn start(game: &[u8], options: &Options, quiet: bool) -> Option<Console> {
+    let began = Instant::now();
+    match Console::new(game, options) {
+        Ok(console) => {
+            if !quiet {
+                let (cic, by) = console.cic();
+                let seconds = began.elapsed().as_secs_f64();
+                println!("cic {cic:?} chosen_by {by:?} start_seconds {seconds:.3}");
+                println!("region {:?}", console.region());
+            }
+            Some(console)
+        }
+        Err(StartError::Game(why)) => {
+            println!("result game {why}");
+            None
+        }
+        Err(StartError::Save(why)) => {
+            println!("result save {why}");
+            None
+        }
+    }
+}
+
+/// Runs until the boot ends or the frames are over, with the processor's accesses noted.
+fn boot_trace(game: &[u8], options: &Options, frames: u64) -> Option<Probe> {
+    let mut console = start(game, options, true)?;
+    console.probe(Some(Probe { room: 1 << 20, memory: true, ..Probe::default() }));
+    for _ in 0..frames {
+        if console.boot_ended() || console.run_frame(NO_PADS, false).is_err() {
+            break;
+        }
+    }
+    console.probe(None)
+}
+
+/// For each register that no source gives, the first access that differs with another value.
+fn registers(game: &[u8], run: &Run) {
+    let begin = |value: u64, register: usize| {
+        let mut options = run.options.clone();
+        options.unknown.registers[register] = value;
+        boot_trace(game, &options, run.frames.min(300))
+    };
+    for register in 1..32 {
+        let (Some(one), Some(other)) = (begin(0, register), begin(0x5555_5555_AAAA_AAAA, register)) else {
+            return;
+        };
+        let first = one.accesses.iter().zip(&other.accesses).position(|(a, b)| a != b);
+        match first {
+            Some(at) => {
+                let access = one.accesses[at];
+                println!(
+                    "register {register} first_difference_at_access {at} cycle {} address {:#010x} bytes {} write {}",
+                    access.at, access.address, access.bytes, access.write
+                );
+            }
+            None if one.hash == other.hash => println!("register {register} no_difference"),
+            None => println!("register {register} difference_after {} accesses", one.accesses.len()),
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let run = match parse(&arguments) {
+        Ok(run) => run,
+        Err(why) => {
+            eprintln!("{why}\n{}", usage());
+            return ExitCode::from(2);
+        }
+    };
+    let game = match read_game(&run.game) {
+        Ok(game) => game,
+        Err(why) => {
+            println!("result game {why}");
+            return ExitCode::from(1);
+        }
+    };
+    if run.registers {
+        registers(&game, &run);
+    }
+    let Some(mut console) = start(&game, &run.options, false) else {
+        return ExitCode::from(1);
+    };
+    if run.accesses > 0 {
+        console.probe(Some(Probe { room: run.accesses, ..Probe::default() }));
+    }
+    let limit = Duration::from_secs(run.seconds);
+    let began = Instant::now();
+    let mut boot_ended = false;
+    let mut result = "frames".to_string();
+    let mut frames = 0;
+    while frames < run.frames {
+        if began.elapsed() >= limit {
+            result = "seconds".into();
+            break;
+        }
+        if let Err(why) = console.run_frame(NO_PADS, true) {
+            result = format!("error {why}");
+            break;
+        }
+        frames += 1;
+        if !boot_ended && console.boot_ended() {
+            boot_ended = true;
+            println!("boot_ended frame {frames} cycle {}", console.cycle());
+            if let Some(probe) = console.probe(None) {
+                print_accesses(&probe);
+            }
+        }
+        if run.hashes {
+            let sound = sound_hash(console.sound());
+            let memory = hash(console.memory());
+            let state = console.save_state().map(|state| hash(&state)).unwrap_or(0);
+            println!("frame {frames} memory {memory:016x} sound {sound:016x} state {state:016x}");
+        }
+    }
+    let seconds = began.elapsed().as_secs_f64();
+    if !boot_ended {
+        println!("boot_ended never");
+        if let Some(probe) = console.probe(None) {
+            print_accesses(&probe);
+        }
+    }
+    println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
+    for stop in console.stops().iter().filter(|stop| stop.count > 0) {
+        let apart = stop.cycles / stop.count;
+        println!("stops {} count {} cycles_apart {apart}", stop.name.replace(' ', "_"), stop.count);
+    }
+    for counter in console.counters() {
+        println!("counter {} {}", counter.name, counter.count);
+    }
+    println!("result {result}");
+    ExitCode::SUCCESS
+}
+
+/// The accesses to devices and the PIF before the boot ended: never their values.
+fn print_accesses(probe: &Probe) {
+    for access in &probe.accesses {
+        let kind = if access.write { "write" } else { "read" };
+        println!("access cycle {} address {:#010x} bytes {} {kind}", access.at, access.address, access.bytes);
+    }
+}

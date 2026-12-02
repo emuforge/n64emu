@@ -332,6 +332,12 @@ impl<P: Parts> Rsp<P> for Copier {
         self.until
     }
 
+    /// The interrupt comes at the end of the last row. Each row takes a cycle at least.
+    fn next_signal(&self) -> Option<u64> {
+        let rows = (u64::from(self.left) * 2).saturating_sub(u64::from(!self.reads));
+        self.until.map(|until| until + rows.saturating_sub(1))
+    }
+
     fn read(&mut self, at: u64, address: u32, bus: &mut Rcp<P>) -> u32 {
         self.run_to(at, bus);
         address ^ self.left

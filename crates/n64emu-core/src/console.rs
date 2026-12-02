@@ -3,7 +3,7 @@
 use forge_state::StateIo;
 
 use crate::{
-    Counter, Pad, Pak, Picture, PowerOn, Region, SETTINGS, Stops, Unknown,
+    Counter, Pad, Pak, Picture, PowerOn, Probe, Region, SETTINGS, Stops, Unknown,
     joined::{self, Joined},
     machine::{Batteries, Machine},
     settings::{FIRST_PAK, MEMORY, REGION},
@@ -338,6 +338,23 @@ impl Console {
     #[must_use]
     pub fn counters(&self) -> Vec<Counter> {
         self.machine.counters()
+    }
+
+    /// **For developers:** notes the processor's accesses from now on, or stops that and gives what was noted. It never has values.
+    pub fn probe(&mut self, probe: Option<Probe>) -> Option<Probe> {
+        std::mem::replace(&mut self.machine.bus.probe, probe.map(Box::new)).map(|probe| *probe)
+    }
+
+    /// **For developers:** what was noted so far, if anything is.
+    #[must_use]
+    pub fn probed(&self) -> Option<&Probe> {
+        self.machine.bus.probe.as_deref()
+    }
+
+    /// The processor's cycle now. It is the time since the console was turned on.
+    #[must_use]
+    pub fn cycle(&self) -> u64 {
+        self.machine.bus.rcp.devices.now / crate::time::PROCESSOR
     }
 
     /// The game ended its boot, so it runs.

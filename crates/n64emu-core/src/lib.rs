@@ -46,7 +46,7 @@ mod weaver;
 use forge_state::state_enum;
 
 pub use ai::SOUND_RATE;
-pub use bus::Stops;
+pub use bus::{Access, Probe, Stops};
 pub use console::{ChosenBy, Cic, Console, Graphics, Loaded, Options, StartError};
 pub use joined::Unknown;
 pub use settings::{BUTTONS, Button, SETTINGS, STICK, Setting};

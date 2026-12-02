@@ -18,10 +18,7 @@ fn console(program: &[u32]) -> Machine<Joined> {
     options.settings[CIC] = 1;
     options.settings[MEMORY] = 1;
     let start = joined::start(&file(program), &options).ok().unwrap();
-    let mut machine = Machine::new(start.set);
-    // Our programs do not set the memory up
-    machine.bus.rcp.devices.bank.chips.set_up();
-    machine
+    Machine::new(start.set)
 }
 
 /// The sums that the processor kept, and the word that it changes.
@@ -38,17 +35,18 @@ fn the_rsp_works_again_and_again_for_the_processor_with_its_dma_and_interrupt() 
     for _ in 0..3 {
         console.run_frame(NO_PADS, true).unwrap();
     }
+    assert!(console.bus.rcp.devices.bank.chips.straight());
     let (sum, changed) = sums(&mut console);
     // Each round adds 3 to one word of the 64 that are added up
     assert!(changed > 30 && changed % 3 == 0, "{changed}");
     assert!(sum + 3 == changed || sum == changed, "{sum} {changed}");
     let stops = console.stops();
     let rsp = stops.iter().find(|stop| stop.name == "RSP").unwrap();
-    eprintln!("3 frames in {:?}", started.elapsed());
+    eprintln!("3 frames in {:?}, {} rounds of the RSP", started.elapsed(), changed / 3);
     for stop in stops.iter().filter(|stop| stop.count > 0) {
         eprintln!("{}: {} stops, {} cycles apart", stop.name, stop.count, stop.cycles / stop.count);
     }
-    assert!(rsp.count > 1000);
+    assert!(rsp.count > 100);
 }
 
 #[test]

@@ -86,17 +86,71 @@ pub struct Stops {
 const NAMES: [&str; 8] =
     ["RSP", "RDP", "PI", "SI", "PIF", "AI", "line of the picture", "limit of a frame"];
 
+/// One access of the processor that a [`Probe`] noted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Access {
+    /// The processor's cycle.
+    pub at: u64,
+    pub address: u32,
+    /// How many bytes, or 16 and 32 for lines.
+    pub bytes: u8,
+    pub write: bool,
+    /// The [`Probe::hash`] after it, which also has the value. **The value itself is not kept.**
+    pub hash: u64,
+}
+
+/// **For developers: notes each access of the processor.** It keeps the time, the address and the size, and a hash of all of it with the
+/// values, so that two runs can be compared. It never keeps a value: it is so that nothing can show the game's code or data. It is no part
+/// of a state, and costs one comparison for each access while it is off.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Probe {
+    /// The accesses, as far as there is room. Those to the main memory are only in the hash, unless `memory` is set.
+    pub accesses: Vec<Access>,
+    /// How many there can be.
+    pub room: usize,
+    /// Note accesses to the main memory too.
+    pub memory: bool,
+    /// A hash of all accesses, with their values.
+    pub hash: u64,
+    /// How many accesses there were, of all kinds.
+    pub count: u64,
+}
+
+impl Probe {
+    fn note(&mut self, at: u64, address: u32, bytes: u8, write: bool, value: u64) {
+        let mut hash = self.hash;
+        for part in [at, u64::from(address), u64::from(bytes) << 1 | u64::from(write), value] {
+            // FNV-1a, 8 bytes at a time
+            hash = (hash ^ part).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        self.hash = hash;
+        self.count += 1;
+        let kept = self.memory || address >= 0x0400_0000;
+        if kept && self.accesses.len() < self.room {
+            self.accesses.push(Access { at, address, bytes, write, hash });
+        }
+    }
+}
+
 pub(crate) struct Bus<P: Parts> {
     pub(crate) rsp: P::Rsp,
     pub(crate) rcp: Rcp<P>,
     stops: [Stops; NAMES.len()],
     last_stop: u64,
+    pub(crate) probe: Option<Box<Probe>>,
+    /// **For tests:** the processor stops at each of the RSP's events, and not only at its signals. Nothing may differ but the speed.
+    pub(crate) exact_rsp: bool,
+}
+
+/// Folds bytes into a number, for a probe.
+fn fold(words: &[u32]) -> u64 {
+    words.iter().fold(0, |all: u64, &word| all.rotate_left(17) ^ u64::from(word))
 }
 
 impl<P: Parts> Bus<P> {
     pub(crate) fn new(rsp: P::Rsp, rcp: Rcp<P>) -> Self {
         let stops = NAMES.map(|name| Stops { name, ..Stops::default() });
-        let mut new = Self { rsp, rcp, stops, last_stop: 0 };
+        let mut new = Self { rsp, rcp, stops, last_stop: 0, probe: None, exact_rsp: false };
         new.look_at_rsp();
         new
     }
@@ -109,10 +163,12 @@ impl<P: Parts> Bus<P> {
         &self.stops
     }
 
-    /// **When the RSP is next due. This is the only place that decides it.** Until then, it uses nothing of the bus, so
-    /// nothing else has to wait for it.
+    /// **When the processor has to stop for the RSP. This is the only place that decides it.** It is when the RSP could next raise its
+    /// interrupt or write to the RDP's registers: what others can see without an access. **Everything else that it does runs late:** it is
+    /// run up to each access of the processor, each event and each state first ([`Bus::run_rsp_to`]).
     fn rsp_time(&self) -> u64 {
-        self.rsp.next_event().map_or(NEVER, of_rcp)
+        let next = if self.exact_rsp { self.rsp.next_event() } else { self.rsp.next_signal() };
+        next.map_or(NEVER, of_rcp)
     }
 
     /// Every call to the RSP can change that time.
@@ -121,31 +177,38 @@ impl<P: Parts> Bus<P> {
         self.rcp.set_event(Event::Rsp, time);
     }
 
-    /// The RSP comes up to now.
-    fn run_rsp(&mut self) {
-        let cycle = self.rcp.cycle();
-        self.rsp.run_to(cycle, &mut self.rcp);
+    /// **The RSP runs up to a time, and at it.** While it does, [`Rcp::now`](crate::rcp::Devices::now) is the time of each of its calls,
+    /// so that what else runs late sees them in their order. It never runs past the time.
+    fn run_rsp_to(&mut self, time: u64) {
+        self.rsp.run_to(time / RCP, &mut self.rcp);
+        let now = &mut self.rcp.devices.now;
+        *now = time.max(*now);
         self.look_at_rsp();
     }
 
-    /// **Does everything that is due up to a time, in order,** and then it is that time.
+    /// The RSP comes up to now.
+    fn run_rsp(&mut self) {
+        self.run_rsp_to(self.rcp.devices.now);
+    }
+
+    /// **Does everything that is due up to a time, in order,** and then it is that time. The RSP comes up to each event first, as it goes
+    /// first at the same time.
     pub(crate) fn advance(&mut self, time: u64) {
         while self.rcp.events.next() <= time {
             let (at, event) = (self.rcp.events.next(), self.rcp.events.first());
-            let now = &mut self.rcp.devices.now;
-            *now = at.max(*now);
             let stops = &mut self.stops[event as usize];
             stops.count += 1;
             stops.cycles += at.saturating_sub(self.last_stop) / PROCESSOR;
             self.last_stop = at;
-            if event == Event::Rsp {
-                self.run_rsp();
-            } else {
+            self.run_rsp_to(at);
+            // The RSP can only bring events in by its signals, which are events too. Its own one has moved on now, and only
+            // what is still due at this time happens.
+            if self.rcp.events.next() == at && self.rcp.events.first() != Event::Rsp {
+                let event = self.rcp.events.first();
                 self.rcp.happen(event);
             }
         }
-        let now = &mut self.rcp.devices.now;
-        *now = time.max(*now);
+        self.run_rsp_to(time);
     }
 
     /// Brings everything up to now that is left behind. It changes nothing that follows.
@@ -171,10 +234,9 @@ impl<P: Parts> Bus<P> {
     fn arrive(&mut self, at: u64) -> u64 {
         let time = at * PROCESSOR;
         debug_assert!(time < self.rcp.events.next(), "an access at or after the stop");
-        let now = &mut self.rcp.devices.now;
-        debug_assert!(time >= *now, "an access before the last event or access");
-        *now = time.max(*now);
-        now.div_ceil(RCP)
+        debug_assert!(time >= self.rcp.devices.now, "an access before the last event or access");
+        self.run_rsp_to(time);
+        self.rcp.devices.now.div_ceil(RCP)
     }
 
     /// How many of its cycles the processor waits until a cycle of the RCP.
@@ -343,7 +405,9 @@ impl<P: Parts> Bus<P> {
             0x040 if address & 0xF_FFFF < 0xC_0000 => {
                 self.run_rsp();
                 let cycle = self.rcp.cycle();
+                let halted = self.rsp.halted();
                 self.rsp.write(cycle, address, word, &mut self.rcp);
+                self.rcp.activity.rsp_tasks += u64::from(halted && !self.rsp.halted());
                 self.look_at_rsp();
             }
             0x041 => {
@@ -371,6 +435,17 @@ impl<P: Parts> Bus<P> {
 
     /// Reads, and gives the value in the low bits and how many cycles pass until all of it was on SysAD, or [`NO_ANSWER`].
     pub(crate) fn read(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
+        let (value, cycles) = self.read_inner(at, address, size);
+        if let Some(probe) = &mut self.probe {
+            probe.note(at, address, size.bytes() as u8, false, value);
+        }
+        if cycles == NO_ANSWER {
+            self.rcp.activity.no_answer(address);
+        }
+        (value, cycles)
+    }
+
+    fn read_inner(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
         let start = self.arrive(at);
         if address < 0x0400_0000 {
             let value = if address < MEMORY_END {
@@ -393,6 +468,9 @@ impl<P: Parts> Bus<P> {
 
     /// Writes, and gives how many cycles pass until the next access can begin. `value` is the whole register.
     pub(crate) fn write(&mut self, at: u64, address: u32, size: Size, value: u64) -> u32 {
+        if let Some(probe) = &mut self.probe {
+            probe.note(at, address, size.bytes() as u8, true, value);
+        }
         let start = self.arrive(at);
         if address >= 0x0400_0000 {
             return self.write_device(address, size.drive(address, value));
@@ -417,6 +495,9 @@ impl<P: Parts> Bus<P> {
     /// one word. **Guess:** a device gets all 32 bits of that word, also those outside of the mask, as it does for
     /// other stores. No page has this case. A repeated write repeats the word.
     pub(crate) fn write_masked(&mut self, at: u64, address: u32, value: u64, mask: u8) -> u32 {
+        if let Some(probe) = &mut self.probe {
+            probe.note(at, address, mask.count_ones() as u8, true, value & u64::from(mask));
+        }
         let start = self.arrive(at);
         let second = mask & 0xF0 == 0;
         let word = if second { value as u32 } else { (value >> 32) as u32 };
@@ -444,6 +525,17 @@ impl<P: Parts> Bus<P> {
     /// Fills a line of a cache: 4 words for data, until the first two are there, or 8 for instructions, until all are.
     /// **Only the memory answers this,** and not its registers (a guess for these).
     pub(crate) fn read_line(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
+        let cycles = self.read_line_inner(at, address, line);
+        if let Some(probe) = &mut self.probe {
+            probe.note(at, address, line.len() as u8 * 4, false, fold(line));
+        }
+        if cycles == NO_ANSWER {
+            self.rcp.activity.no_answer(address);
+        }
+        cycles
+    }
+
+    fn read_line_inner(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
         let start = self.arrive(at);
         if address >= MEMORY_END {
             return NO_ANSWER;
@@ -461,6 +553,9 @@ impl<P: Parts> Bus<P> {
 
     /// Writes back a line of the data cache. **Outside of the memory, it is lost,** as other writes that nothing answers.
     pub(crate) fn write_line(&mut self, at: u64, address: u32, line: &[u32; 4]) -> u32 {
+        if let Some(probe) = &mut self.probe {
+            probe.note(at, address, 16, true, fold(line));
+        }
         let start = self.arrive(at);
         if address >= MEMORY_END {
             return REGISTER;

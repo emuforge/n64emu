@@ -272,6 +272,10 @@ impl<P: Parts> Rsp<P> for RealRsp {
     fn next_event(&self) -> Option<u64> {
         Self::next_event(self)
     }
+    /// **It is [`Rsp::next_event`] until the RSP's crate has its own,** which can only be later.
+    fn next_signal(&self) -> Option<u64> {
+        Self::next_event(self)
+    }
     fn read(&mut self, at: u64, address: u32, bus: &mut Rcp<P>) -> u32 {
         Self::read(self, at, address, bus)
     }
