@@ -100,7 +100,7 @@ pub struct Watch {
     rest: Option<Box<Rest>>,
     /// The last round was found to be a wait.
     proven: bool,
-    skip: u32,
+    pub(crate) skip: u32,
     next_skip: u32,
     /// What was counted.
     pub counts: WaitCounts,

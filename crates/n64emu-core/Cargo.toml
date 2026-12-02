@@ -21,3 +21,4 @@ n64-pif.workspace = true
 n64-rdp.workspace = true
 n64-rsp.workspace = true
 n64-vr4300.workspace = true
+n64-vr4300-jit.workspace = true

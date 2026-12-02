@@ -284,6 +284,73 @@ pub(crate) struct Cpu {
     /// notes it in `arrived`. It is in no state.
     pub(crate) stop_at: Vec<u32>,
     pub(crate) arrived: bool,
+    /// The recompiler, if it is on. It is in no state.
+    pub(crate) recompiler: Recompiling,
+}
+
+/// The processor's recompiler, if it is on. **It is no state:** a copy has a new one without units, and all are equal.
+#[derive(Default)]
+pub(crate) struct Recompiling {
+    mode: crate::console::Recompiler,
+    /// It is made for the bus's type, which this does not name.
+    jit: Option<Box<dyn n64_vr4300_jit::AnyJit>>,
+}
+
+impl Recompiling {
+    /// Turns it on or off.
+    pub(crate) fn set(&mut self, mode: crate::console::Recompiler) {
+        self.mode = mode;
+        self.jit = None;
+    }
+
+    /// **For developers:** what it did.
+    pub(crate) fn counts(&self) -> Option<n64_vr4300_jit::Counts> {
+        self.jit.as_ref().map(|jit| jit.counts())
+    }
+
+    /// Runs the processor, with it if it is on.
+    fn run<P: Parts>(&mut self, processor: &mut Vr4300, bus: &mut Bus<P>, until: u64) {
+        use crate::console::Recompiler;
+        use n64_vr4300_jit::Jit;
+        if self.mode == Recompiler::Off {
+            processor.run(bus, until);
+            return;
+        }
+        if self.jit.is_none() {
+            let check = if self.mode == Recompiler::Lockstep {
+                n64_jit::Check::Lockstep
+            } else {
+                n64_jit::Check::Off
+            };
+            match Jit::<Bus<P>>::new(check) {
+                Ok(jit) => self.jit = Some(Box::new(jit)),
+                // Without a recompiler for this host, the interpreter runs.
+                Err(_) => self.mode = Recompiler::Off,
+            }
+        }
+        match self.jit.as_mut().and_then(|jit| jit.as_any().downcast_mut::<Jit<Bus<P>>>()) {
+            Some(jit) => jit.run(processor, bus, until),
+            None => processor.run(bus, until),
+        }
+    }
+}
+
+impl Clone for Recompiling {
+    fn clone(&self) -> Self {
+        Self { mode: self.mode, jit: None }
+    }
+}
+
+impl PartialEq for Recompiling {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Recompiling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recompiling").field("mode", &self.mode).finish_non_exhaustive()
+    }
 }
 
 impl Default for Cpu {
@@ -295,6 +362,7 @@ impl Default for Cpu {
             statuses: Vec::new(),
             stop_at: Vec::new(),
             arrived: false,
+            recompiler: Recompiling::default(),
         }
     }
 }
@@ -468,7 +536,7 @@ impl<P: Parts> Processor<P> for Cpu {
         if self.watch.is_some() || !self.stop_at.is_empty() {
             self.run_watched(bus);
         } else {
-            self.processor.run(bus, u64::MAX);
+            self.recompiler.run(&mut self.processor, bus, u64::MAX);
         }
     }
 
@@ -492,6 +560,7 @@ impl<P: Parts> Processor<P> for Cpu {
             stop <= bus.stop_at()
                 && Processor::<P>::waits_until(self).is_some_and(|until| stop < until)
         );
+        // While it waits, the interpreter runs it: the recompiler is made for the bus's own type. Loops that wait are passed by it.
         self.processor.run(&mut Waiting { bus, pins, stop }, u64::MAX);
     }
 

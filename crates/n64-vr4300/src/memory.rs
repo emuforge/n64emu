@@ -534,6 +534,7 @@ impl Vr4300 {
         physical: u32,
     ) -> Outcome {
         let line = InstructionCache::line(address);
+        self.scratch.code_owner[line] = 0;
         let hit = self.code.has(line, physical);
         let tag = self.code.tags[line];
         match operation {
@@ -638,6 +639,7 @@ impl Vr4300 {
     /// error. The pipeline waits for all 8 words (4.6.3).
     fn fill_code<B: Bus>(&mut self, bus: &mut B, line: usize, physical: u32) -> Outcome<bool> {
         let at = self.turn_to_read(bus)?;
+        self.scratch.code_owner[line] = 0;
         let mut words = [0; 8];
         let wait = bus.read_line(at, physical & !31, &mut words);
         let failed = self.take_answer(bus, at, wait)?;

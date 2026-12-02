@@ -163,7 +163,7 @@ Instructions:
 - **The CP0 bypass interlock** (4.6.9) needs an instruction that has raised an exception, and one right after it. The second one is always
   aborted, so there is nothing that could wait.
 - **Writes to the processor's interrupt register** from outside (14.5) are not there. The bus gives the pins instead.
-- **A recompiler.** The interpreter stays the reference for one. [Speed](#a-recompiler-the-plan) has a plan.
+- **A recompiler.** The interpreter stays the reference for one. [The recompiler](#the-recompiler) is experimental and off by default.
 
 ## How it is tested
 
@@ -202,23 +202,57 @@ of the computer's instructions in F-Zero X's start), and a quicker way for ADD, 
 (`2c626bd`, taken out again): the exact way already needs only about 5 ns for each of these, and the quicker one was no faster. Floating point arithmetic is at most 4.5% of the
 instructions (Banjo-Kazooie: MUL.S 1.1%, ADD.S 0.6%, MUL.D and ADD.D 0.6% each), and 0.1 to 1.5% in the other games.
 
-### A recompiler: the plan
+### The recompiler
 
-**Nothing of it is built, and the owner decides.** An interpreter of this kind can perhaps lose another fifth of its time. The rest is in the bookkeeping that each
-instruction needs, so a recompiler is what could take the processor from about a quarter of the time to a few percent.
+**Experimental and off by default** (`--jit` in n64emu-dev, `Options::recompiler` in the core; `--jit-lockstep` compares each block with the interpreter). The owner
+approved Cranelift for shipping on 2026-12-02; the recompiler becomes the default only when it is exact and faster. It is the crate `n64-vr4300-jit`, a front end of
+`n64-jit` (the framework that the processor and the RSP share, which has all `unsafe` code, the code heap, the dispatcher and the code cache). The interpreter stays the
+reference: compiled code does what its steps do, in the same order, and leaves for it wherever it does not.
 
-- **What is compiled is what is in the instruction cache,** as the console also runs only that. A block is the instructions from an address to a branch out and its delay slot, in lines
-  of the cache from kseg0 or a page of the micro-TLB, for one mode (Kernel or not, 64-bit addresses, FR, ITS and RE). It is kept by its physical address and its words: when a line
-  is filled again with the same words, the block stays good, and a line that is filled with others or invalidated by CACHE ends the blocks that have it. So code that changes itself, a
-  DMA without CACHE and old lines are as on the console, by construction. Fetches without the cache, ITS and careful runs stay in the interpreter.
-- **Time:** each instruction is a cycle, and the interlocks between the block's own instructions are fixed, so they are found ahead. What depends on data (the early end of
-  floating point instructions, misses, the write buffer, the wait after a store to the data cache, and a line that is still filling) calls the interpreter's own functions,
-  which add the same times.
-- **The stop:** a block starts only if all of its fixed cycles end before the limit. After each call that used the bus (which can move the stop and change the pins), the block
-  looks at the limit again, and leaves at that instruction's boundary with the state as the interpreter has it, also when an access waits for its turn (`Stage::Data`). Exceptions
-  leave in the same way, with the address and the delay slot that the block knows for each instruction. Loops that wait are still found at their branch back.
-- **Checked as the interpreter is:** the random programs with the recompiler as one more way to cut a run, a mode that compares the whole state after each block, and the hashes of each frame.
-- **Cranelift or dynasm** (what follows of both is from general knowledge, and was not checked or measured here): Cranelift is Rust, optimises and allocates registers, and makes code for x86-64, AArch64 and RISC-V from one description, but takes tens of microseconds
-  for a block and is a large dependency (Apache-2.0 with the LLVM exception). dynasm (MPL-2.0) only assembles templates, so making a block costs almost nothing, but each kind of host
-  needs its own backend, with more `unsafe`. As blocks are kept by their words, they are seldom made again, and Cranelift's slower start would matter less than one backend
-  for all hosts. A first step without machine code could be blocks of decoded instructions in safe Rust.
+- **What is compiled is what is in the instruction cache,** as the console also runs only that: code in kseg0, in Kernel mode with kseg0 cached and no ITS, at a
+  boundary between instructions that is not a delay slot (`Vr4300::block_entry`). Everything else (other segments, TLB-mapped code, delay slots, an access that waits for
+  the bus) is the interpreter's.
+- **A unit** is the code of one window of 4 KB of physical memory that can be reached from where it was wanted: blocks up to a branch and its delay slot, up to another
+  block's start, or up to an instruction that is not compiled, joined by direct jumps where the targets are known when compiling, with the functions that it calls in the same
+  window and the places they return to. Its source is the window with the words of the lines that it uses, and a stand-in word (a COP3 opcode, which does not exist) for
+  all others, so that `n64-jit` finds it again by its words. A key where one of its blocks starts gets the same source while the cache has that block's lines with the
+  same words.
+- **Lines are checked by their words, never by a hash.** Each line's words get a number of this recompiler's own; before compiled code runs on a line, the line is
+  compared with those words and gets that number in the processor (`Vr4300::set_line_owner`). Any write of the line's tag or words sets it to 0, and so does loading a state.
+  Each block compares the numbers of the lines that it fetches from when it starts, and the processor's current and next word with its own. (The prototype kept a count of
+  writes per line, which after a state load started from a 32-bit hash of the line: that is gone.)
+- **Guest registers stay in the processor's memory,** and the pipeline, the time and the count of instructions are written at the end of each block, so every block starts
+  from memory in the same way, from an entry or from another block. What its first instruction waits for (the interlock after a load, 4.6.5, and the wait after a store to
+  the data cache, 4.6.7) depends on where the run came from, so it is found when it runs; all other waits are found when compiling.
+- **The limit:** a block runs only if all of its cycles end before the processor's limit, when the interpreter would next look at interrupts, the timer, the write buffer
+  and the bus's stop; otherwise the unit leaves and the interpreter runs to the limit. So compiled code never passes a point where the interpreter would have stopped.
+  The console's run of the processor gives `n64-jit`'s dispatcher the time up to each such limit (`Vr4300::run_with`).
+- **What is compiled:** integer arithmetic, HI and LO, branches and jumps, and loads and stores of bytes to doublewords when the data cache has their line, as the
+  interpreter's quick way does. Branches and delay slots fetch where the program goes from the cache's arrays, as the interpreter's fetch does when the line is there.
+  Anything else leaves **before the instruction changes anything**, at the boundary before it, with the whole state as the interpreter has it there: an overflow, a miss,
+  an access that is not to kseg0's cache, a line still filling, a fetch that the cache does not have. A branch back that is taken calls the interpreter's search for loops
+  that wait, which can pass whole rounds of the loop.
+- **Checked as the interpreter is:** the random programs of `n64-vr4300` with the recompiler as one more way to cut a run (whole, cycle by cycle, random cuts, and with a
+  state saved and loaded into a new processor), with and without lockstep; lockstep on games; and the hashes of each frame.
+
+### State on 2026-12-02: milestone 1
+
+**It is exact and slower.** Measured with `n64emu-dev --gpu Arc` on the owner's computer, with other agents building and running at the same time (so wall times are noisy;
+cycles are counted):
+
+- **Exact:** the random-program tests pass in debug and release (888,030 units entered in release). Super Mario 64 (USA) ran 900 frames in lockstep: 55,740,388 blocks
+  compared with the interpreter, no difference. The hashes of each of 900 frames are the same as the reference build's (`23ec1b7`) in Super Mario 64, GoldenEye 007,
+  Banjo-Kazooie and Mario Kart 64 (all USA).
+- **User cycles,** Super Mario 64, 900 frames (`perf stat -e cycles:u`): reference 41.0 G, with the recompiler 144.9 G. Speed was not the aim of this milestone.
+- **Counters, Super Mario 64, 900 frames:**
+  - The console runs the processor 1,289 times a frame (1,097 cycles on average); the processor's own limits cut that into **15,856 runs of `n64-jit` a frame, of 88
+    cycles on average**, with 2.6 units entered per run. Most runs are 32 to 127 cycles; 67,117 runs of 4,096 cycles or more.
+  - Of the processor's 1,410 M cycles, 649 M ran in compiled code and 602 M in the interpreter inside `n64-jit`'s runs. Neither counts the rest: the runs while the processor waits in a loop that was found (the interpreter runs them, as the recompiler is made for the bus's own type), and the part of a block before it leaves in its middle.
+  - **Exits for the interpreter, per frame:** 23,916 at instructions that are not compiled (floating point 9,407, LWC1/SWC1/LDC1/SDC1 6,763, compiled instructions whose
+    next words the cache did not have when the unit was made 7,505, CACHE 764, CP0 156, MULT/DIV 110, LWL and the like 3), 5,793 slow ways (loads 3,399, stores 1,533,
+    branches 767, overflows 94), and 791 delay slots that are not compiled. In all, 30,508 a frame.
+  - **Units compiled during play: 7,665** (7.1 s of compiling, 26 MB of code). 3,486,615 blocks found a line with another owner (the line was filled again) and left.
+- **What makes it slow, from these counters** (no profile was taken): compiling during play; half of the time still in the interpreter, mostly at floating point
+  instructions and the instructions around them; runs of under 100 cycles; and lines that are filled again, which send their units back through the dispatcher.
+- **Next, in order:** floating point, LWC1/SWC1, MULT/DIV compiled; fetches of words that the cache did not have when the unit was made done as the branches' are, from
+  the cache's arrays; the hot list compiled at the start; then TLB-mapped code (GoldenEye).

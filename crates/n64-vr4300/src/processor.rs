@@ -297,6 +297,12 @@ pub struct Scratch {
     pub needs: [Needs; 4096],
     /// The words of `needs`.
     pub needed_words: [u32; 4096],
+    /// For each line of the instruction cache, what a recompiler wrote there after it compared the line's tag and words with those that its
+    /// code was made from ([`Vr4300::set_line_owner`]), or 0. **Any write of the line's tag or words sets it to 0, and so does loading a
+    /// state,** so compiled code that finds its own number here runs on the words that it was made from.
+    pub code_owner: [u64; 512],
+    /// Why compiled code last left for the interpreter, which it writes before it leaves and a recompiler reads, only for its counters.
+    pub exit_note: u64,
 }
 
 impl PartialEq for Scratch {
@@ -335,6 +341,8 @@ impl Default for Scratch {
             // What the word 0 needs.
             needs: [0; 4096],
             needed_words: [0; 4096],
+            code_owner: [0; 512],
+            exit_note: 0,
         }
     }
 }
@@ -629,7 +637,7 @@ impl Vr4300 {
     /// Does everything that has to be done before the current instruction starts. Whether it can start: if not, the
     /// processor has reached its stop.
     #[inline(never)]
-    fn attend<B: Bus>(&mut self, bus: &mut B, until: u64) -> bool {
+    pub(crate) fn attend<B: Bus>(&mut self, bus: &mut B, until: u64) -> bool {
         self.scratch.until = until;
         loop {
             let stop = self.stop(bus);
@@ -835,7 +843,7 @@ impl Vr4300 {
     /// Starts the current instruction's EX. Whether it can go on: if not, time has passed, and everything has to be looked at
     /// before it starts again.
     #[inline(always)]
-    fn begin(&mut self) -> bool {
+    pub(crate) fn begin(&mut self) -> bool {
         self.pipe.needed | self.pipe.waited == 0 || self.begin_late()
     }
 
@@ -913,7 +921,7 @@ impl Vr4300 {
 
     /// Runs the current instruction, and fetches the one after the next.
     #[inline(always)]
-    fn step<B: Bus>(&mut self, bus: &mut B) {
+    pub(crate) fn step<B: Bus>(&mut self, bus: &mut B) {
         debug_assert!(self.buffer.due() > self.now, "a write has not been made");
         if !self.begin() {
             return;
@@ -922,29 +930,33 @@ impl Vr4300 {
         let outcome = self.execute(bus, &mut flow);
         self.scratch.ahead = 0;
         match outcome {
-            Ok(()) => {
-                // A branch back that is taken, or a jump back
-                let back = flow.branches && flow.after <= self.pipe.pc;
-                self.pipe.delayed = flow.branches;
-                self.pipe.pc = self.pipe.next;
-                self.pipe.next = flow.after;
-                self.pipe.word = self.pipe.next_word;
-                self.now += 1;
-                self.instructions += 1;
-                // The same line as before, without a call.
-                if flow.after.rotate_right(2) >> 3 == self.scratch.fetch_line {
-                    self.pipe.next_word = self.code.word(flow.after);
-                } else {
-                    match self.fetch(bus, flow.after) {
-                        Some(word) => self.pipe.next_word = word,
-                        None => self.pipe.stage = Stage::Fetch,
-                    }
-                }
-                if back {
-                    self.branched_back();
-                }
-            }
+            Ok(()) => self.advance(bus, flow),
             Err(halt) => self.end(halt),
+        }
+    }
+
+    /// The end of a step that ended as usual: the next instruction becomes the current one, and the one after it is fetched.
+    #[inline(always)]
+    pub(crate) fn advance<B: Bus>(&mut self, bus: &mut B, flow: Flow) {
+        // A branch back that is taken, or a jump back
+        let back = flow.branches && flow.after <= self.pipe.pc;
+        self.pipe.delayed = flow.branches;
+        self.pipe.pc = self.pipe.next;
+        self.pipe.next = flow.after;
+        self.pipe.word = self.pipe.next_word;
+        self.now += 1;
+        self.instructions += 1;
+        // The same line as before, without a call.
+        if flow.after.rotate_right(2) >> 3 == self.scratch.fetch_line {
+            self.pipe.next_word = self.code.word(flow.after);
+        } else {
+            match self.fetch(bus, flow.after) {
+                Some(word) => self.pipe.next_word = word,
+                None => self.pipe.stage = Stage::Fetch,
+            }
+        }
+        if back {
+            self.branched_back();
         }
     }
 
@@ -1003,6 +1015,7 @@ impl Vr4300 {
     pub(crate) fn rebuild(&mut self) {
         let watch = Watch::new(self.scratch.watch.passes);
         let counts = self.scratch.watch.counts;
+        // Every line's owner is 0 again: a recompiler compares the words again before its code runs on them.
         self.scratch = Scratch { careful: self.scratch.careful, watch, ..Scratch::default() };
         self.scratch.watch.counts = counts;
         self.refresh();

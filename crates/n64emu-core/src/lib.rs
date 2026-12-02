@@ -52,12 +52,15 @@ pub use bus::{Access, Chip, Probe, Stops};
 pub use calls::{CallsEnded, PartCalls};
 pub use console::{
     ChosenBy, Cic, Console, GENERAL, Graphics, Guesses, Loaded, NinthBits, OddRegisterWrites,
-    Options, Snapshot, StartError,
+    Options, Recompiler, Snapshot, StartError,
 };
 pub use joined::{Exception, Unknown};
 pub use memory::{RdpCounts, USERS, User};
 pub use n64_jit::CallStats;
 pub use n64_vr4300::WaitCounts;
+pub use n64_vr4300_jit::Counts as RecompilerCounts;
+pub use n64_vr4300_jit::build::Reason as RecompilerReason;
+pub use n64_vr4300_jit::plan::Kind as RecompilerKind;
 pub use parts::RspCounts;
 pub use rdram::ChipState;
 pub use real_rdp::{GraphicsDevice, graphics_devices};
