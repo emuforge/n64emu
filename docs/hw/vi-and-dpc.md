@@ -8,6 +8,27 @@ to the dots is the RDP's crate, which is a port. Code: `crates/n64emu-core/src/v
 
 **Source:** n64brew's Video Interface page.
 
+### How it works on the console
+
+**The VI makes the television's signal from a frame buffer in RDRAM.** The game tells it where the buffer starts (VI_ORIGIN), how wide it
+is (VI_WIDTH), and whether its dots are 16 bits (5 bits each of red, green and blue, and one of coverage, with two more in the ninth bits)
+or 32 bits (VI_CTRL's type). The same registers make NTSC, PAL and MPAL: how long a line is (H_TOTAL), how many half lines a field has
+(V_TOTAL), and where the picture is in them (H_VIDEO, V_VIDEO).
+
+- **It scales.** X_SCALE and Y_SCALE say how far it moves in the buffer for each dot and line of the signal, so a buffer of 320 dots can
+  fill the width of a television.
+- **It filters,** as VI_CTRL says: it smooths the edges of shapes with the coverage that the RDP wrote (antialiasing), takes the middle of
+  three neighbours at those edges (the divot filter), can undo the RDP's dithering of a 16-bit buffer, and has a gamma curve for the
+  television, with a little noise against bands.
+- **Interlacing:** with an odd number of half lines and serration on, the two fields of a frame are half a line apart, so that a game can
+  show twice as many lines.
+- **It interrupts the processor** when the line in VI_V_INTR begins, and VI_V_CURRENT says which line it is on.
+- **Its output** goes to a video DAC on the board, 28 bits multiplexed four ways over a bus of 7 bits, at about 12.3 million dots a second
+  (the page).
+
+**In n64emu,** the lines, fields, interrupts and time are the core's (below). The scaling and the filters are the RDP's crate, which is
+a port ([the picture](rdp.md#the-picture)).
+
 ### Its clock
 
 The page says how many of the VI's clocks the colour carrier of the television's standard has: 13.6 for NTSC and MPAL, 11.2 for PAL.

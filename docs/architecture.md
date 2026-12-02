@@ -4,7 +4,7 @@ How n64emu is put together, and how its parts run and talk to each other. [The h
 where its facts are from.
 
 **Where it is:** all parts are joined. The RDP runs on the Vulkan device that the console's options name, and without a name on one that runs on the
-CPU. The trials that find the security chip, and the core's own tests that are not about the RDP, have a part in its place that gives commands their
+CPU. The app names one by itself (its GPU setting's Automatic). The trials that find the security chip, and the core's own tests that are not about the RDP, have a part in its place that gives commands their
 time and draws nothing (`NoRdp`), so that they need no GPU.
 
 ## The parts
@@ -14,6 +14,8 @@ time and draws nothing (`NoRdp`), so that they need no GPU.
 | `crates/n64-fpu` | the arithmetic of the processor's floating point unit | nothing. It has no state and no time |
 | `crates/n64-vr4300` | the processor, with its caches, TLB and timer | a bus for what leaves the caches |
 | `crates/n64-rsp` | the RSP with its memories, registers and DMA. **Its inside is a port** | RDRAM, the RDP's registers and its interrupt |
+| `crates/n64-rsp-jit` | the RSP's recompiler: one unit of machine code for each microcode. It is written by the RSP's port, from `n64-rsp`'s rules | `n64-jit`, and `n64-rsp` for every step that uses the rest of the console |
+| `crates/n64-jit` | the recompilers' framework, on Cranelift: the code heap, the dispatcher, the code cache, the list of hot code, and calls back into Rust. **All `unsafe` code of the recompilers is here** | a front end, which says what to compile and how its exits are found |
 | `crates/n64-rdp` | the RDP and the VI's filters, on Vulkan. **Its inside is a port** | commands, RDRAM and the VI's registers |
 | `crates/n64-cart` | cartridges: file formats, and ROM, SRAM and FlashRAM on the parallel bus | the game's file |
 | `crates/n64-pif` | the PIF: the joybus with controllers, paks, EEPROM and the clock, the CIC, and the state in which a game starts | the buttons, and the player's time |
@@ -148,6 +150,18 @@ needed it, writes, and the RSP's reads of the command interface's registers), an
 In Super Mario 64's first 900 frames, about 9% of the RSP's cycles go around a loop with the same scalar registers, nearly all while its DMA
 runs.
 
+**Later work, each step checked by the hashes of every frame against the build before** ([the scheduler](hw/scheduler.md) has the counts,
+and [how it was made](how-it-was-made.md#speed) the times):
+
+| What is done | Why the output is the same |
+|---|---|
+| **The RSP leads the running processor** up to just before its next call of the bus (`Bus::lead`, n64-rsp's `run_to_call`), and is taken back (`rewind`) when the processor needs something of it earlier | nothing outside the RSP can see what it did before its next call of the bus. When an access of the processor comes before the lead's end, the RSP goes back to the state from before the lead (`mark`), and runs up to the access as usual |
+| **Its lead goes on across reads of the RDP's registers** whose values are known ahead (`Dpc::steady_until`, `Bus::may_call_ahead`) | they read the same until that time, unless the processor writes them, which takes the lead back |
+| **A waiting processor stays parked across every event that it cannot see** (`Machine::parked`) | as above: only its interrupt pins, the PIF's NMI and its freeze can change what it does |
+| **The RSP is not run while it is halted** and nothing of it happens by itself | its `run_to` gives the same result in any pieces, and the next run that is needed comes before anything could see it |
+| **The RSP's recompiler** (`n64-rsp-jit`) runs its program as machine code, and leaves before each step that uses the rest of the console, which the interpreter runs | each block does what the interpreter's steps do, and a test compares them from the same state (`n64emu-dev --rsp-jit-lockstep` does it in games). The scheduler calls the RSP exactly as often as without it |
+| **The picture is taken one frame late** (`Console::previous_picture`), so the console does not wait for the GPU | it is the same picture, given one frame later. It changes nothing in the console |
+
 ## The app
 
 `apps/n64emu` is forge's standalone app, and writes no app of its own. Its layer (`game.rs`) turns what forge holds into the console's controller (the
@@ -160,5 +174,9 @@ driver UUIDs), the RDP writes each picture into one of three buffers whose memor
 as a texture buffer (`GL_EXT_memory_object_fd`); two exported semaphores of each buffer say when the RDP is done with it and when OpenGL is.
 The RDP weaves interlaced fields there too. forge-app draws it in one pass, each pixel of the window the average of the dots under it. Where they
 cannot share (OpenGL on another GPU, or a driver without those extensions), the picture is read back once, woven with `Weaver`, and written into
-the driver's memory that forge-app gives (`Screen::pixels`). **The render scale** (1x, 2x or 4x) is an extra beside the exact picture
-([the RDP](hw/rdp.md)): it changes nothing exact, and can be changed while a game runs.
+the driver's memory that forge-app gives (`Screen::pixels`). **The render scale** (1x, 2x or 4x), which the base has for a console that draws in
+3D, is drawn beside the exact picture ([the RDP](hw/rdp.md#upscaling-beside-the-exact-picture)): it changes nothing that the game can see, and can be
+changed while a game runs.
+
+**Each game's hot code and its list of the RDP's shaders** are kept in files of the data folder, and given to the core before the first frame
+(`Console::use_hot_code`, `Console::compile_ahead`). They change no result, only how soon code runs compiled and shaders are there.

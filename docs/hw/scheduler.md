@@ -2,9 +2,9 @@
 
 The console runs its parts one after the other, each up to a time ([Architecture](../architecture.md#time) says how). **A part that is
 called for short pieces costs glue at each call, whatever it runs,** and a recompiler only helps a part whose calls run long: the two
-recompilers that were built first lost to their interpreters mostly for that reason (`n64-bench/modern/PLAN.md`). So the scheduler counts
+recompilers that were built first lost to their interpreters mostly for that reason ([how it was made](../how-it-was-made.md#speed)). So the scheduler counts
 how long its calls into each part run, and this page has the counts of four games: **the baseline that the speed work is measured
-against.**
+against.** The page is a record of that work on 2026-12-02, in its order: each section names the build that it was measured on.
 
 The code is in `crates/n64emu-core`: `calls.rs` has the counters, and `machine.rs`, `bus.rs` and `rcp.rs` call the parts.
 
@@ -23,7 +23,7 @@ The code is in `crates/n64emu-core`: `calls.rs` has the counters, and `machine.r
 
 **The counters change nothing that comes out.** They are in no state, read only clocks that the parts have, and decide nothing. Off, each
 costs one test of an `Option` at a call. Checked: a test runs three programs with them on and off, with the processor parked and not, and
-compares the state and sound after each frame; and `modern/hashcmp.sh` gave the same hashes as the reference build `23ec1b7` in all 900
+compares the state and sound after each frame; and a comparison of the hashes of each frame gave the same hashes as the reference build `23ec1b7` in all 900
 frames of the four games below, both without `--calls` and with it (with `--hashes`, on build `cbfae03`, on 2026-12-02). User cycles
 (`perf stat -e cycles:u`, 900 frames, two rounds alternating with the reference build, mean): Mario 40.47G before and 40.37G with the
 counters off, GoldenEye 32.72G and 32.72G, Banjo 38.76G and 39.13G, Mario Kart 64 26.29G and 26.25G. The two rounds of one build differ
@@ -93,7 +93,7 @@ A frame has about 1.56 million of the processor's cycles and 1.04 million of the
   as the stretch of its program between two such accesses,** not as long as the scheduler would let it run (up to 16,384 cycles).
   `rsp_run_to` comes up to now before the processor's accesses: about 2,000 calls a frame of 1 or 2 cycles each, and in Banjo 12,000 of
   about 33. A recompiled RSP whose calls end where the interpreter's do would spend these short pieces in the glue of each call, as
-  `part-rsp-run` did; it has to go on over its own accesses (as calls into Rust) and leave only where the console has to see it.
+  its first recompiler did; it has to go on over its own accesses (as calls into Rust) and leave only where the console has to see it.
 - **The RSP was called 2,700 to 8,500 times a frame while it was halted,** which runs nothing (`rsp_halted`). It is not any more: see
   [the idle RSP](#the-idle-rsp).
 - **The processor's calls run about 900 to 1,500 cycles on average,** but 20 to 30% of them run fewer than 16: stops that come right after
@@ -193,7 +193,7 @@ same: before the processor uses its memories or registers or writes the RDP's re
 state. Only a call of the RSP can end it, and each is followed by `Bus::look_at_rsp`, which looks again.
 
 Checked: a test runs four programs with it on and off, parked and not, leading and not, and compares the state and sound after each
-frame. `modern/hashcmp.sh` gave the same hashes as the reference build `23ec1b7` in all 900 frames of the four games (build `24bbd22`).
+frame. A comparison of the hashes of each frame gave the same as the reference build `23ec1b7` in all 900 frames of the four games (build `24bbd22`).
 
 The calls while it is halted fell from 2,700–8,500 a frame to about 465, nearly all of them the processor's accesses to the RSP itself.
 Almost all of these are in the boot: 389,000 in the first 20 frames of Mario. **No change in user cycles could be measured** (`perf stat -e
@@ -203,7 +203,7 @@ ways: the calls that it leaves out were cheap.
 
 ## The design for long calls (milestone 3, 2026-12-02)
 
-`modern/PLAN.md` part 2 asks for long calls: thousands of cycles per call of the RSP, and fewer runs of the processor. The tables above
+The design of the speed work asks for long calls: thousands of cycles per call of the RSP, and fewer runs of the processor. The tables above
 say why they are short. Four counters were added first (`37666c4`, `--calls`), to see what each step would remove before it is built.
 They count only; build `37666c4`, the same 900 frames as above, per frame:
 
@@ -262,8 +262,7 @@ its own. It answers a read of the RDP's registers at a cycle before their steady
 that steady time, so that the RSP's loops that wait for the RDP are passed as when it does not lead. **Every other call ends the lead
 before it,** as now. The lead is undone as before.
 
-**This needs two things of n64-rsp that its public interface does not have** (side R; asked for by the main session on 2026-12-02,
-and built here when they are merged):
+**This needed two things of n64-rsp that its public interface did not have** (asked of the RSP's port on 2026-12-02, and built since):
 - `run_to_call` that lets some calls through: before each call of the bus, it asks the bus whether this one may be made now (its kind,
   the RDP's register for `read_dpc`, its cycle), and stops before it, as now, when not. For example a provided method of `n64_rsp::Bus`,
   `fn may_call_ahead(&mut self, call: CallKind, at: u64) -> bool { false }`, which `run_to_call` asks.
@@ -277,7 +276,7 @@ and built here when they are merged):
   undo, so a row still ends a lead.
   **This sets a floor on the RSP's calls:** at least one for each row of its DMA, about 700 to 1,250 a frame in these games (the rows'
   starts, reads and writes in the tables above), so a few hundred cycles per call while the processor runs, not thousands.
-  **The memory's model stays as it is for now** (the main session, 2026-12-02). The RSP's recompiler is measured first: at a few hundred
+  **The memory's model stays as it is for now** (decided on 2026-12-02). The RSP's recompiler is measured first: at a few hundred
   cycles per call, the cost of a call may already be small next to compiled code (the first recompiler lost at calls of a few cycles).
   If it is not, how RDRAM serves the RSP's DMA, the processor and the RDP is decided by a measurement on the owner's console, and not by
   a guess chosen for speed.
@@ -285,9 +284,9 @@ and built here when they are merged):
   steady and would end the lead at once (the short leads before reads of DPC_CURRENT follow those writes). It would remove one short
   lead of each such pair, with all that undoing a kept write needs.
 
-**Built (`fa30c97`),** with side R's `n64_rsp::Bus::may_call_ahead` and a `rewind` that stays right after these reads (`5b43b13`). The
+**Built (`fa30c97`),** with the RSP's port's `n64_rsp::Bus::may_call_ahead` and a `rewind` that stays right after these reads (`5b43b13`). The
 core's bus answers them from `Rcp::ahead` (the RDP's registers and their steady times at the lead's start). hashcmp: the same as `23ec1b7`
-in all 900 frames of the four games, with and without `--jit`; `--each-rsp-step` against a plain run of the same build: the same in all 900
+in all 900 frames of the four games, with and without the processor's recompiler of then; `--each-rsp-step` against a plain run of the same build: the same in all 900
 frames of Banjo-Kazooie. Per frame, before (`c4bcbb3`) and after:
 
 | | Mario | GoldenEye | Banjo | MK64 |
@@ -315,7 +314,7 @@ are not skipped (as measured above). No other change is planned for it; `far_eve
 
 ## The recompilers' framework: hot lists and the dispatcher (2026-12-02)
 
-Measured with the RSP's recompiler (`--rsp-jit`, `n64-rsp-jit`) on Super Mario 64 (USA), 900 frames, `--gpu Arc`, user cycles
+Measured with the RSP's recompiler (`n64-rsp-jit`, then turned on with `--rsp-jit`, and on by default since) on Super Mario 64 (USA), 900 frames, `--gpu Arc`, user cycles
 (`perf stat -e cycles:u`); other agents ran at the same time.
 
 **A hot list compiled at the start as whole units or as pieces** (`n64_jit::Jit::prepare`, `set_prepare_as_pieces`), second runs with the

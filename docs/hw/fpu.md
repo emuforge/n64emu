@@ -6,8 +6,8 @@ gives, and which exceptions it raises. **It has no state and no time.** The regi
 the processor's.
 
 Section, table and page numbers are those of NEC's VR4300 User's Manual (U10504EJ7V0UM00). Where it
-says nothing else, the rules are IEEE 754's. **Nothing here was compared with a console.** What the manual leaves open is
-in [what is a guess](#what-is-a-guess).
+says nothing else, the rules are IEEE 754's. **Nine rules that the manual leaves open were measured on a console** ([below](#what-was-measured)).
+What is still open is in [what is a guess](#what-is-a-guess).
 
 ## An operation, step by step
 
@@ -97,7 +97,7 @@ The lowest four bits of the instruction say what is asked (table 17-2):
 
 ## What was measured
 
-**On one console, the owner's** (a US console, NTSC: `n64-bench/console/m2-2026-12-01.txt`, from our program 2,
+**On one console, the owner's** (a US console, NTSC: record [`m2-2026-12-01`](../../tools/console/records/m2-2026-12-01.txt), from our program 2,
 `tools/console/m2.c`). Each of these was a guess here before, and only -2^53 was wrong. n64emu gives the same as the console for all of
 them now. The manual says nothing about these, or contradicts itself:
 

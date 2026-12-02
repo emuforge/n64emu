@@ -1,6 +1,7 @@
 # Development
 
-You need the Rust toolchain that `rust-toolchain.toml` names.
+You need the Rust toolchain that `rust-toolchain.toml` names. **n64emu builds only for x86-64 for now,** and is built and tested on
+Linux: the code heap of the recompilers (`n64-jit`) refuses to compile for other processors, as it does not flush their instruction caches.
 
 ```
 cargo build --release
@@ -18,8 +19,9 @@ cargo install --locked --git https://github.com/emuforge/forge forge-docs
 
 ## The RDP needs Vulkan
 
-The console's RDP runs on Vulkan 1.1. **Without a name, it takes a device that runs on the CPU** (Mesa's llvmpipe, `mesa-vulkan-drivers` on Debian),
-and never the first one that it finds. The core reads no environment variable. These are for whoever runs it:
+The console's RDP runs on Vulkan 1.1. **The core, without a name, takes a device that runs on the CPU** (Mesa's llvmpipe, `mesa-vulkan-drivers` on
+Debian), and never the first one that it finds. **The app's GPU setting is Automatic by default:** a discrete GPU, or else an integrated one, or
+else the CPU's device. The core reads no environment variable. These are for whoever runs it:
 
 - **Tests:** the core's own tests use a stand-in for the RDP and need no GPU. Those of the real RDP (`real_rdp`) and of the app's layer need a device
   of the CPU type, and print a note and pass without one. To cover the RDP, have llvmpipe there, and keep its tests on it and Mesa's shader cache apart:
@@ -32,6 +34,9 @@ and never the first one that it finds. The core reads no environment variable. T
 
 - **A real GPU** is chosen by its name, or a part of it that only one device has: `GPU` in the app's menu, `gpu =` in its `settings.txt`, or
   `--gpu NAME` in the developer program. The name that is wrong says which devices there are.
+- **Pictures with no copy** need the RDP and the window's OpenGL on the same device and driver, with `VK_KHR_external_memory_fd` and
+  `VK_KHR_external_semaphore_fd` there and `GL_EXT_memory_object_fd` and `GL_EXT_semaphore_fd` in OpenGL ([the RDP](hw/rdp.md)). llvmpipe
+  cannot share, so on it, and under Xvfb, the picture is read back once.
 
 ## The app
 
@@ -43,9 +48,10 @@ target/release/n64emu GAME.z64
 A game is a `.z64`, `.n64` or `.v64` file, or a `.zip` with one. `--help` has the keys and the options, which are forge's for every app. Saves,
 states, screenshots, `settings.txt` and `controls.txt` are in `~/.local/share/n64emu`, or in `--data-dir`. Controller Paks are the player's own, in
 `cards/`, one for each port. **The first start of a game can take some seconds** while its security chip is found out. It is then kept in the game's save.
+Each game's hot code for the RSP's recompiler (`hot/`) and its list of the RDP's shaders (`shaders/`) are kept in `~/.local/share/n64emu`, also
+with `--data-dir`, as forge-app does not give that folder to the emulator. They are compiled before the first frame.
 
-**forge-app is the local worktree of forge's branch `n64-input` for now** (the `[patch]` at the end of `Cargo.toml`), until it is pushed and pinned. A
-machine without that folder cannot build the app or the lab until then.
+The app and the lab take forge from its repository, at the commit that `Cargo.toml` pins.
 
 To run it without a screen, for a test: `xvfb-run -a target/release/n64emu GAME --frames 120 --screenshot-at 100`, with `WAYLAND_DISPLAY` unset so
 that its window opens there.
@@ -59,10 +65,29 @@ target/release/n64emu-dev program:rsp-rounds --cic 6102 --frames 3
 ```
 
 It has no window and prints only numbers: how the game started, what the RCP did, the processor's stops, and with `--hashes` the hashes of the
-memory, the sound, the state and the picture after each frame. The comment at the top of `apps/n64emu-dev/src/main.rs` lists its options, and
-`program:NAME` runs one of the core's own test programs.
+memory, the sound, the state and the picture after each frame. **It never prints a value that a game read or wrote.** The table at the top of
+`apps/n64emu-dev/src/main.rs` has all of its options, and an option that it does not know prints a short list of them. `program:NAME` runs one of
+the core's own test programs, and `-` reads the game from standard input. The options that are used the most:
 
-**Comparing two starts.** `--compare own_start=always` runs a game to its entry twice, with its own boot code and with
+| Options | What they are for |
+|---|---|
+| `--frames N`, `--seconds S`, `--gpu NAME` | how long it runs, and the RDP's device (without one, llvmpipe) |
+| `--hashes`, `--screenshot FRAME:PATH` | comparing two builds frame by frame, and a picture for a person to look at |
+| `--region`, `--memory`, `--save`, `--cic`, `--own_start` | the core's settings for developers, by the ids of their values |
+| `--no-rsp-jit`, `--rsp-jit-lockstep` | the RSP's interpreter alone, or each block of its recompiler compared with the interpreter. Only the speed may differ |
+| `--exact-waits`, `--each-rsp-step`, `--no-lead` | the exact way, without passing the processor's waits, without the RSP's lead, or with a stop at each of the RSP's steps. Only the speed may differ, and a check compares them |
+| `--quantum N` | **inexact:** longer pieces for the RSP, to measure what they could give |
+| `--calls`, `--rsp-counts`, `--rsp-spins`, `--rdp-waits`, `--gpu-times` | counters for speed work ([the scheduler](hw/scheduler.md)). They change nothing that comes out |
+| `--hot PATH`, `--shader-list PATH`, `--pace HZ`, `--pictures`, `--pictures-late` | running as the app does: hot code and shaders compiled ahead, the app's frame rate, and its pictures |
+| `--scale 1\|2\|4`, `--scaled-pictures`, `--screenshot-scaled FRAME:PATH` | the render scale |
+| `--trace FROM-TO` | hashes of each part's calls, to find where two runs part |
+| `--registers`, `--accesses N`, `--exceptions`, `--chips`, `--unknown-*`, and the options for RDRAM's guesses | finding what a boot code needs, by addresses, times and hashes only |
+| `--compare`, `--compare-frames`, `--own-start-wait`, `--own-start-try` | [comparing two starts](#comparing-two-starts) |
+| `--isviewer` | IS-Viewer 64, for our test programs only, never for games |
+
+### Comparing two starts
+
+`--compare own_start=always` runs a game to its entry twice, with its own boot code and with
 [our own start](hw/controllers-and-pif.md#our-own-start), which then waits as long as the first run took, and prints only where they differ:
 
 ```
@@ -221,9 +246,10 @@ FF 00000022 RRRRRRRR 00000000 CC
 Then the time of one load, in Count ticks, at three phases (0, 1 or 2 NOPs after Count is read): from the data
 cache, after the line is put out of the cache, and uncached. Each case runs 64 times, with interrupts off, and
 the least, the most and the sum are kept. A hit's time is the baseline to subtract. It ran on a console with a SummerCart64
-on 2026-12-01: the record came over USB, and every copy and checksum agreed.
+on 2026-12-01: the record came over USB, and every copy and checksum agreed. Its record is [`tools/console/records/m1-2026-12-01.txt`](../tools/console/records/m1-2026-12-01.txt), and program 2's is
+[`m2-2026-12-01.txt`](../tools/console/records/m2-2026-12-01.txt) beside it.
 
-**Program 2 (`m2`)** measures what `CONSOLE-LIST.md` asks first, in groups. Its record is sent again after each
+**Program 2 (`m2`)** measures what we most wanted to know first, in groups. Its record is sent again after each
 group, so a group that never ends still leaves the ones before it, and `decode.py` says where a record stops. The
 groups that cannot hang run first, with the VI off so that it does not compete for RDRAM, and every wait in them has
 a time limit:

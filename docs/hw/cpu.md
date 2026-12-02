@@ -2,7 +2,7 @@
 
 The Nintendo 64's main processor is a VR4300 from NEC, a 64-bit MIPS processor (MIPS III) at 93.75 MHz. It has a
 floating point unit, two caches, a TLB and a timer. n64emu has an **interpreter** for it, in the crate `n64-vr4300`. It is written
-from the manual below. **It has not been compared with a console yet.** What floating point instructions compute is a part of its own (`n64-fpu`).
+from the manual below. **Only a few of its rules were measured on a console** (below). What floating point instructions compute is a part of its own (`n64-fpu`).
 
 "The manual" is NEC's *VR4300, VR4305, VR4310 64-Bit Microprocessor User's Manual*, U10504EJ7V0UM00 (7th edition). Numbers in
 brackets are its sections. No test program was used, and no other emulator's source. What the processor sees outside itself, such as RDRAM and the RCP, is the console's part.
@@ -63,7 +63,7 @@ changes its instructions.
   needs comes first (12.12.2). After a load, the pipeline goes on as soon as that is there (11.3.2). A store waits for the whole line (4.6.7). Another access to the line waits until
   it is complete, and so does the bus.
 - All operations of CACHE in the manual's table (16.6) are there. **Four of them were measured** on the data cache of one console, the owner's
-  (`n64-bench/console/m2-2026-12-01.txt`): Index_Write_Back_Invalidate and Hit_Write_Back_Invalidate write a dirty line back and not a clean
+  (record [`m2-2026-12-01`](../../tools/console/records/m2-2026-12-01.txt)): Index_Write_Back_Invalidate and Hit_Write_Back_Invalidate write a dirty line back and not a clean
   one, Hit_Write_Back writes nothing of a clean line and keeps it, and Hit_Invalidate drops a dirty line without writing it. n64emu gives the
   same 24 figures.
 
@@ -121,7 +121,7 @@ Time:
 CP0 and memory:
 
 - **MTC0 and DMTC0** have an effect from the next instruction on (`CP0_WRITE`). **Measured for Count** on one console, the owner's
-  (`n64-bench/console/m2-2026-12-01.txt`, our program `tools/console/m2.c`): MFC0 right after MTC0 to Count read the new value. CP0 is written
+  (record [`m2-2026-12-01`](../../tools/console/records/m2-2026-12-01.txt), our program `tools/console/m2.c`): MFC0 right after MTC0 to Count read the new value. CP0 is written
   in WB and read in DC (4.6.9), which is the same cycle for the next instruction. That the other registers are the same is a guess. Chapter 19
   asks for more instructions between them, as it is meant for programs and also covers other processors. The results of TLB instructions are
   there at once.
@@ -138,7 +138,7 @@ CP0 and memory:
   page do not count.
 - **MTC0 to a 64-bit register** writes its 32 bits with their sign, and DMFC0 reads a 32-bit one in the same way. Registers
   that do not exist are 0.
-- **PRId is `0B10` and FCR0 `0A00`,** as one console, the owner's, has them (`n64-bench/console/m1-2026-12-01.txt`): other consoles may have
+- **PRId is `0B10` and FCR0 `0A00`,** as one console, the owner's, has them (record [`m1-2026-12-01`](../../tools/console/records/m1-2026-12-01.txt)): other consoles may have
   other revisions. KSU = 3 is User mode. When other exceptions come, CE in Cause is 0.
 - **With the order of bytes reversed,** the two instructions of a doubleword change places too.
 - **After turning on and after a reset:** registers and caches are 0 at first. The TLB's entries are for addresses that are never looked for. Resets keep the caches,
@@ -163,7 +163,7 @@ Instructions:
 - **The CP0 bypass interlock** (4.6.9) needs an instruction that has raised an exception, and one right after it. The second one is always
   aborted, so there is nothing that could wait.
 - **Writes to the processor's interrupt register** from outside (14.5) are not there. The bus gives the pins instead.
-- **A recompiler.** The interpreter stays the reference for one. [The recompiler](#the-recompiler) is experimental and off by default.
+- **A recompiler.** One was built and taken out, as it was never faster ([below](#a-recompiler-that-was-tried)). The interpreter is the only way, and would stay the reference for a new one.
 
 ## How it is tested
 
@@ -202,163 +202,24 @@ of the computer's instructions in F-Zero X's start), and a quicker way for ADD, 
 (`2c626bd`, taken out again): the exact way already needs only about 5 ns for each of these, and the quicker one was no faster. Floating point arithmetic is at most 4.5% of the
 instructions (Banjo-Kazooie: MUL.S 1.1%, ADD.S 0.6%, MUL.D and ADD.D 0.6% each), and 0.1 to 1.5% in the other games.
 
-### The recompiler
+### A recompiler that was tried
 
-**Removed on 2026-12-02.** The recompiler (`n64-vr4300-jit`) and its hooks in the interpreter were taken out of the emulator, as it never ran
-faster than the interpreter (at best 56 host cycles per instruction against the interpreter's 46). Everything below is what was learned. The code
-is kept in the git tag `archive/cpu-jit-m5` and the branch `part-cpu-jit2`.
+**It was built on 2026-12-02, and taken out the same day,** as it never ran faster than the interpreter. Its code is in the history before
+commit `bae7f7d`. What it was, and what was learned:
 
-**Experimental and off by default** (`--jit` in n64emu-dev, `Options::recompiler` in the core; `--jit-lockstep` compares each block with the interpreter). The owner
-approved Cranelift for shipping on 2026-12-02; the recompiler becomes the default only when it is exact and faster. It is the crate `n64-vr4300-jit`, a front end of
-`n64-jit` (the framework that the processor and the RSP share, which has all `unsafe` code, the code heap, the dispatcher and the code cache). The interpreter stays the
-reference: compiled code does what its steps do, in the same order, and leaves for it wherever it does not.
-
-- **What is compiled is what is in the instruction cache,** as the console also runs only that: code in kseg0, in Kernel mode with kseg0 cached and no ITS, at a
-  boundary between instructions that is not a delay slot (`Vr4300::block_entry`). Everything else (other segments, TLB-mapped code, delay slots, an access that waits for
-  the bus) is the interpreter's.
-- **A unit** is the code of one window of 4 KB of physical memory that can be reached from where it was wanted: blocks up to a branch and its delay slot, up to another
-  block's start, or up to an instruction that is not compiled, joined by direct jumps where the targets are known when compiling, with the functions that it calls in the same
-  window and the places they return to. Its source is the window with the words of the lines that it uses, and a stand-in word (a COP3 opcode, which does not exist) for
-  all others, so that `n64-jit` finds it again by its words. A key where one of its blocks starts gets the same source while the cache has that block's lines with the
-  same words.
-- **Lines are checked by their words, never by a hash.** Each line's words get a number of this recompiler's own; before compiled code runs on a line, the line is
-  compared with those words and gets that number in the processor (`Vr4300::set_line_owner`). A write that changes the line's tag or words sets it to 0, and so does
-  loading a state. What leaves a line (made invalid, or replaced by code at another address that has the same place in the cache) keeps its number aside with its tag and
-  words, two for each line, and gets it back when the line has them again, compared word by word: code that takes turns with other code in the cache keeps its number.
-  Each block compares the numbers of the lines that it fetches from when it starts, and the processor's current and next word with its own. (The prototype kept a count of
-  writes per line, which after a state load started from a 32-bit hash of the line: that is gone.)
-- **Guest registers stay in the processor's memory,** and the pipeline, the time and the count of instructions are written at the end of each block, so every block starts
-  from memory in the same way, from an entry or from another block. What its first instruction waits for (the interlock after a load, 4.6.5, and the wait after a store to
-  the data cache, 4.6.7) depends on where the run came from, so it is found when it runs; all other waits are found when compiling.
-- **The limit:** a block runs only if all of its cycles end before the processor's limit, when the interpreter would next look at interrupts, the timer, the write buffer
-  and the bus's stop; otherwise the unit leaves and the interpreter goes on. So compiled code never passes a point where the interpreter would have stopped. **One run
-  of `n64-jit`'s dispatcher for each run of the console's:** at the processor's limit, the interpreter's step looks at everything there (`Vr4300::block_attend`) and goes
-  on, as `Vr4300::run` does, and the run ends only where the processor finds that its own run ends.
-- **What is compiled:** integer arithmetic, HI and LO, branches and jumps, and loads and stores of bytes to doublewords when the data cache has their line, as the
-  interpreter's quick way does. Branches and delay slots fetch where the program goes from the cache's arrays, as the interpreter's fetch does when the line is there.
-  **Instructions that are not compiled** (the floating point unit, LWC1 and the like, MULT to DDIVU, CP0, CACHE, LWL and the like, delay slots that are not compiled, and
-  instructions whose next words were not in the cache when the unit was made) **are calls of the interpreter's own step from compiled code:** a block ends with one, and
-  the next block goes on where the step left the processor, or the unit leaves for the dispatcher. A compiled instruction whose quick way cannot be taken leaves
-  **before it changes anything**, at the boundary before it, with the whole state as the interpreter has it there: an overflow, a miss, an access that is not to kseg0's
-  cache, a line still filling, a fetch that the cache does not have. A branch back that is taken calls the interpreter's search for loops that wait, which can pass whole
-  rounds of the loop.
-- **Hot code at the start:** the units that were entered are the processor's list of hot code (`Console::hot_code`, `n64emu-dev --hot FILE`), which the next run
-  compiles before its first instruction; their keys find them again by their words.
-- **Checked as the interpreter is:** the random programs of `n64-vr4300` with the recompiler as one more way to cut a run (whole, cycle by cycle, random cuts, and with a
-  state saved and loaded into a new processor), with and without lockstep; lockstep on games; and the hashes of each frame. In lockstep, units leave for the
-  interpreter at the instructions that they step, so that only compiled code is compared.
-
-### State on 2026-12-02: milestone 1
-
-**It is exact and slower.** Measured with `n64emu-dev --gpu Arc` on the owner's computer, with other agents building and running at the same time (so wall times are noisy;
-cycles are counted):
-
-- **Exact:** the random-program tests pass in debug and release (888,030 units entered in release). Super Mario 64 (USA) ran 900 frames in lockstep: 55,740,388 blocks
-  compared with the interpreter, no difference. The hashes of each of 900 frames are the same as the reference build's (`23ec1b7`) in Super Mario 64, GoldenEye 007,
-  Banjo-Kazooie and Mario Kart 64 (all USA).
-- **User cycles,** Super Mario 64, 900 frames (`perf stat -e cycles:u`): reference 41.0 G, with the recompiler 144.9 G. Speed was not the aim of this milestone.
-- **Counters, Super Mario 64, 900 frames:**
-  - The console runs the processor 1,289 times a frame (1,097 cycles on average); the processor's own limits cut that into **15,856 runs of `n64-jit` a frame, of 88
-    cycles on average**, with 2.6 units entered per run. Most runs are 32 to 127 cycles; 67,117 runs of 4,096 cycles or more.
-  - Of the processor's 1,410 M cycles, 649 M ran in compiled code and 602 M in the interpreter inside `n64-jit`'s runs. Neither counts the rest: the runs while the processor waits in a loop that was found (the interpreter runs them, as the recompiler is made for the bus's own type), and the part of a block before it leaves in its middle.
-  - **Exits for the interpreter, per frame:** 23,916 at instructions that are not compiled (floating point 9,407, LWC1/SWC1/LDC1/SDC1 6,763, compiled instructions whose
-    next words the cache did not have when the unit was made 7,505, CACHE 764, CP0 156, MULT/DIV 110, LWL and the like 3), 5,793 slow ways (loads 3,399, stores 1,533,
-    branches 767, overflows 94), and 791 delay slots that are not compiled. In all, 30,508 a frame.
-  - **Units compiled during play: 7,665** (7.1 s of compiling, 26 MB of code). 3,486,615 blocks found a line with another owner (the line was filled again) and left.
-- **What makes it slow, from these counters** (no profile was taken): compiling during play; half of the time still in the interpreter, mostly at floating point
-  instructions and the instructions around them; runs of under 100 cycles; and lines that are filled again, which send their units back through the dispatcher.
-- **Next, in order:** floating point, LWC1/SWC1, MULT/DIV compiled; fetches of words that the cache did not have when the unit was made done as the branches' are, from
-  the cache's arrays; the hot list compiled at the start; then TLB-mapped code (GoldenEye).
-
-### State on 2026-12-02: milestone 2
-
-**Exact, still slower than the interpreter.** Same conditions as above.
-
-- **Exact:** the random-program tests pass in debug and release; lockstep on Mario Kart 64 (USA), 900 frames: 29,657,203 blocks compared, no difference. On
-  `30a9fa2`, all hashes of each of 900 frames are the reference's (`23ec1b7`) in the four games, in a first run and in a second run with the hot list. On `2ede9b5`
-  (after `modern`'s new picture, the VI's own area), memory, sound and state are the reference's in every frame of the four games, and every line, the pictures too,
-  is the same as that build's without the recompiler, in both runs.
-
-- **Why the runs were short:** in Super Mario 64, of 15,856 runs a frame, 11,745 ended where a use of the bus set the processor's limit to 0, 1,855 at a write that
-  was due in the write buffer, 902 at the bus's stop, 608 at other zeros (exceptions, MTC0, changes of mode) and 62 at a write put in the buffer. All of these are the
-  processor's own: now its step looks at everything there and goes on, compiled blocks check the processor's limit themselves, and a run ends only where the processor
-  finds that its own run ends. **582 runs a frame of 1,475 cycles on average** (the console runs the processor 602 times a frame).
-- **Lines that come back to the cache keep their owners** (kept aside, two for each line): the exits for lines with another owner fell from 3.29 M to 1.38 M in 900
-  frames of Mario, and to about 0.9 M with `n64-jit`'s recheck at those exits.
-- **No exits for instructions that are not compiled:** they are steps of the interpreter from compiled code. Exits for the interpreter in Mario fell from 30,508 a frame to
-  about 9,500: 5,300 slow ways (misses and accesses that are not to kseg0's cache: 3,100 loads, 1,100 stores, 1,000 branches whose target the cache did not have),
-  2,700 blocks that did not fit before the processor's limit, and 1,300 words that were not in the cache when their unit was made.
-- **The hot list:** a second run of a game compiles almost nothing during play (Mario 42 units, from 12,057; Banjo 73 from 15,267; Mario Kart 64 36 from 5,678), but
-  compiles all of them at its start: about 12 to 15 s for Mario and Banjo, so a second run is not faster yet. The list of Mario is 42 to 50 MB (4 KB of words for each
-  unit).
-- **User cycles,** 900 frames (`perf stat -e cycles:u`), first run / second run with the hot list, on `30a9fa2`: Mario 139.7 G / 128.2 G, GoldenEye 35.0 G / 35.3 G
-  (its code is mapped by the TLB, so it runs in the interpreter), Banjo 166.8 G / 149.3 G, Mario Kart 64 59.1 G / 59.9 G; the reference build `23ec1b7`: 41.3, 35.4,
-  40.4 and 26.2 G. After `modern`'s n64-jit v2 (the waiting processor on the recompiler too, and the RSP's lead across the RDP's reads), on `2ede9b5`: Mario
-  140.1 / 140.4, GoldenEye 35.4 / 35.0, Banjo 137.3 / 137.5, Mario Kart 64 70.7 / 58.0.
-- **What it costs now, from the counters** (no profile was taken): half of the processor's cycles outside the waits still run in the interpreter, after the slow ways
-  (the interpreter goes on to the next block's start) and at places where no block starts (delay slots, other segments); compiling the hot list at the start;
-  and the glue of short blocks (each writes the pipeline and the time at its end).
-
-### State on 2026-12-02: milestone 3 (the profile)
-
-**Where the time goes** in the second run of a game (with the hot list), from `perf record -m 16 -e cycles:u --call-graph dwarf` of 900 frames on
-`0aeb408`, each sample put to the part at its leaf, and the processor's to their context. Compiling the hot list at the start is left out: it took the first 18 s
-of Mario's 33 s and 15 s of Banjo's 30 s. Shares of what is left:
-
-| | Super Mario 64 | Banjo-Kazooie |
-|---|---|---|
-| compiled code | 17.2% | 14.6% |
-| the dispatcher (and its directory) | 8.7% | 10.9% |
-| the interpreter's steps from the dispatcher | 4.2% | 9.4% |
-| the interpreter's steps called from compiled code | 4.7% | 5.5% |
-| lines and sources (rechecks), with their hashing | 8 to 10% | 8 to 9% |
-| `attend` at the processor's limit | 2.9% | 0.6% |
-| the RSP / the core / the RDP and the driver | 21% / 14% / 2% | 15% / 11% / 2% |
-
-**The interpreter's steps in runs,** per frame in Mario (Banjo): 19,709 (11,964) inside blocks where no unit starts, after a unit left in their middle; 7,819
-(6,480) right after a unit left there; 15,137 (14,647) at the processor's limit, after `attend`; 5,390 (5,003) in delay slots. Each costs about 49 ns with the
-dispatcher, `attend` and the directory. A recheck cost about 1 µs in Mario (it hashed the whole source of 4 KB).
-
-**What was tried, measured and kept or not** (Mario, second run, user cycles; two runs of one build differ by up to 5%, as other programs ran at the same time):
-
-- **Pieces of units beside the known ones** at keys inside blocks (`n64-jit`'s `entries_beside`/`build_beside`), and **no step after `attend`** where compiled
-  code can start: the steps inside blocks fell from 19,709 to about 1,000 a frame, but slow ways rose from 6,200 to 8,700 a frame (more code ran compiled
-  and met them), blocks that did not fit before the limit from 2,800 to 4,300, and pieces were compiled too: 151 G against 140 G. **Not kept:** each slow way still
-  costs an exit, a step, `attend` and a whole block head; this needs blocks that resume after a slow way in compiled code.
-- **Rechecks of only the block's lines, the source found by its words, cheap hashing:** kept; no difference could be measured (138 and 141 G against 146 and
-  138 G, alternating).
-- **Units of at most 96 instructions** (768 before): 131.9 and 130.5 G, and 13.9 s of compiling at the start against 15.7 to 16.1 s. Kept. Still 10,286 units of
-  about 6.5 KB of machine code each, about 1.4 ms of compiling each: **the code of a block is too large,** with its stores at each end (three times, for the waits of
-  its first instruction), its head that reads everything from memory, and two fetches for each branch.
-- **Checked on `4d2d26a`:** the random-program tests in debug and release; lockstep on Banjo-Kazooie, 900 frames: 126,993,977 blocks compared, no difference;
-  memory, sound and state of each of 900 frames the reference's (`23ec1b7`) in the four games (`NO_PICTURE=1 EXTRA_B=--jit modern/hashcmp.sh`).
-- **Next:** blocks whose boundary state stays in variables, written only when the unit leaves (`Emit::end_block_by`), entered from the block before without a
-  head; blocks that resume after a slow way in compiled code (a step of the interpreter and `attend` as calls); then fewer units of the same code.
-
-### State on 2026-12-02: milestone 4 (the gate)
-
-**Measured before any change, and after slim blocks** (Super Mario 64, second run with the hot list, 900 frames, play only; the host's clock was 4.79 GHz):
-
-| | before | after slim blocks |
-|---|---|---|
-| host cycles for each guest instruction that compiled code runs itself | 59 (9.3 G for 157 M) | 56 (9.0 G for 159 M) |
-| bytes of machine code for each guest instruction compiled | 591 | 560 |
-| µs of compiling for each guest instruction compiled | 120 | 123 |
-| the interpreter alone (`n64emu-dev` without `--jit`): host cycles for each guest instruction that it runs, its slow ways and `attend` included | 46 | 46 |
-
-How: user cycles of the samples whose leaf is compiled code (`n64-jit`'s perf map), against the instructions that ended in compiled code itself (all
-that ended in runs, less those of the interpreter's steps from the dispatcher and of calls from compiled code, which include rounds of loops that wait
-that were passed). The interpreter: the processor's share of a plain run's samples (28.1% of 40.2 G), against its instructions without the rounds passed (about
-247 M of 882 M). An example, `cargo run --release --example ir -p n64-vr4300-jit -- HOTFILE`, compiles the units of a hot list and prints their IR: 80
-of Cranelift's instructions and 461 bytes of machine code for each guest instruction, in units of about 5 guest instructions.
-
-**Slim blocks** (step 1): a head that reads the boundary from memory, and a body that the blocks of a unit enter with it in variables, written only on the
-ways out (`Emit::end_block_by`); one end, whose cycles are known when it runs; a branch's words from the source where its targets' are known, with their lines
-checked with the block's. Exact (below), but **compiled code is not cheaper per instruction than the interpreter, so step 2 was not started.** The cause, from
-the counters and the IR: **units are tiny, and are entered from the dispatcher once for every 6.5 instructions** (24.4 M entries in 900 frames). A unit has
-only what the cache had around its first key when it was made (about 5 instructions in the first 200 of Mario's list), so each entry pays the dispatcher, the
-frame, the switch to its entry and a head, and each exit the stores of the boundary, for a few instructions; and each guest instruction is about 80 IR
-instructions, a load or store of the state for each register that it uses.
-
-**Checked** on slim blocks: the random-program tests in debug and release; lockstep on Mario Kart 64, 900 frames: 29,625,336 blocks compared, no difference;
-`NO_PICTURE=1 EXTRA_B=--jit modern/hashcmp.sh` against `23ec1b7`: SAME on the four games.
+- **It was a front end of `n64-jit`,** the framework that the RSP's recompiler uses too, on Cranelift. It compiled what is in the instruction
+  cache, as the console also runs only that, in units of the code that one window of 4 KB could reach. Lines were checked by their words,
+  never by a hash. Instructions that it did not compile were calls of the interpreter's own step from compiled code, and **it was exact at
+  every milestone:** random programs cut in all the ways above, each block compared with the interpreter in whole games (up to 127 million
+  blocks in 900 frames of Banjo-Kazooie), and the hashes of every frame of four games.
+- **Why it was not faster** (Super Mario 64 (USA), 900 frames, a second run with its hot code compiled at the start, user cycles by `perf`):
+  compiled code needed about 56 of the computer's cycles for each instruction that it ran itself, and the interpreter 46 for each, with its
+  slow ways and its bookkeeping. **Units were tiny, and were entered once in about 6.5 instructions** (24.4 million entries in 900 frames),
+  so each entry paid the dispatcher and the state's loads and stores for a few instructions. **Each instruction became about 80 of
+  Cranelift's,** a load or a store of the state for each register that it used. Compiling took about 120 µs for each instruction, so the
+  hot code of Super Mario 64 took 14 to 16 s to compile at the start.
+- **The first version, before the framework,** was exact too and slower in games for the same reasons: compiling during play took 27% of
+  the time, and code that was compiled only 2.6%.
+- **A new attempt starts from a written design,** with units that go on through jumps to registers, shared exits, a limit on the IR for each
+  instruction, and a test on hot loops before it is joined. The interpreter, at 46 cycles for each instruction, is the cheaper place to
+  start.

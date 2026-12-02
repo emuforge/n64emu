@@ -4,6 +4,13 @@ Three of the RCP's interfaces move data between RDRAM and the outside: the paral
 (SI), and the sound (AI). Their code is in `crates/n64emu-core`: `pi.rs`, `si.rs`, `ai.rs`, and `rcp.rs`, which joins them.
 What is on the buses is the cartridge's and the PIF's: [Cartridges](cartridges.md) and [Controllers and the PIF](controllers-and-pif.md).
 
+**On the console:** the PI is a bus of 16 bits to the cartridge, with its address and data on the same lines. The processor reads the ROM
+through it directly, or the PI copies blocks between the cartridge and RDRAM by DMA. The SI is a serial bus to the PIF: a game
+writes 64 bytes of commands into the PIF's RAM, the PIF talks to the controllers and the cartridge's EEPROM over the joybus, and the game
+reads the answers back. **The AI does no work on the sound:** it reads samples of 16 bits, left and right, from RDRAM at the rate that
+the game sets, and gives them to the audio DAC. The processor or the RSP mixes them first. Each of the three raises an interrupt in the MI
+when it is done, and the AI when a buffer begins.
+
 ## The PI
 
 **Source:** n64brew's Parallel Interface page, and its Memory map for direct accesses.
@@ -23,7 +30,7 @@ Domain 2 is for `05000000` to `05FFFFFF` and `08000000` to `0FFFFFFF`, and domai
 
 With the settings of all official cartridges (64, 18, 7, 3), 512 bytes take 5,998 cycles: about 5.3 MB a second.
 
-**The address's time is fitted to our own measurement on one console, the owner's** (`n64-bench/console/m2-2026-12-01.txt`, from our program
+**The address's time is fitted to our own measurement on one console, the owner's** (record [`m2-2026-12-01`](../../tools/console/records/m2-2026-12-01.txt), from our program
 [`tools/console/m2.c`](../../tools/console/m2.c)). With those settings, a DMA of 128 and of 512 bytes from the cartridge into RDRAM, with one
 address each, took 1,209 and 4,577 Count ticks at the least of 32 (one tick each 2 cycles of the processor). With 14 cycles for the address,
 n64emu gave 1,190 and 4,549, and with 45 it gives 1,214 and 4,573. The difference between the two lengths was right before, so the time of each
@@ -83,7 +90,7 @@ reading, and it is a guess for writing). The states of the SI's machines in SI_S
 **Source:** n64brew's Audio Interface page.
 
 - **A sample lasts DACRATE + 1 clocks of the VI** (the page's rule, `SAMPLE_MORE` in `timing.rs`). **Measured** on one console, the owner's
-  (`n64-bench/console/m2-2026-12-01.txt`): our program played two lengths at DACRATE 1103 and 599, which give 1.178 and 1.034 clocks more than
+  (record [`m2-2026-12-01`](../../tools/console/records/m2-2026-12-01.txt)): our program played two lengths at DACRATE 1103 and 599, which give 1.178 and 1.034 clocks more than
   DACRATE without either clock's rate (1 means the rule). **The page's example is wrong:** it gives 44,136 Hz for 1103, which is 1103 clocks. A
   sample is never shorter than 132 clocks, a limit of ours: the page says that a bit has to be 66 times faster than a sample.
 - **Two buffers:** one that plays and one that waits. A third is lost, and a length of 0 is no buffer (guesses). The interrupt comes when a buffer
