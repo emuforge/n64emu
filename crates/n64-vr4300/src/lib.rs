@@ -42,7 +42,7 @@ mod memory;
 mod processor;
 mod space;
 mod state;
-#[cfg(any(test, feature = "testkit"))]
+#[cfg(test)]
 pub mod testkit;
 #[cfg(test)]
 mod tests;
