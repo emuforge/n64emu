@@ -55,10 +55,15 @@ pub(crate) static BEST: OnceLock<Option<String>> = OnceLock::new();
 /// The emulator's name, which is also the name of forge-app's data folder for it.
 pub(crate) const NAME: &str = "n64emu";
 
-/// The GPU's setting comes first, and the core's after it ([`CORE`]).
+/// The GPU's setting comes first, then the render scale, and the core's after them ([`CORE`]).
 pub(crate) const GPU: usize = 0;
+/// The render scale: how many times the console's dots the RDP draws across and down, an extra beside the exact picture.
+pub(crate) const SCALE: usize = 1;
 /// Where the core's settings begin among the app's.
-pub(crate) const CORE: usize = 1;
+pub(crate) const CORE: usize = 2;
+
+/// The render scales, by the setting's values.
+pub(crate) const SCALES: [u32; 3] = [1, 2, 4];
 
 /// What the GPU's setting has first, and its default: the best GPU there is ([`BEST`]).
 const AUTOMATIC: &str = "Automatic";
@@ -91,7 +96,17 @@ fn settings(devices: &[String]) -> Vec<Setting> {
         on_controls: false,
         excludes: "",
     };
-    std::iter::once(gpu).chain(core).collect()
+    let scale = Setting {
+        name: "render_scale",
+        label: "Render scale",
+        values: Values::Choice(&["1x", "2x", "4x"]),
+        default: 0,
+        // The RDP draws at the new scale from the next frame on
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+    };
+    [gpu, scale].into_iter().chain(core).collect()
 }
 
 const HELP: &str = "\
@@ -102,7 +117,9 @@ Gamepad: left stick (the stick), D-pad, bottom button (A), left button (B),
       A Rumble Pak rumbles the gamepad.
 Controller Paks are the player's own, one for each port, whatever game is played.
 The GPU setting chooses the Vulkan device of the RDP. Automatic, the default,
-takes a discrete GPU, or else an integrated one, or else the CPU (slow).";
+takes a discrete GPU, or else an integrated one, or else the CPU (slow).
+Render scale draws the picture at 2 or 4 times the console's dots. The game sees
+no difference: it changes only what is shown.";
 
 fn main() -> ExitCode {
     let all = graphics_devices().unwrap_or_else(|why| {
@@ -154,6 +171,12 @@ mod tests {
         let Values::Choice(gpus) = all[GPU].values else { panic!("gpu") };
         assert_eq!(gpus, [AUTOMATIC, CPU, "A GPU"]);
         assert_eq!((all[GPU].default, all[GPU].at_reset), (0, true));
+        let Values::Choice(scales) = all[SCALE].values else { panic!("render scale") };
+        assert_eq!((scales.len(), SCALES), (3, [1, 2, 4]));
+        assert_eq!(
+            (all[SCALE].name, all[SCALE].default, all[SCALE].at_reset),
+            ("render_scale", 0, false)
+        );
     }
 
     #[test]

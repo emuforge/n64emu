@@ -154,3 +154,11 @@ runs.
 buttons in the core's order, and the stick from forge's axes), the core's settings into `Options`, and fields into whole pictures with `Weaver`. **The
 console is made once,** with the game's save (which keeps the security chip that a trial found) and each port's Controller Pak, which forge keeps as the
 player's own. Rumble, the reset button and plugged controllers go to the core's own calls. [The status](status.md#the-app) says what is still open.
+
+**The picture is not copied on its way to the screen.** When the RDP's GPU is the one that forge-app's OpenGL draws with (the same device and
+driver UUIDs), the RDP writes each picture into one of three buffers whose memory it exports (`VK_KHR_external_memory_fd`), and OpenGL reads it
+as a texture buffer (`GL_EXT_memory_object_fd`); two exported semaphores of each buffer say when the RDP is done with it and when OpenGL is.
+The RDP weaves interlaced fields there too. forge-app draws it in one pass, each pixel of the window the average of the dots under it. Where they
+cannot share (OpenGL on another GPU, or a driver without those extensions), the picture is read back once, woven with `Weaver`, and written into
+the driver's memory that forge-app gives (`Screen::pixels`). **The render scale** (1x, 2x or 4x) is an extra beside the exact picture
+([the RDP](hw/rdp.md)): it changes nothing exact, and can be changed while a game runs.

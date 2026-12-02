@@ -40,7 +40,7 @@ fn the_stick_is_the_n64_s_at_its_edges_and_centre_and_a_key_pushes_it_to_80() {
 #[test]
 fn the_settings_are_the_core_s_in_their_order_and_those_not_given_are_their_defaults() {
     // A value that a setting does not have is the core's to refuse: it takes the default then
-    let options = options(&[0, 1]);
+    let options = options(&[0, 0, 1]);
     assert_eq!(options.settings[..1], [1]);
     let defaults: Vec<usize> = SETTINGS[1..].iter().map(|setting| setting.default).collect();
     assert_eq!(options.settings[1..], defaults);
@@ -68,8 +68,10 @@ fn a_game_runs_and_its_state_goes_back_and_forth() {
         return;
     }
     let mut game = game();
-    let mut rgba = Vec::new();
-    assert_eq!(game.draw(&mut rgba), Ok((640, 240)));
+    let (mut memory, mut scratch) = (Vec::new(), Vec::new());
+    let mut screen = Screen::in_memory(&mut memory, &mut scratch);
+    game.present(&mut screen).unwrap();
+    assert_eq!(memory.len(), 640 * 240 * 4);
     let state = game.save().unwrap();
     game.step(&[Input::default(); PLAYERS]).unwrap();
     assert!(!game.sound().is_empty());

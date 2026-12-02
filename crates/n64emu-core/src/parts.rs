@@ -320,6 +320,26 @@ pub(crate) trait Rdp: Kept {
     ) -> Result<Picture, String> {
         self.picture(registers, field, rgba)
     }
+    /// The GPU's UUID and its driver's (`VkPhysicalDeviceIDProperties`), for a front end that shares pictures with it. Without a GPU, none.
+    fn uuids(&self) -> Option<([u8; 16], [u8; 16])> {
+        None
+    }
+    /// Turns shared pictures on or off ([`Rdp::shared_picture`]). Without a GPU, it cannot.
+    fn share(&mut self, _on: bool) -> Result<(), String> {
+        Err("there is no GPU to share pictures from".into())
+    }
+    /// Starts this frame's picture in a buffer of the GPU that a front end reads (at the render scale when `scaled`), woven with the last
+    /// field when `follows`, and gives the one that the call before started. It does not wait for the GPU.
+    #[cfg(unix)]
+    fn shared_picture(
+        &mut self,
+        _registers: &[u32; 14],
+        _field: u64,
+        _scaled: bool,
+        _follows: bool,
+    ) -> Result<crate::SharedFrame, String> {
+        Err("there is no GPU to share pictures from".into())
+    }
     /// **For developers:** measures the GPU's time in each pass, or stops.
     fn time_passes(&mut self, _on: bool) {}
     /// What was measured: name, milliseconds, how often.

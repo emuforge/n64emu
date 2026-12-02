@@ -126,6 +126,35 @@ pub enum Parity {
     Odd,
 }
 
+/// What [`Console::shared_picture`] gave: a picture that a front end reads straight from the GPU's memory, with no copy.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+pub struct SharedFrame {
+    /// When this is not empty, the front end drops every buffer that it had, without signaling them, after the GPU is done with them, and
+    /// imports these before it uses `picture` (`n64-rdp`'s `Shared` says how, and forge-app's `Screen` does it).
+    pub buffers: Vec<SharedBuffer>,
+    /// The picture that the call before started, or `None` when it started none or the VI showed nothing.
+    pub picture: Option<SharedPicture>,
+}
+
+/// A picture in a [`SharedBuffer`].
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedPicture {
+    /// Its buffer's id.
+    pub id: u32,
+    /// As [`Console::picture`] gives it, but **woven**: interlaced, `height` has the rows of both fields, while `whole` and `at` count a
+    /// field's rows.
+    pub picture: Picture,
+    /// Bytes from one row to the next, a multiple of 4, with 4 bytes for each dot, red first. Rows go from the top down.
+    pub stride: u32,
+    /// Where the first row starts in the buffer.
+    pub offset: u64,
+}
+
+#[cfg(unix)]
+pub use n64_rdp::SharedBuffer;
+
 /// What [`Console::picture`] gave.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Picture {

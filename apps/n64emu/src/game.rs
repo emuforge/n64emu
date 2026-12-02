@@ -6,6 +6,10 @@
 //! - **A save of an older build** had the paks in the game's save. Such a pak becomes the player's own for its port when that port has
 //!   none yet. When it has one that differs, the console does not start, and both files are left as they are, so that the player chooses.
 //! - The console is made once, with all of them ([`Start`]).
+//! - **The picture is not copied** where that can be avoided ([`App::present`]): when the RDP's GPU is the one that forge-app's OpenGL
+//!   draws with, the RDP writes each picture into a buffer that OpenGL reads, and weaves the fields there. Otherwise it is read back into
+//!   memory once, woven ([`Weaver`]) and written where forge-app gives it.
+//! - **The render scale** ([`crate::SCALE`]) is an extra: the RDP draws a second, larger copy beside the exact picture. Nothing exact changes.
 //! - **The recompilers' hot code** ([`Console::hot_code`]) is kept in one file for each game, `hot/<game id>.hot` in forge-app's default
 //!   data folder for n64emu ([`default_data_dir`]). It is read before the first frame, and written when the game is closed if it changed. A
 //!   file that cannot be read or written is only logged: it changes no result, only how soon code runs compiled. **A data folder given to
@@ -19,6 +23,9 @@ use forge_app::clock::local_time;
 use std::path::{Path, PathBuf};
 
 use forge_app::files::{default_data_dir, game_id, replace};
+use forge_app::screen::Screen;
+#[cfg(unix)]
+use forge_app::screen::{SharedBuffer, SharedPicture};
 use forge_app::standalone::{AXES, Axis, Console as App, Input, PLAYERS, Start};
 use forge_state::{StateIo, Stateful};
 use n64_cart::Rom;
@@ -27,7 +34,7 @@ use n64emu_core::{
     Weaver,
 };
 
-use crate::{BEST, CORE, DEVICES, GPU};
+use crate::{BEST, CORE, DEVICES, GPU, SCALE, SCALES};
 
 /// The N64's stick from forge's axis, which is -32767 to 32767: 256 of forge's are one of the N64's. **The N64's range is -128 to 127**
 /// (n64brew, Joybus Protocol). This gives -127 to 127, the same for both ways, so -128 is never given.
@@ -106,6 +113,16 @@ pub(crate) fn saves(
     Ok((battery, paks))
 }
 
+/// Whether pictures are shared with forge-app's OpenGL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sharing {
+    /// Not known yet: there is no window, or no picture was given since there is one.
+    Unknown,
+    On,
+    /// They go through memory: OpenGL is on another GPU, or one of them cannot share.
+    Off,
+}
+
 /// A game in the console, as forge-app has it.
 pub(crate) struct Game {
     /// The game's data in the console's byte order. Its id is made from it.
@@ -118,8 +135,14 @@ pub(crate) struct Game {
     weaver: Weaver,
     sound: Vec<i16>,
     pub(crate) frame: u64,
-    /// The frame whose picture the last [`App::draw`] started, which the next one shows.
+    /// The frame whose picture the last [`App::present`] started, which the next one shows.
     picture_frame: u64,
+    /// The last picture was started before a state was loaded, so the next is not woven with it.
+    forgot: bool,
+    /// The render scale.
+    scale: u32,
+    /// Whether the pictures are shared with forge-app's OpenGL.
+    sharing: Sharing,
     /// The last picture's width for its height ([`App::square`]).
     shape: f64,
     /// The reset button is let go after the next frame.
@@ -143,6 +166,8 @@ impl Game {
         options.power_on.time = Some(LocalTime(local_time().try_into().unwrap_or(i64::MAX)));
         let id = options.game.clone();
         let mut game = Self::with(file, data, options, start)?;
+        let scale = start.settings().get(SCALE).copied().unwrap_or(0);
+        game.set_scale(scale);
         if let Some(folder) = default_data_dir(crate::NAME) {
             game.read_hot(hot_path(&folder, &id));
             game.read_shaders(shaders_path(&folder, &id));
@@ -258,12 +283,105 @@ impl Game {
             sound: Vec::new(),
             frame: 0,
             picture_frame: 0,
+            forgot: true,
+            scale: 1,
+            sharing: Sharing::Unknown,
             shape: 4.0 / 3.0,
             let_go: false,
             hot: None,
             shaders: None,
             unanswered: 0,
         })
+    }
+
+    /// Sets the render scale by the setting's value. One that the RDP cannot draw is logged, and the scale stays.
+    fn set_scale(&mut self, value: i32) {
+        let Some(&scale) = usize::try_from(value).ok().and_then(|at| SCALES.get(at)) else {
+            return;
+        };
+        match self.console.set_render_scale(scale) {
+            Ok(()) => self.scale = scale,
+            Err(why) => log::warn!(target: "core", "no render scale of {scale}: {why}"),
+        }
+    }
+
+    /// Whether pictures are shared with forge-app's OpenGL: it is found out once there is a window, and then stays.
+    fn shares(&mut self, screen: &Screen<'_>) -> bool {
+        if self.sharing != Sharing::Unknown {
+            return self.sharing == Sharing::On;
+        }
+        let Some(gl) = screen.sharing() else { return false };
+        let same =
+            self.console.gpu_uuids().is_some_and(|(device, driver)| gl.accepts(device, driver));
+        self.sharing = if !same {
+            log::info!(target: "video", "the RDP's GPU is not OpenGL's, so each picture goes through memory");
+            Sharing::Off
+        } else {
+            match self.console.share_pictures(true) {
+                Ok(()) => {
+                    log::info!(target: "video", "the RDP's pictures are shared with OpenGL, with no copy");
+                    Sharing::On
+                }
+                Err(why) => {
+                    log::info!(target: "video", "the RDP's pictures cannot be shared ({why}), so each goes through memory");
+                    Sharing::Off
+                }
+            }
+        };
+        self.sharing == Sharing::On
+    }
+
+    /// Shares the picture that the last call started, and starts this frame's. `follows`: the last call was for the frame before.
+    /// It says whether it could; when it cannot, sharing stops, and the picture goes through memory.
+    #[cfg(unix)]
+    fn present_shared(&mut self, screen: &mut Screen<'_>, follows: bool) -> Result<bool, String> {
+        let shared = self.console.shared_picture(self.scale > 1, follows)?;
+        let given = (!shared.buffers.is_empty())
+            .then(|| screen.share(shared.buffers.into_iter().map(buffer).collect()));
+        let shown = match (given, shared.picture) {
+            (Some(Err(why)), _) => Err(why),
+            (_, Some(shown)) => {
+                let mut field = shown.picture;
+                // Woven: `whole` counts a field's rows
+                if field.field.is_some() {
+                    field.height /= 2;
+                }
+                self.shape = shape(&field);
+                screen.shared(SharedPicture {
+                    id: shown.id,
+                    size: (shown.picture.width, shown.picture.height),
+                    offset: shown.offset,
+                    stride: shown.stride,
+                })
+            }
+            (_, None) => {
+                // The VI shows nothing
+                self.shape = 4.0 / 3.0;
+                screen.pixels(4, 3).copy_from_slice(&[0, 0, 0, 255].repeat(12));
+                Ok(())
+            }
+        };
+        if let Err(why) = shown {
+            log::warn!(target: "video", "the RDP's pictures are no longer shared: {why}");
+            // A state of the console that could not be shared goes on through memory
+            let _ = self.console.share_pictures(false);
+            self.sharing = Sharing::Off;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// The picture through memory: the late one, read back from the GPU, woven, and written where forge-app gives it.
+    fn present_pixels(&mut self, screen: &mut Screen<'_>, of_frame: u64) -> Result<(), String> {
+        let (picture, of_frame) = if self.scale > 1 {
+            (self.console.picture_scaled(&mut self.field)?, self.frame)
+        } else {
+            (self.console.previous_picture(&mut self.field)?, of_frame)
+        };
+        self.shape = shape(&picture);
+        let (woven, (width, height)) = self.weaver.weave(picture, of_frame, &self.field);
+        screen.pixels(width, height).copy_from_slice(woven);
+        Ok(())
     }
 
     /// Logs the security chip's challenges that the core could not answer since it was last looked at.
@@ -400,14 +518,17 @@ impl App for Game {
 
     /// **The picture is one frame late** ([`Console::previous_picture`](n64emu_core::Console::previous_picture)): the GPU had a whole frame
     /// for it, so the console does not wait for it (`n64-bench/modern/PLAN.md`, part 5). It is the same picture that the frame before gave.
-    fn draw(&mut self, rgba: &mut Vec<u8>) -> Result<(u32, u32), String> {
-        let picture = self.console.previous_picture(&mut self.field)?;
-        self.shape = shape(&picture);
+    /// **It is not copied** where the RDP's GPU is OpenGL's ([`Console::shared_picture`](n64emu_core::Console::shared_picture)).
+    fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         let of_frame = std::mem::replace(&mut self.picture_frame, self.frame);
-        let (woven, size) = self.weaver.weave(picture, of_frame, &self.field);
-        rgba.clear();
-        rgba.extend_from_slice(woven);
-        Ok(size)
+        let follows = !std::mem::take(&mut self.forgot) && of_frame.wrapping_add(1) == self.frame;
+        #[cfg(unix)]
+        if self.shares(screen) && self.present_shared(screen, follows)? {
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        let _ = follows;
+        self.present_pixels(screen, of_frame)
     }
 
     /// **The picture is only what the VI shows** ([`Picture::whole`]), in a television's 4:3 dots, so its shape is that of the last
@@ -429,8 +550,11 @@ impl App for Game {
         frames as f64 / seconds.max(1) as f64
     }
 
-    /// Only the paks change while the game runs. The others wait for a reset.
+    /// The render scale and the paks change while the game runs. The others wait for a reset.
     fn set(&mut self, setting: usize, value: i32) {
+        if setting == SCALE {
+            return self.set_scale(value);
+        }
         // The GPU waits for a restart, so only the core's come here
         if let (Some(setting), Ok(value)) = (setting.checked_sub(CORE), usize::try_from(value)) {
             self.console.set(setting, value);
@@ -450,6 +574,7 @@ impl App for Game {
             log::info!(target: "state", "the state has other saves: those from before are copied beside them");
         }
         self.weaver.forget();
+        self.forgot = true;
         self.let_go = false;
         self.keep(true);
         Ok(())
@@ -462,6 +587,14 @@ impl App for Game {
     fn card(&self, port: usize) -> Option<&[u8]> {
         self.console.pak(port)
     }
+}
+
+/// forge-app's buffer for the RDP's.
+#[cfg(unix)]
+fn buffer(shared: n64emu_core::SharedBuffer) -> SharedBuffer {
+    let n64emu_core::SharedBuffer { id, memory, allocation, size, dedicated, ready, released } =
+        shared;
+    SharedBuffer { id, memory, allocation, size, dedicated, ready, released }
 }
 
 /// A picture's width for its height on a television: it is `width / whole[0]` of the 4:3 picture's width, and `height / whole[1]` of

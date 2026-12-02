@@ -372,6 +372,44 @@ impl<P: Parts> Machine<P> {
         }
     }
 
+    /// As [`Machine::previous_picture`], into a buffer that a front end shares ([`crate::Console::shared_picture`]). Each call starts a
+    /// picture, a blank one too when the VI shows nothing, so that the one that the call before started is always given back.
+    #[cfg(unix)]
+    pub(crate) fn shared_picture(
+        &mut self,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<crate::SharedFrame, String> {
+        self.check()?;
+        let rcp = &mut self.bus.rcp;
+        if rcp.devices.vi.on() {
+            rcp.memory.hand_over();
+            rcp.memory.counts.pictures += 1;
+        }
+        let (registers, field) = rcp.devices.vi.for_picture();
+        if let Some(why) = rcp.memory.error() {
+            return Err(why.to_string());
+        }
+        let before = rcp.memory.rdp.waited_nanos();
+        let shared = rcp.memory.rdp.shared_picture(&registers, field, scaled, follows);
+        let waited = rcp.memory.rdp.waited_nanos().saturating_sub(before);
+        rcp.memory.counts.picture_nanos += waited;
+        // The late picture of the other way is not there any more
+        rcp.memory.picture_started = None;
+        match shared {
+            Ok(mut shared) => {
+                shared.picture = shared
+                    .picture
+                    .filter(|shown| shown.picture.width > 0 && shown.picture.height > 0);
+                Ok(shared)
+            }
+            Err(why) => {
+                rcp.memory.fail(why.clone());
+                Err(why)
+            }
+        }
+    }
+
     pub(crate) fn sound(&self) -> &[i16] {
         &self.bus.rcp.sound
     }

@@ -99,6 +99,9 @@ pub(crate) struct RealRdp {
     rdram: Rdram,
     /// What it is at power-on, so that a state can be read into something of the right size without the GPU.
     blank: RdpState,
+    /// The render scale and whether pictures are shared, which an RDP that is made again after an error gets too.
+    scale: u32,
+    sharing: bool,
     /// The first error. From then on, every call fails with it.
     failed: Option<Error>,
 }
@@ -108,7 +111,7 @@ impl RealRdp {
     pub(crate) fn new((device, gpu): (Device, Gpu), size: u32) -> Result<Self, String> {
         let (mut rdp, mut rdram) = Rdp::new(&gpu, size).map_err(|why| words(&why))?;
         let blank = rdp.save(&mut rdram).map_err(|why| words(&why))?;
-        Ok(Self { device, gpu, size, rdp, rdram, blank, failed: None })
+        Ok(Self { device, gpu, size, rdp, rdram, blank, scale: 1, sharing: false, failed: None })
     }
 
     /// The result of a call, and the error that stays.
@@ -142,6 +145,14 @@ impl RealRdp {
                 self.failed = Some(again);
                 return self.failed();
             }
+        }
+        // The extras that were on stay on. A new set of shared buffers comes with the next picture.
+        let scaled = self.rdp.set_render_scale(self.scale);
+        self.note(scaled)?;
+        #[cfg(unix)]
+        if self.sharing {
+            let shared = self.rdp.share(true);
+            self.note(shared)?;
         }
         Ok(())
     }
@@ -258,7 +269,60 @@ impl parts::Rdp for RealRdp {
     fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
         self.failed()?;
         let done = self.rdp.set_render_scale(scale);
-        self.note(done)
+        self.note(done)?;
+        self.scale = scale;
+        Ok(())
+    }
+
+    fn uuids(&self) -> Option<([u8; 16], [u8; 16])> {
+        Some(self.gpu.uuids())
+    }
+
+    /// **Not an error that stops the console:** a device without what sharing needs only says so, and the front end takes pixels.
+    fn share(&mut self, on: bool) -> Result<(), String> {
+        self.failed()?;
+        #[cfg(unix)]
+        {
+            match self.rdp.share(on) {
+                Ok(()) => {
+                    self.sharing = on;
+                    Ok(())
+                }
+                Err(why) if !why.device_lost => Err(words(&why)),
+                Err(why) => self.note(Err(why)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = on;
+            Err("pictures are shared only on Linux and other Unix systems".into())
+        }
+    }
+
+    #[cfg(unix)]
+    fn shared_picture(
+        &mut self,
+        registers: &[u32; 14],
+        field: u64,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<crate::SharedFrame, String> {
+        self.failed()?;
+        let shared = self.rdp.shared_picture(
+            &ViRegisters(*registers),
+            field,
+            &mut self.rdram,
+            scaled,
+            follows,
+        );
+        let n64_rdp::Shared { buffers, picture: shown } = self.note(shared)?;
+        let picture = shown.map(|shown| crate::SharedPicture {
+            id: shown.id,
+            picture: picture(shown.picture),
+            stride: shown.stride,
+            offset: shown.offset,
+        });
+        Ok(crate::SharedFrame { buffers, picture })
     }
 
     fn picture_scaled(

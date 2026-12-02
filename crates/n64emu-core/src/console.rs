@@ -286,6 +286,37 @@ impl Console {
         Ok(picture.unwrap_or_else(|| black(self.machine.bus.region(), rgba)))
     }
 
+    /// The RDP's GPU and its driver, by their UUIDs (`VkPhysicalDeviceIDProperties`), for a front end that shares pictures with it
+    /// ([`Console::shared_picture`]). None without a GPU.
+    #[must_use]
+    pub fn gpu_uuids(&self) -> Option<([u8; 16], [u8; 16])> {
+        crate::parts::Rdp::uuids(&self.machine.bus.rcp.memory.rdp)
+    }
+
+    /// Turns shared pictures on or off. **It changes nothing exact,** and it is no part of a state.
+    ///
+    /// # Errors
+    /// There is no GPU, or it cannot export its memory: then the front end takes pixels, and the console goes on.
+    pub fn share_pictures(&mut self, on: bool) -> Result<(), String> {
+        crate::parts::Rdp::share(&mut self.machine.bus.rcp.memory.rdp, on)
+    }
+
+    /// **One frame later, without waiting, and with no copy:** as [`Console::previous_picture`], but the picture stays in the GPU's memory,
+    /// which the front end reads (`n64-rdp`'s `Shared` says how). It is at the render scale when `scaled` ([`Console::set_render_scale`]),
+    /// and woven with the last field when `follows`: this call is for the frame right after the last call's. **It changes nothing exact.**
+    /// [`Console::share_pictures`] comes first.
+    ///
+    /// # Errors
+    /// As [`Console::run_frame`], or sharing is off.
+    #[cfg(unix)]
+    pub fn shared_picture(
+        &mut self,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<crate::SharedFrame, String> {
+        self.machine.shared_picture(scaled, follows)
+    }
+
     /// **One frame later, without waiting:** puts the picture into `rgba` that the GPU made when this was last called, and starts the
     /// picture of the frame that ended last, as [`Console::picture`] would make it now. The GPU had a whole frame for it, so the console
     /// hardly ever waits. It is the same picture as [`Console::picture`] gave then, and changes nothing else. The first call, and a call
