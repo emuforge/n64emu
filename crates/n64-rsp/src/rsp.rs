@@ -114,6 +114,7 @@ impl Rsp {
     pub fn forget_code(&mut self) {
         self.cache.forget();
         self.wait.forget();
+        self.wait.forget_dpc();
         self.look_ahead();
     }
 
@@ -172,7 +173,7 @@ impl Rsp {
     /// [`Rsp::read`], which runs up to its time first. The RSP sees what others write there in the same way.
     #[must_use]
     pub fn next_event(&self) -> Option<u64> {
-        let program = self.waits_until().unwrap_or(Some(self.clock));
+        let program = self.waits_quietly_until().unwrap_or(Some(self.clock));
         self.earlier(program.filter(|_| !self.status.halted))
     }
 

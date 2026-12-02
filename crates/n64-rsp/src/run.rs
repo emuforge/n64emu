@@ -42,7 +42,7 @@ impl Rsp {
                 self.step(bus);
                 // A jump or branch back was taken.
                 if self.scalar.delay && self.scalar.next_pc < self.scalar.pc {
-                    self.arrive(at.saturating_add(1).min(self.dma.due));
+                    self.arrive(at.saturating_add(1).min(self.dma.due), bus);
                 }
             }
             if self.dma.due > at || !self.dma.is_busy() {

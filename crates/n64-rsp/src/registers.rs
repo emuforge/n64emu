@@ -219,7 +219,10 @@ impl Rsp {
     pub(crate) fn read_cop0<B: Bus + ?Sized>(&mut self, at: u64, register: u8, bus: &mut B) -> u32 {
         match register & 15 {
             own @ 0..8 => self.read_register(own),
-            rdp => bus.read_dpc(at, rdp & 7),
+            rdp => {
+                self.wait.read_dpc(at, rdp & 7);
+                bus.read_dpc(at, rdp & 7)
+            }
         }
     }
 

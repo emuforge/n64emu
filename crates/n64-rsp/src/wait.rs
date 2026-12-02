@@ -12,20 +12,28 @@
 //! **While it is known that the RSP goes around such a loop, nothing that others see changes until the DMA's row ends,** so
 //! [`Rsp::next_signal`] and [`Rsp::next_event`] can be that time, or never without a DMA.
 //!
+//! **A loop that reads the RDP's registers** (MFC0 from COP0's 8 to 15, and no other instruction with `UNSEEN`) is passed in the same way,
+//! as long as those registers read the same. After each such round, [`Bus::dpc_steady_until`](crate::Bus::dpc_steady_until) is asked
+//! from the round's last read on, for the registers that it read. The answer is used one round later, when it also covered all reads of
+//! that round: then they all read what they read at the time that it was asked for, and so does each later round until the answer. Only the
+//! rounds whose reads all come before it are passed, and [`Rsp::next_signal`] is that time at the earliest, as a round after it can read
+//! something else and leave the loop. [`Rsp::next_event`] stays the next step, as each round that runs reads. If the registers change
+//! otherwise, [`Rsp::dpc_changed`] forgets it.
+//!
 //! None of this is in a state, and nothing that the RSP does depends on it. [`Rsp::set_exact_waits`] runs each round, for comparing.
 
 use crate::decode::{Instruction, Op, VECTOR};
 use crate::pipeline::Pipeline;
 use crate::registers::Status;
-use crate::{Rsp, Scalar};
+use crate::{Bus, Rsp, Scalar};
 
 /// Whether an instruction changes something that [`Rsp::arrive`] does not compare, or uses the [`Bus`](crate::Bus): stores, all that
-/// writes the vector unit's state, MTC0, MFC0 from the RDP's registers, and BREAK. MFC0 from the RSP's own registers
-/// only reads the DMA's registers and SP_STATUS, and sets the semaphore, which is compared.
+/// writes the vector unit's state, MTC0, and BREAK. MFC0 from the RSP's own registers only reads the DMA's registers and
+/// SP_STATUS, and sets the semaphore, which is compared. MFC0 from the RDP's registers is noted apart ([`Wait::read_dpc`]).
 pub(crate) fn is_unseen(instruction: &Instruction) -> bool {
     let op = instruction.op as u8;
     match instruction.op {
-        Op::Mfc0 => instruction.word >> 11 & 8 != 0,
+        Op::Mfc0 => false,
         Op::Mfc2 | Op::Cfc2 | Op::Vnop => false,
         Op::Mtc0 | Op::Break | Op::Mtc2 | Op::Ctc2 | Op::Sb | Op::Sh | Op::Sw => true,
         _ if (Op::Lbv as u8..=Op::Stv as u8).contains(&op) => true,
@@ -60,6 +68,17 @@ pub(crate) struct Wait {
     /// Rounds that were passed, and their cycles, for developers.
     pub(crate) rounds: u64,
     pub(crate) cycles: u64,
+    /// The RDP's registers that were read since the last branch back, and the time of the last read.
+    dpc_read: u8,
+    dpc_last: u64,
+    /// The last answer of [`Bus::dpc_steady_until`](crate::Bus::dpc_steady_until): from the time that it was asked for, the registers in
+    /// `dpc_mask` read the same until `dpc_until`. It stays true until [`Wait::forget_dpc`].
+    dpc_mask: u8,
+    dpc_until: u64,
+    /// While `proven`: the time until which the rounds read the same from the RDP. `u64::MAX` is never, or that they do not read it.
+    pub(crate) steady: u64,
+    /// While `proven`: whether the rounds read the RDP's registers.
+    pub(crate) reads_dpc: bool,
 }
 
 /// It says nothing about the state.
@@ -82,20 +101,49 @@ impl Wait {
         self.known = false;
         self.proven = false;
     }
+
+    /// The RDP's registers may have changed otherwise than the last answer said.
+    pub(crate) fn forget_dpc(&mut self) {
+        self.forget();
+        self.dpc_mask = 0;
+        self.dpc_until = 0;
+    }
+
+    /// MFC0 from a register of the RDP, at this time.
+    #[inline(always)]
+    pub(crate) fn read_dpc(&mut self, at: u64, register: u8) {
+        self.dpc_read |= 1 << (register & 7);
+        self.dpc_last = at;
+    }
 }
 
 impl Rsp {
     /// After a step with a jump or branch back that was taken. Passes the whole rounds that end at `limit` or before, when the
     /// last one was the same as the one before. No step may start at `limit`.
     #[inline(never)]
-    pub(crate) fn arrive(&mut self, limit: u64) {
+    pub(crate) fn arrive<B: Bus + ?Sized>(&mut self, limit: u64, bus: &mut B) {
         let wait = &mut self.wait;
         let scalar = &self.scalar;
-        if !(wait.known
+        let same = wait.known
             && wait.pc == scalar.pc
             && wait.next_pc == scalar.next_pc
-            && wait.count == wait.unseen)
-        {
+            && wait.count == wait.unseen;
+        // Until when the reads of the RDP's registers in this round are the same in each round after it.
+        let read = core::mem::take(&mut wait.dpc_read);
+        let mut steady = u64::MAX;
+        if read != 0 {
+            // The last answer covers all of this round's reads, which all came after the time that it was asked for.
+            let covered = wait.dpc_mask & read == read && wait.dpc_last < wait.dpc_until;
+            steady = 0;
+            if same {
+                let until = bus.dpc_steady_until(wait.dpc_last, read);
+                (wait.dpc_mask, wait.dpc_until) = (read, until);
+                if covered {
+                    steady = until;
+                }
+            }
+        }
+        if !same {
             wait.known = true;
             wait.pc = scalar.pc;
             wait.next_pc = scalar.next_pc;
@@ -118,10 +166,18 @@ impl Rsp {
             wait.proven = false;
             return;
         }
+        // The rounds after this one only do the same while they read the same.
+        if steady <= self.clock {
+            wait.proven = false;
+            wait.clock = self.clock;
+            return;
+        }
         wait.proven = true;
+        wait.steady = steady;
+        wait.reads_dpc = read != 0;
         let round = self.clock - wait.clock;
         if !wait.exact {
-            let rounds = limit.saturating_sub(self.clock) / round;
+            let rounds = limit.min(steady).saturating_sub(self.clock) / round;
             self.clock += rounds * round;
             wait.rounds += rounds;
             wait.cycles += rounds * round;
@@ -144,6 +200,22 @@ impl Rsp {
     /// the end of the DMA's row, or never. `None` if it is not known to wait.
     #[inline]
     pub(crate) fn waits_until(&self) -> Option<Option<u64>> {
-        self.wait.proven.then(|| self.dma.is_busy().then_some(self.dma.due))
+        self.wait.proven.then(|| {
+            let steady = (self.wait.steady != u64::MAX).then(|| self.wait.steady.max(self.clock));
+            self.earlier(steady)
+        })
+    }
+
+    /// The same for [`Rsp::next_event`]: a loop that reads the RDP's registers uses the [`Bus`] in each round that runs.
+    #[inline]
+    pub(crate) fn waits_quietly_until(&self) -> Option<Option<u64>> {
+        (self.wait.proven && !self.wait.reads_dpc).then(|| self.earlier(None))
+    }
+
+    /// **The RDP's registers changed otherwise than [`Bus::dpc_steady_until`] said:** the processor wrote one, the RDP was reset,
+    /// or a state was loaded. Call it after the change, and ask for [`Rsp::next_signal`] again. Without it, the RSP could pass rounds of a
+    /// loop that waits for the RDP, and `next_signal` could be too late. It only forgets what was found of such loops.
+    pub fn dpc_changed(&mut self) {
+        self.wait.forget_dpc();
     }
 }
