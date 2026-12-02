@@ -552,13 +552,18 @@ pub fn own_start(
     memory: u32,
     unknown: &Unknown,
 ) -> OwnStart {
+    // **Each value below was a guess that was tried against the boot code of the 6102, 6103 and 6106 in n64emu, by names and hashes only**
+    // (docs/hw/controllers-and-pif.md, "Our own start"). Where it rests on more than that, the comment says so. For the 6105, all of it but
+    // the seed and the place of the memory's size is the 6102's, which is a guess.
     let mut begin = begin(cic, region, reset, rom, unknown);
+    // The registers stay as at the boot code's start: sp, s3 to s7 and Status were the same at the entry. DMEM has zeros from 40h on
     begin.dmem[0x40..].fill(0);
+    // n64brew's CIC-NUS and ROM_Header: the first megabyte after the boot code goes to the game's entry
     let entry = entry(cic, rom);
     let copy_to = entry as u32 & 0x1FFF_FFFF;
     let large = memory > 4 << 20;
-    // n64brew's RDRAM page: 63634h, and a bit for each chip from bit 19 on. Bit 16 changes with each refresh, and the boot code
-    // leaves it so with 8 MiB, and clear with 4 MiB
+    // n64brew's RDRAM page, step 11: 63634h and a bit for each chip of 2 MiB from bit 19 on. Bit 16 changes with each refresh: the
+    // boot code leaves it set with 8 MiB and clear with 4 MiB, as it turns refresh on at another time
     let chips = (1 << (memory >> 21).min(16)) - 1;
     let refresh = 0x6_3634 | chips << 19 | u32::from(large) << 16;
     OwnStart {
@@ -573,6 +578,7 @@ pub fn own_start(
         pi: begin.pi,
         pif_ram: begin.pif_ram,
         words: vec![
+            // The TV type, s3, the cartridge's address through KSEG1 (Memory map), the reset, and s7. 310h and 31Ch are not written
             (0x300, begin.registers[20] as u32),
             (0x304, begin.registers[19] as u32),
             (0x308, 0xB000_0000),
@@ -582,13 +588,20 @@ pub fn own_start(
             (if cic == Cic::C6105 { 0x3F0 } else { 0x318 }, memory),
         ],
         rdram: Rdram {
+            // n64brew's RDRAM page, steps 5b and 6a
             delay: 0x2838_1808,
+            // Turned on, with the current that the boot code finds with n64emu's model of it (`ENOUGH` in the core, a guess)
             mode: 0xC600_0000 | spread_current(44),
+            // **Not what the boot code leaves:** it sets it from the chip's type, and no allowed source gives the value
             ras_interval: 0,
             ref_row: 0,
+            // RI_MODE: n64brew's RDRAM Interface page's usual mode with both clocks stopping. RI_CONFIG: automatic current. RI_SELECT:
+            // what the page says that the boot code sets. RI_LATENCY as after power-on. RI_ERROR: no answer, and above 8 MiB with 8 MiB
             ri: [0x0E, 0x40, 0x14, refresh, 0xF, if large { 5 } else { 1 }],
         },
+        // n64brew's RDRAM page, step 5a
         mi_repeat: 0x0F,
+        // After the copy, and the boot code's last read of the cartridge, the header's word at 8
         pi_addresses: (copy_to + 0x10_0000, 0x1000_000C),
         wait: WAIT,
         header: std::array::from_fn(|n| rom.get(n).copied().unwrap_or(0)),

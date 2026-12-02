@@ -62,6 +62,23 @@ It has no window and prints only numbers: how the game started, what the RCP did
 memory, the sound, the state and the picture after each frame. The comment at the top of `apps/n64emu-dev/src/main.rs` lists its options, and
 `program:NAME` runs one of the core's own test programs.
 
+**Comparing two starts.** `--compare own_start=always` runs a game to its entry twice, with its own boot code and with
+[our own start](hw/controllers-and-pif.md#our-own-start), which then waits as long as the first run took, and prints only where they differ:
+
+```
+n64emu-dev --own_start off --compare own_start=always GAME.z64
+n64emu-dev --own_start off --compare own_start=always --compare-frames 600 GAME.z64
+n64emu-dev --own_start off --compare own_start=always --own-start-try ri_error=5 GAME.z64
+```
+
+A line names a register (`differs RI_REFRESH`), or a range of a memory with the hashes of both (`differs rdram 0x300+0x20 hash … …`), and in a
+range of up to 64 bytes the addresses of the words that differ. **It never prints a value** of a register, of RDRAM, the ROM, IMEM, DMEM or the
+PIF, or an instruction, and neither may any other tool or log for this work: a value is found by trying a guess with `--own-start-try`
+(`n64_pif::boot::OwnStart::try_value` names the parts), and seeing whether the difference goes away. `--compare-frames N` compares both runs
+again after N frames. `--own-start-wait CYCLES` sets how long our start waits, so that `--hashes` of the two can be compared frame by frame.
+
+`--screenshot FRAME:PATH` writes the picture after a frame as a PNG file, for a person to look at.
+
 ## The lab
 
 ```

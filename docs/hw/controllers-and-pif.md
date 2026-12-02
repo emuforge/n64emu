@@ -14,8 +14,10 @@ that the SI itself takes is the console's.
 | n64brew.dev's Serial Interface, Parallel Interface, Controller Pak and Rumble Pak | reads of the RAM, the bus settings, and the paks' hardware |
 | libdragon's own boot code (IPL3), Unlicense, commit `f26e1c16145e4d6ad7e391e1306513d684083c02` | [where its boot code starts, and which registers have the flags and the seed](#what-the-boot-code-finds). No code of it is used |
 | 1,189 of the owner's files | [which letter goes with which region](#the-region) |
+| n64brew.dev's ROM_Header, RDRAM and RDRAM Interface, saved on 2026-12-01 | [our own start](#our-own-start): the copy to the entry, the memory's size at 318h or 3F0h, and how RDRAM is set up (the RDRAM page's steps, which the owner allowed). Of ROM_Header, only the boot address was used; its other rows name libultra |
+| n64emu's own runs of the 6102's, 6103's and 6106's boot code, compared by names and hashes | the rest of [our own start](#our-own-start) |
 
-**Nothing here was compared with a console,** and no game was run. What no source says is called a guess below and in the code.
+**Nothing here was compared with a console.** Games were run for our own start only. What no source says is called a guess below and in the code.
 
 **Not used:** programs and dumps of the PIF, the CIC and the maker's boot code, and what the Controller Pak's page says about the SDK.
 What is used of the paks' pages is about their hardware.
@@ -349,7 +351,105 @@ IPL2 runs from there and starts the boot code). The path after step 3 was the sa
 random fills of 9 to 62 words. Whether the console branches away from 84h because of what IPL2 is, or something else is different, is not known.
 
 **What comes later,** what it does with the RSP (CIC-NUS: the 6105 "involves the RSP at boot"), when it reads the PIF, and the challenge, was not
-reached, so it is not known. IPL2 is the maker's program, and n64emu will not have it. Another way to start these games is the owner's decision.
+reached, so it is not known. IPL2 is the maker's program, and n64emu will not have it. **So these games begin with [our own start](#our-own-start)**
+(the owner's decision, 2026-12-01).
+
+### Our own start
+
+**For 6105 games, n64emu does itself what their boot code would leave, and starts the game at its entry.** Every other game runs its own boot code.
+It is in `boot::own_start` in `n64-pif` (the data) and in the core (`rcp.rs`, `machine.rs`: the copy, the memory's chips, and the jump).
+
+**How it was found.** The boot code of the 6102, 6103 and 6106 runs in n64emu. `n64emu-dev --compare own_start=always` runs a game twice to its
+entry, once with its own boot code and once with our start, which waits as long as the boot code took, and prints only **where** they differ: the
+name of a register, or a range of a memory with its two hashes, and in a short range the addresses of the words that differ. **It never prints a
+value,** of a register or a memory, and no instruction (`docs/development.md`). Each value below was a guess, from the source in its row,
+that was then tried with `--own-start-try NAME=VALUE`: a guess stayed when the difference went away.
+
+| What | Our start | Rests on |
+|---|---|---|
+| where the game begins | the header's word at 8, but 1 MiB less for a 6103, 2 MiB less for a 6106, and `80000480` for a 7102 | n64brew's CIC-NUS ("Game Entrypoint") and ROM_Header. In n64emu, every 6102, 6103 and 6106 game that was run got there |
+| the game's first megabyte | ROM 1000h to 100FFFh, copied to that address. What is past the ROM's end is 0 | ROM_Header ("Boot Address"). The comparison: the same bytes and ninth bits |
+| the processor's registers | as at the boot code's start ([above](#what-the-boot-code-finds)): sp, t3, s3 to s7 | sp, s3 to s7 were the same at the entry. **The other registers keep what the boot code used them for, and are not done** |
+| Status | as at the boot code's start | the same at the entry |
+| RDRAM's chips | each at its own 2 MiB in their order, Delay `28381808`, RefRow 0, and Mode `C6000000` with a current of 44 | n64brew's RDRAM page (its steps 5b, 6a and 8a). **44 is what the boot code finds with n64emu's model of the current** (`ENOUGH` in `rdram.rs`, a guess): if that changes, so does this |
+| RI | `RI_MODE` 0Eh, `RI_CONFIG` 40h, `RI_SELECT` 14h, `RI_LATENCY` 0Fh, `RI_REFRESH` 63634h and a bit for each chip from bit 19 | n64brew's RDRAM Interface page (TSEL and RSEL, the usual mode and refresh) and the RDRAM page's step 11 |
+| | bit 16 of `RI_REFRESH` set with 8 MiB, clear with 4 MiB, and `RI_ERROR` 5 with 8 MiB, 1 with 4 MiB | the comparison only. Bit 16 changes with each refresh, so it depends on when the boot code turned refresh on |
+| MI | 0Fh bytes for a repeated write | the RDRAM page's step 5a |
+| PI | `PI_DRAM_ADDR` at the end of the copy, `PI_CART_ADDR` `1000000C` | the comparison: the last thing that the 6102's boot code reads of the cartridge is the header's word at 8 |
+| RDRAM 300h to 318h | 300h the TV type (s4), 304h s3, 308h `B0000000`, 30Ch the reset (s5), 314h s7, and the memory's size at 318h, **at 3F0h for a 6105** | the memory's size and both places: n64brew's RDRAM page. The others: the comparison, also with other values of s7. 308h was tried as the cartridge's address through KSEG1 (Memory map); that this was tried first is from training. 310h and 31Ch are not written |
+| DMEM | 0 from 40h on, and below that as at the boot code's start | the comparison |
+| IMEM | as at the boot code's start (0) | the 6102's boot code does not touch it |
+| time | the processor waits 32.6 million cycles (about 0.35 s) before the game begins, and the RCP runs on | the 6102's boot code takes 32.4 to 32.9 million cycles in n64emu, by game (120 games). **`--own-start-wait` sets it**, so that a comparison is at the same cycle |
+| the PIF | as at the boot code's start, with its 5 seconds from power-on | the comparison: the same |
+
+**What our start does not do, so that it differs from the 6102's boot code** in what a game could see:
+
+- The other general registers, HI and LO: what the boot code used them for.
+- **Count and Random:** the boot code writes Count, and Random goes with the number of instructions. Games that time themselves by Count see
+  other times, which can change their sound and memory later (below).
+- **The processor's caches and its write buffer:** the boot code leaves its lines in them. Ours are empty, as after a cold reset.
+- **RDRAM 0 to 2BFh:** the boot code's own program that it ran from there (with its ninth bits). Ours has 0.
+- **Two words at the start of each 2 MiB chip but the first:** what the boot code wrote there to find the memory. Ours has 0.
+- Each chip's RasInterval (0 here), which the boot code sets from the chip's type. Nothing that is allowed gives its value.
+- `RI_BANK_STATUS`, which rows are open, and the inside of the MI and the PI (the last register write to a chip, and the PI's last block): they
+  come from the last accesses.
+- **For a 6103 and a 6106 only,** besides: the word right after the copied megabyte and `PI_DRAM_ADDR` 4 bytes after it, the word at 310h,
+  all of DMEM and IMEM, which their boot code fills, and bit 16 of `RI_REFRESH`. Their values were not found, and our start does the 6102's.
+
+**How it was checked against the other chips** (`n64-bench`, 2026-12-01, `fca1d7e` and after), with the owner's games, found by trial:
+
+- **At the entry,** 26 games: 12 of the 6102 (NTSC and PAL), 9 of the 6103 (NTSC and PAL), 5 of the 6106 (NTSC and PAL), with 8 MiB, and
+  Super Mario 64 (USA) also with 4 MiB. For the 6102, nothing differs but the list above. For the 6103 and 6106, the same and their own items.
+- **600 frames,** the same 26 games, without input, with `--hashes`, our start waiting as long as each game's own boot code took:
+  - **The boot ends at the same cycle in 25 of 26** (Bokujou Monogatari 2 (Japan): 16,000 cycles later).
+  - **The picture is the same in all 600 frames in 17:** 11 of the 12 6102 games, and 6 of the 9 6103 games. In 64GB Checker (Japan), a test
+    program with a 6102, frames 32 and 33 differ. In the others, 52 to 566 frames differ: 1080 Snowboarding (Europe), Excitebike 64 (Europe)
+    and Super Smash Bros. (Australia), of the 6103, and all 5 of the 6106.
+  - **The sound is the same in all 600 frames in 17.** The memory and the state differ in every frame in all of them, as the named
+    differences stay in the memory. After 600 frames of Body Harvest (USA), what differs is Count and Random, two FPU registers, and 2.5 KB of
+    RDRAM.
+  - **Why some differ is not proven.** For the 6102, Count and the caches are the likely causes. For the 6103 and 6106, also their own items.
+
+**What is only a guess for the 6105,** with its source:
+
+| | Our start | Rests on |
+|---|---|---|
+| the seed in s6 | 91h | n64brew's PIF-NUS table |
+| where the game begins and the copy | the header's word at 8, as for the 6102 | n64brew's CIC-NUS table |
+| the memory's size | at 3F0h, and not at 318h | n64brew's RDRAM page |
+| **everything else** | as the 6102's boot code leaves it | nothing: it is the same family of chips |
+| the RSP at boot | **nothing of it is done:** IMEM has 0, DMEM 0 from 40h, and the RSP is halted | CIC-NUS says only that the 6105 "involves the RSP at boot" |
+| how long it takes | as for the 6102 | not known |
+| the challenge (02h) | **not answered** | X-Scale's algorithm is not approved; nothing else gives it |
+
+**The setting `own_start`** ("Start the game"): `off` runs every game's own boot code, `6105` (the default) uses our start for 6105 games, and
+`always` for every game, for developers. **A 6105 game is found by its behaviour:** in the trials, a boot code that reads a word of IMEM before
+anything wrote it needs IPL2 (`Trial::NeedsIpl2`). If no candidate passes and one needed IPL2, the chip is a 6105 (`ChosenBy::NeedsIpl2`): of the
+known chips, only the 6105 is said to use the RSP at boot, and in the owner's files only its boot code reads IMEM. Once the processor starts a DMA
+of the RSP, nothing more counts, as such a DMA could write IMEM. A 6105 chosen in the CIC setting also gets our start. **No game is recognised by a
+list or a hash.** In the owner's 977 retail files, the trials found 855 6102, 64 6103, 9 6106, **43 that need IPL2**, and 6 that start with none
+(the 5 Virtual Console dumps above and the Modem): the 43 are those of the 6105's boot code.
+
+**How far the 6105 games get with it** (all 43 files, 1,200 frames each without input, `2c96acd`; the owner's files, 2026-12-01). Nobody has looked
+at their pictures or played them yet:
+
+| Games | Files | The boot ends | After that, in 1,200 frames | Challenges not answered |
+|---|---|---|---|---|
+| Zelda: Ocarina of Time, with Master Quest and the GameCube and LodgeNet versions | 16 | yes, at frame 38 or 46 | 1,695 to 2,158 tasks of the RSP and 0.9 to 1.1 million commands of the RDP | 0 |
+| Zelda: Majora's Mask | 7 | yes, at frame 18 or 21 | about 2,000 tasks and 0.8 million commands | 0 |
+| Jet Force Gemini | 2 | yes | 311 and 879 tasks, 0.4 and 1.7 million commands | 1 each |
+| Mickey's Speedway USA, and its Japanese version | 3 | yes | about 1,100 tasks and 0.8 million commands | 1 each |
+| Star Twins (Japan) | 1 | yes | 700 tasks and 150,000 commands | 1 |
+| Banjo-Tooie, and its Japanese version | 4 | yes | about 575 tasks, **no command of the RDP** | 1 each |
+| Donkey Kong 64 and Conker's Bad Fur Day | 5 | yes | **nothing**: no task and no command | 0 |
+| Perfect Dark | 4 | **no** | it uses no device at all | 0 |
+
+- **Perfect Dark** never ends its boot. `n64emu-dev --registers` shows that its path depends on the registers s0, s1, s2, s8 and ra at its
+  entry: those are what the 6105's boot code leaves in them, which our start does not know (it leaves them as at the boot code's start).
+- **The 10 files that send a challenge** send one each in these frames, and the PIF does not answer it. What a game does then is not known.
+- Banjo-Tooie, Donkey Kong 64 and Conker's Bad Fur Day stop after their boot for a reason that was not looked for. All seven, and Perfect
+  Dark, are Rare's. That they check something of the 6105's boot code is a guess.
+- The memory's size at 3F0h in place of 318h changed none of these numbers.
 
 ### The region
 
@@ -400,7 +500,7 @@ console, they began a little earlier.
 
 ## What is missing
 
-- **Games with a 6105 or 7105 do not start:** [their boot code needs IPL2 in IMEM](#the-6105s-boot-code).
+- **Games with a 6105 or 7105 begin with [our own start](#our-own-start),** as their boot code needs IPL2 in IMEM. What only the 6105 does is a guess.
 - **A challenge to a 6105 or 7105** is not answered.
 - **The gaps at the start of the boot code** above. Until games run, it is not known which of them they use.
 - **Paks with banks,** and the other paks and controllers listed above.

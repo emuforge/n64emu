@@ -57,13 +57,9 @@ fn our_own_start_copies_the_first_megabyte_to_the_entry_and_keeps_the_flags_wher
 fn a_try_changes_only_the_part_that_it_names() {
     let rom = rom(0x8000_0400);
     let own = own_start(Cic::C6102, Region::Ntsc, false, &rom, 8 << 20, &Unknown::default());
-    for (name, value) in [
-        ("wait", 5),
-        ("chip_mode", 6),
-        ("ri_error", 7),
-        ("r9", 8),
-        ("word:3F0", 9),
-    ] {
+    for (name, value) in
+        [("wait", 5), ("chip_mode", 6), ("ri_error", 7), ("r9", 8), ("word:3F0", 9)]
+    {
         let mut tried = own.clone();
         assert!(tried.try_value(name, value), "{name}");
         assert_ne!(tried, own, "{name}");
