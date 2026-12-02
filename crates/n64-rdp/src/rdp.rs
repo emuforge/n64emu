@@ -1,0 +1,411 @@
+//! The RDP as the console uses it.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use forge_state::{StateIo, Stateful};
+
+use crate::batch::{Batch, Overlaps, Registers, Taken, take};
+use crate::memory::Rdram;
+use crate::renderer::{Renderer, TMEM, pages, ranges};
+use crate::vi::Vi;
+use crate::{Error, Gpu, Memory, Picture, ViRegisters, length};
+
+/// The two sizes of RDRAM that a console can have.
+const SIZES: [u32; 2] = [0x40_0000, 0x80_0000];
+
+/// Everything that the RDP keeps, as plain data: the ninth bits of RDRAM, TMEM and what commands set. **RDRAM's bytes are not in it:** they are
+/// the console's. It does not depend on the GPU. The default one is for no size of RDRAM, and cannot be loaded into an [`Rdp`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RdpState {
+    ninth: Vec<u8>,
+    tmem: Vec<u8>,
+    registers: Registers,
+}
+
+impl RdpState {
+    /// TMEM's bytes, in the N64's order.
+    #[must_use]
+    pub fn tmem(&self) -> &[u8] {
+        &self.tmem
+    }
+
+    fn fits(&self, size: u32) -> bool {
+        self.ninth.len() == size as usize / 8 && self.tmem.len() == TMEM
+    }
+}
+
+impl Stateful for RdpState {
+    /// A section "RDP " of version 1. If a size is wrong when it is loaded, the stream fails and this state stays as it was.
+    fn state(&mut self, io: &mut StateIo) {
+        let mut read = if io.loading() { RdpState::default() } else { self.clone() };
+        io.section(*b"RDP ", 1, |io, _| {
+            io.blob(&mut read.ninth);
+            io.blob(&mut read.tmem);
+            read.registers.state(io);
+        });
+        if io.loading() && io.failed().is_none() {
+            if SIZES.iter().any(|size| read.fits(*size)) {
+                *self = read;
+            } else {
+                io.fail("the RDP's state has a wrong size");
+            }
+        }
+    }
+}
+
+/// The RDP and the VI's filters, with their state.
+pub struct Rdp {
+    size: u32,
+    owner: Arc<()>,
+    registers: Registers,
+    /// What commands asked for, and the GPU was not given yet.
+    batch: Batch,
+    renderer: Renderer,
+    vi: Vi,
+    /// Pages that batches since the last `finish` could use, and those that they could write. The batch above is not in them.
+    used: Vec<usize>,
+    written: Vec<usize>,
+    pending: Vec<Range<u32>>,
+    pending_writes: Vec<Range<u32>>,
+    /// No part of the state.
+    overlaps: Overlaps,
+    /// The first error. Nothing is done after it.
+    failed: Option<Error>,
+}
+
+impl std::fmt::Debug for Rdp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rdp")
+            .field("size", &self.size)
+            .field("registers", &self.registers)
+            .field("pending", &self.pending)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Adds pages to a list that stays in order, each once.
+fn add(list: &mut Vec<usize>, more: Vec<usize>) {
+    list.extend(more);
+    list.sort_unstable();
+    list.dedup();
+}
+
+impl Rdp {
+    /// An RDP as it is at power-on, and the memory that goes with it. `rdram_size` is 4 or 8 MiB.
+    ///
+    /// # Errors
+    /// The size is another one, or Vulkan failed.
+    pub fn new(gpu: &Gpu, rdram_size: u32) -> Result<(Rdp, Rdram), Error> {
+        if !SIZES.contains(&rdram_size) {
+            return Err(Error {
+                device_lost: false,
+                message: format!("RDRAM has 4 or 8 MiB, and not {rdram_size} bytes"),
+            });
+        }
+        let owner = Arc::new(());
+        let rdp = Rdp {
+            size: rdram_size,
+            owner: owner.clone(),
+            registers: Registers::default(),
+            batch: Batch::default(),
+            renderer: Renderer::new(gpu, rdram_size)?,
+            vi: Vi::default(),
+            used: Vec::new(),
+            written: Vec::new(),
+            pending: Vec::new(),
+            pending_writes: Vec::new(),
+            overlaps: Overlaps::default(),
+            failed: None,
+        };
+        Ok((rdp, Rdram::new(rdram_size, owner)))
+    }
+
+    fn check(&self, memory: &Rdram) -> Result<(), Error> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        if !Arc::ptr_eq(&self.owner, &memory.owner) {
+            return Err(Error {
+                device_lost: false,
+                message: "this RDRAM belongs to another Rdp".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Keeps the first error, as nothing can go on after it.
+    fn keep<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
+        if let Err(error) = &result {
+            self.failed.get_or_insert_with(|| error.clone());
+        }
+        result
+    }
+
+    /// The pages that a batch could use, and those that it could write.
+    fn pages(&self) -> (Vec<usize>, Vec<usize>) {
+        let (mut used, mut written) = (Vec::new(), Vec::new());
+        if self.batch.draws() {
+            let (target, height) = (self.batch.target, self.batch.height);
+            written.push(target.color_bytes(height));
+            if self.batch.writes_depth() {
+                written.push(target.depth_bytes(height));
+            }
+            // Depth is always read.
+            used.push(target.depth_bytes(height));
+        }
+        used.extend(written.iter().cloned());
+        used.extend(self.batch.loads.iter().cloned());
+        (pages(&used, self.size), pages(&written, self.size))
+    }
+
+    /// Gives the batch to the renderer, and begins a new one.
+    fn run_batch(&mut self, memory: &mut Rdram) -> Result<(), Error> {
+        let (used, written) = self.pages();
+        add(&mut self.used, used);
+        add(&mut self.written, written);
+        let batch = std::mem::take(&mut self.batch);
+        let first = self.registers.primitives.wrapping_sub(batch.primitives() as u32);
+        self.renderer.run(&batch, first, memory)
+    }
+
+    fn list_pending(&mut self) {
+        let (mut used, mut written) = self.pages();
+        add(&mut used, self.used.clone());
+        add(&mut written, self.written.clone());
+        self.pending = ranges(&used);
+        self.pending_writes = ranges(&written);
+    }
+
+    /// Takes whole commands, in order. The console cuts them with [`length`]. What is left at the end, if it is no whole command, is ignored.
+    ///
+    /// # Errors
+    /// Vulkan failed, now or before, or `memory` belongs to another [`Rdp`].
+    pub fn commands(&mut self, words: &[u64], memory: &mut Rdram) -> Result<(), Error> {
+        self.check(memory)?;
+        let result = self.take_all(words, memory);
+        self.list_pending();
+        self.keep(result)
+    }
+
+    fn take_all(&mut self, mut words: &[u64], memory: &mut Rdram) -> Result<(), Error> {
+        while let Some(first) = words.first() {
+            let Some((command, rest)) = words.split_at_checked(length(*first)) else { break };
+            words = rest;
+            let mut taken =
+                take(command, &mut self.registers, &mut self.batch, &mut self.overlaps, self.size);
+            if taken == Taken::RunFirst {
+                // An empty batch takes every command.
+                self.run_batch(memory)?;
+                taken = take(
+                    command,
+                    &mut self.registers,
+                    &mut self.batch,
+                    &mut self.overlaps,
+                    self.size,
+                );
+                debug_assert_ne!(taken, Taken::RunFirst);
+            }
+            if taken == Taken::SyncFull {
+                self.run_batch(memory)?;
+                self.renderer.submit()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for all commands. Then `memory` is as the RDP left it, and nothing is pending. If it fails, `memory` is as it was.
+    ///
+    /// # Errors
+    /// Vulkan failed, now or before, or `memory` belongs to another [`Rdp`].
+    pub fn finish(&mut self, memory: &mut Rdram) -> Result<(), Error> {
+        self.check(memory)?;
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let result =
+            self.run_batch(memory).and_then(|()| self.renderer.finish(&self.written, memory));
+        if result.is_ok() {
+            self.forget();
+        }
+        self.keep(result)
+    }
+
+    fn forget(&mut self) {
+        self.used.clear();
+        self.written.clear();
+        self.pending.clear();
+        self.pending_writes.clear();
+    }
+
+    /// Whole pages of RDRAM that commands since the last [`Rdp::finish`] could read or write. It may be too much, and never too little.
+    /// The console calls `finish` before it writes there, the ninth bits of these bytes too.
+    #[must_use]
+    pub fn pending(&self) -> &[Range<u32>] {
+        &self.pending
+    }
+
+    /// The part of [`Rdp::pending`] that they could write. The console calls `finish` before it reads there.
+    #[must_use]
+    pub fn pending_writes(&self) -> &[Range<u32>] {
+        &self.pending_writes
+    }
+
+    /// Makes the VI's picture in `rgba`, with its filters: 4 bytes for each pixel, after a [`Rdp::finish`] of its own. `field` counts the fields since power-on.
+    ///
+    /// **It depends only on its inputs, RDRAM with its ninth bits, and this RDP's saved state,** and not on what was in `rgba` or on
+    /// earlier calls. Leaving out calls changes nothing later. When the VI shows nothing, the picture has no pixels and no field.
+    ///
+    /// # Errors
+    /// Vulkan failed, now or before, or `memory` belongs to another [`Rdp`]. Then `rgba` is empty.
+    pub fn picture(
+        &mut self,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+        rgba: &mut Vec<u8>,
+    ) -> Result<Picture, Error> {
+        rgba.clear();
+        self.finish(memory)?;
+        let result = self.vi.picture(&mut self.renderer, registers, field, memory, rgba);
+        self.keep(result)
+    }
+
+    /// Everything that the RDP keeps, after a [`Rdp::finish`] of its own.
+    ///
+    /// # Errors
+    /// Vulkan failed, now or before, or `memory` belongs to another [`Rdp`].
+    pub fn save(&mut self, memory: &mut Rdram) -> Result<RdpState, Error> {
+        self.finish(memory)?;
+        // Without anything pending there can still be loads that were not run.
+        let tmem = self.run_batch(memory).and_then(|()| self.renderer.read_tmem());
+        let tmem = self.keep(tmem)?;
+        Ok(RdpState { ninth: memory.ninth().to_vec(), tmem, registers: self.registers.clone() })
+    }
+
+    /// Takes a state that [`Rdp::save`] made, with any GPU. What is still pending is dropped and can no longer reach `memory`. **RDRAM's
+    /// bytes stay as they are:** the console writes its own with [`Memory::write`], before or after this, and before anything runs.
+    ///
+    /// # Errors
+    /// The state is for another size of RDRAM, or `memory` belongs to another [`Rdp`]: then nothing changed. Or Vulkan failed, now or
+    /// before: then the console cannot go on with this [`Rdp`].
+    pub fn load(&mut self, state: &RdpState, memory: &mut Rdram) -> Result<(), Error> {
+        self.check(memory)?;
+        if !state.fits(self.size) {
+            return Err(Error {
+                device_lost: false,
+                message: "this state is for another size of RDRAM".into(),
+            });
+        }
+        self.batch = Batch::default();
+        self.forget();
+        self.registers = state.registers.clone();
+        memory.ninth.copy_from_slice(&state.ninth);
+        // The GPU's copy is cleared, so all of it is copied again when it is needed.
+        memory.change_all();
+        let result = self.renderer.restart(&state.tmem);
+        self.keep(result)
+    }
+
+    /// The RDP as it is at power-on: no registers, and TMEM is zeros. It finishes first. RDRAM and its ninth bits stay as they are then.
+    ///
+    /// # Errors
+    /// Vulkan failed, now or before, or `memory` belongs to another [`Rdp`].
+    pub fn reset(&mut self, memory: &mut Rdram) -> Result<(), Error> {
+        self.finish(memory)?;
+        let state = RdpState {
+            ninth: memory.ninth().to_vec(),
+            tmem: vec![0; TMEM],
+            registers: Registers::default(),
+        };
+        self.load(&state, memory)
+    }
+
+    /// How often color and depth were in the same memory since this [`Rdp`] was made. It is for development, and is no part of the state. It can
+    /// count too many, and never too few.
+    #[must_use]
+    pub fn overlaps(&self) -> Overlaps {
+        self.overlaps
+    }
+
+    /// For tests: gives the binning shader room for fewer squares, so that a batch can have too many.
+    ///
+    /// # Errors
+    /// Vulkan failed.
+    #[doc(hidden)]
+    pub fn limit_squares(&mut self, limit: u32) -> Result<(), Error> {
+        self.renderer.limit_squares(limit)
+    }
+
+    /// For tests: copies all of RDRAM there and back, so that a page that [`Rdp::pending`] forgot is found.
+    #[doc(hidden)]
+    pub fn copy_all(&mut self, all: bool) {
+        self.renderer.copy_all = all;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(size: u32) -> RdpState {
+        let mut state = RdpState {
+            ninth: vec![0x5A; size as usize / 8],
+            tmem: vec![7; TMEM],
+            registers: Registers::default(),
+        };
+        state.registers.last[3] = 0x2D << 56 | 5;
+        state.registers.tiles[2] = 9;
+        state.registers.sizes[7] = 3;
+        state.registers.primitives = u32::MAX;
+        state
+    }
+
+    fn saved(state: &mut RdpState) -> Vec<u8> {
+        let mut io = StateIo::save();
+        state.state(&mut io);
+        io.into_bytes()
+    }
+
+    #[test]
+    fn a_state_that_is_saved_and_loaded_is_the_same() {
+        for size in SIZES {
+            let mut first = state(size);
+            let mut second = RdpState::default();
+            let mut io = StateIo::load(saved(&mut first));
+            second.state(&mut io);
+            assert_eq!(io.failed(), None);
+            assert_eq!(first, second);
+            assert_eq!(saved(&mut first), saved(&mut second));
+        }
+    }
+
+    #[test]
+    fn a_state_of_a_wrong_size_or_one_that_is_cut_off_fails_and_changes_nothing() {
+        let mut wrong = [state(0x40_0000), state(0x40_0000), state(0x80_0000), RdpState::default()];
+        wrong[0].ninth.pop();
+        wrong[1].tmem.push(0);
+        wrong[2].tmem.clear();
+        let mut streams: Vec<Vec<u8>> = wrong.iter_mut().map(saved).collect();
+        let whole = saved(&mut state(0x40_0000));
+        streams.extend(
+            [0, 3, 11, 12, 20, 1000, whole.len() - 1].map(|length| whole[..length].to_vec()),
+        );
+        for stream in streams {
+            let mut kept = state(0x40_0000);
+            let mut io = StateIo::load(stream);
+            kept.state(&mut io);
+            assert!(io.failed().is_some());
+            assert_eq!(kept, state(0x40_0000));
+        }
+    }
+
+    #[test]
+    fn the_layout_of_the_state_is_the_one_that_was_recorded() {
+        let mut io = StateIo::probe();
+        state(0x40_0000).state(&mut io);
+        // A change here needs a new version of the section, which still reads the old one.
+        assert_eq!(io.shape_hash(), 15_752_027_171_357_319_008, "{}", io.shape());
+    }
+}

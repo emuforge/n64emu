@@ -16,6 +16,7 @@
   - [The processor](hw/cpu.md)
   - [Floating point arithmetic](hw/fpu.md)
   - [The RSP](hw/rsp.md)
+  - [The RDP and the VI's filters](hw/rdp.md)
   - [Cartridges](hw/cartridges.md)
   - [Controllers and the PIF](hw/controllers-and-pif.md)
   - [Memory and the bus](hw/memory-and-bus.md)

@@ -13,4 +13,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# Vulkan: its types, and how its functions are found when the crate runs.
+ash = "0.38.0"
 forge-state.workspace = true

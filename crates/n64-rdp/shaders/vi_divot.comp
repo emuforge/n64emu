@@ -1,0 +1,119 @@
+// Changed for n64emu: a compute shader over buffers. Pixels outside of its source are 0.
+#version 450
+/* Copyright (c) 2020 Themaister
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining
+ * a copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to
+ * the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+#include "vi_pixels.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Source
+{
+    uint elems[];
+} source;
+
+layout(set = 0, binding = 1, std430) writeonly buffer Result
+{
+    uint elems[];
+} result;
+
+layout(push_constant) uniform Registers
+{
+    ivec2 source_size;
+    ivec2 result_size;
+} registers;
+
+// Pixels outside of the source are 0.
+uvec4 read_source(ivec2 coord, int layer)
+{
+    if (!is_inside(coord, registers.source_size))
+        return uvec4(0u);
+    return unpack_pixel(source.elems[(layer * registers.source_size.y + coord.y) * registers.source_size.x + coord.x]);
+}
+
+void write_result(ivec2 coord, int layer, uvec4 color)
+{
+    result.elems[(layer * registers.result_size.y + coord.y) * registers.result_size.x + coord.x] = pack_pixel(color);
+}
+
+void swap(inout uint a, inout uint b)
+{
+    uint tmp = a;
+    a = b;
+    b = tmp;
+}
+
+// Workaround Metal using median3.
+uint Median3(uint left, uint center, uint right)
+{
+    if (left < center)
+        swap(left, center);
+    if (center < right)
+        swap(center, right);
+    if (left < center)
+        swap(left, center);
+
+    return center;
+}
+
+void main()
+{
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    if (!is_inside(pix, registers.result_size))
+        return;
+
+    uvec4 left = read_source(pix, 0);
+    uvec4 mid = read_source(pix + ivec2(1, 0), 0);
+    uvec4 right = read_source(pix + ivec2(2, 0), 0);
+
+    if ((left.a & mid.a & right.a) == 7u)
+    {
+        write_result(pix, 0, mid);
+    }
+    else
+    {
+        // Median filter. TODO: Optimize with mid3?
+        uint r = Median3(left.r, mid.r, right.r);
+        uint g = Median3(left.g, mid.g, right.g);
+        uint b = Median3(left.b, mid.b, right.b);
+        write_result(pix, 0, uvec4(r, g, b, mid.a));
+    }
+
+#if defined(FETCH_BUG) && FETCH_BUG
+    left = read_source(pix, 1);
+    mid = read_source(pix + ivec2(1, 0), 1);
+    right = read_source(pix + ivec2(2, 0), 1);
+
+    if ((left.a & mid.a & right.a) == 7u)
+    {
+        write_result(pix, 1, mid);
+    }
+    else
+    {
+        // Median filter. TODO: Optimize with mid3?
+        uint r = Median3(left.r, mid.r, right.r);
+        uint g = Median3(left.g, mid.g, right.g);
+        uint b = Median3(left.b, mid.b, right.b);
+        write_result(pix, 1, uvec4(r, g, b, mid.a));
+    }
+#endif
+}

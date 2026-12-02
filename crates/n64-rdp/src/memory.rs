@@ -1,0 +1,232 @@
+//! RDRAM with its ninth bits, as the console and this crate share it. No Vulkan is in here.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+/// How many bytes of RDRAM are copied together. [`crate::Rdp::pending`] is in whole pages of this size.
+pub const PAGE: u32 = 1024;
+
+/// The main memory as the console sees it.
+///
+/// **A range that goes past the end is cut short, and one that starts there or ends before it starts is empty.** Nothing panics, so whoever
+/// calls has to look at the length of what comes back.
+///
+/// The console calls [`crate::Rdp::finish`] first: before it reads where [`crate::Rdp::pending_writes`] says, and before it writes anywhere in
+/// [`crate::Rdp::pending`]. That is so for the ninth bits of these bytes too.
+pub trait Memory {
+    /// Its bytes, in the N64's order.
+    fn bytes(&self) -> &[u8];
+
+    /// Lends these bytes to be written, and marks them as changed. It leaves the ninth bits alone: what a processor's write or a DMA does
+    /// to them is a rule of the console, which uses [`Memory::write_ninth`].
+    fn write(&mut self, range: Range<u32>) -> &mut [u8];
+
+    /// The ninth bits, one for each byte of RDRAM. Bit 7 of the first byte here is the ninth bit of byte 0 of RDRAM, bit 6 that of byte 1, and so on.
+    ///
+    /// The RDP keeps two of them for each 16-bit unit of RDRAM, as one number from 0 to 3. Nothing is lost between the two forms. **That the
+    /// higher bit of that number is the ninth bit of the first byte is a guess.** The base does not need to know, and no source that was used says.
+    fn ninth(&self) -> &[u8];
+
+    /// Lends ninth bits to be written, and marks them as changed. The range is in bytes of what [`Memory::ninth`] gives, so
+    /// each of them is for 8 bytes of RDRAM.
+    fn write_ninth(&mut self, range: Range<u32>) -> &mut [u8];
+}
+
+/// The GPU has two ninth bits in one byte for each 16 bits of RDRAM, as a number from 0 to 3. **This is the one place that says which byte of RDRAM
+/// each bit belongs to.** With `true`, the higher bit is the first byte's. That is a guess: see [`Memory::ninth`].
+const HIGH_BIT_IS_FIRST: bool = true;
+
+/// Four pairs as the GPU has them, as one byte of [`Memory::ninth`].
+pub(crate) fn pack_ninth(pairs: [u8; 4]) -> u8 {
+    let pair = |v: u8| if HIGH_BIT_IS_FIRST { v & 3 } else { (v & 1) << 1 | v >> 1 & 1 };
+    pairs.iter().fold(0, |byte, v| byte << 2 | pair(*v))
+}
+
+/// The other way round.
+pub(crate) fn unpack_ninth(byte: u8) -> [u8; 4] {
+    let pair = |v: u8| if HIGH_BIT_IS_FIRST { v & 3 } else { (v & 1) << 1 | v >> 1 & 1 };
+    [6, 4, 2, 0].map(|shift| pair(byte >> shift))
+}
+
+/// Which pages were changed: one bit for each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pages(Vec<u64>);
+
+impl Pages {
+    fn new(count: usize, all: bool) -> Pages {
+        Pages(vec![if all { u64::MAX } else { 0 }; count.div_ceil(64)])
+    }
+
+    /// Marks the pages from `first` up to and with `last`.
+    #[inline]
+    fn mark(&mut self, first: usize, last: usize) {
+        // Nearly every write is inside one page.
+        if let Some(word) = self.0.get_mut(first / 64) {
+            *word |= 1 << (first % 64);
+        }
+        for page in first + 1..=last {
+            if let Some(word) = self.0.get_mut(page / 64) {
+                *word |= 1 << (page % 64);
+            }
+        }
+    }
+
+    /// Whether this page was marked since the last time that this was asked for it. It is not marked any more.
+    pub(crate) fn take(&mut self, page: usize) -> bool {
+        let Some(word) = self.0.get_mut(page / 64) else { return false };
+        let bit = 1 << (page % 64);
+        let marked = *word & bit != 0;
+        *word &= !bit;
+        marked
+    }
+}
+
+/// RDRAM and its ninth bits, as ordinary memory of this process. [`crate::Rdp::new`] makes it, and only that [`crate::Rdp`] takes it.
+#[derive(Debug)]
+pub struct Rdram {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) ninth: Vec<u8>,
+    /// Changed by the console, and not copied to the GPU since.
+    pub(crate) changed: Pages,
+    pub(crate) changed_ninth: Pages,
+    /// The [`crate::Rdp`] that it belongs to.
+    pub(crate) owner: Arc<()>,
+}
+
+impl Rdram {
+    /// Zeros, with ninth bits that are all 1 (one for each byte). **That is the base's choice for power-on,** and not a fact about the console.
+    pub(crate) fn new(size: u32, owner: Arc<()>) -> Rdram {
+        let (size, pages) = (size as usize, (size / PAGE) as usize);
+        Rdram {
+            bytes: vec![0; size],
+            ninth: vec![0xFF; size / 8],
+            changed: Pages::new(pages, true),
+            changed_ninth: Pages::new(pages, true),
+            owner,
+        }
+    }
+}
+
+impl Rdram {
+    /// Marks everything as changed.
+    pub(crate) fn change_all(&mut self) {
+        let pages = self.bytes.len() / PAGE as usize;
+        self.changed = Pages::new(pages, true);
+        self.changed_ninth = Pages::new(pages, true);
+    }
+}
+
+/// `range` inside of `length`, or nothing.
+#[inline]
+fn inside(range: Range<u32>, length: usize) -> Range<usize> {
+    let end = (range.end as usize).min(length);
+    (range.start as usize).min(end)..end
+}
+
+impl Memory for Rdram {
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[inline]
+    fn write(&mut self, range: Range<u32>) -> &mut [u8] {
+        let range = inside(range, self.bytes.len());
+        if !range.is_empty() {
+            self.changed.mark(range.start / PAGE as usize, (range.end - 1) / PAGE as usize);
+        }
+        &mut self.bytes[range]
+    }
+
+    #[inline]
+    fn ninth(&self) -> &[u8] {
+        &self.ninth
+    }
+
+    #[inline]
+    fn write_ninth(&mut self, range: Range<u32>) -> &mut [u8] {
+        let range = inside(range, self.ninth.len());
+        if !range.is_empty() {
+            let page = PAGE as usize / 8;
+            self.changed_ninth.mark(range.start / page, (range.end - 1) / page);
+        }
+        &mut self.ninth[range]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: u32 = 0x40_0000;
+
+    /// Memory with nothing marked.
+    fn clean() -> Rdram {
+        let mut memory = Rdram::new(SIZE, Arc::new(()));
+        for page in 0..(SIZE / PAGE) as usize {
+            assert!(
+                memory.changed.take(page) && memory.changed_ninth.take(page),
+                "new memory is copied as a whole"
+            );
+        }
+        memory
+    }
+
+    fn marked(pages: &mut Pages) -> Vec<usize> {
+        (0..(SIZE / PAGE) as usize).filter(|page| pages.take(*page)).collect()
+    }
+
+    #[test]
+    fn ninth_bits_go_to_the_gpu_s_form_and_back_without_loss() {
+        for byte in 0..=255 {
+            let pairs = unpack_ninth(byte);
+            assert!(pairs.iter().all(|pair| *pair < 4));
+            assert_eq!(pack_ninth(pairs), byte);
+        }
+    }
+
+    #[test]
+    fn a_write_marks_each_page_that_it_touches_and_no_other() {
+        let mut memory = clean();
+        for (range, pages) in [
+            (0..1, vec![0]),
+            (1023..1025, vec![0, 1]),
+            (1024..2048, vec![1]),
+            (PAGE * 62 + 5..PAGE * 66, vec![62, 63, 64, 65]),
+            (SIZE - 1..SIZE, vec![4095]),
+            (SIZE - 1..u32::MAX, vec![4095]),
+        ] {
+            memory.write(range.clone()).fill(1);
+            assert_eq!(marked(&mut memory.changed), pages, "{range:?}");
+            assert_eq!(marked(&mut memory.changed_ninth), [], "the ninth bits are left alone");
+        }
+    }
+
+    #[test]
+    fn a_write_of_ninth_bits_marks_the_pages_whose_bytes_they_belong_to() {
+        let mut memory = clean();
+        for (range, pages) in
+            [(0..1, vec![0]), (127..129, vec![0, 1]), (SIZE / 8 - 1..SIZE, vec![4095])]
+        {
+            memory.write_ninth(range.clone()).fill(0);
+            assert_eq!(marked(&mut memory.changed_ninth), pages, "{range:?}");
+            assert_eq!(marked(&mut memory.changed), [], "the bytes are left alone");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn a_range_past_the_end_is_cut_short_or_empty_and_never_panics() {
+        let mut memory = clean();
+        assert_eq!(memory.write(SIZE - 3..SIZE + 9).len(), 3);
+        assert_eq!(memory.write_ninth(SIZE / 8 - 2..u32::MAX).len(), 2);
+        marked(&mut memory.changed);
+        marked(&mut memory.changed_ninth);
+        for range in [SIZE..SIZE + 1, u32::MAX..u32::MAX, 5..5, 9..4, u32::MAX..0, 0..0] {
+            assert_eq!(memory.write(range.clone()).len(), 0, "{range:?}");
+            assert_eq!(memory.write_ninth(range).len(), 0);
+        }
+        assert_eq!(marked(&mut memory.changed), [], "an empty range changes nothing");
+        assert_eq!(marked(&mut memory.changed_ninth), []);
+    }
+}
