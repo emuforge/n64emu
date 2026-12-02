@@ -23,7 +23,8 @@ use forge_app::standalone::{AXES, Axis, Console as App, Input, PLAYERS, Start};
 use forge_state::{StateIo, Stateful};
 use n64_cart::Rom;
 use n64emu_core::{
-    Console, LocalTime, Options, Pad, Picture, SETTINGS, SOUND_RATE, StartError, Weaver,
+    Console, LocalTime, Options, PLAYER_SETTINGS, Pad, Picture, SETTINGS, SOUND_RATE, StartError,
+    Weaver,
 };
 
 use crate::{BEST, DEVICES, GPU};
@@ -321,9 +322,11 @@ impl Drop for Game {
 /// The core's options from the values of the app's settings: the core's in their order, and then the GPU.
 pub(crate) fn options(settings: &[i32]) -> Options {
     let mut options = Options::default();
+    // Only those that a player sees are in the app's list; the others keep their defaults
     for (at, value) in options.settings.iter_mut().enumerate() {
         *value = settings
             .get(at)
+            .filter(|_| at < PLAYER_SETTINGS)
             .and_then(|&value| usize::try_from(value).ok())
             .unwrap_or(SETTINGS[at].default);
     }

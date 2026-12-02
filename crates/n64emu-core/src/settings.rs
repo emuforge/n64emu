@@ -22,9 +22,10 @@ const PAKS: &[(&str, &str)] =
 const PAK: Setting = Setting {
     id: "",
     name: "",
-    help: "What is plugged into this controller",
+    help: "What is plugged into this controller: a Rumble Pak rumbles, a Controller Pak keeps the saves of games that use one",
     values: PAKS,
-    default: 0,
+    // A Rumble Pak, as most players want; a game that saves only to a Controller Pak needs one in its controller
+    default: 2,
     restart: false,
 };
 
@@ -35,6 +36,10 @@ pub(crate) const SAVE: usize = 2;
 pub(crate) const CIC: usize = 3;
 pub(crate) const FIRST_PAK: usize = 4;
 pub(crate) const OWN_START: usize = 8;
+/// **How many of [`SETTINGS`] a player sees,** from the first: the rest are for developers (`n64emu-dev` sets them by their ids), and keep
+/// their defaults in the app. Our own start is one: it is always used for 6105 games, whose own boot code cannot run here, and only a
+/// developer compares a game's own boot code with it.
+pub const PLAYER_SETTINGS: usize = OWN_START;
 
 /// All settings, in their order. [`Console::set`](crate::Console::set) takes a place in this list.
 pub const SETTINGS: &[Setting] = &[

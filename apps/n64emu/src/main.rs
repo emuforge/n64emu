@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 
 use forge_app::standalone::{self, Axis, Button, Emulator, Setting, Values};
-use n64emu_core::{SETTINGS, graphics_devices};
+use n64emu_core::{PLAYER_SETTINGS, SETTINGS, graphics_devices};
 
 const fn button(name: &'static str, pad: &'static str) -> Button {
     Button { name, pad }
@@ -56,7 +56,7 @@ pub(crate) static BEST: OnceLock<Option<String>> = OnceLock::new();
 pub(crate) const NAME: &str = "n64emu";
 
 /// The GPU's setting comes after all of the core's.
-pub(crate) const GPU: usize = SETTINGS.len();
+pub(crate) const GPU: usize = PLAYER_SETTINGS;
 
 /// What the GPU's setting has first, and its default: the best GPU there is ([`BEST`]).
 const AUTOMATIC: &str = "Automatic";
@@ -68,7 +68,7 @@ const CPU: &str = "CPU (slow)";
 /// whole run, as forge-app says.
 fn settings(devices: &[String]) -> Vec<Setting> {
     let leak = |names: Vec<&'static str>| -> &'static [&'static str] { names.leak() };
-    let mut all: Vec<Setting> = SETTINGS
+    let mut all: Vec<Setting> = SETTINGS[..PLAYER_SETTINGS]
         .iter()
         .map(|setting| Setting {
             name: setting.id,
@@ -111,7 +111,9 @@ fn main() -> ExitCode {
         .or_else(|| all.iter().find(|device| !device.cpu))
         .map(|device| device.name.clone());
     let _ = BEST.set(best);
-    let devices: Vec<String> = all.into_iter().map(|device| device.name).collect();
+    // A device that runs on the CPU (llvmpipe) is listed once, as `CPU (slow)`, and not again by its name
+    let devices: Vec<String> =
+        all.into_iter().filter(|device| !device.cpu).map(|device| device.name).collect();
     let emulator: &'static Emulator = Box::leak(Box::new(Emulator {
         name: NAME,
         version: env!("CARGO_PKG_VERSION"),
@@ -136,7 +138,7 @@ mod tests {
     fn the_settings_are_all_of_the_core_s_in_its_order_and_the_gpu_after_them() {
         let all = settings(&["A GPU".into()]);
         assert_eq!(all.len(), GPU + 1);
-        for (setting, core) in all.iter().zip(SETTINGS) {
+        for (setting, core) in all.iter().zip(&SETTINGS[..PLAYER_SETTINGS]) {
             assert_eq!(
                 (setting.name, setting.label, setting.at_reset),
                 (core.id, core.name, core.restart)

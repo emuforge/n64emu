@@ -61,7 +61,7 @@ pub use n64_vr4300::WaitCounts;
 pub use parts::RspCounts;
 pub use rdram::ChipState;
 pub use real_rdp::{GraphicsDevice, graphics_devices};
-pub use settings::{BUTTONS, Button, SETTINGS, STICK, Setting};
+pub use settings::{BUTTONS, Button, PLAYER_SETTINGS, SETTINGS, STICK, Setting};
 pub use weaver::Weaver;
 
 /// What has to be the same for two runs to be the same, besides the game, the settings and the input.
