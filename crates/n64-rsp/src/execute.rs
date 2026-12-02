@@ -46,14 +46,25 @@ impl Rsp {
     /// Does what an instruction does, but for its time and for going on to the next one. `at` is the
     /// time of its step. If it is a jump or a branch that is taken, it gives the address to go to
     /// after the delay slot. [`Scalar::pc`](crate::Scalar::pc) has to be the instruction's own.
-    #[inline]
+    #[inline(always)]
     pub fn execute<B: Bus + ?Sized>(
         &mut self,
         instruction: &Instruction,
         at: u64,
         bus: &mut B,
     ) -> Option<u16> {
-        let word = instruction.word;
+        self.execute_word(instruction.op, instruction.word, at, bus)
+    }
+
+    /// The same, with only what [`Rsp::execute`] uses of a decoded instruction: what it is, and its opcode.
+    #[inline]
+    pub(crate) fn execute_word<B: Bus + ?Sized>(
+        &mut self,
+        op: Op,
+        word: u32,
+        at: u64,
+        bus: &mut B,
+    ) -> Option<u16> {
         let rs = (word >> 21 & 31) as usize;
         let rt = (word >> 16 & 31) as usize;
         let rd = (word >> 11 & 31) as usize;
@@ -106,7 +117,7 @@ impl Rsp {
             }};
         }
 
-        match instruction.op {
+        match op {
             Op::Stale | Op::Nothing | Op::Vnop => {}
 
             Op::Sll => r[rd] = t_ << sa,

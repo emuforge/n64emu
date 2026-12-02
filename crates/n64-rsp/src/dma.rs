@@ -194,6 +194,7 @@ impl Rsp {
             for n in (0..bytes).step_by(4) {
                 self.cache.changed(start + n);
             }
+            self.blocks.forget();
         }
         current.address = current.address.wrapping_add(bytes as u16) & 0xfff;
         current.ram_address = current.ram_address.wrapping_add(bytes as u32) % RAM_END;

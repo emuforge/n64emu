@@ -39,6 +39,10 @@ impl Rsp {
     pub fn run_to<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
         loop {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
+                if !(self.scalar.delay || self.scalar.pc & 3 != 0 || self.blocks.plain) {
+                    self.run_block(at, bus);
+                    continue;
+                }
                 self.step(bus);
                 // A jump or branch back was taken.
                 if self.scalar.delay && self.scalar.next_pc < self.scalar.pc {
@@ -83,7 +87,7 @@ impl Rsp {
     /// Goes on to the next instruction, and gives the cycles that this takes: one after a
     /// delay slot. After that, an instruction at an odd word is alone in its step.
     #[inline(always)]
-    fn advance(&mut self, target: Option<u16>) -> u32 {
+    pub(crate) fn advance(&mut self, target: Option<u16>) -> u32 {
         let scalar = &mut self.scalar;
         let delayed = scalar.delay;
         scalar.delay = target.is_some();
@@ -98,7 +102,7 @@ impl Rsp {
 
     /// The instruction at an address. It is decoded once, until IMEM changes there.
     #[inline(always)]
-    fn fetch(&mut self, pc: u16) -> Instruction {
+    pub(crate) fn fetch(&mut self, pc: u16) -> Instruction {
         self.cache.fetch(&self.imem, pc)
     }
 }

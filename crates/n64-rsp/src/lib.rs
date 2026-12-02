@@ -80,6 +80,7 @@
 //! fields of [`Rsp`] are public for that and for tests. **The console only uses its functions.**
 #![forbid(unsafe_code)]
 
+mod block;
 mod cache;
 mod count;
 pub mod decode;

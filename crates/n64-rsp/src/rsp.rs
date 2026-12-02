@@ -21,6 +21,7 @@
 
 //! All that the RSP has.
 
+use crate::block::Blocks;
 use crate::cache::{Cache, Kind};
 use crate::dma::Direction;
 use crate::dma::Dma;
@@ -72,6 +73,7 @@ pub struct Rsp {
     pub imem: Box<Memory>,
     pub(crate) cache: Cache,
     pub(crate) wait: Wait,
+    pub(crate) blocks: Blocks,
 }
 
 impl Default for Rsp {
@@ -87,6 +89,7 @@ impl Default for Rsp {
             imem: Box::new([0; 4096]),
             cache: Cache::default(),
             wait: Wait::default(),
+            blocks: Blocks::default(),
         }
     }
 }
@@ -104,15 +107,17 @@ impl Rsp {
     ///
     /// **Halting does not stop a DMA,** as in the base.
     pub fn reset(&mut self, at: u64) {
-        let exact = self.wait.exact;
+        let (exact, plain) = (self.wait.exact, self.blocks.plain);
         *self = Self { clock: at, ..Self::default() };
         self.wait.exact = exact;
+        self.blocks.plain = plain;
     }
 
     /// Forgets what it knows of IMEM, which was changed by something else. **Call it too after any field was changed
     /// directly,** as it also forgets that a loop waits.
     pub fn forget_code(&mut self) {
         self.cache.forget();
+        self.blocks.forget();
         self.wait.forget();
         self.wait.forget_dpc();
         self.look_ahead();

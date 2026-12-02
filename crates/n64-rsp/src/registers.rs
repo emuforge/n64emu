@@ -127,6 +127,7 @@ impl Rsp {
                 memory[index..index + 4].copy_from_slice(&value.to_be_bytes());
                 if imem {
                     self.cache.changed(index);
+                    self.blocks.forget();
                 }
             }
             1 => {
