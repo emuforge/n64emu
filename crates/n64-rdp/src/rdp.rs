@@ -460,6 +460,37 @@ impl Rdp {
         self.keep(result)
     }
 
+    /// Turns sharing on or off. While it is on, a front end takes pictures with [`Rdp::shared_picture`], straight from the GPU's memory.
+    /// Turning it on when it is on changes nothing. Turned off, the buffers are let go of when the GPU is done with them.
+    ///
+    /// # Errors
+    /// The device lacks `VK_KHR_external_memory_fd` or `VK_KHR_external_semaphore_fd`, or a buffer or a semaphore of that kind (also when a
+    /// front end gave its device without them), or Vulkan failed, now or before.
+    #[cfg(unix)]
+    pub fn share(&mut self, on: bool) -> Result<(), Error> {
+        let _ = on;
+        todo!()
+    }
+
+    /// Starts this frame's picture as [`Rdp::start_picture`] does (as [`Rdp::picture_scaled`] when `scaled`), into a shared buffer that the
+    /// front end does not use, without waiting for the GPU, and gives the one that the call before started. `follows`: this call is for the
+    /// frame right after the last call's, so an interlaced field is woven with the last one, as n64emu's `Weaver` does it.
+    ///
+    /// # Errors
+    /// Sharing is off, or as [`Rdp::picture`].
+    #[cfg(unix)]
+    pub fn shared_picture(
+        &mut self,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<crate::Shared, Error> {
+        let _ = (registers, field, memory, scaled, follows);
+        todo!()
+    }
+
     /// Sets the scale of the upscaled picture, an extra beside the exact one: 1 (none, at power-on), 2 or 4. **Nothing exact changes:** RDRAM,
     /// the ninth bits, states and [`Rdp::picture`] are the same at every scale. Each batch is drawn a second time into an upscaled copy of
     /// RDRAM on the GPU, which only [`Rdp::picture_scaled`] reads. It is no part of the state, and starts again from the exact RDRAM.

@@ -1068,6 +1068,7 @@ fn a_front_end_s_own_device_draws_the_same_and_stays_the_front_end_s() {
         queue,
         family,
         small_types: false,
+        external_fd: false,
         queue_lock: queue_lock.clone(),
     };
     {

@@ -236,6 +236,8 @@ pub struct FrontEnd {
     pub family: u32,
     /// Whether `shaderInt16` and `shaderInt8` were both turned on.
     pub small_types: bool,
+    /// Whether `VK_KHR_external_memory_fd` and `VK_KHR_external_semaphore_fd` were turned on, for [`crate::Rdp::share`].
+    pub external_fd: bool,
     /// **Whoever uses `queue` holds this lock while they do, the front end too:** for each submission, presentation and wait on
     /// the queue, and for a wait on the whole device. This crate holds it only during such a call.
     pub queue_lock: Arc<Mutex<()>>,
@@ -373,6 +375,13 @@ impl Gpu {
             timestamp_period,
             times: Mutex::new(None),
         })))
+    }
+
+    /// The device's and its driver's UUIDs (`VkPhysicalDeviceIDProperties`). A front end shares pictures only with an OpenGL or a Vulkan of the
+    /// same two.
+    #[must_use]
+    pub fn uuids(&self) -> ([u8; 16], [u8; 16]) {
+        todo!()
     }
 
     /// **For developers:** starts or stops measuring the GPU's time in each pass. Measuring changes no result.

@@ -20,12 +20,16 @@ mod memory;
 mod rdp;
 mod renderer;
 mod shaders;
+#[cfg(unix)]
+mod share;
 mod vi;
 mod vulkan;
 
 pub use batch::Overlaps;
 pub use memory::{Memory, PAGE, Rdram};
 pub use rdp::{Rdp, RdpState};
+#[cfg(unix)]
+pub use share::{Shared, SharedBuffer, SharedPicture};
 use renderer::Why;
 pub use vulkan::{Device, FrontEnd, Gpu};
 
