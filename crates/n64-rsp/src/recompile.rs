@@ -180,8 +180,15 @@ impl Rsp {
     }
 
     /// **The region of the program from an address on, with the pipeline there,** for a recompiler: the nodes that can be reached from it
-    /// without a jump to an address in a register or a step that needs the interpreter, `most` of them at most. Node 0 is the start.
-    pub fn plan_region(&mut self, pc: u16, entry: Pipeline, most: usize) -> Vec<Node> {
+    /// without a jump to an address in a register or a step that needs the interpreter, `most` of them at most. Node 0 is the start. A place
+    /// for which `elsewhere` is true gets no node: the program leaves there, as other code has it.
+    pub fn plan_region(
+        &mut self,
+        pc: u16,
+        entry: Pipeline,
+        most: usize,
+        elsewhere: &dyn Fn(u16, &Pipeline) -> bool,
+    ) -> Vec<Node> {
         let mut nodes: Vec<Node> = vec![Node { pc, entry, steps: Vec::new(), end: End::Leave }];
         let mut done = 0;
         while done < nodes.len() {
@@ -198,6 +205,9 @@ impl Rsp {
                     nodes.iter().position(|node| node.pc == pc && node.entry == pipeline)
                 {
                     return Some(found);
+                }
+                if elsewhere(pc, &pipeline) {
+                    return None;
                 }
                 (nodes.len() < most).then(|| {
                     nodes.push(Node { pc, entry: pipeline, steps: Vec::new(), end: End::Leave });

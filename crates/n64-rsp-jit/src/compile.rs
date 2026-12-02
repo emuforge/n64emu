@@ -24,6 +24,8 @@ pub(crate) const CTX_ARRIVE: i32 = 56;
 pub(crate) const CTX_ELAPSED: i32 = 64;
 pub(crate) const CTX_UNSEEN: i32 = 72;
 pub(crate) const CTX_TARGET: i32 = 76;
+pub(crate) const CTX_TABLE: i32 = 80;
+pub(crate) const CTX_REGION: i32 = 88;
 
 const I16X8: types::Type = types::I16X8;
 const I32X4: types::Type = types::I32X4;
@@ -73,12 +75,63 @@ fn flags() -> MemFlags {
 }
 
 /// The code's signature: the context and the budget, and the steps that ran.
-pub(crate) fn signature(call_conv: CallConv) -> Signature {
-    let mut signature = Signature::new(call_conv);
-    signature.params.extend([AbiParam::new(I64), AbiParam::new(I64), AbiParam::new(I32)]);
+pub(crate) fn signature() -> Signature {
+    let mut signature = Signature::new(CallConv::Tail);
+    signature.params.extend([
+        AbiParam::new(I64),
+        AbiParam::new(I64),
+        AbiParam::new(I32),
+        AbiParam::new(I64),
+        AbiParam::new(I32),
+    ]);
     signature.returns.push(AbiParam::new(I32));
     signature
 }
+
+/// The trampoline's signature, which Rust calls: the context, the budget, the entry and the code.
+pub(crate) fn trampoline_signature(call_conv: CallConv) -> Signature {
+    let mut signature = Signature::new(call_conv);
+    signature.params.extend([
+        AbiParam::new(I64),
+        AbiParam::new(I64),
+        AbiParam::new(I32),
+        AbiParam::new(I64),
+    ]);
+    signature.returns.push(AbiParam::new(I32));
+    signature
+}
+
+/// Makes the trampoline, which calls code of a region from Rust's calling convention.
+pub(crate) fn build_trampoline(
+    context: &mut Context,
+    function_context: &mut FunctionBuilderContext,
+    call_conv: CallConv,
+) {
+    context.func.signature = trampoline_signature(call_conv);
+    let mut b = FunctionBuilder::new(&mut context.func, function_context);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let params = b.block_params(entry).to_vec();
+    let region = b.import_signature(signature());
+    let zero64 = b.ins().iconst(I64, 0);
+    let zero32 = b.ins().iconst(I32, 0);
+    let call = b.ins().call_indirect(
+        region,
+        params[3],
+        &[params[0], params[1], params[2], zero64, zero32],
+    );
+    let exit = b.inst_results(call)[0];
+    b.ins().return_(&[exit]);
+    b.seal_all_blocks();
+    b.finalize();
+}
+
+/// An entry of the table by address that compiled code chains through (`lib.rs`'s `Slot`): the pipeline's number, the entry, the code.
+pub(crate) const SLOT_ID: i32 = 0;
+pub(crate) const SLOT_ENTRY: i32 = 4;
+pub(crate) const SLOT_CODE: i32 = 8;
+pub(crate) const SLOT_SIZE: i64 = 16;
 
 /// What is used while the code is made.
 struct Maker<'a> {
@@ -89,6 +142,8 @@ struct Maker<'a> {
     rsp: Value,
     vector: Value,
     helper: SigRef,
+    region_signature: SigRef,
+    budget: Value,
 }
 
 impl Maker<'_> {
@@ -827,6 +882,53 @@ impl Maker<'_> {
         self.b.ins().return_(&[exit]);
     }
 
+    /// Goes on in other code that the table has for this address and pipeline, if the budget is not used up, or leaves.
+    /// `pipelines` are the pipeline's numbers for a target at an even and an odd word (the same without a jump).
+    fn chain(
+        &mut self,
+        exit: u32,
+        vars: &Vars,
+        pc: Value,
+        pipelines: [u32; 2],
+        dynamic: Option<Value>,
+    ) {
+        let elapsed = self.b.use_var(vars.elapsed);
+        let unseen = self.b.use_var(vars.unseen);
+        let done = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, elapsed, self.budget);
+        let out = self.b.create_block();
+        let look = self.b.create_block();
+        self.b.ins().brif(done, out, &[], look, &[]);
+        self.b.switch_to_block(look);
+        let table = self.b.ins().load(I64, flags(), self.ctx, CTX_TABLE);
+        let index = self.b.ins().ushr_imm(pc, 2);
+        let index = self.b.ins().band_imm(index, 1023);
+        let index = self.b.ins().uextend(I64, index);
+        let offset = self.b.ins().imul_imm(index, SLOT_SIZE);
+        let slot = self.b.ins().iadd(table, offset);
+        let id = self.b.ins().load(I32, flags(), slot, SLOT_ID);
+        let wanted = if pipelines[0] == pipelines[1] {
+            self.b.ins().iconst(I32, i64::from(pipelines[0]))
+        } else {
+            let odd = self.b.ins().band_imm(pc, 4);
+            let even_id = self.b.ins().iconst(I32, i64::from(pipelines[0]));
+            let odd_id = self.b.ins().iconst(I32, i64::from(pipelines[1]));
+            self.b.ins().select(odd, odd_id, even_id)
+        };
+        let same = self.b.ins().icmp(IntCC::Equal, id, wanted);
+        let go = self.b.create_block();
+        self.b.ins().brif(same, go, &[], out, &[]);
+        self.b.switch_to_block(go);
+        let entry = self.b.ins().load(I32, flags(), slot, SLOT_ENTRY);
+        let code = self.b.ins().load(I64, flags(), slot, SLOT_CODE);
+        self.b.ins().return_call_indirect(
+            self.region_signature,
+            code,
+            &[self.ctx, self.budget, entry, elapsed, unseen],
+        );
+        self.b.switch_to_block(out);
+        self.leave(exit, vars, dynamic);
+    }
+
     /// Leaves if the budget is used up. Gives the block after, where the code goes on.
     fn check(
         &mut self,
@@ -866,8 +968,10 @@ pub(crate) fn build(
     function_context: &mut FunctionBuilderContext,
     call_conv: CallConv,
     nodes: &[Node],
+    region: u32,
+    ids: &mut dyn FnMut(&Pipeline) -> u32,
 ) -> (Vec<Exit>, Vec<(u16, Pipeline)>) {
-    context.func.signature = signature(call_conv);
+    context.func.signature = signature();
     let b = FunctionBuilder::new(&mut context.func, function_context);
     let mut m = Maker {
         b,
@@ -877,6 +981,8 @@ pub(crate) fn build(
         rsp: Value::from_u32(0),
         vector: Value::from_u32(0),
         helper: SigRef::from_u32(0),
+        region_signature: SigRef::from_u32(0),
+        budget: Value::from_u32(0),
     };
     let mut exits = Vec::new();
     let exit = |exits: &mut Vec<Exit>, e: Exit| {
@@ -887,7 +993,12 @@ pub(crate) fn build(
     m.b.append_block_params_for_function_params(entry);
     m.b.switch_to_block(entry);
     let params = m.b.block_params(entry).to_vec();
-    let (ctx, budget, start) = (params[0], params[1], params[2]);
+    let (ctx, budget, start, elapsed_in, unseen_in) =
+        (params[0], params[1], params[2], params[3], params[4]);
+    m.budget = budget;
+    m.region_signature = m.b.import_signature(signature());
+    let region_number = m.b.ins().iconst(I32, i64::from(region));
+    m.b.ins().store(flags(), region_number, ctx, CTX_REGION);
     m.ctx = ctx;
     m.registers = m.b.ins().load(I64, flags(), ctx, CTX_REGISTERS);
     m.dmem = m.b.ins().load(I64, flags(), ctx, CTX_DMEM);
@@ -901,10 +1012,9 @@ pub(crate) fn build(
     arrive.returns.push(AbiParam::new(I64));
     let arrive = m.b.import_signature(arrive);
     let vars = Vars { elapsed: m.b.declare_var(I64), unseen: m.b.declare_var(I32) };
-    let zero64 = m.b.ins().iconst(I64, 0);
     let zero32 = m.b.ins().iconst(I32, 0);
-    m.b.def_var(vars.elapsed, zero64);
-    m.b.def_var(vars.unseen, zero32);
+    m.b.def_var(vars.elapsed, elapsed_in);
+    m.b.def_var(vars.unseen, unseen_in);
     // Each node has a block that checks the budget first, and one for its first step, which the entry jumps to.
     let checked: Vec<_> = nodes.iter().map(|_| m.b.create_block()).collect();
     let bodies: Vec<_> = nodes.iter().map(|_| m.b.create_block()).collect();
@@ -958,7 +1068,9 @@ pub(crate) fn build(
                         )
                     });
                     let leave = exit(&mut exits, Exit::Before { pc, pipeline });
-                    m.leave(leave, &vars, None);
+                    let id = ids(&pipeline);
+                    let pc_value = m.b.ins().iconst(I32, i64::from(pc));
+                    m.chain(leave, &vars, pc_value, [id, id], None);
                 }
             }
             continue;
@@ -1096,7 +1208,13 @@ pub(crate) fn build(
                     &mut exits,
                     Exit::AfterSlot { pc: branch.target, pipeline: slot_step.after, taken: true },
                 );
-                m.leave(leave, &vars, branch.dynamic);
+                let pc_value = match (branch.target, branch.dynamic) {
+                    (Some(target), _) => m.b.ins().iconst(I32, i64::from(target)),
+                    (None, Some(dynamic)) => dynamic,
+                    _ => unreachable!("a branch has a target"),
+                };
+                let pipelines = [ids(&slot_step.after.jumped(0)), ids(&slot_step.after.jumped(4))];
+                m.chain(leave, &vars, pc_value, pipelines, branch.dynamic);
             }
         }
         m.b.switch_to_block(go_not);
@@ -1113,7 +1231,9 @@ pub(crate) fn build(
                         taken: false,
                     },
                 );
-                m.leave(leave, &vars, None);
+                let id = ids(&slot_step.after);
+                let pc_value = m.b.ins().iconst(I32, i64::from(after_slot));
+                m.chain(leave, &vars, pc_value, [id, id], None);
             }
         }
     }
