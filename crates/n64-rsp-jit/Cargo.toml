@@ -1,10 +1,11 @@
 [package]
 name = "n64-rsp-jit"
-description = "The RSP's front end on n64-jit, the recompiler framework: one unit of machine code per microcode. Off by default; the interpreter in n64-rsp is the reference."
+description = "The RSP's recompiler: its front end on n64-jit, the recompiler framework, with one unit of machine code per microcode. The interpreter in n64-rsp is the reference."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# What each instruction does is n64-rsp's port of ares (ISC), written again as Cranelift's IR: ATTRIBUTION.md.
+license = "MPL-2.0 AND ISC"
 repository.workspace = true
 homepage.workspace = true
 publish.workspace = true

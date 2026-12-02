@@ -1,5 +1,6 @@
-//! **The RSP's recompiler:** its front end on `n64-jit`, the recompiler framework (`n64-bench/modern/PLAN.md`, part 4). Off by default:
-//! the interpreter in `n64-rsp` is the reference, and compiled code has to leave the RSP as it would, in every state.
+//! **The RSP's recompiler:** its front end on `n64-jit`, n64emu's recompiler framework. n64emu runs the RSP with it by default; the
+//! interpreter in `n64-rsp` is the reference, and compiled code has to leave the RSP as the interpreter would, in every state.
+//! `ATTRIBUTION.md` says where it comes from.
 //!
 //! - **One unit of machine code per microcode,** kept by all of IMEM's words, entered by key: the program counter and the whole pipeline
 //!   ([`key`]). Entries are added where runs really start, and the unit is made again with them.
