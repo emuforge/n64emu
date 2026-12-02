@@ -734,6 +734,16 @@ pub(crate) struct Recorder {
     used: Used,
     commands: vk::CommandBuffer,
     sets_left: u32,
+    /// How many of `used.descriptors` gave sets. The last of them gives them now, and those after it are empty, from an earlier use of
+    /// the same objects.
+    pools_begun: usize,
+}
+
+/// The objects of a submission that the GPU is done with, emptied, for the next [`Recorder`]: making a command pool, a descriptor pool
+/// and a fence for each submission costs the driver new memory each time.
+pub(crate) struct Spare {
+    used: Used,
+    commands: vk::CommandBuffer,
 }
 
 impl Recorder {
@@ -774,7 +784,19 @@ impl Recorder {
                 .map_err(|e| error("beginning a command buffer", e))?;
             commands
         };
-        Ok(Recorder { used, commands, sets_left: 0 })
+        Ok(Recorder { used, commands, sets_left: 0, pools_begun: 0 })
+    }
+
+    /// A recorder with the objects of a finished submission, which were emptied.
+    pub(crate) fn again(spare: Spare) -> Result<Recorder, Error> {
+        let Spare { used, commands } = spare;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: the command pool was reset after the GPU was done with its work, so its one command buffer is in the initial state, and
+        // only this recorder uses it.
+        unsafe { used.gpu.0.device.begin_command_buffer(commands, &begin) }
+            .map_err(|e| error("beginning a command buffer", e))?;
+        Ok(Recorder { used, commands, sets_left: 0, pools_begun: 0 })
     }
 
     /// **For developers:** marks the end of a pass by its name, when passes are measured. The first mark of a recorder starts the clock.
@@ -940,18 +962,25 @@ impl Recorder {
         }
 
         if self.sets_left < sets.len() as u32 {
-            let sizes = [vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(SETS * 16)];
-            let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
-            // SAFETY: `info` lives until the call is over. `used` destroys the pool.
-            let pool = unsafe { d.create_descriptor_pool(&info, None) }
-                .map_err(|e| error("making a descriptor pool", e))?;
-            self.used.descriptors.push(pool);
+            // The next pool: an empty one that is there from an earlier use, or a new one.
+            if self.pools_begun == self.used.descriptors.len() {
+                let sizes = [vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(SETS * 16)];
+                let info =
+                    vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
+                // SAFETY: `info` lives until the call is over. `used` destroys the pool.
+                let pool = unsafe { d.create_descriptor_pool(&info, None) }
+                    .map_err(|e| error("making a descriptor pool", e))?;
+                self.used.descriptors.push(pool);
+            }
+            self.pools_begun += 1;
             self.sets_left = SETS;
         }
         self.sets_left -= sets.len() as u32;
-        let Some(pool) = self.used.descriptors.last().copied() else {
+        let Some(pool) =
+            self.pools_begun.checked_sub(1).and_then(|at| self.used.descriptors.get(at)).copied()
+        else {
             return Err(misuse("there is no descriptor pool"));
         };
         let info = vk::DescriptorSetAllocateInfo::default()
@@ -1031,12 +1060,12 @@ impl Recorder {
         // After any error here the work is not running: Vulkan says that such a submission had no effect, or the device is lost.
         result.map_err(|e| error("submitting", e))?;
         self.used.running = true;
-        Ok(Submitted(self.used))
+        Ok(Submitted(self.used, self.commands))
     }
 }
 
 /// Work that the GPU has. Dropping it waits for it.
-pub(crate) struct Submitted(Used);
+pub(crate) struct Submitted(Used, vk::CommandBuffer);
 
 impl Submitted {
     /// Whether the GPU is done with it, without waiting.
@@ -1046,13 +1075,35 @@ impl Submitted {
             .map_err(|e| error("asking the GPU", e))
     }
 
-    /// Waits until it is done. After that, this process can use its buffers again.
-    pub(crate) fn wait(mut self) -> Result<(), Error> {
+    /// Waits until it is done. After that, this process can use its buffers again. Gives its objects, emptied, for another
+    /// [`Recorder`], or nothing when they could not be emptied (then they are destroyed).
+    pub(crate) fn wait(self) -> Result<Option<Spare>, Error> {
+        let Submitted(mut used, commands) = self;
+        let gpu = used.gpu.clone();
+        let d = &gpu.0.device;
         // SAFETY: the fence was submitted with this work, and nobody else changes it.
-        unsafe { self.0.gpu.0.device.wait_for_fences(&[self.0.fence], true, u64::MAX) }
+        unsafe { d.wait_for_fences(&[used.fence], true, u64::MAX) }
             .map_err(|e| error("waiting for the GPU", e))?;
-        self.0.running = false;
-        self.0.add_times();
-        Ok(())
+        used.running = false;
+        used.add_times();
+        for buffer in std::mem::take(&mut used.buffers) {
+            buffer.lock().users -= 1;
+        }
+        used.pipelines.clear();
+        used.labels.clear();
+        // SAFETY: the GPU is done with all that was recorded (the fence was waited for), so the pools, the fence and the query pool can be
+        // reset or destroyed. Only this process has them. Sets from the descriptor pools are not used after this.
+        let reset = unsafe {
+            d.destroy_query_pool(used.queries, None);
+            used.queries = vk::QueryPool::null();
+            let mut reset = d.reset_fences(&[used.fence]);
+            reset = reset.and(d.reset_command_pool(used.pool, vk::CommandPoolResetFlags::empty()));
+            for pool in &used.descriptors {
+                reset = reset
+                    .and(d.reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty()));
+            }
+            reset
+        };
+        Ok(reset.ok().map(|()| Spare { used, commands }))
     }
 }
