@@ -49,7 +49,9 @@ impl Step {
         if self.first.has(BRANCH) {
             Some((self.first, self.pc))
         } else {
-            self.second.filter(|second| second.has(BRANCH)).map(|second| (second, (self.pc + 4) & 0xfff))
+            self.second
+                .filter(|second| second.has(BRANCH))
+                .map(|second| (second, (self.pc + 4) & 0xfff))
         }
     }
 }

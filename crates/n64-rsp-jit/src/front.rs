@@ -104,7 +104,8 @@ impl Front {
         {
             return family;
         }
-        let found = self.families.iter().position(|family| same(&family.imem, &state.imem, &family.read));
+        let found =
+            self.families.iter().position(|family| same(&family.imem, &state.imem, &family.read));
         let family = found.unwrap_or_else(|| self.found(&state.imem));
         self.current = Some((epoch, family));
         family
@@ -185,7 +186,16 @@ pub fn difference(want: &Rsp, have: &Rsp) -> Option<String> {
         let _ = write!(what, " clock {} != {}", want.clock, have.clock);
     }
     if want.scalar != have.scalar {
-        let _ = write!(what, " pc {:03x}/{:03x}/{} != {:03x}/{:03x}/{}", want.scalar.pc, want.scalar.next_pc, want.scalar.delay, have.scalar.pc, have.scalar.next_pc, have.scalar.delay);
+        let _ = write!(
+            what,
+            " pc {:03x}/{:03x}/{} != {:03x}/{:03x}/{}",
+            want.scalar.pc,
+            want.scalar.next_pc,
+            want.scalar.delay,
+            have.scalar.pc,
+            have.scalar.next_pc,
+            have.scalar.delay
+        );
         for (n, (a, b)) in want.scalar.r.iter().zip(&have.scalar.r).enumerate() {
             if a != b {
                 let _ = write!(what, " r{n} {a:08x} != {b:08x}");
@@ -223,7 +233,9 @@ pub fn difference(want: &Rsp, have: &Rsp) -> Option<String> {
                 let _ = write!(what, " {name} {:04x?} != {:04x?}", x.0, y.0);
             }
         }
-        if (a.divide_in, a.divide_out, a.divide_double) != (b.divide_in, b.divide_out, b.divide_double) {
+        if (a.divide_in, a.divide_out, a.divide_double)
+            != (b.divide_in, b.divide_out, b.divide_double)
+        {
             let _ = write!(what, " divide");
         }
     }
@@ -297,7 +309,8 @@ impl FrontEnd for Front {
         let mut keys = vec![wanted];
         let family = self.families.iter_mut().find(|family| family.source == *source);
         if let Some(family) = &family {
-            let mut others: Vec<u64> = family.asked.iter().copied().filter(|&key| key != wanted).collect();
+            let mut others: Vec<u64> =
+                family.asked.iter().copied().filter(|&key| key != wanted).collect();
             others.sort_unstable();
             keys.extend(others);
         }
@@ -318,7 +331,12 @@ impl FrontEnd for Front {
         plan.nodes.iter().map(|node| node.key).collect()
     }
 
-    fn build(&mut self, source: &Source, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Error> {
+    fn build(
+        &mut self,
+        source: &Source,
+        entries: &[u64],
+        emit: &mut Emit<'_>,
+    ) -> Result<(), Error> {
         let plan = plan::unit(&imem_of(source), entries);
         build::unit(&plan, entries, emit)
     }
@@ -356,7 +374,13 @@ impl FrontEnd for Front {
 
     /// **The lockstep check:** the interpreter runs the same cycles from `before` (with each round of a loop that waits run, as compiled code
     /// does in lockstep), and all of the state has to be the same, with the count for loops that wait moved on or not alike.
-    fn compare(&mut self, before: &Rsp, after: &Rsp, (): &mut (), cycles: u64) -> Result<(), String> {
+    fn compare(
+        &mut self,
+        before: &Rsp,
+        after: &Rsp,
+        (): &mut (),
+        cycles: u64,
+    ) -> Result<(), String> {
         if cycles == 0 {
             return Ok(());
         }
@@ -384,11 +408,24 @@ impl FrontEnd for Front {
             let words: Vec<String> = (0..6)
                 .map(|n| {
                     let at = usize::from((pc & 0xffc) + 4 * n) & 0xffc;
-                    let word = u32::from_be_bytes([before.imem[at], before.imem[at + 1], before.imem[at + 2], before.imem[at + 3]]);
+                    let word = u32::from_be_bytes([
+                        before.imem[at],
+                        before.imem[at + 1],
+                        before.imem[at + 2],
+                        before.imem[at + 3],
+                    ]);
                     format!("{:?}:{word:08x}", n64_rsp::decode::decode(word).op)
                 })
                 .collect();
-            Err(format!("from {pc:03x} at {} (dma due {}, reached {reached}, halted {}, delay {}, pipeline {:?}) for {cycles} cycles [{}]:{why}", before.clock, before.dma.due, reference.status.halted, reference.scalar.delay, reference.pipeline, words.join(" ")))
+            Err(format!(
+                "from {pc:03x} at {} (dma due {}, reached {reached}, halted {}, delay {}, pipeline {:?}) for {cycles} cycles [{}]:{why}",
+                before.clock,
+                before.dma.due,
+                reference.status.halted,
+                reference.scalar.delay,
+                reference.pipeline,
+                words.join(" ")
+            ))
         }
     }
 }
@@ -430,7 +467,10 @@ pub struct RspJit {
 
 impl std::fmt::Debug for RspJit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RspJit").field("jit", &self.jit).field("more", &self.more).finish_non_exhaustive()
+        f.debug_struct("RspJit")
+            .field("jit", &self.jit)
+            .field("more", &self.more)
+            .finish_non_exhaustive()
     }
 }
 
@@ -442,7 +482,12 @@ impl RspJit {
     pub fn new(options: Options) -> Result<Self, Error> {
         let settings = Settings { verify: options.verify, ..Settings::default() };
         let front = Front::new(options.check == Check::Lockstep);
-        Ok(Self { jit: Jit::new(front, settings, options.check)?, epoch: None, more: More::default(), failed: None })
+        Ok(Self {
+            jit: Jit::new(front, settings, options.check)?,
+            epoch: None,
+            more: More::default(),
+            failed: None,
+        })
     }
 
     /// What it did, in `n64-jit`'s counters.
@@ -474,7 +519,9 @@ impl RspJit {
                 .iter()
                 .enumerate()
                 .filter(|&(_, &n)| n > 0)
-                .map(|(bucket, n)| format!("{}:{n}", if bucket == 0 { 0 } else { 1u64 << (bucket - 1) }))
+                .map(|(bucket, n)| {
+                    format!("{}:{n}", if bucket == 0 { 0 } else { 1u64 << (bucket - 1) })
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
         };
@@ -523,9 +570,11 @@ impl RspJit {
             counts.code_bytes,
             counts.compared,
         );
-        let mut asked: Vec<usize> = self.jit.front.families.iter().map(|family| family.asked.len()).collect();
+        let mut asked: Vec<usize> =
+            self.jit.front.families.iter().map(|family| family.asked.len()).collect();
         asked.sort_unstable_by(|a, b| b.cmp(a));
-        let _ = writeln!(text, "rsp_jit microcodes {} keys_asked_by_microcode {asked:?}", asked.len());
+        let _ =
+            writeln!(text, "rsp_jit microcodes {} keys_asked_by_microcode {asked:?}", asked.len());
         if let Some(why) = &self.failed {
             let _ = writeln!(text, "rsp_jit FAILED {why}");
         }

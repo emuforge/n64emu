@@ -37,10 +37,34 @@ fn program(random: &mut Random, seen: u32) -> Vec<u32> {
                 6 => ori(any & 31, 0, any as i32 >> 8 & 0x1fff),
                 7 => lw(any & 31, any as i32 >> 8 & 0xfff, 0),
                 8 => sw(any & 31, any as i32 >> 8 & 0xfff, 0),
-                9 => immediate([0x20, 0x21, 0x24, 0x25, 0x28, 0x29][random.below(6) as usize], any & 31, any >> 8 & 31, any as i32 >> 16),
-                10 => special([0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2a, 0x2b, 0x05][random.below(15) as usize] | (any >> 20 & 31) << 6, any & 31, any >> 8 & 31, any >> 13 & 31),
-                11 => immediate([0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x06, 0x07][random.below(7) as usize], any & 31, any >> 8 & 31, any as i32 >> 16),
-                12 => immediate(0x01, [0, 1, 0x10, 0x11][random.below(4) as usize], any >> 8 & 31, near),
+                9 => immediate(
+                    [0x20, 0x21, 0x24, 0x25, 0x28, 0x29][random.below(6) as usize],
+                    any & 31,
+                    any >> 8 & 31,
+                    any as i32 >> 16,
+                ),
+                10 => special(
+                    [
+                        0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x21, 0x23, 0x24, 0x25, 0x26, 0x27,
+                        0x2a, 0x2b, 0x05,
+                    ][random.below(15) as usize]
+                        | (any >> 20 & 31) << 6,
+                    any & 31,
+                    any >> 8 & 31,
+                    any >> 13 & 31,
+                ),
+                11 => immediate(
+                    [0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x06, 0x07][random.below(7) as usize],
+                    any & 31,
+                    any >> 8 & 31,
+                    any as i32 >> 16,
+                ),
+                12 => immediate(
+                    0x01,
+                    [0, 1, 0x10, 0x11][random.below(4) as usize],
+                    any >> 8 & 31,
+                    near,
+                ),
                 13 => lwc2(any & 15, any >> 8 & 31, any >> 13 & 15, near, 0),
                 14 => swc2(any & 15, any >> 8 & 31, any >> 13 & 15, near, 0),
                 15 => move2(any >> 8 & 6, any & 31, any >> 13 & 31, any >> 18 & 15),
@@ -153,7 +177,10 @@ fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces(
                         rsp.mark();
                     }
                     let to = at + u64::from(random.below(500));
-                    assert_eq!(plain.run_to_call(to, &mut console), fast.run_to_call(to, &mut other));
+                    assert_eq!(
+                        plain.run_to_call(to, &mut console),
+                        fast.run_to_call(to, &mut other)
+                    );
                     assert!(plain == fast, "after a lead in round {round}");
                     if random.below(2) == 0 {
                         assert_eq!(plain.rewind(), fast.rewind());
@@ -174,7 +201,20 @@ fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces(
                     fast.run_to(at, &mut other);
                 }
             }
-            assert!(plain == fast, "round {round} at {at}: {:?} {:?} {:?} at {:03x}: {:08x?}", plain.status, fast.status, n64_rsp_jit::difference(&plain, &fast), plain.scalar.pc, (0..6).map(|n| { let a = usize::from(plain.scalar.pc & 0xffc) + 4 * n - 8; u32::from_be_bytes(plain.imem[a..a + 4].try_into().unwrap()) }).collect::<Vec<_>>());
+            assert!(
+                plain == fast,
+                "round {round} at {at}: {:?} {:?} {:?} at {:03x}: {:08x?}",
+                plain.status,
+                fast.status,
+                n64_rsp_jit::difference(&plain, &fast),
+                plain.scalar.pc,
+                (0..6)
+                    .map(|n| {
+                        let a = usize::from(plain.scalar.pc & 0xffc) + 4 * n - 8;
+                        u32::from_be_bytes(plain.imem[a..a + 4].try_into().unwrap())
+                    })
+                    .collect::<Vec<_>>()
+            );
             assert_eq!(console, other, "round {round} at {at}");
             assert_eq!(plain.next_event(), fast.next_event());
             if random.below(3) == 0 {

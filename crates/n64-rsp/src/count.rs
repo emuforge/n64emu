@@ -142,7 +142,9 @@ impl Accesses {
             .iter()
             .enumerate()
             .filter(|&(_, &n)| n > 0)
-            .map(|(bucket, n)| format!("{}:{n}", if bucket == 0 { 0 } else { 1u64 << (bucket - 1) }))
+            .map(|(bucket, n)| {
+                format!("{}:{n}", if bucket == 0 { 0 } else { 1u64 << (bucket - 1) })
+            })
             .collect::<Vec<_>>()
             .join(" ");
         format!(

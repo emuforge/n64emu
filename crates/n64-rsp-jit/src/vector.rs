@@ -158,7 +158,8 @@ impl Gen<'_, '_> {
                 (low, mid, sign)
             }
             Accumulate::Add => {
-                let (old_low, old_mid, old_high) = (self.uget(LOW), self.uget(MID), self.uget(HIGH));
+                let (old_low, old_mid, old_high) =
+                    (self.uget(LOW), self.uget(MID), self.uget(HIGH));
                 let old = self.join(old_mid, old_low);
                 let sums = [
                     self.b().ins().iadd(old[0], lower32[0]),
@@ -301,7 +302,8 @@ impl Gen<'_, '_> {
                 // The product's upper half without a sign, added at the bottom of the accumulators.
                 let products = self.products(s, t, U, U);
                 let product = self.upper_halves(products[0], products[1]);
-                let (old_low, old_mid, old_high) = (self.uget(LOW), self.uget(MID), self.uget(HIGH));
+                let (old_low, old_mid, old_high) =
+                    (self.uget(LOW), self.uget(MID), self.uget(HIGH));
                 let old = self.join(old_mid, old_low);
                 let added = self.widen(product, U);
                 let sums =

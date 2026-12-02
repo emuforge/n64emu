@@ -18,7 +18,9 @@
 
 use std::mem::offset_of;
 
-use n64_jit::ir::{Block, FunctionBuilder, InstBuilder, IntCC, MemFlags, Switch, Type, Value, Variable, types};
+use n64_jit::ir::{
+    Block, FunctionBuilder, InstBuilder, IntCC, MemFlags, Switch, Type, Value, Variable, types,
+};
 use n64_jit::{Emit, Error, RegionId, Stop};
 use n64_rsp::decode::{Instruction, Op};
 use n64_rsp::vector::Vector;
@@ -673,7 +675,8 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             let slot = node.steps[steps - 1];
             let mut taken = None;
             let mut dynamic = None;
-            for (k, instruction) in [Some(step.first), step.second].into_iter().flatten().enumerate()
+            for (k, instruction) in
+                [Some(step.first), step.second].into_iter().flatten().enumerate()
             {
                 let pc = (step.pc + 4 * k as u16) & 0xfff;
                 if instruction.op == step.branch().map_or(Op::Stale, |(branch, _)| branch.op)
@@ -708,7 +711,8 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
                 }
                 (Target::Known(_), _) => tail(g, &end, true, 0, None),
                 (Target::Register, Some(to)) => {
-                    let back = g.b().ins().icmp_imm(IntCC::UnsignedLessThan, to, i64::from(slot.pc));
+                    let back =
+                        g.b().ins().icmp_imm(IntCC::UnsignedLessThan, to, i64::from(slot.pc));
                     let (call, plain) = (g.b().create_block(), g.b().create_block());
                     g.b().ins().brif(back, call, &[], plain, &[]);
                     g.b().switch_to_block(call);

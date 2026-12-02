@@ -232,7 +232,8 @@ impl Rsp {
                 + core::mem::offset_of!(crate::wait::Wait, unseen),
             copied: core::mem::offset_of!(Rsp, mark)
                 + core::mem::offset_of!(crate::mark::Mark, copied),
-            key: core::mem::offset_of!(Rsp, blocks) + core::mem::offset_of!(crate::block::Blocks, key),
+            key: core::mem::offset_of!(Rsp, blocks)
+                + core::mem::offset_of!(crate::block::Blocks, key),
         }
     }
 
