@@ -23,7 +23,8 @@ fn cpu_device() -> bool {
 fn game() -> Game {
     let made = file(&end_boot());
     let mut options = options(&FIXED);
-    options.settings[3] = 1;
+    // The security chip's setting
+    options.settings[7] = 1;
     options.power_on.time = Some(LocalTime(0));
     let data = Rom::from_file(made.clone()).unwrap().data().to_vec();
     Game::with(&made, data, options, &Start::for_tests(&[])).unwrap()
@@ -106,9 +107,9 @@ fn a_controller_pak_is_the_player_s_and_a_rumble_pak_is_still_until_its_motor_ru
     }
     let mut game = game();
     assert_eq!(game.card(0), None, "no pak, and none before");
-    game.set(4, 1);
+    game.set(3, 1);
     assert!(game.card(0).is_some_and(|pak| pak.len() == 32 * 1024));
-    game.set(5, 2);
+    game.set(4, 2);
     game.plug(1, true);
     game.step(&[Input::default(); PLAYERS]).unwrap();
     assert!(game.rumbles());

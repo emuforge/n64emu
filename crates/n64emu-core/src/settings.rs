@@ -33,13 +33,13 @@ const PAK: Setting = Setting {
 pub(crate) const REGION: usize = 0;
 pub(crate) const MEMORY: usize = 1;
 pub(crate) const SAVE: usize = 2;
-pub(crate) const CIC: usize = 3;
-pub(crate) const FIRST_PAK: usize = 4;
+pub(crate) const FIRST_PAK: usize = 3;
+pub(crate) const CIC: usize = 7;
 pub(crate) const OWN_START: usize = 8;
 /// **How many of [`SETTINGS`] a player sees,** from the first: the rest are for developers (`n64emu-dev` sets them by their ids), and keep
-/// their defaults in the app. Our own start is one: it is always used for 6105 games, whose own boot code cannot run here, and only a
+/// their defaults in the app. The security chip is found from the game. Our own start is one: it is always used for 6105 games, whose own boot code cannot run here, and only a
 /// developer compares a game's own boot code with it.
-pub const PLAYER_SETTINGS: usize = OWN_START;
+pub const PLAYER_SETTINGS: usize = CIC;
 
 /// All settings, in their order. [`Console::set`](crate::Console::set) takes a place in this list.
 pub const SETTINGS: &[Setting] = &[
@@ -74,6 +74,10 @@ pub const SETTINGS: &[Setting] = &[
         default: 0,
         restart: true,
     },
+    Setting { id: "pak1", name: "Player 1", ..PAK },
+    Setting { id: "pak2", name: "Player 2", ..PAK },
+    Setting { id: "pak3", name: "Player 3", ..PAK },
+    Setting { id: "pak4", name: "Player 4", ..PAK },
     Setting {
         id: "cic",
         name: "Security chip",
@@ -90,10 +94,6 @@ pub const SETTINGS: &[Setting] = &[
         default: 0,
         restart: true,
     },
-    Setting { id: "pak1", name: "Player 1", ..PAK },
-    Setting { id: "pak2", name: "Player 2", ..PAK },
-    Setting { id: "pak3", name: "Player 3", ..PAK },
-    Setting { id: "pak4", name: "Player 4", ..PAK },
     Setting {
         id: "own_start",
         name: "Start the game",
@@ -160,8 +160,8 @@ mod tests {
             assert!(SETTINGS[..at].iter().all(|other| other.id != setting.id), "{}", setting.id);
         }
         let places =
-            [REGION, MEMORY, SAVE, CIC, FIRST_PAK, OWN_START].map(|place| SETTINGS[place].id);
-        assert_eq!(places, ["region", "memory", "save", "cic", "pak1", "own_start"]);
+            [REGION, MEMORY, SAVE, FIRST_PAK, CIC, OWN_START].map(|place| SETTINGS[place].id);
+        assert_eq!(places, ["region", "memory", "save", "pak1", "cic", "own_start"]);
     }
 
     #[test]
