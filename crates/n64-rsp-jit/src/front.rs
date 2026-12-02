@@ -124,9 +124,7 @@ impl Front {
         if self.families[family].asked.contains(&key) {
             return Some(self.families[family].source.clone());
         }
-        if plan::node(&state.imem, key).is_none() {
-            return None;
-        }
+        plan::node(&state.imem, key)?;
         if self.families[family].inside.contains(&key) && !self.lockstep {
             return None;
         }
