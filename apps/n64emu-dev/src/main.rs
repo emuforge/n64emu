@@ -198,8 +198,9 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
                 } else {
                     &mut run.options.unknown.dmem
                 };
-                let place =
-                    memory.get_mut(offset..offset.saturating_add(4)).filter(|_| offset % 4 == 0);
+                let place = memory
+                    .get_mut(offset..offset.saturating_add(4))
+                    .filter(|_| offset.is_multiple_of(4));
                 place
                     .ok_or("a word's offset in the memory, a multiple of 4")?
                     .copy_from_slice(&word.to_be_bytes());
