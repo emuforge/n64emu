@@ -162,6 +162,7 @@ impl Rsp {
     /// next transfer.
     pub(crate) fn finish_row<B: Bus + ?Sized>(&mut self, bus: &mut B) {
         let at = self.dma.due;
+        self.wait.forget();
         let Dma { current, busy, .. } = &mut self.dma;
         let bytes = current.bytes();
         let start = usize::from(current.address & 0xfff);

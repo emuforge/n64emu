@@ -28,6 +28,7 @@ use crate::pipeline::Pipeline;
 use crate::registers::Status;
 use crate::transfer::Memory;
 use crate::vector::Vector;
+use crate::wait::Wait;
 
 /// The scalar unit's registers, and where the program is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +71,7 @@ pub struct Rsp {
     /// The memory for programs. After it was changed here, [`Rsp::forget_code`] has to be called.
     pub imem: Box<Memory>,
     pub(crate) cache: Cache,
+    pub(crate) wait: Wait,
 }
 
 impl Default for Rsp {
@@ -84,6 +86,7 @@ impl Default for Rsp {
             dmem: Box::new([0; 4096]),
             imem: Box::new([0; 4096]),
             cache: Cache::default(),
+            wait: Wait::default(),
         }
     }
 }
@@ -101,12 +104,16 @@ impl Rsp {
     ///
     /// **Halting does not stop a DMA,** as in the base.
     pub fn reset(&mut self, at: u64) {
+        let exact = self.wait.exact;
         *self = Self { clock: at, ..Self::default() };
+        self.wait.exact = exact;
     }
 
-    /// Forgets what it knows of IMEM, which was changed by something else.
+    /// Forgets what it knows of IMEM, which was changed by something else. **Call it too after any field was changed
+    /// directly,** as it also forgets that a loop waits.
     pub fn forget_code(&mut self) {
         self.cache.forget();
+        self.wait.forget();
         self.look_ahead();
     }
 
@@ -138,13 +145,17 @@ impl Rsp {
         let dma = (into_imem(self.dma.busy, &self.dma.current)
             || into_imem(self.dma.full, &self.dma.pending))
         .then_some(self.dma.due);
-        // While nothing is known, it is the next step.
-        let quiet = if self.cache.is_ready() {
-            self.cache.quiet(Kind::Signal, self.scalar.pc, self.scalar.next_pc)
+        let program = if let Some(until) = self.waits_until() {
+            until
         } else {
-            0
+            // While nothing is known, it is the next step.
+            let quiet = if self.cache.is_ready() {
+                self.cache.quiet(Kind::Signal, self.scalar.pc, self.scalar.next_pc)
+            } else {
+                0
+            };
+            (quiet != u16::MAX).then(|| self.clock.saturating_add(u64::from(quiet / 2)))
         };
-        let program = (quiet != u16::MAX).then(|| self.clock.saturating_add(u64::from(quiet / 2)));
         match (dma, program) {
             (Some(dma), Some(program)) => Some(dma.min(program)),
             (dma, program) => dma.or(program),
@@ -161,7 +172,8 @@ impl Rsp {
     /// [`Rsp::read`], which runs up to its time first. The RSP sees what others write there in the same way.
     #[must_use]
     pub fn next_event(&self) -> Option<u64> {
-        self.earlier((!self.status.halted).then_some(self.clock))
+        let program = self.waits_until().unwrap_or(Some(self.clock));
+        self.earlier(program.filter(|_| !self.status.halted))
     }
 
     /// The end of the DMA's row, or the time that a program could do something, whichever is first.

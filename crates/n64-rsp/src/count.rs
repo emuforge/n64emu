@@ -69,6 +69,10 @@ impl Rsp {
             }
             counts.cycles += self.clock - clock;
         }
+        // A loop that is known to wait has no event of its own: the rest is passed here.
+        let clock = self.clock;
+        self.run_to(at, bus);
+        counts.cycles += self.clock - clock;
         counts.found += self.cache.times_found() - before;
     }
 }
