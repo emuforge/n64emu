@@ -21,7 +21,8 @@
 
 // Ported for n64emu from paraLLEl-RDP's video_interface.cpp (388d70f). Changed: it is Rust, and its stages are compute shaders over buffers. A picture
 // depends on nothing from the one before it, an interlaced one has only its own rows, and one that shows nothing has no pixels. The gamma
-// table is made with a formula. There is no cropping, scaling, or change of registers from line to line.
+// table is made with a formula. There is no cropping, no scaling of the result for a screen, and no change of registers from line to line. The
+// upscaled picture goes through the same stages at its larger size.
 
 //! The VI's picture: what its registers say, and the passes that make it.
 

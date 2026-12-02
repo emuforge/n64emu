@@ -1,6 +1,7 @@
 //! The RDP, and the VI's filters, on Vulkan.
 //!
-//! **The interface is emuforge's, and what is behind it is a port of paraLLEl-RDP** (MIT, by Themaister; `ATTRIBUTION.md`).
+//! **The interface is emuforge's, and what is behind it is a port of paraLLEl-RDP** (MIT, by Themaister; `ATTRIBUTION.md`), which comments
+//! here call the base.
 //! It knows no time, no registers of the command interface and no console: it gets commands, RDRAM and the VI's registers,
 //! and gives back RDRAM and a picture. **How long the GPU takes is never seen,** and neither is when a shader was compiled. The console
 //! decides from its own time when a command's results are there, and calls [`Rdp::finish`] before anything can see them.

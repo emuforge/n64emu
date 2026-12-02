@@ -21,7 +21,7 @@
 
 // Ported for n64emu from paraLLEl-RDP's rdp_device.cpp, rdp_renderer.cpp and rdp_data_structures.hpp (388d70f). Changed: it is Rust, the
 // registers are kept as the last command of each kind, each structure is made as 32-bit words, nothing depends on time, a load
-// is checked against all that is drawn before it, and there is no upscaling.
+// is checked against all that is drawn before it, and nothing here is upscaled (`renderer.rs` draws a batch a second time for that).
 
 //! How commands become batches: what the shaders get for each primitive and each load into TMEM. No Vulkan is in here.
 
@@ -98,7 +98,7 @@ pub(crate) enum Format {
 /// How often color and depth were in the same memory. See [`crate::Rdp::overlaps`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Overlaps {
-    /// Primitives whose color and depth images start at the same address. The base has a rule for that.
+    /// Primitives whose color and depth images start at the same address. paraLLEl-RDP has a rule for that.
     pub same_address: u64,
     /// Primitives whose color and depth images overlap and start at different addresses. Each is drawn by itself, reads what was there
     /// before it, and writes its color and then its depth. **That order is a guess.** It is also slow.
