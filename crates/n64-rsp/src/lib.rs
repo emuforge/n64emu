@@ -58,6 +58,9 @@
 //!
 //! **Nothing else could be a problem here.** The RSP has no clock or interrupt of its own that the console has to take, and halting it is an access.
 //!
+//! **A loop that waits is passed** ([`Rsp::set_exact_waits`] runs each round). While the RSP is known to go around one, `next_event` and
+//! `next_signal` are the end of the DMA's row, or `None` without a DMA. **After changing a field directly, call [`Rsp::forget_code`].**
+//!
 //! **`run_to_counted(at, bus, &mut counts)`** is for developers. It does the same as `run_to`, and also counts how often the
 //! console would have to stop, with `next_event` and with a bound that looks further ahead (`far_event`), which is not used. [`Counts`] says what is
 //! counted. It is no part of the state, and only costs time where it is called.
@@ -90,6 +93,7 @@ mod run;
 mod state;
 pub mod transfer;
 pub mod vector;
+mod wait;
 
 pub use count::Counts;
 pub use dma::{Direction, Dma, Transfer, row_cycles};

@@ -166,6 +166,9 @@ pub const BRANCH: u8 = 4;
 pub const VECTOR: u8 = 8;
 /// VNOP, MTC2 and LTV: only these disagree about registers that VNOP only seems to use.
 pub const VNOP_GROUP: u8 = 16;
+/// It changes what a loop that waits does not compare, or it uses the [`Bus`](crate::Bus): DMEM, the vector unit's
+/// state, the RSP's registers, or anything outside. Our own, for passing loops that wait.
+pub const UNSEEN: u8 = 32;
 
 /// An instruction with what it uses. Each bit of a set is a register.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -227,6 +230,15 @@ const fn group(register: u32) -> u32 {
 
 /// Finds out what an instruction is.
 pub fn decode(word: u32) -> Instruction {
+    let mut instruction = decode_word(word);
+    if crate::wait::is_unseen(&instruction) {
+        instruction.flags |= UNSEEN;
+    }
+    instruction
+}
+
+/// What an instruction is, without [`UNSEEN`].
+fn decode_word(word: u32) -> Instruction {
     let rs = bit(word >> 21);
     let rt = bit(word >> 16);
     let none = Instruction { word, ..Instruction::default() };

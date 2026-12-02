@@ -82,7 +82,18 @@ impl Stateful for Rsp {
     /// [`Rsp::reset`] be called. It does not know the time: [`Rsp::fits`] looks at that.
     fn state(&mut self, io: &mut StateIo) {
         io.section(*b"RSP ", 1, |io, _| {
-            let Self { clock, status, dma, pipeline, scalar, vector, dmem, imem, cache: _ } = self;
+            let Self {
+                clock,
+                status,
+                dma,
+                pipeline,
+                scalar,
+                vector,
+                dmem,
+                imem,
+                cache: _,
+                wait: _,
+            } = self;
             clock.state(io);
             status.state(io);
             dma.state(io);

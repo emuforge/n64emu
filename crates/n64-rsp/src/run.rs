@@ -21,7 +21,7 @@
 
 //! How the RSP runs: what comes next, which instructions run beside each other, and when.
 
-use crate::decode::{BRANCH, Instruction};
+use crate::decode::{BRANCH, Instruction, UNSEEN};
 use crate::pipeline::Step;
 use crate::{Bus, Rsp};
 
@@ -40,6 +40,10 @@ impl Rsp {
         loop {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
                 self.step(bus);
+                // A jump or branch back was taken.
+                if self.scalar.delay && self.scalar.next_pc < self.scalar.pc {
+                    self.arrive(at.saturating_add(1).min(self.dma.due));
+                }
             }
             if self.dma.due > at || !self.dma.is_busy() {
                 break;
@@ -59,15 +63,18 @@ impl Rsp {
         let after = self.scalar.pc.wrapping_add(4);
         step.issue(&first);
         let mut waited = 0;
+        let mut flags = first.flags;
         let mut target = self.execute(&first, at, bus);
         if !self.pipeline.single && !first.has(BRANCH) {
             let second = self.fetch(after);
             if first.pairs_with(&second) {
                 waited += self.advance(target);
                 step.issue(&second);
+                flags |= second.flags;
                 target = self.execute(&second, at, bus);
             }
         }
+        self.wait.unseen = self.wait.unseen.wrapping_add(u32::from(flags & UNSEEN != 0));
         let mut cycles = waited + self.pipeline.finish(&step);
         cycles += self.advance(target);
         self.clock = at.saturating_add(u64::from(cycles));

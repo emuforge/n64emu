@@ -88,6 +88,14 @@ Halting the RSP does not stop a DMA. A reset does, and nothing of the row that r
 - **A loop that waits keeps this bound short.** Its distance to the next of those instructions stays the same each time around, however
   long the wait lasts. In made-up programs that wait for their own DMA, the processor stopped about every 4 to 30 cycles, and not every
   1.5. Counts in games will show more. `run_to_counted` counts this, and another bound that is only there to be counted.
+- **A loop that waits is passed** (`wait.rs`, our own). After a jump or branch back, the RSP is compared with what it was the last time
+  at the same place: its scalar registers, the program counter, the pipeline, and SP_STATUS with the semaphore. If they are the same, and no
+  instruction in between stored, changed the vector unit, wrote a register of COP0, read one of the RDP's, or was BREAK, the next time around does
+  the same in as many cycles. Nothing else that an instruction sees can change before the DMA's row ends or the processor does something, and
+  both make it forget the loop. So all rounds that end before the caller's time or the row's end are added at once, and **while it is known,
+  `next_signal` and `next_event` are the end of the DMA's row, or never.** Tests compare random programs that wait in many ways (for the DMA, the
+  semaphore, a signal, the RDP, a count, with stores and with the vector unit) with running each round, in any pieces, with accesses and
+  loaded states, and step the exact one cycle by cycle to check both times. `Rsp::set_exact_waits` runs each round.
 - **A change of DMEM, the semaphore or the program counter is not among these.** Others can only see those with an access, and before each access
   the RSP first runs up to its time.
 - **The state is all that the RSP has,** also in the middle of a row. What it finds ahead from IMEM is not in it.
