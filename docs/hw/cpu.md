@@ -163,7 +163,7 @@ Instructions:
 - **The CP0 bypass interlock** (4.6.9) needs an instruction that has raised an exception, and one right after it. The second one is always
   aborted, so there is nothing that could wait.
 - **Writes to the processor's interrupt register** from outside (14.5) are not there. The bus gives the pins instead.
-- **A recompiler.** The interpreter stays the reference for one.
+- **A recompiler.** The interpreter stays the reference for one. [Speed](#a-recompiler-the-plan) has a plan.
 
 ## How it is tested
 
@@ -178,3 +178,47 @@ random times. All calls to the bus with their times, and the whole state, have t
 after the same last stop.
 
 `cargo run --release --example speed -p n64-vr4300` measures small loops. It shows the shape of the interpreter, and not how fast games are.
+
+## Speed
+
+**Where the time goes,** by `perf` and by samples of the call stack, in the first 900 to 3000 frames of games with `n64emu-dev --gpu Arc` on one computer
+(the owner's, a Ryzen 9 5950X), on main at `62d744d`: the processor's own code is about 25% of all time in Super Mario 64, Banjo-Kazooie and Ocarina of
+Time, 23% in Star Fox 64, 14% in Mario Kart 64 and 9% in GoldenEye 007. The RSP is about half. F-Zero X is an exception: in its start, where the core tries
+the boot of several chips (about 8 s), 94% is the processor, and most of that is looking for addresses in the TLB.
+
+**No part stands out.** Of the processor's own time, the choice of what an instruction does is 13 to 20%, the loop of `run` and `attend` 10 to 15% (the
+RSP stops the processor every 8 to 12 cycles while it runs), fetching 12 to 15%, the interlock after loads 7 to 11%, and the floating point unit's arithmetic
+about 1 to 5%. In a loop of integer instructions, the interpreter runs about 75 of the computer's instructions for each of the processor's, at 3.7 of them in a cycle:
+the time is the bookkeeping of each instruction, and not its decoding.
+
+**What is done:** another line of kseg0 that the instruction cache has is fetched without the slow path. What an instruction needs for the interlock is kept for its word
+(at the place of its address in the cache, checked by the word, so that it is right whoever wrote the cache). The next word from the same line is fetched without a call.
+The hashes of each of 900 frames are the same as before in Super Mario 64, Banjo-Kazooie, Ocarina of Time and GoldenEye 007. In Super Mario 64 and Banjo-Kazooie,
+900 frames need 3% fewer of the computer's instructions and 2 to 3% fewer cycles. The loops of the example went from 253 to about 265 million instructions a second for
+integers, 208 to 250 for loads and stores in kseg0, and 107 to 135 for doubles.
+
+**What was tried, and did not help:** one table for all opcodes and SPECIAL's functions (no difference in the example), a match in the TLB without branches (6% more
+of the computer's instructions in F-Zero X's start), and a quicker way for ADD, SUB and MUL on the host's floating point unit, exact by TwoSum and a fused multiply-add
+(`2c626bd`, taken out again): the exact way already needs only about 5 ns for each of these, and the quicker one was no faster. Floating point arithmetic is at most 4.5% of the
+instructions (Banjo-Kazooie: MUL.S 1.1%, ADD.S 0.6%, MUL.D and ADD.D 0.6% each), and 0.1 to 1.5% in the other games.
+
+### A recompiler: the plan
+
+**Nothing of it is built, and the owner decides.** An interpreter of this kind can perhaps lose another fifth of its time. The rest is in the bookkeeping that each
+instruction needs, so a recompiler is what could take the processor from about a quarter of the time to a few percent.
+
+- **What is compiled is what is in the instruction cache,** as the console also runs only that. A block is the instructions from an address to a branch out and its delay slot, in lines
+  of the cache from kseg0 or a page of the micro-TLB, for one mode (Kernel or not, 64-bit addresses, FR, ITS and RE). It is kept by its physical address and its words: when a line
+  is filled again with the same words, the block stays good, and a line that is filled with others or invalidated by CACHE ends the blocks that have it. So code that changes itself, a
+  DMA without CACHE and old lines are as on the console, by construction. Fetches without the cache, ITS and careful runs stay in the interpreter.
+- **Time:** each instruction is a cycle, and the interlocks between the block's own instructions are fixed, so they are found ahead. What depends on data (the early end of
+  floating point instructions, misses, the write buffer, the wait after a store to the data cache, and a line that is still filling) calls the interpreter's own functions,
+  which add the same times.
+- **The stop:** a block starts only if all of its fixed cycles end before the limit. After each call that used the bus (which can move the stop and change the pins), the block
+  looks at the limit again, and leaves at that instruction's boundary with the state as the interpreter has it, also when an access waits for its turn (`Stage::Data`). Exceptions
+  leave in the same way, with the address and the delay slot that the block knows for each instruction. Loops that wait are still found at their branch back.
+- **Checked as the interpreter is:** the random programs with the recompiler as one more way to cut a run, a mode that compares the whole state after each block, and the hashes of each frame.
+- **Cranelift or dynasm** (what follows of both is from general knowledge, and was not checked or measured here): Cranelift is Rust, optimises and allocates registers, and makes code for x86-64, AArch64 and RISC-V from one description, but takes tens of microseconds
+  for a block and is a large dependency (Apache-2.0 with the LLVM exception). dynasm (MPL-2.0) only assembles templates, so making a block costs almost nothing, but each kind of host
+  needs its own backend, with more `unsafe`. As blocks are kept by their words, they are seldom made again, and Cranelift's slower start would matter less than one backend
+  for all hosts. A first step without machine code could be blocks of decoded instructions in safe Rust.
