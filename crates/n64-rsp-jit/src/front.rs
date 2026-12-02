@@ -520,7 +520,12 @@ impl RspJit {
     /// # Errors
     /// Cranelift does not support the host, or there is no memory that can be run.
     pub fn new(options: Options) -> Result<Self, Error> {
-        let settings = Settings { verify: options.verify, ..Settings::default() };
+        let mut settings = Settings { verify: options.verify, ..Settings::default() };
+        // In lockstep every key is compiled at its first ask, and every node is an entry: units are made again far more often. The heap is
+        // only reserved, so a larger one costs nothing until it is used.
+        if options.check == Check::Lockstep {
+            settings.heap_bytes = 4 << 30;
+        }
         let front = Front::new(options.check == Check::Lockstep);
         Ok(Self {
             jit: Jit::new(front, settings, options.check)?,
