@@ -166,7 +166,7 @@ impl Rsp {
         let mut limit = at.saturating_add(1).min(self.dma.due);
         let mut n = start;
         loop {
-            let Planned { first, second, flags, cycles, first_word, second_word } =
+            let Planned { first, second, flags, cycles, first_word, second_word, .. } =
                 self.blocks.steps[n];
             if MODE == QUIET
                 && flags & CALL_STEP != 0

@@ -1427,6 +1427,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "n64-rsp-jit"
+version = "0.1.0"
+dependencies = [
+ "n64-jit",
+ "n64-rsp",
+]
+
+[[package]]
 name = "n64-vr4300"
 version = "0.1.0"
 dependencies = [
@@ -1454,6 +1462,7 @@ dependencies = [
  "n64-pif",
  "n64-rdp",
  "n64-rsp",
+ "n64-rsp-jit",
  "n64-vr4300",
 ]
 

@@ -103,7 +103,7 @@ fn main() {
         signals = signals.wrapping_add(rsp.next_signal().unwrap_or(0));
     }
     let seconds = started.elapsed().as_secs_f64();
-    // A mark, a run of a piece without calls, and a rewind, a million times each.
+    // A mark, a run of 8 cycles without calls, and a rewind, a million times each.
     let times = 1_000_000;
     let started = Instant::now();
     for _ in 0..times {
@@ -113,7 +113,7 @@ fn main() {
     let started = Instant::now();
     for _ in 0..times {
         rsp.mark();
-        let at = rsp.clock + piece;
+        let at = rsp.clock + 8;
         rsp.run_to_call(at, &mut bus);
         rsp.rewind();
     }

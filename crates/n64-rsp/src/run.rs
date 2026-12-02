@@ -74,6 +74,13 @@ impl Rsp {
         'run: loop {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
                 let pc = self.scalar.pc;
+                if !self.scalar.delay
+                    && pc & 3 == 0
+                    && self.recompiler.is_some()
+                    && self.run_region(at)
+                {
+                    continue;
+                }
                 if !(self.blocks.plain
                     || pc & 3 != 0
                     || self.scalar.delay && !self.blocks.resumes(pc))
@@ -110,6 +117,17 @@ impl Rsp {
         self.cache.set_slack(bus.dpc_write_slack(), bus.dma_start_slack());
         self.look_ahead();
         stop
+    }
+
+    /// Runs compiled code from here, if the recompiler has some. Whether it ran any.
+    #[inline(never)]
+    fn run_region(&mut self, at: u64) -> bool {
+        let Some(mut recompiler) = self.recompiler.take() else { return false };
+        self.blocks.leave();
+        let limit = at.saturating_add(1).min(self.dma.due);
+        let ran = recompiler.run(self, limit);
+        self.recompiler.set(recompiler);
+        ran
     }
 
     /// Whether the step that comes next would call the [`Bus`]: it is decided at its start, as all that it does is.
