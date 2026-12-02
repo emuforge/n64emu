@@ -450,6 +450,8 @@ fn run_seed(
     };
     let (mut rdp, mut memory) = new();
     let kept = kept();
+    // Time spent checking pages, for `N64_RDP_TIMING`.
+    let mut checking = std::time::Duration::ZERO;
     let (mut sums, mut rgba, mut lists, mut commands, mut drawn) =
         (Vec::new(), Vec::new(), 0, 0, 0);
     let inside = |list: &[std::ops::Range<u32>], at: u32| list.iter().any(|w| w.contains(&at));
@@ -464,7 +466,9 @@ fn run_seed(
             broken::Act::Commands(words) => {
                 let (words, next) = keep(words, commands, kept.as_deref());
                 commands = next;
+                let clock = std::time::Instant::now();
                 let before = (memory.bytes().to_vec(), memory.ninth().to_vec());
+                checking += clock.elapsed();
                 rdp.commands(&words, &mut memory).unwrap_or_else(|e| failed(&what, &e));
                 let writes = rdp.pending_writes().to_vec();
                 for write in &writes {
@@ -476,6 +480,7 @@ fn run_seed(
                     );
                 }
                 rdp.finish(&mut memory).unwrap_or_else(|e| failed(&what, &e));
+                let clock = std::time::Instant::now();
                 for page in (0..seed.size)
                     .step_by(n64_rdp::PAGE as usize)
                     .filter(|page| !inside(&writes, *page))
@@ -493,6 +498,7 @@ fn run_seed(
                 }
                 drawn += before.0.iter().zip(memory.bytes()).filter(|(a, b)| a != b).count();
                 sums.push(checksum(memory.bytes()) ^ checksum(memory.ninth()).rotate_left(1));
+                checking += clock.elapsed();
                 lists += 1;
                 if way.move_after == Some(lists) {
                     let state = rdp.save(&mut memory).unwrap_or_else(|e| failed(&what, &e));
@@ -541,6 +547,9 @@ fn run_seed(
             commands_kept(seed, kept.as_deref())
         );
     }
+    if std::env::var("N64_RDP_TIMING").is_ok() {
+        println!("TIMING {way:?}: checking {:.3} s", checking.as_secs_f64());
+    }
     (sums, rdp.overlaps(), drawn)
 }
 
@@ -577,7 +586,18 @@ fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
     let lists = seed.acts.iter().filter(|a| matches!(a, broken::Act::Commands(_))).count();
     let pictures = seed.acts.iter().filter(|a| matches!(a, broken::Act::Picture(_))).count();
     let mut ran = 0;
-    for (name, kind, gpu) in gpus() {
+    let timing = std::env::var("N64_RDP_TIMING").is_ok();
+    let clock = std::time::Instant::now();
+    let tell = |what: &str, clock: &mut std::time::Instant| {
+        if timing {
+            println!("TIMING {what}: {:.3} s", clock.elapsed().as_secs_f64());
+        }
+        *clock = std::time::Instant::now();
+    };
+    let mut clock = clock;
+    let devices = gpus();
+    tell("finding and opening the device", &mut clock);
+    for (name, kind, gpu) in devices {
         if !device::random_allowed(kind, &name) {
             println!(
                 "not run on {name}: random commands are for a CPU device, or one that {} names",
@@ -586,6 +606,7 @@ fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
             continue;
         }
         let (plain, overlaps, drawn) = run_seed(&name, &gpu, number, &seed, Way::default());
+        tell("the plain run", &mut clock);
         println!(
             "sums of seed {number}: {:016x}",
             checksum(&plain.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
@@ -595,7 +616,9 @@ fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
         let unguarded = if kind == device::Kind::Cpu && !only_plain {
             let found =
                 n64_rdp::Device::all().unwrap().into_iter().find(|d| d.name() == name).unwrap();
-            found.open_for_tests(false, false).unwrap_or_else(|e| failed(&name, &e))
+            let opened = found.open_for_tests(false, false).unwrap_or_else(|e| failed(&name, &e));
+            tell("opening the device again", &mut clock);
+            opened
         } else {
             gpu.clone()
         };
@@ -613,6 +636,7 @@ fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
         ];
         for (gpu, way) in ways.into_iter().filter(|_| !only_plain) {
             let (sums, _, _) = run_seed(&name, gpu, number, &seed, way);
+            tell(&format!("the run {way:?}"), &mut clock);
             if let Some(i) =
                 (0..plain.len().max(sums.len())).find(|i| plain.get(*i) != sums.get(*i))
             {
@@ -654,12 +678,12 @@ fn seed_sizes() {
 ///
 /// A crash, a time limit, a Vulkan error and a failed check are each a failure. Nothing is tried again. Each failure's output goes into its own file.
 /// On a CPU device, each seed runs again in a second process with llvmpipe's work on one thread (`LP_NUM_THREADS=1`), so in another order, and its plain
-/// run has to give the same checksums. `N64_RDP_MAIN_THREADS` sets `LP_NUM_THREADS` for the first process of each seed, which has to be more than 1.
+/// run has to give the same checksums. That process starts when the first one is done, so that it finds the shaders in the shader cache. `N64_RDP_MAIN_THREADS` sets `LP_NUM_THREADS` for the first process of each seed, which has to be more than 1.
 /// **On a real GPU** (one that [`device::RANDOM`] names), one process runs at a time, and the first failure ends it.
 ///
 /// While it runs, `N64_RDP_PROGRESS` names a file that it replaces at least every 10 seconds and after each seed: the run (`N64_RDP_RUN`) and its driver,
 /// seeds done, passed, failed, timed out, when it began, the time so far and an estimate of the time left. `N64_RDP_SUMMARY` names a file with the
-/// summary and each failure so far.
+/// summary and each failure so far. `N64_RDP_EARLIER` carries on from an earlier run of the same seeds: how many passed there, and words that say which.
 #[test]
 #[ignore = "it runs a process for each seed, and needs N64_RDP_SEEDS"]
 fn many_seeds_each_in_a_process_of_its_own() {
@@ -683,13 +707,10 @@ fn many_seeds_each_in_a_process_of_its_own() {
     let processes = if on_gpu { 1 } else { number("N64_RDP_PROCESSES", 4) as usize };
     let limit = Duration::from_secs(number("N64_RDP_SECONDS", 300));
     let folder = std::env::var("N64_RDP_FAILURES").ok();
-    // Each seed, and on a CPU device each seed again on one thread.
-    let jobs: Vec<(u64, bool)> = order
-        .iter()
-        .flat_map(|seed| {
-            [(*seed, false), (*seed, true)].into_iter().take(if on_gpu { 1 } else { 2 })
-        })
-        .collect();
+    // Each seed. On a CPU device, each seed again on one thread when its first process is done: then the shaders that it compiled are in
+    // the shader cache, and the second process does not compile them again.
+    let jobs: Vec<(u64, bool)> = order.iter().map(|seed| (*seed, false)).collect();
+    let mut second = std::collections::VecDeque::<u64>::new();
     let began = Instant::now();
     let began_at = Command::new("date")
         .arg("-Iseconds")
@@ -700,6 +721,9 @@ fn many_seeds_each_in_a_process_of_its_own() {
         format!("a CPU device ({})", std::env::var("VK_DRIVER_FILES").unwrap_or_default())
     });
     let main_threads = std::env::var("N64_RDP_MAIN_THREADS").ok();
+    // Such as "2102 seeds 0 to 2101 of run4, with its old runner; none failed".
+    let earlier = std::env::var("N64_RDP_EARLIER").unwrap_or_else(|_| "0".into());
+    let earlier_passed: u64 = earlier.split(' ').next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let (mut timed_out, mut failures, mut last_report) =
         (Vec::<u64>::new(), String::new(), Instant::now());
     let (mut running, mut next) = (Vec::new(), 0);
@@ -707,10 +731,16 @@ fn many_seeds_each_in_a_process_of_its_own() {
     let (mut failed, mut passed, mut apart, mut slowest) = (Vec::new(), 0u64, 0u64, Duration::ZERO);
     let (mut kinds, mut passed_lines) =
         (std::collections::BTreeMap::<String, u64>::new(), String::new());
-    while next < jobs.len() || !running.is_empty() {
+    while next < jobs.len() || !running.is_empty() || !second.is_empty() {
         let stop = on_gpu && !failed.is_empty();
-        while !stop && running.len() < processes && next < jobs.len() {
-            let (seed, one_thread) = jobs[next];
+        while !stop && running.len() < processes && (next < jobs.len() || !second.is_empty()) {
+            let (seed, one_thread) = match second.pop_front() {
+                Some(seed) => (seed, true),
+                None => {
+                    next += 1;
+                    jobs[next - 1]
+                }
+            };
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -730,7 +760,6 @@ fn many_seeds_each_in_a_process_of_its_own() {
                 command.env("LP_NUM_THREADS", threads);
             }
             running.push((seed, one_thread, Instant::now(), command.spawn().unwrap()));
-            next += 1;
         }
         if stop && running.is_empty() {
             break;
@@ -784,6 +813,9 @@ fn many_seeds_each_in_a_process_of_its_own() {
             if late {
                 timed_out.push(seed);
             }
+            if !on_gpu && !one_thread {
+                second.push_back(seed);
+            }
             let results = done.entry(seed).or_default();
             results.push(result);
             if results.len() < if on_gpu { 1 } else { 2 } {
@@ -820,7 +852,7 @@ fn many_seeds_each_in_a_process_of_its_own() {
         }
         if seed_done
             || last_report.elapsed() > Duration::from_secs(10)
-            || next >= jobs.len() && running.is_empty()
+            || next >= jobs.len() && running.is_empty() && second.is_empty()
         {
             last_report = Instant::now();
             let finished = passed + failed.len() as u64;
@@ -831,11 +863,14 @@ fn many_seeds_each_in_a_process_of_its_own() {
             let mut sorted = failed.clone();
             sorted.sort_unstable();
             let text = format!(
-                "run: {run}, on {driver}\nseeds done: {finished} of {}\npassed: {passed}\nfailed: {} {sorted:?}\ntimed out: {} {timed_out:?}\nbegan: {began_at}\n\
-                 time so far: {so_far} s\nestimated time left: {left}\n",
-                order.len(),
+                "run: {run}, on {driver}\nseeds done: {} of {}\npassed: {}\nfailed: {} {sorted:?}\ntimed out: {} {timed_out:?}\nbegan: {began_at}\n\
+                 time so far: {so_far} s\nestimated time left: {left}\nseeds per minute in this run: {:.1}\nearlier: {earlier}\n",
+                finished + earlier_passed,
+                order.len() as u64 + earlier_passed,
+                passed + earlier_passed,
                 failed.len(),
-                timed_out.len()
+                timed_out.len(),
+                finished as f64 * 60.0 / began.elapsed().as_secs_f64()
             );
             if let Ok(file) = std::env::var("N64_RDP_PROGRESS") {
                 std::fs::write(format!("{file}.new"), &text).unwrap();

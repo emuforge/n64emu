@@ -46,7 +46,7 @@ pub fn seed(seed: u64) -> Seed {
     let kind = kind(seed);
     let mut acts =
         vec![Act::Write(0, r.bytes(size as usize)), Act::WriteNinth(0, r.bytes(size as usize / 8))];
-    let mut g = Generator::new(&mut r, size);
+    let mut g = Generator::new(&mut r, size, (seed / 10).is_multiple_of(10));
     match kind {
         "random" => g.random(&mut r, &mut acts, false),
         "many" => g.many(&mut r, &mut acts),
@@ -76,15 +76,25 @@ const SETTERS: [u64; 9] = [0x2A, 0x2B, 0x2C, 0x2E, 0x37, 0x38, 0x39, 0x3A, 0x3B]
 const NOTHING: [u64; 12] = [0x00, 0x01, 0x05, 0x07, 0x10, 0x1F, 0x20, 0x23, 0x26, 0x27, 0x28, 0x31];
 
 impl Generator {
-    fn new(r: &mut Random, size: u32) -> Generator {
-        let mut g = Generator {
-            size,
-            modes: (0..3).map(|_| 0x2F << 56 | r.next() & 0x00FF_FFFF_FFFF_FFFF).collect(),
-            combines: (0..2).map(|_| 0x3C << 56 | r.next() & 0x00FF_FFFF_FFFF_FFFF).collect(),
-            formats: (0..2).map(|_| r.below(32) << 51).collect(),
-            colors: Vec::new(),
-            depths: Vec::new(),
+    /// `own_shaders`: modes, combiner inputs and formats of tiles of its own. Otherwise they are from pools that all seeds share, so that most of
+    /// the shaders that a seed needs are in the shader cache already: compiling them takes most of a seed's time on llvmpipe.
+    fn new(r: &mut Random, size: u32, own_shaders: bool) -> Generator {
+        // Entry `chosen` of the pool that the number `pool` makes, or a word of its own.
+        let pick = |r: &mut Random, pool: u64, count: u64, word: &dyn Fn(&mut Random) -> u64| {
+            if own_shaders {
+                return word(r);
+            }
+            let (chosen, mut from) = (r.below(count), Random(pool));
+            (0..=chosen).map(|_| word(&mut from)).last().unwrap()
         };
+        let mode = |r: &mut Random| 0x2F << 56 | r.next() & 0x00FF_FFFF_FFFF_FFFF;
+        let combine = |r: &mut Random| 0x3C << 56 | r.next() & 0x00FF_FFFF_FFFF_FFFF;
+        let format = |r: &mut Random| r.below(32) << 51;
+        let modes = (0..3).map(|_| pick(r, 0x5EED_5EED, 48, &mode)).collect();
+        let combines = (0..2).map(|_| pick(r, 0xC0DE_C0DE, 32, &combine)).collect();
+        let formats = (0..2).map(|_| pick(r, 0xF0F0_F0F0, 8, &format)).collect();
+        let mut g =
+            Generator { size, modes, combines, formats, colors: Vec::new(), depths: Vec::new() };
         for _ in 0..3 {
             let (color, depth) = g.apart(r, 320);
             g.colors.push(color);
