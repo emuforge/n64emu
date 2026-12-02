@@ -32,6 +32,7 @@
 //! | `--exact-waits` | runs each step of the processor's loops that wait, and passes none. Only the speed may differ |
 //! | `--quantum N` | **inexact:** the RSP stops the processor no earlier than N RCP cycles after the last stop or access, whatever its signals say, so that both run in longer pieces. Games run otherwise. For measuring what longer pieces could give |
 //! | `--no-lead` | the RSP does not lead the processor up to its next call of the bus. Only the speed may differ |
+//! | `--trace FROM-TO` | a hash of the RSP's calls, the processor's accesses and the events after each frame (`trace frame N count C hash H`), and for the RCP's cycles from FROM to before TO each of them as a line: its cycle, what it is, the place, a hash of its value, and the hash so far. No value |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--isviewer` | IS-Viewer 64 in the cartridge's space (`docs/development.md`): what a program gives it is printed as lines that start with `isviewer `, with `?` for each byte that is not printable ASCII. **It prints what the program wrote: only for our test programs, never for games** |
 //! | `--exceptions` | prints each exception that the processor takes before the boot ends: its cycle, its kind (Cause's ExcCode and its name), the vector, EPC (ErrorEPC for an NMI), BadVAddr for the exceptions of addresses and the TLB, whether it was in a delay slot, Cause's interrupt pins, and Status's IE, EXL, ERL and BEV, Cause's CE and Status's CU bits; and before them each change of Status (up to a thousand): its cycle, the address of the instruction and the new value. After a line `after_boot`, the same for the rest of the run, up to a thousand of each. The processor runs one instruction at a time then, which is slower and changes nothing else |
@@ -83,6 +84,7 @@ struct Run {
     exact_waits: bool,
     quantum: u64,
     no_lead: bool,
+    trace: Option<(u64, u64)>,
     rsp_spins: bool,
     accesses_memory: bool,
     chips: bool,
@@ -132,6 +134,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         exact_waits: false,
         quantum: 0,
         no_lead: false,
+        trace: None,
         rsp_spins: false,
         accesses_memory: false,
         chips: false,
@@ -161,6 +164,11 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--exact-waits" => run.exact_waits = true,
             "--quantum" => run.quantum = number(&value(&mut at, argument)?)?,
             "--no-lead" => run.no_lead = true,
+            "--trace" => {
+                let text = value(&mut at, argument)?;
+                let (from, to) = text.split_once('-').ok_or("--trace FROM-TO")?;
+                run.trace = Some((number(from)?, number(to)?));
+            }
             "--rsp-spins" => run.rsp_spins = true,
             "--accesses-memory" => run.accesses_memory = true,
             "--chips" => run.chips = true,
@@ -577,6 +585,9 @@ fn main() -> ExitCode {
     console.pass_waits(!run.exact_waits);
     console.set_quantum(run.quantum);
     console.lead_rsp(!run.no_lead);
+    if let Some(window) = run.trace {
+        console.trace(window);
+    }
     if run.rsp_spins {
         console.count_rsp_spins(true);
     }
@@ -631,6 +642,15 @@ fn main() -> ExitCode {
                 Ok(()) => println!("screenshot frame {frames} {path}"),
                 Err(why) => println!("screenshot frame {frames} failed {why}"),
             }
+        }
+        if let Some((hash, count, lines)) = console.take_trace() {
+            for line in lines {
+                println!("trace_line {line}");
+            }
+            println!(
+                "trace frame {frames} count {count} hash {hash:016x} cycle {}",
+                console.cycle()
+            );
         }
         if run.hashes {
             let sound = sound_hash(console.sound());

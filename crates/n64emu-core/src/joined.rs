@@ -475,6 +475,10 @@ impl<P: Parts> Processor<P> for Cpu {
     fn freeze(&mut self) {
         self.frozen = true;
     }
+    /// The bus gives 5 pins, as Cause has them.
+    fn sees_pins(&self, pins: u8) -> bool {
+        self.processor.pins() == pins & 0x1F
+    }
 
     fn waits_until(&self) -> Option<u64> {
         if self.frozen || self.watch.is_some() {

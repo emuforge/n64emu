@@ -106,7 +106,10 @@ impl<P: Parts> Machine<P> {
     /// the processor's own time, which can be later: it can still have writes to do before that.
     pub(crate) fn step(&mut self) {
         self.processor.run(&mut self.bus);
-        if let Some(until) = self.processor.waits_until() {
+        // A wait holds only for the pins that the processor saw. They can have changed after it returned, as at an event that came at its
+        // stop, and it may have returned again without running, at a stop that is not later. Then it is not parked, and sees them next.
+        let seen = self.processor.sees_pins(self.bus.interrupts());
+        if let Some(until) = self.processor.waits_until().filter(|_| seen) {
             self.bus.note_wait();
             if self.bus.parks {
                 return self.parked(until);

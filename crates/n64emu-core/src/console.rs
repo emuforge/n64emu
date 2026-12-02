@@ -464,6 +464,19 @@ impl Console {
         self.machine.bus.look_at_rsp();
     }
 
+    /// **For developers:** starts a trace of the RSP's calls, the processor's accesses and the events (as hashes), with lines kept for
+    /// the RCP's cycles in `window`.
+    pub fn trace(&mut self, window: (u64, u64)) {
+        self.machine.bus.rcp.trace =
+            Some(Box::new(crate::rcp::Trace { window, ..Default::default() }));
+    }
+
+    /// The trace so far, and its lines, which are taken.
+    pub fn take_trace(&mut self) -> Option<(u64, u64, Vec<String>)> {
+        let trace = self.machine.bus.rcp.trace.as_mut()?;
+        Some((trace.hash, trace.count, std::mem::take(&mut trace.lines)))
+    }
+
     /// **For developers:** whether the RSP may lead the processor up to its next call of the bus (the default), and how often it led and had
     /// to be undone. Nothing may differ but the speed.
     pub fn lead_rsp(&mut self, on: bool) {

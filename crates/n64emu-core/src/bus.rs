@@ -447,11 +447,26 @@ impl<P: Parts> Bus<P> {
             // what is still due at this time happens.
             if self.rcp.events.next() == at && self.rcp.events.first() != Event::Rsp {
                 let event = self.rcp.events.first();
+                if let Some(trace) = &mut self.rcp.trace {
+                    trace.note(at / RCP, "event", event as u64, at);
+                }
                 self.rcp.happen(event);
             }
         }
         self.run_rsp_to(time);
         self.lead();
+    }
+
+    /// **For developers:** notes an access of the processor in the trace, with what it gave and how long it took.
+    fn traced(&mut self, at: u64, what: &str, address: u32, value: u64, cycles: u32) {
+        if let Some(trace) = &mut self.rcp.trace {
+            trace.note(
+                at * PROCESSOR / RCP,
+                what,
+                u64::from(address) << 32 | at,
+                value ^ u64::from(cycles) << 40,
+            );
+        }
     }
 
     /// What a probe notes of an access besides its time, address and size, as the model has it before the access.
@@ -750,6 +765,7 @@ impl<P: Parts> Bus<P> {
     /// Reads, and gives the value in the low bits and how many cycles pass until all of it was on SysAD, or [`NO_ANSWER`].
     pub(crate) fn read(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
         let (value, cycles) = self.read_inner(at, address, size);
+        self.traced(at, "read", address, value, cycles);
         if self.probe.is_some() {
             let seen = self.seen(address, false);
             if let Some(probe) = &mut self.probe {
@@ -788,6 +804,7 @@ impl<P: Parts> Bus<P> {
 
     /// Writes, and gives how many cycles pass until the next access can begin. `value` is the whole register.
     pub(crate) fn write(&mut self, at: u64, address: u32, size: Size, value: u64) -> u32 {
+        self.traced(at, "write", address, value, 0);
         if self.probe.is_some() {
             let seen = self.seen(address, true);
             if let Some(probe) = &mut self.probe {
@@ -818,6 +835,7 @@ impl<P: Parts> Bus<P> {
     /// one word. **Guess:** a device gets all 32 bits of that word, also those outside of the mask, as it does for
     /// other stores. No page has this case. A repeated write repeats the word.
     pub(crate) fn write_masked(&mut self, at: u64, address: u32, value: u64, mask: u8) -> u32 {
+        self.traced(at, "write_masked", address, value & u64::from(mask), 0);
         if self.probe.is_some() {
             let seen = self.seen(address, true);
             if let Some(probe) = &mut self.probe {
@@ -859,6 +877,7 @@ impl<P: Parts> Bus<P> {
     /// Only the memory answers this, and its registers by the guess in [`crate::Guesses`].
     pub(crate) fn read_line(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
         let cycles = self.read_line_inner(at, address, line);
+        self.traced(at, "read_line", address, fold(line), cycles);
         if self.probe.is_some() {
             let seen = self.seen(address, false);
             if let Some(probe) = &mut self.probe {
@@ -896,6 +915,7 @@ impl<P: Parts> Bus<P> {
 
     /// Writes back a line of the data cache. **Outside of the memory, it is lost,** as other writes that nothing answers.
     pub(crate) fn write_line(&mut self, at: u64, address: u32, line: &[u32; 4]) -> u32 {
+        self.traced(at, "write_line", address, fold(line), 0);
         if self.probe.is_some() {
             let seen = self.seen(address, true);
             if let Some(probe) = &mut self.probe {
