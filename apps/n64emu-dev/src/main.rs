@@ -89,6 +89,7 @@ struct Run {
     compare_frames: u64,
     entry: bool,
     screenshots: Vec<(u64, String)>,
+    shader_list: Option<String>,
 }
 
 fn usage() -> String {
@@ -101,7 +102,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -136,6 +137,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         compare_frames: 0,
         entry: false,
         screenshots: Vec::new(),
+        shader_list: None,
     };
     let mut at = 0;
     let value = |at: &mut usize, name: &str| {
@@ -148,6 +150,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--frames" => run.frames = number(&value(&mut at, argument)?)?,
             "--seconds" => run.seconds = number(&value(&mut at, argument)?)?,
             "--hashes" => run.hashes = true,
+            "--shader-list" => run.shader_list = Some(value(&mut at, argument)?),
             "--gpu" => run.options.graphics.device = Some(value(&mut at, argument)?),
             "--registers" => run.registers = true,
             "--rsp-counts" => run.rsp_counts = true,
@@ -561,6 +564,11 @@ fn main() -> ExitCode {
     let Some(mut console) = start(&game, &run.options, false) else {
         return ExitCode::from(1);
     };
+    if let Some(path) = &run.shader_list
+        && let Ok(list) = std::fs::read(path)
+    {
+        console.compile_ahead(&list);
+    }
     if run.entry {
         to_entry(&mut console);
     }
@@ -659,6 +667,11 @@ fn main() -> ExitCode {
         println!("memory_hash start {start:#x} bytes {} hash {:016x}", part.len(), hash(part));
     }
     println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
+    if let Some(path) = &run.shader_list
+        && let Err(why) = std::fs::write(path, console.shader_list())
+    {
+        println!("shader_list not written: {why}");
+    }
     for stop in console.stops().iter().filter(|stop| stop.count > 0) {
         let apart = stop.cycles / stop.count;
         println!(

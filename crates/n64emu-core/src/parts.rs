@@ -239,6 +239,12 @@ pub(crate) trait Rdp: Kept {
         field: u64,
         rgba: &mut Vec<u8>,
     ) -> Result<Picture, String>;
+    /// The shaders that were used, for a front end to keep. An RDP without shaders has none.
+    fn shader_list(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    /// Compiles the shaders of such a list ahead. It changes no result.
+    fn compile_ahead(&mut self, _list: &[u8]) {}
 }
 
 /// What is on the parallel bus.

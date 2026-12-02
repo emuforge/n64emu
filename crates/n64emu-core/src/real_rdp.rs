@@ -237,6 +237,14 @@ impl parts::Rdp for RealRdp {
         });
         Ok(Picture { width, height, field })
     }
+
+    fn shader_list(&self) -> Vec<u8> {
+        self.rdp.shader_list()
+    }
+
+    fn compile_ahead(&mut self, list: &[u8]) {
+        self.rdp.compile_ahead(list);
+    }
 }
 
 /// **The bit order of the ninth bits, in one place.** `n64-rdp` keeps one bit for each byte of RDRAM, eight in a byte, and bit 7 is the first

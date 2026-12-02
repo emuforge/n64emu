@@ -25,14 +25,14 @@
 
 //! The VI's picture: what its registers say, and the passes that make it.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::batch::wrapped;
+use crate::compile::Shader;
 use crate::memory::Rdram;
 use crate::renderer::{Renderer, bytes, pages};
 use crate::vulkan::{Buffer, Groups, Part, Pipeline};
-use crate::{Error, Parity, Picture, ViRegisters, shaders};
+use crate::{Error, Gpu, Parity, Picture, ViRegisters, shaders};
 
 /// The width of every picture.
 const WIDTH: i32 = 640;
@@ -167,54 +167,66 @@ fn gamma_table() -> Vec<u8> {
 }
 
 /// A shader of the VI, with the constants that it was compiled for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Stage {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Stage {
     Extract { status: u32 },
     Fetch { status: u32, bug: bool },
     Divot { bug: bool },
     Scale { status: u32, bug: bool },
 }
 
+impl Stage {
+    /// Its kind, status and whether it has the bug, for a list of shaders.
+    pub(crate) fn parts(self) -> (u32, u32, bool) {
+        match self {
+            Stage::Extract { status } => (0, status, false),
+            Stage::Fetch { status, bug } => (1, status, bug),
+            Stage::Divot { bug } => (2, 0, bug),
+            Stage::Scale { status, bug } => (3, status, bug),
+        }
+    }
+
+    /// The other way round, with only the bits of the status that each kind uses.
+    pub(crate) fn from_parts(kind: u32, status: u32, bug: bool) -> Option<Stage> {
+        Some(match kind {
+            0 => Stage::Extract { status: status & (3 | AA) },
+            1 => Stage::Fetch { status: status & (AA | DITHER_FILTER), bug },
+            2 => Stage::Divot { bug },
+            3 => Stage::Scale { status: status & (GAMMA | GAMMA_DITHER | SCALE | AA), bug },
+            _ => return None,
+        })
+    }
+}
+
+/// Makes the pipeline of a stage. `size` is RDRAM's size.
+pub(crate) fn build(gpu: &Gpu, size: u32, stage: Stage) -> Result<Arc<Pipeline>, Error> {
+    match stage {
+        Stage::Extract { status } => {
+            Pipeline::new(gpu, shaders::EXTRACT_VRAM, &[3], 24, &[(0, size), (1, status), (2, 0)])
+        }
+        Stage::Fetch { status, bug } => {
+            let code = if bug { shaders::VI_FETCH_1 } else { shaders::VI_FETCH_0 };
+            Pipeline::new(gpu, code, &[2], 24, &[(1, status)])
+        }
+        Stage::Divot { bug } => {
+            let code = if bug { shaders::VI_DIVOT_1 } else { shaders::VI_DIVOT_0 };
+            Pipeline::new(gpu, code, &[2], 16, &[])
+        }
+        Stage::Scale { status, bug } => {
+            Pipeline::new(gpu, shaders::VI_SCALE, &[4], 72, &[(1, status), (2, u32::from(bug))])
+        }
+    }
+}
+
 /// What the VI needs of the GPU. Nothing in it says anything about an earlier picture.
 #[derive(Default)]
 pub(crate) struct Vi {
-    stages: BTreeMap<Stage, Arc<Pipeline>>,
     /// The images between the stages, and the last one.
     images: Vec<Arc<Buffer>>,
     lines: Option<Arc<Buffer>>,
 }
 
 impl Vi {
-    fn stage(&mut self, renderer: &Renderer, stage: Stage) -> Result<Arc<Pipeline>, Error> {
-        if let Some(there) = self.stages.get(&stage) {
-            return Ok(there.clone());
-        }
-        let gpu = renderer.gpu();
-        let size = renderer.size();
-        let made = match stage {
-            Stage::Extract { status } => Pipeline::new(
-                gpu,
-                shaders::EXTRACT_VRAM,
-                &[3],
-                24,
-                &[(0, size), (1, status), (2, 0)],
-            ),
-            Stage::Fetch { status, bug } => {
-                let code = if bug { shaders::VI_FETCH_1 } else { shaders::VI_FETCH_0 };
-                Pipeline::new(gpu, code, &[2], 24, &[(1, status)])
-            }
-            Stage::Divot { bug } => {
-                let code = if bug { shaders::VI_DIVOT_1 } else { shaders::VI_DIVOT_0 };
-                Pipeline::new(gpu, code, &[2], 16, &[])
-            }
-            Stage::Scale { status, bug } => {
-                Pipeline::new(gpu, shaders::VI_SCALE, &[4], 72, &[(1, status), (2, u32::from(bug))])
-            }
-        }?;
-        self.stages.insert(stage, made.clone());
-        Ok(made)
-    }
-
     /// An image with room for `pixels`. The same buffer is used again while it is large enough.
     fn image(
         &mut self,
@@ -295,21 +307,31 @@ impl Vi {
         let pixel_shift = if frame.status & 3 == 3 { 2 } else { 1 };
         let [x, y] = frame.corner();
 
-        let stage = self.stage(renderer, Stage::Extract { status: frame.status & (3 | AA) })?;
+        let extract =
+            renderer.pipeline(Shader::Vi(Stage::Extract { status: frame.status & (3 | AA) }))?;
+        let fetch = Stage::Fetch { status: frame.status & (AA | DITHER_FILTER), bug };
+        let fetch = renderer.pipeline(Shader::Vi(fetch))?;
+        let divot_stage = if frame.divot() {
+            Some(renderer.pipeline(Shader::Vi(Stage::Divot { bug }))?)
+        } else {
+            None
+        };
+        let scale =
+            Stage::Scale { status: frame.status & (GAMMA | GAMMA_DITHER | SCALE | AA), bug };
+        let scale = renderer.pipeline(Shader::Vi(scale))?;
+        let stage = extract;
         let push =
             numbers(&[frame.origin >> pixel_shift, frame.width, x, y, raw_size[0], raw_size[1]]);
         let sets = [all(&raw), all(&renderer.rdram), all(&renderer.hidden)];
         recorder.run(&stage, &[&sets], &push, groups(raw_size, 16))?;
         recorder.barrier();
 
-        let stage = self
-            .stage(renderer, Stage::Fetch { status: frame.status & (AA | DITHER_FILTER), bug })?;
+        let stage = fetch;
         let push = numbers(&[2, 2, raw_size[0], raw_size[1], aa_size[0], aa_size[1]]);
         recorder.run(&stage, &[&[all(&raw), all(&aa)]], &push, groups(aa_size, 8))?;
         recorder.barrier();
 
-        let (source, source_size) = if frame.divot() {
-            let stage = self.stage(renderer, Stage::Divot { bug })?;
+        let (source, source_size) = if let Some(stage) = divot_stage {
             let push = numbers(&[aa_size[0], aa_size[1], divot_size[0], divot_size[1]]);
             recorder.run(&stage, &[&[all(&aa), all(&divot)]], &push, groups(divot_size, 8))?;
             recorder.barrier();
@@ -318,10 +340,7 @@ impl Vi {
             (&aa, aa_size)
         };
 
-        let stage = self.stage(
-            renderer,
-            Stage::Scale { status: frame.status & (GAMMA | GAMMA_DITHER | SCALE | AA), bug },
-        )?;
+        let stage = scale;
         let [left, top, columns, rows] = frame.area;
         // No cropping, the first row, the step, the number for the noise, and no interlacing: only this field's rows are made. Then one number that
         // only fills up, the two images, and the area.

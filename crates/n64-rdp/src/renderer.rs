@@ -45,17 +45,18 @@
 //!   color, and after a barrier its depth. When they start at the same address and a color pixel is not 2 bytes, the depth of a pixel is the color of others:
 //!   then the batch reads a copy of what was there before it, and writes only color. [`crate::Rdp::overlaps`] counts both.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::batch::{
-    Batch, Format, GROUP, LOADS, PRIMITIVES, S_CONSTANTS, SIZE, SPANS, STATIC_STATES, TILE,
-    TILE_INSTANCES, Target, wrapped,
+    Batch, Format, GROUP, LOADS, PRIMITIVES, SIZE, SPANS, STATIC_STATES, TILE, TILE_INSTANCES,
+    Target, wrapped,
 };
+use crate::compile::{self, Compiler, Shader};
 use crate::memory::{PAGE, Rdram, pack_ninth, unpack_ninth};
 use crate::vulkan::{Buffer, Groups, Part, Pipeline, Recorder, Submitted};
-use crate::{Error, Gpu, shaders};
+use crate::{Error, Gpu};
 
 /// The blender's divider, as a table from paraLLEl-RDP (its `luts.hpp`): 16 divisors with 2,048 dividends each.
 const DIVIDE: &[u8; 0x8000] = include_bytes!("blender_divide.bin");
@@ -156,13 +157,12 @@ pub(crate) struct Renderer {
     data: Arc<Buffer>,
     /// Buffers that this process can reach, used again when the GPU is done with them.
     host: Vec<Arc<Buffer>>,
-    load: Arc<Pipeline>,
-    span_setup: Arc<Pipeline>,
-    binning: Arc<Pipeline>,
-    clear_counts: Arc<Pipeline>,
+    /// How many squares the binning shader can take: all, but less in some tests.
+    squares: u32,
+    /// Compiles every shader, some of them ahead of time.
+    pub(crate) compiler: Compiler,
     /// One for each state, color format, and so on. **Each is compiled before it is used, and nothing is drawn with another in its place.**
-    rasterizers: BTreeMap<[u32; 8], Arc<Pipeline>>,
-    blenders: BTreeMap<(u32, bool, u32), Arc<Pipeline>>,
+    pipelines: HashMap<Shader, Arc<Pipeline>>,
     recorder: Option<Recorder>,
     batches: usize,
     primitives: usize,
@@ -174,26 +174,10 @@ pub(crate) struct Renderer {
     pub(crate) poison: Option<u32>,
 }
 
-/// The shader that finds the squares of the primitives. `limit` is how many squares it can take.
-fn binning(gpu: &Gpu, limit: u32) -> Result<Arc<Pipeline>, Error> {
-    let code = if gpu.small_types() { shaders::TILE_BINNING_1 } else { shaders::TILE_BINNING_0 };
-    let constants = [
-        (1, TILE as u32),
-        (2, TILE as u32),
-        (3, PRIMITIVES as u32),
-        (4, SIZE as u32),
-        (5, TILE_INSTANCES as u32),
-        (6, 1),
-        (7, limit.min(TILE_INSTANCES as u32)),
-        (8, STATIC_STATES as u32),
-    ];
-    Pipeline::new(gpu, code, &[8], 12, &constants)
-}
-
 impl Renderer {
     /// For tests: makes the limit of [`binning`] less.
     pub(crate) fn limit_squares(&mut self, limit: u32) -> Result<(), Error> {
-        self.binning = binning(&self.gpu, limit)?;
+        self.squares = limit;
         Ok(())
     }
 
@@ -201,7 +185,8 @@ impl Renderer {
         let local = |bytes: usize| gpu.buffer(bytes, false);
         let squares = (SIZE / TILE) * (SIZE / TILE);
         let pixels = TILE_INSTANCES * TILE * TILE;
-        let group = [(0, GROUP as u32)];
+        let compiler = Compiler::new(gpu, size);
+        compiler.ahead(compile::always());
         let mut renderer = Renderer {
             gpu: gpu.clone(),
             size,
@@ -225,24 +210,9 @@ impl Renderer {
             divide: local(DIVIDE.len())?,
             data: local(DATA)?,
             host: Vec::new(),
-            load: Pipeline::new(
-                gpu,
-                shaders::TMEM_UPDATE,
-                &[3, 1],
-                4,
-                &[(0, GROUP as u32), (1, size)],
-            )?,
-            span_setup: Pipeline::new(
-                gpu,
-                shaders::SPAN_SETUP,
-                &[4, 1],
-                0,
-                &[(0, GROUP as u32), (1, 0)],
-            )?,
-            binning: binning(gpu, TILE_INSTANCES as u32)?,
-            clear_counts: Pipeline::new(gpu, shaders::CLEAR_INDIRECT, &[1], 0, &group)?,
-            rasterizers: BTreeMap::new(),
-            blenders: BTreeMap::new(),
+            squares: TILE_INSTANCES as u32,
+            compiler,
+            pipelines: HashMap::new(),
             recorder: None,
             batches: 0,
             primitives: 0,
@@ -286,9 +256,10 @@ impl Renderer {
         Ok(())
     }
 
-    fn clear_counts(&self, recorder: &mut Recorder) -> Result<(), Error> {
+    fn clear_counts(&mut self, recorder: &mut Recorder) -> Result<(), Error> {
         let groups = Groups::Direct([(STATIC_STATES / GROUP) as u32, 1, 1]);
-        recorder.run(&self.clear_counts, &[&[Part::all(&self.counts)]], &[], groups)
+        let pipeline = self.pipeline(Shader::ClearCounts)?;
+        recorder.run(&pipeline, &[&[Part::all(&self.counts)]], &[], groups)
     }
 
     /// A buffer that this process can fill. It has to be recorded before another one is asked for.
@@ -442,6 +413,9 @@ impl Renderer {
             });
         }
 
+        let span_setup = self.pipeline(Shader::SpanSetup)?;
+        let binning = self.pipeline(Shader::Binning(self.squares))?;
+        let load = self.pipeline(Shader::Load)?;
         let mut recorder = self.recorder()?;
         self.fill_with_poison(&mut recorder)?;
         let buffer = self.data.clone();
@@ -468,7 +442,7 @@ impl Renderer {
                 std::slice::from_ref(&jobs),
             ];
             recorder.run(
-                &self.span_setup,
+                &span_setup,
                 &sets,
                 &[],
                 Groups::Direct([(batch.span_jobs.len() / 2) as u32, 1, 1]),
@@ -491,7 +465,7 @@ impl Renderer {
                 target.width.div_ceil(tile * 8),
                 batch.height.div_ceil(tile * 4),
             ];
-            recorder.run(&self.binning, &[&sets], &push, Groups::Direct(groups))?;
+            recorder.run(&binning, &[&sets], &push, Groups::Direct(groups))?;
         }
         let loaded = batch.loaded();
         if loaded != 0 {
@@ -500,11 +474,21 @@ impl Renderer {
                 std::slice::from_ref(&loads),
             ];
             let groups = Groups::Direct([(TMEM / 2 / GROUP) as u32, 1, 1]);
-            recorder.run(&self.load, &sets, &bytes(&[loaded as u32]), groups)?;
+            recorder.run(&load, &sets, &bytes(&[loaded as u32]), groups)?;
         }
         recorder.barrier();
 
         if draws {
+            // New states of a batch are compiled side by side.
+            let new: Vec<Shader> = batch
+                .statics()
+                .iter()
+                .map(|state| Shader::Rasterizer(*state))
+                .filter(|shader| !self.pipelines.contains_key(shader))
+                .collect();
+            if new.len() > 1 {
+                self.compiler.ahead(new);
+            }
             let tmem = if loaded == 0 { self.tmem.clone() } else { self.tmem_after.clone() };
             for (i, state) in batch.statics().iter().enumerate() {
                 let pipeline = self.rasterizer(state)?;
@@ -661,50 +645,23 @@ impl Renderer {
         Ok(before)
     }
 
-    fn rasterizer(&mut self, state: &[u32; 8]) -> Result<Arc<Pipeline>, Error> {
-        if let Some(there) = self.rasterizers.get(state) {
+    /// A shader's pipeline, which this renderer keeps once it has it.
+    pub(crate) fn pipeline(&mut self, shader: Shader) -> Result<Arc<Pipeline>, Error> {
+        if let Some(there) = self.pipelines.get(&shader) {
             return Ok(there.clone());
         }
-        let [rgb0, alpha0, rgb1, alpha1, flags, dither, size, format] = *state;
-        let code =
-            if self.gpu.small_types() { shaders::RASTERIZER_1 } else { shaders::RASTERIZER_0 };
-        let constants = [
-            (0, TILE as u32),
-            (1, TILE as u32),
-            (2, flags | S_CONSTANTS),
-            (3, rgb0),
-            (4, alpha0),
-            (5, rgb1),
-            (6, alpha1),
-            (7, dither | size << 8 | format << 16),
-        ];
-        let made = Pipeline::new(&self.gpu, code, &[13, 1, 1], 0, &constants)?;
-        self.rasterizers.insert(*state, made.clone());
+        let made = self.compiler.get(shader)?;
+        self.pipelines.insert(shader, made.clone());
         Ok(made)
+    }
+
+    fn rasterizer(&mut self, state: &[u32; 8]) -> Result<Arc<Pipeline>, Error> {
+        self.pipeline(Shader::Rasterizer(*state))
     }
 
     /// `pass` is 0, or 1 and then 2 when color and depth overlap at different addresses.
     fn blender(&mut self, target: Target, pass: u32) -> Result<Arc<Pipeline>, Error> {
-        let key = (target.format as u32, target.color == target.depth, pass);
-        if let Some(there) = self.blenders.get(&key) {
-            return Ok(there.clone());
-        }
-        let code =
-            if self.gpu.small_types() { shaders::DEPTH_BLEND_1 } else { shaders::DEPTH_BLEND_0 };
-        let constants = [
-            (0, self.size),
-            (1, key.0),
-            (2, u32::from(key.1)),
-            (3, TILE as u32),
-            (4, TILE as u32),
-            (5, PRIMITIVES as u32),
-            (6, SIZE as u32),
-            (7, 0),
-            (8, pass),
-        ];
-        let made = Pipeline::new(&self.gpu, code, &[10, 13, 1], 20, &constants)?;
-        self.blenders.insert(key, made.clone());
-        Ok(made)
+        self.pipeline(Shader::Blender(target.format as u32, target.color == target.depth, pass))
     }
 
     /// Gives the GPU what was recorded.

@@ -383,6 +383,20 @@ impl Rdp {
         self.overlaps
     }
 
+    /// The shaders that this RDP used for drawing and pictures, as bytes for a front end to keep, for example one list for each game.
+    /// [`Rdp::compile_ahead`] takes them in the next run. They do not depend on the GPU, and say nothing of the state.
+    #[must_use]
+    pub fn shader_list(&self) -> Vec<u8> {
+        crate::compile::list(&self.renderer.compiler.used())
+    }
+
+    /// Compiles the shaders of a list that [`Rdp::shader_list`] made, on threads of their own, so that the first use of each does not
+    /// wait for it. **It changes no result,** only when the work is done: a shader that is not ready yet is waited for, as without a list.
+    /// Bytes that are no such list, or entries of another version, are ignored.
+    pub fn compile_ahead(&mut self, list: &[u8]) {
+        self.renderer.compiler.ahead(crate::compile::parse(list));
+    }
+
     /// For tests: gives the binning shader room for fewer squares, so that a batch can have too many.
     ///
     /// # Errors

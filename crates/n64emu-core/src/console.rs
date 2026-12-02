@@ -469,6 +469,18 @@ impl Console {
         self.machine.processor.processor.wait_counts()
     }
 
+    /// The shaders that the RDP used, as bytes for the front end to keep for this game. [`Console::compile_ahead`] takes them in a later run.
+    #[must_use]
+    pub fn shader_list(&self) -> Vec<u8> {
+        crate::parts::Rdp::shader_list(&self.machine.bus.rcp.memory.rdp)
+    }
+
+    /// Compiles the shaders of a list that [`Console::shader_list`] gave, on threads of their own, so that the game does not wait for
+    /// them later. **It changes no result,** only how long the first use of a shader takes. Bytes that are no such list are ignored.
+    pub fn compile_ahead(&mut self, list: &[u8]) {
+        crate::parts::Rdp::compile_ahead(&mut self.machine.bus.rcp.memory.rdp, list);
+    }
+
     /// **For developers:** how the core used the RDP since the console was made.
     #[must_use]
     pub fn rdp_counts(&self) -> crate::RdpCounts {
