@@ -8,7 +8,7 @@ use crate::{
     Counter, Pad, Region,
     ai::Ai,
     dpc::{Dpc, Fetch},
-    memory::{Bank, Memory},
+    memory::{Bank, Memory, User},
     mi::{Interrupt, Mi},
     parts::{Cartridge, Parts, Pif, PifEvent, Rdp, RspBus},
     pi::{BLOCK, Direction, Pi, Stage},
@@ -250,23 +250,27 @@ impl<R: Rdp> Fetch for Commands<'_, R> {
     }
 
     fn fetch(&mut self, at: u64, address: u32, words: &mut [u64]) -> u64 {
+        let user = std::mem::replace(&mut self.memory.user, User::Fetch);
         for (word, n) in words.iter_mut().zip(0u32..) {
             let mut bytes = [0; 8];
             self.memory.read(self.bank, address + n * 8, &mut bytes);
             *word = u64::from_be_bytes(bytes);
         }
+        self.memory.user = user;
         self.bank.channel.long(at, address, words.len() as u32 * 8, false)
     }
 
     fn start(&mut self, at: u64, words: &[u64]) {
         // The samples that are read before this command are from before it
         let (memory, bank) = (&mut *self.memory, &mut *self.bank);
+        let user = std::mem::replace(&mut memory.user, User::Sound);
         self.buffer_began |= self.ai.run_to(
             of_rcp(at),
             self.clock,
             |address, data| memory.read(bank, address, data),
             self.sound.as_deref_mut(),
         );
+        memory.user = user;
         self.memory.start(words);
         self.started += 1;
     }
@@ -450,12 +454,14 @@ impl<P: Parts> Rcp<P> {
         self.run_rdp();
         let (memory, devices) = (&mut self.memory, &mut self.devices);
         let bank = &mut devices.bank;
+        let user = std::mem::replace(&mut memory.user, User::Sound);
         let began = devices.ai.run_to(
             devices.now,
             self.clock,
             |address, data| memory.read(bank, address, data),
             self.sound_on.then_some(&mut self.sound),
         );
+        memory.user = user;
         if began {
             devices.mi.set(Interrupt::Ai, true);
             self.activity.sound_buffers += 1;
@@ -506,16 +512,20 @@ impl<P: Parts> Rcp<P> {
         [(address, 0..first), (0, first..length)]
     }
 
-    fn dma_from_memory(&mut self, address: u32, data: &mut [u8]) {
+    fn dma_from_memory(&mut self, user: User, address: u32, data: &mut [u8]) {
+        let user = std::mem::replace(&mut self.memory.user, user);
         for (address, part) in Self::around(address, data.len()) {
             self.read_memory(address, &mut data[part]);
         }
+        self.memory.user = user;
     }
 
-    fn dma_to_memory(&mut self, address: u32, data: &[u8]) {
+    fn dma_to_memory(&mut self, user: User, address: u32, data: &[u8]) {
+        let user = std::mem::replace(&mut self.memory.user, user);
         for (address, part) in Self::around(address, data.len()) {
             self.write_memory(address, &data[part]);
         }
+        self.memory.user = user;
     }
 
     // The PI
@@ -534,7 +544,7 @@ impl<P: Parts> Rcp<P> {
             let (kept, address) = self.devices.pi.kept();
             let kept = kept.start as usize..kept.end as usize;
             let mut data = [0; BLOCK];
-            self.dma_from_memory(address, &mut data[kept.clone()]);
+            self.dma_from_memory(User::PiDma, address, &mut data[kept.clone()]);
             self.devices.pi.buffer[kept.clone()].copy_from_slice(&data[kept.clone()]);
             at = self.devices.bank.channel.long(at, address, kept.len() as u32, false);
         }
@@ -572,7 +582,7 @@ impl<P: Parts> Rcp<P> {
         pi.buffer = data;
         let mut at = cycle;
         if direction == Direction::ToMemory {
-            self.dma_to_memory(address, &data[kept.clone()]);
+            self.dma_to_memory(User::PiDma, address, &data[kept.clone()]);
             at = self.devices.bank.channel.long(cycle, address, kept.len() as u32, true);
         }
         if self.devices.pi.end_block() {
@@ -629,7 +639,7 @@ impl<P: Parts> Rcp<P> {
         self.finish_job();
         if self.devices.si.job == Job::ReadBlock {
             let (block, address) = (self.devices.si.block, self.devices.si.memory);
-            self.dma_to_memory(address, &block);
+            self.dma_to_memory(User::SiDma, address, &block);
             let cycle = self.cycle();
             self.devices.bank.channel.long(cycle, address, 64, true);
         }
@@ -687,7 +697,7 @@ impl<P: Parts> Rcp<P> {
                 let from = self.devices.si.memory;
                 let mut block = [0; 64];
                 // **Guess:** all of it is read at the start
-                self.dma_from_memory(from, &mut block);
+                self.dma_from_memory(User::SiDma, from, &mut block);
                 self.devices.bank.channel.long(cycle, from, 64, false);
                 let si = &mut self.devices.si;
                 (si.address, si.block) = (address, block);
@@ -823,16 +833,17 @@ impl<P: Parts> RspBus for Rcp<P> {
 
     fn dma_read(&mut self, at: u64, address: u32, data: &mut [u8]) {
         self.rsp_calls(at);
-        self.dma_from_memory(address, data);
+        self.dma_from_memory(User::RspDma, address, data);
     }
 
     fn dma_write(&mut self, at: u64, address: u32, data: &[u8]) {
         self.rsp_calls(at);
-        self.dma_to_memory(address, data);
+        self.dma_to_memory(User::RspDma, address, data);
     }
 
     fn read_dpc(&mut self, at: u64, register: u8) -> u32 {
         self.rsp_calls(at);
+        self.memory.counts.rsp_register_reads += 1;
         self.run_rdp();
         self.devices.dpc.read(self.cycle(), register)
     }

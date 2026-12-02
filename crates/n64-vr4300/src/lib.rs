@@ -46,9 +46,11 @@ mod state;
 mod tests;
 mod timing;
 mod tlb;
+mod wait;
 
 pub use cop0::register;
 pub use processor::Vr4300;
+pub use wait::WaitCounts;
 
 /// What [`Bus::read`] and [`Bus::read_line`] return when no answer ever comes. The processor then does nothing
 /// until a cold or a soft reset, which is also so in a savestate. An NMI does not help (14.1). Time goes on with each run.

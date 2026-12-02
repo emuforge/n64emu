@@ -345,6 +345,7 @@ impl Vr4300 {
 
     /// What has to be done after each use of the bus, as it can change the stop and the pins.
     fn note_use<B: Bus>(&mut self, bus: &B, at: u64) {
+        self.scratch.effects += 1;
         debug_assert!(bus.stop_at() >= at, "the stop is before the access that set it");
         self.scratch.used_at = at;
         self.scratch.limit = 0;
@@ -508,6 +509,7 @@ impl Vr4300 {
     /// raises a Watch exception (6.4.17), and no TLB Modification exception.
     #[inline(never)]
     pub(crate) fn cache<B: Bus>(&mut self, bus: &mut B, i: Instruction) -> Outcome {
+        self.scratch.effects += 1;
         let address = self.address(self.get(i.rs()), i.signed());
         let (physical, _) = self.translate(address, Cause::Load)?;
         if self.scratch.probing {

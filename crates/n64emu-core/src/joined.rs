@@ -476,6 +476,21 @@ impl<P: Parts> Processor<P> for Cpu {
         self.frozen = true;
     }
 
+    fn waits_until(&self) -> Option<u64> {
+        if self.frozen || self.watch.is_some() {
+            return None;
+        }
+        self.processor.waits_until()
+    }
+
+    fn run_held(&mut self, bus: &mut Bus<P>, pins: u8, stop: u64) {
+        debug_assert!(
+            stop <= bus.stop_at()
+                && Processor::<P>::waits_until(self).is_some_and(|until| stop < until)
+        );
+        self.processor.run(&mut Waiting { bus, pins, stop }, u64::MAX);
+    }
+
     /// It is never before the stop, unless it is frozen. How far past it it can be depends on its last access, which can
     /// wait for the PIF.
     fn fits(read: &Self, at: u64) -> bool {
@@ -522,9 +537,59 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
     }
 }
 
+/// **The bus as it was,** for a processor that waits and catches up: its pins and its stop are those of an earlier time. It is only used
+/// where the processor makes no access, as it goes around a loop that waits ([`Processor::run_held`]). An access would come too late, so
+/// debug builds panic.
+struct Waiting<'a, P: Parts> {
+    bus: &'a mut Bus<P>,
+    pins: u8,
+    stop: u64,
+}
+
+impl<P: Parts> n64_vr4300::Bus for Waiting<'_, P> {
+    fn read(&mut self, at: u64, address: u32, size: n64_vr4300::Size) -> (u64, u32) {
+        debug_assert!(false, "an access while the processor waits");
+        n64_vr4300::Bus::read(self.bus, at, address, size)
+    }
+    fn write(&mut self, at: u64, address: u32, size: n64_vr4300::Size, value: u64) -> u32 {
+        debug_assert!(false, "an access while the processor waits");
+        n64_vr4300::Bus::write(self.bus, at, address, size, value)
+    }
+    fn write_masked(&mut self, at: u64, address: u32, value: u64, mask: u8) -> u32 {
+        debug_assert!(false, "an access while the processor waits");
+        n64_vr4300::Bus::write_masked(self.bus, at, address, value, mask)
+    }
+    fn read_line(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
+        debug_assert!(false, "an access while the processor waits");
+        n64_vr4300::Bus::read_line(self.bus, at, address, line)
+    }
+    fn write_line(&mut self, at: u64, address: u32, line: &[u32; 4]) -> u32 {
+        debug_assert!(false, "an access while the processor waits");
+        n64_vr4300::Bus::write_line(self.bus, at, address, line)
+    }
+    fn stop_at(&self) -> u64 {
+        self.stop
+    }
+    fn interrupts(&self) -> u8 {
+        self.pins
+    }
+}
+
 // The RSP
 
 impl<P: Parts> Rsp<P> for RealRsp {
+    fn place(&self) -> Option<(u16, u64, bool, u64)> {
+        if self.status.halted {
+            return None;
+        }
+        let registers = self
+            .scalar
+            .r
+            .iter()
+            .fold(0u64, |sum, &r| sum.rotate_left(7) ^ u64::from(r))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        Some((self.scalar.pc, registers, self.dma.is_busy(), self.clock))
+    }
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
         Self::run_to(self, at, bus);
     }

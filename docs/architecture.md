@@ -123,9 +123,30 @@ was taken out loses what it was given after the last time the app wrote it,** as
 
 ## Speed
 
-There is no work on speed yet. The developer program prints how often the processor stops, and for what. With our own program that keeps the
-RSP busy all the time, it stops about 200,000 times in a frame for the RSP, 7 cycles apart. Before the RSP ran late, it was 508,000, 2 cycles
-apart. These are counts with one program, and they say nothing of games.
+**Games wait a lot, and their waits are passed.** In Super Mario 64, Star Fox 64 and GoldenEye 007, 60 to 85% of the processor's cycles in
+the first 600 frames are in loops that do the same again and again, mostly an idle loop of two instructions, until an interrupt comes.
+
+| What is done | Why the output is the same |
+|---|---|
+| **A loop of the processor that waits is passed** (`crates/n64-vr4300/src/wait.rs`). At a branch back, the processor is compared with what it was at the same branch the last time around. If it is the same, the whole rounds that end before the run's limit are added at once | Registers, CP0, CP1, the pipeline, the write buffer and the TLB are compared. A number counts all that this would not show: every use of the bus, CACHE, the TLB's instructions, exceptions and ERET, reads of Count and Random, and changes of the interrupt pins, the timer's interrupt and what MTC0 wrote. The caches only change by the processor itself. So the next round does the same, and Count and Random, which are made from the time and the number of instructions, come out as after each step. The last round before the limit is always run as usual |
+| **While the processor waits, it is not run for the RSP's stops** (`Machine::parked`). The RSP stops the processor wherever it could raise its interrupt or write to the RDP's registers, which is every 8 to 12 cycles while it runs. Then only the RSP comes up to its time | Nothing that the waiting processor sees can change but its interrupt pins. When they change, or anything else happens, the processor first catches up to that time with the pins as they were, as it would have (how a run is cut makes no difference), and then goes on as usual. It is never run past its own timer or a write that waits |
+
+**Checked:** the hashes of the memory, the sound, the state and the picture are the same in each of 600 frames as before, in Super Mario 64
+(USA), Star Fox 64 (USA) and GoldenEye 007 (USA), on the Arc A750 and on llvmpipe, and so is the developer program's result for a sample of
+40 games. Random programs that wait in many ways (idle, on a word in the cache, on Count, on Random, on a word without the cache, with a store, and
+loops that count) end in the same state, also cut at random times and with states saved and loaded. A test runs the console with a processor
+that waits and with one that is run at each stop, and both give the same. `n64emu-dev --exact-waits` runs each step.
+
+**Times,** of `n64emu-dev --frames 600 --gpu Arc` on one computer (the owner's, with an Arc A750), against the build before (main at
+`cb21743`), with the change in user cycles: Super Mario 64 6.7 s to 4.7 s (-29%), Star Fox 64 4.9 s to 2.5 s (-49%), GoldenEye 007 12.5 s to
+6.4 s (-54%). In the app, Super Mario 64's first 900 frames took 14.1 s of the CPU in place of 16.2 s: its frames 600 to 900 are mostly the
+RSP's work, which waits do not change.
+
+**What the developer program counts for this:** `waits` (branches back, rounds that were found to be waits, run and passed), `stops` with how
+many came while the processor waited and how many of these did not run it at all, `rdp` (calls of `commands` and their words, `finish` by who
+needed it, writes, and the RSP's reads of the command interface's registers), and with `--rsp-spins` an estimate of the RSP's cycles in loops.
+In Super Mario 64's first 900 frames, about 9% of the RSP's cycles go around a loop with the same scalar registers, nearly all while its DMA
+runs.
 
 ## The app
 

@@ -498,6 +498,10 @@ impl Vr4300 {
         if let Some(exception) = self.raises_early() {
             return raise(exception);
         }
+        if i.rs() & !1 == 0 && matches!(i.rd(), register::COUNT | register::RANDOM) {
+            // They change with time, so a loop that reads them is no wait ([`crate::wait`]).
+            self.scratch.effects += 1;
+        }
         match i.rs() {
             0 => self.set_loaded(i.rt(), alu::word(self.system(i.rd()))),
             1 => self.set_loaded(i.rt(), self.system(i.rd())),
@@ -519,6 +523,7 @@ impl Vr4300 {
     /// TLBR, TLBWI, TLBWR, TLBP and ERET. Their results are there for the next instruction: **chapter 19 asks for some instructions between
     /// them, and what one in between sees is not known.**
     fn tlb_instruction(&mut self, i: Instruction) -> Outcome {
+        self.scratch.effects += 1;
         let index = self.cop0.index as usize & 31;
         match i.function() {
             0x01 if !self.scratch.probing => {
