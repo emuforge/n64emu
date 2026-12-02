@@ -77,6 +77,7 @@ pub struct Rsp {
     pub(crate) blocks: Blocks,
     pub(crate) mark: Mark,
     pub(crate) recompiler: crate::recompile::Slot,
+    pub(crate) accesses: crate::count::Accesses,
 }
 
 impl Default for Rsp {
@@ -95,6 +96,7 @@ impl Default for Rsp {
             blocks: Blocks::default(),
             mark: Mark::default(),
             recompiler: crate::recompile::Slot::default(),
+            accesses: crate::count::Accesses::default(),
         }
     }
 }
@@ -114,7 +116,8 @@ impl Rsp {
     pub fn reset(&mut self, at: u64) {
         let (exact, plain, epoch) = (self.wait.exact, self.blocks.plain, self.blocks.epoch);
         let recompiler = core::mem::take(&mut self.recompiler);
-        *self = Self { clock: at, recompiler, ..Self::default() };
+        let accesses = self.accesses;
+        *self = Self { clock: at, recompiler, accesses, ..Self::default() };
         self.wait.exact = exact;
         self.blocks.plain = plain;
         // IMEM changed, for a recompiler that stays.

@@ -50,7 +50,7 @@ fn write(call: &mut Call<'_, Front>, register: u64, value: u64) -> u64 {
 /// It spends the node's cycles up to the end of the step, and the rounds that were passed. **If no step may start after that** (the limit
 /// was reached by passing rounds), it asks the unit to stop now, in the delay slot ([`Call::stop_now`]): the state is then left as the
 /// interpreter's is there (the program counter in the delay slot, the target next, the pipeline after the step), and the unit leaves with
-/// [`key::NONE`].
+/// [`Stop::Contact`](n64_jit::Stop::Contact) at [`key::NONE`].
 fn arrive(call: &mut Call<'_, Front>, slot: u64, packed: u64) -> u64 {
     let pending = packed >> 16 & 0xffff;
     let target = (packed & key::PC_MASK) as u16;
@@ -60,6 +60,8 @@ fn arrive(call: &mut Call<'_, Front>, slot: u64, packed: u64) -> u64 {
     let limit = entry + spent + u64::try_from(call.left()).unwrap_or(0);
     let now = entry + spent + pending;
     let rsp = &mut *call.state;
+    // The fields are the state from here; a later end of a block writes its key again.
+    rsp.set_compiled_key(key::NONE);
     key::place(rsp, slot);
     rsp.scalar.next_pc = target;
     rsp.scalar.delay = true;

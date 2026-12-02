@@ -141,6 +141,7 @@ impl Rsp {
             // Without asking, nothing is promised.
             if same && MODE != crate::run::QUIET {
                 let until = bus.dpc_steady_until(wait.dpc_last, read);
+                self.accesses.dpc_asks += 1;
                 (wait.dpc_mask, wait.dpc_until) = (read, until);
                 if covered {
                     steady = until;

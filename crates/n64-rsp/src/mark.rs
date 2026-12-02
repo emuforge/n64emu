@@ -30,6 +30,8 @@ pub(crate) struct Mark {
     vector: Vector,
     /// DMEM's lines as they were at the mark, where `copied` says so.
     dmem: Box<[u8; 4096]>,
+    /// What was counted at the mark.
+    accesses: crate::count::Accesses,
 }
 
 impl Default for Mark {
@@ -44,6 +46,7 @@ impl Default for Mark {
             scalar: Scalar::default(),
             vector: Vector::default(),
             dmem: Box::new([0; 4096]),
+            accesses: crate::count::Accesses::default(),
         }
     }
 }
@@ -83,6 +86,7 @@ impl Rsp {
         mark.pipeline = self.pipeline;
         mark.scalar.clone_from(&self.scalar);
         mark.vector.clone_from(&self.vector);
+        mark.accesses = self.accesses;
     }
 
     /// **Makes the state the same as at the last mark,** as after [`Rsp::run_to`] up to the mark's time, and keeps the mark. It is only
@@ -99,6 +103,7 @@ impl Rsp {
         self.pipeline = mark.pipeline;
         self.scalar.clone_from(&mark.scalar);
         self.vector.clone_from(&mark.vector);
+        self.accesses = mark.accesses;
         let mut copied = core::mem::take(&mut mark.copied);
         while copied != 0 {
             let line = copied.trailing_zeros() as usize * 64;

@@ -8,17 +8,18 @@
 //! - **It leaves only** at the limit, before a step that is the interpreter's (a call of the bus, or what halts: [`crate::plan`]), or for a
 //!   jump to a place that it does not have. The interpreter runs the steps there, with the console, and then calls this again.
 //!
-//! # The dispatcher here is a stand-in
-//! `n64-jit`'s [`n64_jit::Jit::run`], code cache, directory and hot list are signatures that another agent fills now, so this has its
-//! own, small ones, with [`Engine::enter`] and `n64-jit`'s [`Counts`]. It keeps their meanings, so that it can move to `Jit` when that is
-//! there.
+//! # How it runs in the RSP
+//! `n64-rsp` asks [`RspJit`] to run between the steps that call the console ([`Recompiler::run`]); it runs `n64-jit`'s dispatcher
+//! ([`Jit::run`]) with this front end. **The front end has no console** ([`FrontEnd::Host`] is `()`): where the next step would call it,
+//! its [`FrontEnd::interpret`] runs nothing and [`FrontEnd::after_step`] ends the run, and `n64-rsp` runs that step (or block) with the
+//! console. Units leave with the key of where the program goes on written to the state ([`Rsp::compiled_key`]), which is put into the
+//! fields ([`sync`]) before the interpreter or anything else looks at them.
 
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use n64_jit::{
-    CallStats, Calls, Check, Counts, Emit, Engine, Error, FrontEnd, REGIONS, RawRegion, Settings,
-    Source, Stop, Unit,
+    CallStats, Calls, Check, Counts, Emit, Error, FrontEnd, Jit, REGIONS, RawRegion, RunEnd,
+    Settings, Source, Stop,
 };
 use n64_rsp::recompile::Recompiler;
 use n64_rsp::transfer::Memory;
@@ -29,11 +30,26 @@ use crate::{build, calls, key, plan};
 /// The front end: what `n64-jit` needs to know of the RSP.
 pub struct Front {
     calls: Calls<Front>,
+    /// Units are made for lockstep: then all nodes are entries.
+    lockstep: bool,
+    /// The last step of [`FrontEnd::interpret`] could not run, as it calls the console, or the RSP is halted now.
+    stuck: bool,
+    /// IMEM's words, while [`Rsp::code_epoch`] is this.
+    source: Option<(u64, Source)>,
 }
 
-impl Default for Front {
-    fn default() -> Self {
-        Self { calls: Calls::new(&calls::table()) }
+impl Front {
+    fn new(lockstep: bool) -> Self {
+        Self { calls: Calls::new(&calls::table()), lockstep, stuck: false, source: None }
+    }
+}
+
+/// **Puts the key that a unit left with into the fields** (the program counter and the pipeline), if there is one.
+pub fn sync(rsp: &mut Rsp) {
+    let key = rsp.compiled_key();
+    if key != key::NONE {
+        key::place(rsp, key);
+        rsp.set_compiled_key(key::NONE);
     }
 }
 
@@ -161,7 +177,10 @@ impl FrontEnd for Front {
     const NAME: [u8; 4] = *b"RSP ";
 
     fn key(state: &Rsp) -> u64 {
-        key::of(state).unwrap_or(key::NONE)
+        match state.compiled_key() {
+            key::NONE => key::of(state).unwrap_or(key::NONE),
+            key => key,
+        }
     }
 
     fn now(state: &Rsp) -> u64 {
@@ -181,12 +200,29 @@ impl FrontEnd for Front {
         regions
     }
 
-    fn source(&mut self, state: &Rsp, (): &(), _: u64) -> Option<Source> {
-        Some(source_of(&state.imem))
+    /// IMEM's words, if a node can start at the key: not where the first step is the interpreter's.
+    fn source(&mut self, state: &Rsp, (): &(), key: u64) -> Option<Source> {
+        if key == key::NONE || plan::node(&state.imem, key).is_none() {
+            return None;
+        }
+        let epoch = state.code_epoch();
+        match &self.source {
+            Some((known, source)) if *known == epoch => Some(source.clone()),
+            _ => {
+                let source = source_of(&state.imem);
+                self.source = Some((epoch, source.clone()));
+                Some(source)
+            }
+        }
     }
 
-    fn entries(&mut self, _: &Source, wanted: u64) -> Vec<u64> {
-        vec![wanted]
+    /// The wanted key, and in lockstep every node that can be reached from it (as each node leaves there).
+    fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
+        if self.lockstep {
+            plan::unit(&imem_of(source), &[wanted]).nodes.iter().map(|node| node.key).collect()
+        } else {
+            vec![wanted]
+        }
     }
 
     fn build(&mut self, source: &Source, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Error> {
@@ -194,11 +230,21 @@ impl FrontEnd for Front {
         build::unit(&plan, entries, emit)
     }
 
-    /// One step, if it calls no bus: this front end has no console ([`FrontEnd::Host`] is `()`), so the interpreter's steps that call
-    /// it are run by `n64-rsp` itself, around compiled code.
+    /// One step, if it calls no console: this front end has none ([`FrontEnd::Host`] is `()`), so the interpreter's steps that call it are
+    /// run by `n64-rsp` itself, after the run ([`FrontEnd::after_step`] ends it).
     fn interpret(&mut self, state: &mut Rsp, (): &mut ()) {
+        sync(state);
+        // Compiled code may have run since the interpreter left a block.
+        state.leave_block();
+        let (clock, pc) = (state.clock, state.scalar.pc);
         let mut refuse = Refuse::default();
         state.run_to_call(state.clock, &mut refuse);
+        // A step that halted (BREAK, or MTC0 to SP_STATUS without the interrupt) ends the run too: nothing runs while halted.
+        self.stuck = (state.clock, state.scalar.pc) == (clock, pc) || state.status.halted;
+    }
+
+    fn after_step(&mut self, _: &Rsp, (): &(), limit: u64) -> Option<u64> {
+        (!self.stuck).then_some(limit)
     }
 
     fn calls(&self) -> &Calls<Self> {
@@ -212,9 +258,14 @@ impl FrontEnd for Front {
             return Ok(());
         }
         let mut reference = before.clone();
+        sync(&mut reference);
         reference.set_exact_waits(true);
         let mut refuse = Refuse::default();
-        reference.run_to(before.clock + cycles - 1, &mut refuse);
+        // Up to just before the time, and not to a DMA row's end at it, which `run_to` would do: compiled code stops before that.
+        let reached = reference.run_to_call(before.clock + cycles - 1, &mut refuse);
+        let mut after = after.clone();
+        sync(&mut after);
+        let after = &after;
         let mut why = difference(&reference, after).unwrap_or_default();
         if refuse.called {
             why.push_str(" (the interpreter called the bus)");
@@ -227,80 +278,48 @@ impl FrontEnd for Front {
             Ok(())
         } else {
             let (pc, _) = key::decode(Self::key(before));
-            Err(format!("from {pc:03x} at {} for {cycles} cycles:{why}", before.clock))
+            let words: Vec<String> = (0..6)
+                .map(|n| {
+                    let at = usize::from((pc & 0xffc) + 4 * n) & 0xffc;
+                    let word = u32::from_be_bytes([before.imem[at], before.imem[at + 1], before.imem[at + 2], before.imem[at + 3]]);
+                    format!("{:?}:{word:08x}", n64_rsp::decode::decode(word).op)
+                })
+                .collect();
+            Err(format!("from {pc:03x} at {} (dma due {}, reached {reached}, halted {}, delay {}, pipeline {:?}) for {cycles} cycles [{}]:{why}", before.clock, before.dma.due, reference.status.halted, reference.scalar.delay, reference.pipeline, words.join(" ")))
         }
     }
 }
 
 /// What can be chosen for [`RspJit`]: developers' settings, which change the speed and never what comes out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// [`Check::Lockstep`]: every node leaves at its end, and is compared with the interpreter ([`FrontEnd::compare`]). Loops that wait run
-    /// each round then. Slow.
+    /// each round then, in compiled code and in the interpreter. Slow.
     pub check: Check,
     /// Cranelift checks each unit's IR.
     pub verify: bool,
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Self { check: Check::Off, verify: false }
-    }
-}
-
-/// An entry of a unit: its number, and [`plan::Node::before_last`] of its node.
-#[derive(Clone, Copy, Debug)]
-struct Entry {
-    number: u32,
-    before_last: u32,
-}
-
-/// What is kept for one microcode.
-struct Microcode {
-    source: Source,
-    imem: Box<Memory>,
-    /// The keys of its unit's entries, in their order, and those that wait to be added.
-    keys: Vec<u64>,
-    unit: Option<Unit>,
-    entries: HashMap<u64, Entry>,
-    /// Every node of the unit, by key, with its [`plan::Node::before_last`].
-    nodes: HashMap<u64, u32>,
-    /// The keys whose first step is the interpreter's.
-    interpreter: HashSet<u64>,
-}
-
-/// More counters than [`Counts`] has, for the RSP.
+/// More counters than `n64-jit`'s [`Counts`] has, for the RSP.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct More {
-    /// The calls of `n64-rsp`'s `run_to` (and the others) while a program ran, with the cycles that each ran: how the console calls the
+    /// The calls of `n64-rsp`'s `run_to` (and the others) in which a program ran, with the RSP's cycles in each: how the console calls the
     /// RSP.
     pub calls: CallStats,
     /// Calls of [`Recompiler::run`] from `n64-rsp`.
     pub asked: u64,
-    /// The program was in a delay slot or at a place without a key.
-    pub no_key: u64,
-    /// The next step was the interpreter's (a call of the bus, or what halts).
-    pub interpreter: u64,
-    /// Too little time was left for the next node: the interpreter ran its steps.
-    pub short: u64,
-    /// Microcodes that were seen.
-    pub microcodes: u64,
-    /// Entries that were added to a unit that was already made.
-    pub entries_added: u64,
-    /// Units that were left at a contact by a call ([`calls::ARRIVE`]).
+    /// Those that ran nothing: the next step was the interpreter's.
+    pub declined: u64,
+    /// Units that a call stopped in a delay slot ([`calls::ARRIVE`]).
     pub stopped_in_slot: u64,
+    /// Times that IMEM may have changed while a program ran, so that the directory was forgotten.
+    pub code_changes: u64,
 }
 
 /// **The RSP's recompiler,** which `n64-rsp` runs between the steps that call the console ([`Rsp::set_recompiler`]).
 pub struct RspJit {
-    front: Front,
-    engine: Engine,
-    options: Options,
-    microcodes: Vec<Microcode>,
-    by_bucket: HashMap<u64, Vec<usize>>,
-    current: Option<usize>,
+    jit: Jit<Front>,
     epoch: Option<u64>,
-    counts: Counts,
     more: More,
     /// Why it stopped: a difference that lockstep found, or a fault. Then it runs nothing more.
     failed: Option<String>,
@@ -308,7 +327,7 @@ pub struct RspJit {
 
 impl std::fmt::Debug for RspJit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RspJit").field("counts", &self.counts).field("more", &self.more).finish_non_exhaustive()
+        f.debug_struct("RspJit").field("jit", &self.jit).field("more", &self.more).finish_non_exhaustive()
     }
 }
 
@@ -319,24 +338,14 @@ impl RspJit {
     /// Cranelift does not support the host, or there is no memory that can be run.
     pub fn new(options: Options) -> Result<Self, Error> {
         let settings = Settings { verify: options.verify, ..Settings::default() };
-        Ok(Self {
-            front: Front::default(),
-            engine: Engine::new(settings)?,
-            options,
-            microcodes: Vec::new(),
-            by_bucket: HashMap::new(),
-            current: None,
-            epoch: None,
-            counts: Counts::default(),
-            more: More::default(),
-            failed: None,
-        })
+        let front = Front::new(options.check == Check::Lockstep);
+        Ok(Self { jit: Jit::new(front, settings, options.check)?, epoch: None, more: More::default(), failed: None })
     }
 
     /// What it did, in `n64-jit`'s counters.
     #[must_use]
     pub fn counts(&self) -> Counts {
-        Counts { code_bytes: self.engine.code_bytes() as u64, ..self.counts }
+        self.jit.counts()
     }
 
     /// What else it counted.
@@ -351,97 +360,6 @@ impl RspJit {
         self.failed.as_deref()
     }
 
-    /// Finds the microcode that is in IMEM now, by all of its words.
-    fn find(&mut self, rsp: &Rsp) {
-        let source = source_of(&rsp.imem);
-        let bucket = source.bucket();
-        let found = self.by_bucket.get(&bucket).and_then(|candidates| {
-            candidates.iter().copied().find(|&n| self.microcodes[n].source == source)
-        });
-        let index = found.unwrap_or_else(|| {
-            let imem = Box::new(*rsp.imem);
-            self.microcodes.push(Microcode {
-                source,
-                imem,
-                keys: Vec::new(),
-                unit: None,
-                entries: HashMap::new(),
-                nodes: HashMap::new(),
-                interpreter: HashSet::new(),
-            });
-            self.more.microcodes += 1;
-            let index = self.microcodes.len() - 1;
-            self.by_bucket.entry(bucket).or_default().push(index);
-            index
-        });
-        if found.is_some() && self.current != Some(index) && self.microcodes[index].unit.is_some() {
-            self.counts.found_again += 1;
-        }
-        self.current = Some(index);
-    }
-
-    /// Makes the microcode's unit again, with all of its keys as entries (in lockstep, every node is one).
-    fn compile(&mut self, index: usize) -> Result<(), Error> {
-        let started = std::time::Instant::now();
-        let lockstep = self.options.check == Check::Lockstep;
-        let microcode = &mut self.microcodes[index];
-        let plan = plan::unit(&microcode.imem, &microcode.keys);
-        let entries: Vec<u64> = if lockstep {
-            plan.nodes.iter().map(|node| node.key).collect()
-        } else {
-            microcode.keys.iter().copied().filter(|key| plan.by_key.contains_key(key)).collect()
-        };
-        let unit = self.engine.compile::<Front>(
-            u32::try_from(entries.len()).unwrap_or(u32::MAX),
-            lockstep,
-            |emit| build::unit(&plan, &entries, emit),
-        )?;
-        microcode.unit = Some(unit);
-        microcode.entries = entries
-            .iter()
-            .enumerate()
-            .map(|(number, &key)| {
-                let before_last = plan.nodes[plan.by_key[&key]].before_last();
-                (key, Entry { number: number as u32, before_last })
-            })
-            .collect();
-        microcode.nodes = plan.nodes.iter().map(|node| (node.key, node.before_last())).collect();
-        microcode.interpreter.extend(plan.interpreter.iter().copied());
-        self.counts.compiled_in_play += 1;
-        self.counts.compile_nanos += started.elapsed().as_nanos() as u64;
-        Ok(())
-    }
-
-    /// The entry for a key that the unit does not have: none if the interpreter runs there, or the unit made again with it.
-    fn miss(&mut self, index: usize, key: u64, left: u64) -> Option<Entry> {
-        let microcode = &mut self.microcodes[index];
-        if microcode.interpreter.contains(&key) {
-            self.more.interpreter += 1;
-            return None;
-        }
-        // A node of the unit that is no entry: it was only left for the time.
-        if let Some(&before_last) = microcode.nodes.get(&key)
-            && left <= u64::from(before_last)
-        {
-            self.more.short += 1;
-            return None;
-        }
-        if plan::node(&microcode.imem, key).is_none() {
-            microcode.interpreter.insert(key);
-            self.more.interpreter += 1;
-            return None;
-        }
-        if microcode.unit.is_some() {
-            self.more.entries_added += 1;
-        }
-        microcode.keys.push(key);
-        if let Err(error) = self.compile(index) {
-            self.failed = Some(format!("compiling: {error}"));
-            return None;
-        }
-        self.microcodes[index].entries.get(&key).copied()
-    }
-
     /// The text of [`Recompiler::report`].
     fn text(&self) -> String {
         let counts = self.counts();
@@ -453,13 +371,13 @@ impl RspJit {
                 .iter()
                 .enumerate()
                 .filter(|&(_, &n)| n > 0)
-                .map(|(bucket, n)| format!("<2^{bucket}:{n}"))
+                .map(|(bucket, n)| format!("{}:{n}", if bucket == 0 { 0 } else { 1u64 << (bucket - 1) }))
                 .collect::<Vec<_>>()
                 .join(" ")
         };
         let _ = writeln!(
             text,
-            "rsp_jit calls {} cycles {} per_call {:.1} [{}]",
+            "rsp_jit calls {} cycles {} per_call {:.1} by_length [{}]",
             more.calls.calls,
             more.calls.cycles,
             more.calls.mean(),
@@ -467,32 +385,37 @@ impl RspJit {
         );
         let _ = writeln!(
             text,
-            "rsp_jit runs {} compiled_cycles {} per_run {:.1} entered {} [{}]",
+            "rsp_jit asked {} declined {} runs {} run_cycles {} per_run {:.1} by_length [{}]",
+            more.asked,
+            more.declined,
             counts.runs,
-            counts.compiled_cycles,
+            counts.run_cycles.cycles,
             counts.run_cycles.mean(),
-            counts.entries,
             histogram(&counts.run_cycles)
         );
         let _ = writeln!(
             text,
-            "rsp_jit interpreted_cycles {} asked {} no_key {} interpreter {} short {} stops limit {} leave {} contact {}",
-            more.calls.cycles.saturating_sub(counts.compiled_cycles),
-            more.asked,
-            more.no_key,
-            more.interpreter,
-            more.short,
+            "rsp_jit entered {} compiled_cycles {} interpreted_in_runs {} interpreted_outside {} stops limit {} leave {} contact {} fallback {} not_compiled_steps {} limit_steps {} fallbacks {} stopped_in_slot {}",
+            counts.entries,
+            counts.compiled_cycles,
+            counts.interpreted_cycles,
+            more.calls.cycles.saturating_sub(counts.compiled_cycles + counts.interpreted_cycles),
             counts.stops[Stop::Limit as usize],
             counts.stops[Stop::Leave as usize],
             counts.stops[Stop::Contact as usize],
+            counts.stops[Stop::Fallback as usize],
+            counts.not_compiled,
+            counts.limit_steps,
+            counts.fallbacks,
+            more.stopped_in_slot,
         );
         let _ = writeln!(
             text,
-            "rsp_jit microcodes {} units_compiled {} entries_added {} found_again {} compile_ms {:.1} code_bytes {} compared {}",
-            more.microcodes,
+            "rsp_jit units_compiled_in_play {} at_start {} found_again {} code_changes {} compile_ms {:.1} code_bytes {} compared {}",
             counts.compiled_in_play,
-            more.entries_added,
+            counts.compiled_at_start,
             counts.found_again,
+            more.code_changes,
             counts.compile_nanos as f64 / 1e6,
             counts.code_bytes,
             counts.compared,
@@ -510,71 +433,28 @@ impl Recompiler for RspJit {
         if self.failed.is_some() {
             return false;
         }
-        let lockstep = self.options.check == Check::Lockstep;
-        if lockstep {
+        if self.jit.check() == Check::Lockstep {
             rsp.set_exact_waits(true);
         }
+        // IMEM may have changed: keys are found again, by IMEM's words.
         if self.epoch != Some(rsp.code_epoch()) {
-            self.find(rsp);
+            if self.epoch.is_some() {
+                self.more.code_changes += 1;
+            }
+            self.jit.forget();
             self.epoch = Some(rsp.code_epoch());
         }
-        let Some(index) = self.current else { return false };
         let start = rsp.clock;
-        let mut ran = false;
-        while rsp.clock < limit {
-            let Some(key) = key::of(rsp) else {
-                self.more.no_key += 1;
-                break;
-            };
-            let left = limit - rsp.clock;
-            let entry = match self.microcodes[index].entries.get(&key) {
-                Some(&entry) => entry,
-                None => match self.miss(index, key, left) {
-                    Some(entry) => entry,
-                    None => break,
-                },
-            };
-            if left <= u64::from(entry.before_last) {
-                self.more.short += 1;
-                break;
-            }
-            let Some(unit) = self.microcodes[index].unit else { break };
-            let before = lockstep.then(|| rsp.clone());
-            let calls = self.front.calls();
-            let exit = self.engine.enter::<Front>(
-                unit,
-                entry.number,
-                rsp,
-                &mut (),
-                calls,
-                i64::try_from(left).unwrap_or(i64::MAX),
-            );
-            rsp.clock += exit.cycles;
-            if exit.stop == Stop::Contact {
-                self.more.stopped_in_slot += 1;
-            } else {
-                key::place(rsp, exit.next);
-            }
-            self.counts.entries += 1;
-            self.counts.compiled_cycles += exit.cycles;
-            self.counts.stops[exit.stop as usize] += 1;
-            if let Some(before) = before {
-                self.counts.compared += 1;
-                if let Err(why) = self.front.compare(&before, rsp, &mut (), exit.cycles) {
-                    self.failed = Some(format!("lockstep: {why}"));
-                    break;
-                }
-            }
-            ran |= exit.cycles > 0;
-            if exit.stop != Stop::Leave || exit.cycles == 0 {
-                break;
-            }
+        let end = self.jit.run(rsp, &mut (), limit);
+        sync(rsp);
+        match end {
+            RunEnd::Limit | RunEnd::Contact => {}
+            RunEnd::Differs(why) => self.failed = Some(format!("lockstep: {why}")),
+            RunEnd::Failed(error) => self.failed = Some(format!("{error}")),
         }
-        if ran {
-            self.counts.runs += 1;
-            self.counts.run_cycles.add(rsp.clock - start);
-        } else {
-            self.counts.fallbacks += 1;
+        let ran = rsp.clock != start;
+        if !ran {
+            self.more.declined += 1;
         }
         ran
     }

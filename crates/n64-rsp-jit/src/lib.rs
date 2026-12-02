@@ -19,4 +19,4 @@ pub mod key;
 pub mod plan;
 mod vector;
 
-pub use front::{Front, More, Options, RspJit, difference};
+pub use front::{Front, More, Options, RspJit, difference, sync};

@@ -3,14 +3,15 @@
 //! interpreter for that one instruction ([`calls::EXECUTE`]).
 //!
 //! # A node
-//! - **Its head** checks the time: if no more than [`Node::before_last`] cycles are left, a step of it would start at or after the limit,
-//!   so the unit leaves there ([`Stop::Leave`]) and the interpreter runs the steps that are left, each exactly. Otherwise all of its steps
-//!   run.
+//! - **Its head** checks the time ([`Emit::begin_block`]): if no more than [`Node::before_last`] cycles are left, a step of it would start
+//!   at or after the limit, so the unit leaves there ([`Stop::Limit`]) and the interpreter runs the steps that are left, each exactly.
+//!   Otherwise all of its steps run.
 //! - **Its body:** the steps, with the registers that they use in Cranelift's variables ([`Cache`]): each is read from the state once, and
 //!   written back once, at the node's end and before a call that reads it. The vector unit is `i16x8`.
 //! - **Its end** writes back what changed, adds the count of instructions for loops that wait, and ends the block for `n64-jit`
 //!   ([`Emit::end_block`]) with the node's cycles, known when compiling: it goes on in the next node of the unit, or leaves with the key of
-//!   where the program goes on. **The program counter and pipeline are never written:** the key has them.
+//!   where the program goes on. **The program counter and pipeline are not written:** the key has them, and is written to the state
+//!   ([`Rsp::compiled_key`]), from which Rust puts them into their fields.
 //! - **A branch back that is taken** calls the interpreter's check for loops that wait first ([`calls::ARRIVE`]).
 //! - **A jump to an address in a register** goes on in a node of the unit that starts there with the same pipeline, through a table, or
 //!   leaves.
@@ -205,6 +206,18 @@ impl<'a> Gen<'_, 'a> {
         self.flush();
         let unseen = self.c.unseen;
         self.c = Cache { unseen, ..Cache::default() };
+    }
+
+    /// Writes where the program goes on when the unit leaves at the end of this block ([`Rsp::compiled_key`]): `n64-jit` wants the state's
+    /// key current at every exit.
+    fn store_key(&mut self, key: Value) {
+        self.e.store_state(Rsp::offsets().key, key);
+    }
+
+    /// The same, for a key known when compiling.
+    fn store_key_at(&mut self, key: u64) {
+        let key = self.u64(key);
+        self.store_key(key);
     }
 
     /// Adds the instructions with `UNSEEN` to the state's count.
@@ -566,6 +579,7 @@ fn tail(g: &mut Gen<'_, '_>, end: &Ending<'_>, taken: bool, spent: u32, dynamic:
     if !taken {
         let Some(next) = key::encode(slot.next_pc(), &slot.after) else { return };
         let then = end.head(next);
+        g.store_key_at(next);
         g.e.end_block(cycles, next, then);
         return;
     }
@@ -573,6 +587,7 @@ fn tail(g: &mut Gen<'_, '_>, end: &Ending<'_>, taken: bool, spent: u32, dynamic:
         (Target::Known(target), _) => {
             let Some(next) = key::encode(target, &slot.after.jumped(target)) else { return };
             let then = end.head(next);
+            g.store_key_at(next);
             g.e.end_block(cycles, next, then);
         }
         (Target::Register, Some(target)) => {
@@ -583,6 +598,7 @@ fn tail(g: &mut Gen<'_, '_>, end: &Ending<'_>, taken: bool, spent: u32, dynamic:
             let table = g.b().create_block();
             let variable = g.target;
             g.b().def_var(variable, target);
+            g.store_key(next);
             g.e.end_block_to(cycles, next, Some(table));
             g.b().switch_to_block(table);
             let target = g.b().use_var(variable);
@@ -634,14 +650,8 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
     let node = &plan.nodes[n];
     let end = Ending { plan, heads, node };
     g.b().switch_to_block(heads[n]);
-    let left = g.e.left();
-    let enough =
-        g.b().ins().icmp_imm(IntCC::SignedGreaterThan, left, i64::from(node.before_last()));
-    let (body, out) = (g.b().create_block(), g.b().create_block());
-    g.b().ins().brif(enough, body, &[], out, &[]);
-    g.b().switch_to_block(out);
-    g.e.exit_at(Stop::Leave, node.key);
-    g.b().switch_to_block(body);
+    // A step of the node would start at or after the limit: the interpreter runs the rest, step by step.
+    g.e.begin_block(node.before_last() + 1, node.key);
     g.c = Cache::default();
     match node.end {
         End::Fall(next) => {
@@ -651,9 +661,10 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             g.flush();
             g.sync_unseen();
             let then = end.head(next);
+            g.store_key_at(next);
             g.e.end_block(node.cycles(), next, then);
         }
-        End::Branch { target, always } => {
+        End::Branch { target, .. } => {
             let steps = node.steps.len();
             for step in &node.steps[..steps - 2] {
                 g.step(step);
@@ -676,15 +687,18 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             g.c.unseen += step.unseen;
             let saved = g.c;
             // The taken way.
-            let (taken_block, not_taken_block) = (g.b().create_block(), g.b().create_block());
-            match taken {
+            let taken_block = g.b().create_block();
+            let not_taken_block = match taken {
                 Some(taken) => {
+                    let not_taken_block = g.b().create_block();
                     g.b().ins().brif(taken, taken_block, &[], not_taken_block, &[]);
+                    Some(not_taken_block)
                 }
                 None => {
                     g.b().ins().jump(taken_block, &[]);
+                    None
                 }
-            }
+            };
             g.b().switch_to_block(taken_block);
             match (target, dynamic) {
                 (Target::Known(to), _) if to < slot.pc => {
@@ -704,23 +718,20 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
                     g.b().switch_to_block(plain);
                     tail(g, &end, true, 0, Some(to));
                 }
-                (Target::Register, None) => {
-                    g.e.exit_at(Stop::Leave, node.key);
-                }
+                // A jump in a register always has its target.
+                (Target::Register, None) => g.e.exit_at(Stop::Fallback, node.key),
             }
             g.c = saved;
-            g.b().switch_to_block(not_taken_block);
-            if always {
-                // Never reached; it still has to end.
-                g.e.exit_at(Stop::Leave, node.key);
-            } else {
+            if let Some(not_taken_block) = not_taken_block {
+                g.b().switch_to_block(not_taken_block);
                 tail(g, &end, false, 0, None);
             }
         }
     }
 }
 
-/// **Makes a unit's function** from its plan, with one entry for each key of `entries`. An entry that has no node leaves at once.
+/// **Makes a unit's function** from its plan, with one entry for each key of `entries`. An entry that has no node is the interpreter's
+/// ([`Stop::Fallback`]).
 ///
 /// # Errors
 /// None of its own: `n64-jit` checks the IR.
@@ -733,7 +744,8 @@ pub fn unit(plan: &Plan, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Err
             Some(&n) => {
                 emit.builder().ins().jump(heads[n], &[]);
             }
-            None => emit.exit_at(Stop::Leave, key),
+            // The interpreter runs a key without a node.
+            None => emit.exit_at(Stop::Fallback, key),
         }
     }
     let target = emit.builder().declare_var(I32);

@@ -1,0 +1,207 @@
+//! **The recompiler against the interpreter,** on random programs: in lockstep (every node compared with the interpreter from the same
+//! state), and in whole runs (the same state and the same calls of the console after each piece, with the console's accesses, leads that
+//! are taken back, and runs up to a signal).
+
+#[path = "../../n64-rsp/tests/common/mod.rs"]
+mod common;
+
+use common::*;
+use n64_jit::Check;
+use n64_rsp::Rsp;
+use n64_rsp::decode::{BRANCH, decode};
+use n64_rsp_jit::{Options, RspJit};
+
+/// A program of any instructions, mostly those that compiled code runs, with short jumps and loops. `seen` is how many in 1,000 call the
+/// console or halt.
+fn program(random: &mut Random, seen: u32) -> Vec<u32> {
+    let mut program: Vec<u32> = (0..1024)
+        .map(|n| {
+            let any = random.next();
+            let near = random.below(24) as i32 - 12;
+            if random.below(1000) < seen {
+                return match random.below(5) {
+                    0 => BREAK,
+                    1 => mtc0(any & 31, 4),
+                    2 => mtc0(any & 31, [2, 3][random.below(2) as usize]),
+                    3 => mtc0(any & 31, 8 + any % 8),
+                    _ => mfc0(any & 31, 8 + (any >> 8 & 7)),
+                };
+            }
+            match random.below(24) {
+                0 => bne(any & 31, any >> 8 & 31, near),
+                1 => beq(any & 31, any >> 8 & 31, near),
+                2 => j((4 * n + 4 * near) as u32 & 0xfff),
+                3 if random.below(4) == 0 => jr(any & 31),
+                4 => jal((4 * n + 4 * near) as u32 & 0xffc),
+                5 => addiu(any & 31, any >> 8 & 31, near),
+                6 => ori(any & 31, 0, any as i32 >> 8 & 0x1fff),
+                7 => lw(any & 31, any as i32 >> 8 & 0xfff, 0),
+                8 => sw(any & 31, any as i32 >> 8 & 0xfff, 0),
+                9 => immediate([0x20, 0x21, 0x24, 0x25, 0x28, 0x29][random.below(6) as usize], any & 31, any >> 8 & 31, any as i32 >> 16),
+                10 => special([0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2a, 0x2b, 0x05][random.below(15) as usize] | (any >> 20 & 31) << 6, any & 31, any >> 8 & 31, any >> 13 & 31),
+                11 => immediate([0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x06, 0x07][random.below(7) as usize], any & 31, any >> 8 & 31, any as i32 >> 16),
+                12 => immediate(0x01, [0, 1, 0x10, 0x11][random.below(4) as usize], any >> 8 & 31, near),
+                13 => lwc2(any & 15, any >> 8 & 31, any >> 13 & 15, near, 0),
+                14 => swc2(any & 15, any >> 8 & 31, any >> 13 & 15, near, 0),
+                15 => move2(any >> 8 & 6, any & 31, any >> 13 & 31, any >> 18 & 15),
+                16 => mfc0(any & 31, any >> 8 & 7),
+                17 => mtc0(any & 31, [0, 1, 5, 6, 7][random.below(5) as usize]),
+                _ => vector(any & 63, any >> 6 & 31, any >> 11 & 31, any >> 16 & 31, any >> 28),
+            }
+        })
+        .collect();
+    // Some loops that wait: a branch back to itself with a NOP, around a load.
+    for _ in 0..random.below(4) {
+        let at = random.below(1000) as usize;
+        program[at] = lw(1, 0x100, 0);
+        program[at + 1] = beq(1, 1, -2);
+        program[at + 2] = NOP;
+    }
+    let jumps = |word: u32| decode(word).has(BRANCH);
+    for n in 0..1024 {
+        if jumps(program[n]) && jumps(program[(n + 1) % 1024]) && random.below(4) != 0 {
+            program[(n + 1) % 1024] = NOP;
+        }
+    }
+    program
+}
+
+/// An RSP with a random program and registers that has just started, at time 10.
+fn start(random: &mut Random, seen: u32) -> (Rsp, Console) {
+    let (mut rsp, mut console) = (Rsp::new(), Console::default());
+    load(&mut rsp, &mut console, 0, &program(random, seen));
+    for byte in rsp.dmem.iter_mut() {
+        *byte = random.next() as u8;
+    }
+    for register in &mut rsp.scalar.r[1..] {
+        *register = random.next() >> random.below(24);
+    }
+    for register in &mut rsp.vector.r {
+        register.0 = random.lanes();
+    }
+    for flags in [&mut rsp.vector.carry, &mut rsp.vector.unequal, &mut rsp.vector.compare] {
+        flags.0 = core::array::from_fn(|_| if random.below(2) == 0 { 0 } else { 0xffff });
+    }
+    rsp.forget_code();
+    console.time = [None, Some(0), Some(70)][random.below(3) as usize];
+    rsp.write(0, PC, random.next() & 0xffc, &mut console);
+    rsp.write(10, STATUS, 1 | [0, 1 << 8][random.below(2) as usize], &mut console);
+    (rsp, console)
+}
+
+/// Something that the processor does.
+fn access(rsp: &mut Rsp, console: &mut Console, at: u64, kind: u32, value: u32) -> u32 {
+    match kind % 10 {
+        0 => rsp.write(at, STATUS, value & 0x1ff_fffc | 1, console),
+        1 => rsp.write(at, PC, value & 0xffc, console),
+        2 => rsp.write(at, IMEM + (value & 0xffc), value.rotate_left(9), console),
+        3 => rsp.write(at, DMEM + (value & 0xffc), value.rotate_left(9), console),
+        4 => rsp.write(at, DMA_READ, value & 0xff00_70ff, console),
+        5 => return rsp.read(at, SEMAPHORE, console),
+        6 => return rsp.read(at, DMEM + (value & 0xffc), console),
+        _ => rsp.write(at, STATUS, 1, console),
+    }
+    0
+}
+
+/// The recompiler, with these checks.
+fn recompiler(check: Check) -> Box<RspJit> {
+    Box::new(RspJit::new(Options { check, verify: true }).expect("a host that Cranelift supports"))
+}
+
+/// The numbers of the report's line that starts with `rsp_jit WORD`, after it.
+fn reported(rsp: &Rsp, word: &str) -> u64 {
+    let report = rsp.recompiler_report().unwrap_or_default();
+    assert!(!report.contains("FAILED"), "{report}");
+    let words: Vec<&str> = report.split_whitespace().collect();
+    words.iter().position(|&w| w == word).and_then(|at| words[at + 1].parse().ok()).unwrap_or(0)
+}
+
+#[test]
+fn every_node_of_compiled_code_leaves_the_state_as_the_interpreter_does() {
+    let mut random = Random::new(11);
+    let mut compared = 0;
+    for round in 0..60 {
+        let (mut rsp, mut console) = start(&mut random, [0, 5, 40][round % 3]);
+        rsp.set_recompiler(Some(recompiler(Check::Lockstep)));
+        let mut at = 10;
+        for _ in 0..random.below(12) + 1 {
+            at += u64::from(random.below(400));
+            rsp.run_to(at, &mut console);
+            let (kind, value) = (random.next(), random.next());
+            access(&mut rsp, &mut console, at, kind, value);
+        }
+        compared += reported(&rsp, "compared");
+    }
+    assert!(compared > 10_000, "only {compared} nodes were compared");
+}
+
+#[test]
+fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces() {
+    let mut random = Random::new(12);
+    let mut compiled = 0;
+    for round in 0..120 {
+        let (mut plain, mut console) = start(&mut random, [0, 5, 40][round % 3]);
+        let (mut fast, mut other) = (plain.clone(), console.clone());
+        fast.set_recompiler(Some(recompiler(Check::Off)));
+        let mut at = 10;
+        for _ in 0..random.below(20) + 1 {
+            match random.below(4) {
+                // A lead that is taken back, as the console's.
+                0 => {
+                    for rsp in [&mut plain, &mut fast] {
+                        rsp.mark();
+                    }
+                    let to = at + u64::from(random.below(500));
+                    assert_eq!(plain.run_to_call(to, &mut console), fast.run_to_call(to, &mut other));
+                    assert!(plain == fast, "after a lead in round {round}");
+                    if random.below(2) == 0 {
+                        assert_eq!(plain.rewind(), fast.rewind());
+                        assert!(plain == fast, "after a rewind in round {round}");
+                    } else {
+                        at = at.max(plain.clock.saturating_sub(1));
+                    }
+                }
+                1 => {
+                    let to = at + u64::from(random.below(800));
+                    let reached = plain.run_to_signal(to, &mut console);
+                    assert_eq!(reached, fast.run_to_signal(to, &mut other));
+                    at = at.max(reached);
+                }
+                _ => {
+                    at += u64::from(random.below(300));
+                    plain.run_to(at, &mut console);
+                    fast.run_to(at, &mut other);
+                }
+            }
+            assert!(plain == fast, "round {round} at {at}: {:?} {:?} {:?} at {:03x}: {:08x?}", plain.status, fast.status, n64_rsp_jit::difference(&plain, &fast), plain.scalar.pc, (0..6).map(|n| { let a = usize::from(plain.scalar.pc & 0xffc) + 4 * n - 8; u32::from_be_bytes(plain.imem[a..a + 4].try_into().unwrap()) }).collect::<Vec<_>>());
+            assert_eq!(console, other, "round {round} at {at}");
+            assert_eq!(plain.next_event(), fast.next_event());
+            if random.below(3) == 0 {
+                let (kind, value) = (random.next(), random.next());
+                let read = access(&mut plain, &mut console, at, kind, value);
+                assert_eq!(read, access(&mut fast, &mut other, at, kind, value));
+            }
+        }
+        compiled += reported(&fast, "compiled_cycles");
+    }
+    assert!(compiled > 50_000, "only {compiled} cycles ran in compiled code");
+}
+
+#[test]
+fn a_microcode_that_comes_back_finds_its_unit_again() {
+    let (mut rsp, mut console) = (Rsp::new(), Console::default());
+    rsp.set_recompiler(Some(recompiler(Check::Off)));
+    // A loop, and other code, and the loop again, each from a reset.
+    let looping = [addiu(1, 1, 1), j(0), NOP];
+    let other = [addiu(2, 2, 1), addiu(2, 2, 1), BREAK];
+    for (n, program) in [&looping[..], &other[..], &looping[..]].into_iter().enumerate() {
+        let at = 1000 * n as u64 + 1;
+        rsp.reset(at);
+        load(&mut rsp, &mut console, at, program);
+        rsp.write(at, STATUS, 1, &mut console);
+        rsp.run_to(at + 900, &mut console);
+    }
+    assert_eq!(reported(&rsp, "found_again"), 1, "{}", rsp.recompiler_report().unwrap_or_default());
+    assert!(reported(&rsp, "compiled_cycles") > 1000);
+}

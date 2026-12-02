@@ -70,6 +70,8 @@ pub(crate) struct Blocks {
     generation: u32,
     /// It goes on whenever IMEM may have changed, and never wraps: [`Rsp::code_epoch`].
     pub(crate) epoch: u64,
+    /// A recompiler's key: [`Rsp::compiled_key`].
+    pub(crate) key: u64,
     /// Each step runs in the plain way, for comparing.
     pub(crate) plain: bool,
     /// Where a block was left before its end, as the time was up: the address, the step in [`Blocks::steps`] that comes next, and
@@ -87,16 +89,18 @@ impl Default for Blocks {
             used: 0,
             generation: 1,
             epoch: 0,
+            key: u64::MAX,
             plain: false,
             resume: None,
         }
     }
 }
 
-/// A copy has none of them, as they can always be found again.
+/// A copy has none of them, as they can always be found again. It keeps a recompiler's key ([`Rsp::compiled_key`]), which says where
+/// the program is while compiled code has it.
 impl Clone for Blocks {
     fn clone(&self) -> Self {
-        Self { plain: self.plain, ..Self::default() }
+        Self { plain: self.plain, key: self.key, ..Self::default() }
     }
 }
 

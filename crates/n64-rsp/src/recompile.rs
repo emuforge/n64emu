@@ -149,6 +149,8 @@ pub struct Offsets {
     /// The lines of DMEM that a mark has copied, one bit for each 64 bytes (`u64`): before a store to a line whose bit is not set,
     /// [`Rsp::store_follows`] has to be called.
     pub copied: usize,
+    /// Where a recompiler writes the key of where the program goes on when its code leaves (`u64`, [`Rsp::compiled_key`]).
+    pub key: usize,
 }
 
 impl Rsp {
@@ -160,7 +162,7 @@ impl Rsp {
     /// For developers: what the recompiler did ([`Recompiler::report`]), if there is one.
     #[must_use]
     pub fn recompiler_report(&self) -> Option<String> {
-        self.recompiler.0.as_ref().map(|recompiler| recompiler.report())
+        self.recompiler.0.as_ref().map(|recompiler| recompiler.report() + &self.accesses.report())
     }
 
     /// For a recompiler: does what one instruction does that calls no [`Bus`](crate::Bus) and is no branch, as the interpreter does,
@@ -215,6 +217,7 @@ impl Rsp {
                 + core::mem::offset_of!(crate::wait::Wait, unseen),
             copied: core::mem::offset_of!(Rsp, mark)
                 + core::mem::offset_of!(crate::mark::Mark, copied),
+            key: core::mem::offset_of!(Rsp, blocks) + core::mem::offset_of!(crate::block::Blocks, key),
         }
     }
 
@@ -223,6 +226,25 @@ impl Rsp {
     #[must_use]
     pub fn code_epoch(&self) -> u64 {
         self.blocks.epoch
+    }
+
+    /// **Where the program goes on, as a recompiler's key, when its code left and did not write the program counter and pipeline
+    /// themselves,** or `u64::MAX`. It is the recompiler's to write ([`Offsets::key`]) and to put into the fields before anything else
+    /// runs; the RSP only keeps it. It is in no state; a copy has it too.
+    #[must_use]
+    pub fn compiled_key(&self) -> u64 {
+        self.blocks.key
+    }
+
+    /// Sets it.
+    pub fn set_compiled_key(&mut self, key: u64) {
+        self.blocks.key = key;
+    }
+
+    /// For a recompiler: something else than the interpreter moved the program on, so a block of the interpreter that was left before its
+    /// end is not gone on with. Call it before the interpreter runs again after compiled code.
+    pub fn leave_block(&mut self) {
+        self.blocks.leave();
     }
 
     /// For tests: the count of instructions that loops that wait need ([`Offsets::unseen`]).

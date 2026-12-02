@@ -130,6 +130,8 @@ impl Rsp {
         self.blocks.leave();
         let limit = at.saturating_add(1).min(self.dma.due);
         let ran = recompiler.run(self, limit);
+        // The interpreter's steps in the run could have left a block, and compiled code went on after them.
+        self.blocks.leave();
         self.recompiler.set(recompiler);
         ran
     }
