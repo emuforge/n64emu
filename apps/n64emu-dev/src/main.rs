@@ -52,7 +52,7 @@
 //! | `--rdp-waits` | counts, for each frame, how often the emulator waited for the GPU and why, with the host's time, and prints `rdp_wait` lines at the end |
 //! | `--gpu-times` | measures the GPU's time in each of the RDP's passes with timestamps, and prints `gpu_pass NAME MS COUNT` at the end |
 //! | `--scaled-pictures` | makes the picture at that scale after each frame, to time it |
-//! | `--hot PATH` | the hot code of the recompilers ([`Console::hot_code`]): read before the first frame if the file is there (`hot read BYTES` or `hot unreadable`), and written at the end (`hot written BYTES`, or `hot not_written` and why). No recompiler is on yet, so it writes back what it read |
+//! | `--hot PATH` | the hot code of the recompilers ([`Console::hot_code`]): read before the first frame if the file is there (`hot read BYTES` or `hot unreadable`), and written at the end (`hot written BYTES`, or `hot not_written` and why). With `--no-rsp-jit`, it writes back what it read |
 //! | `--shader-list PATH` | compiles the RDP's shaders in that file ahead, if it is there, and writes the list of those that the run used to it at the end |
 //! | `--entry` | runs to that place first, prints its `entry` line, and goes on from there |
 //! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size). Then the same for COP0's registers, each against the processor's own value after a cold reset |

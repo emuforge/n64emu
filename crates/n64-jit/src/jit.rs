@@ -39,7 +39,7 @@ use crate::engine::{Engine, Error, Settings};
 use crate::frame::{REGIONS, RawRegion, Slot, Stop};
 use crate::hot::HotList;
 
-/// **One processor that is recompiled:** the VR4300's front end (side S) or the RSP's (side R). See the crate's docs. What does not depend on
+/// **One processor that is recompiled,** such as the RSP's front end in `n64-rsp-jit`. See the crate's docs. What does not depend on
 /// the host is here; what does is in [`OnHost`], once for each type of host that the front end runs on, so that one [`Jit`] and its units
 /// serve all of them.
 pub trait FrontEnd: Sized {
@@ -54,7 +54,7 @@ pub trait FrontEnd: Sized {
     /// Its name in a [`HotList`].
     const NAME: [u8; 4];
     /// **Whether an exit's key is always the key that [`FrontEnd::key`] gives after it** (after [`FrontEnd::place`]): then the dispatcher
-    /// takes it, and does not ask for the key again after an exit. The default, `false`, asks: as for the processor, whose key is a
+    /// takes it, and does not ask for the key again after an exit. The default, `false`, asks: as for a processor whose key is a
     /// place where no unit may start ([`FrontEnd::key`] gives another key there) after some exits.
     const EXIT_IS_KEY: bool = false;
 

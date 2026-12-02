@@ -218,8 +218,8 @@ pub struct Console {
     pak_on: bool,
     /// The app's Rumble setting ([`Console::set_rumble`]).
     rumble_on: bool,
-    /// **The lists of hot code that the front end gave** ([`Console::use_hot_code`]), kept to be given back, as no recompiler is on yet
-    /// to compile them or to make its own. It is in no state.
+    /// **The lists of hot code that the front end gave** ([`Console::use_hot_code`]), kept to be given back: the RSP's recompiler, when it
+    /// is on, replaces its own list with that of this run ([`Console::hot_code`]). It is in no state.
     hot: Vec<n64_jit::HotList>,
 }
 
@@ -537,7 +537,7 @@ impl Console {
     /// The RSP's program runs with its recompiler (`n64-rsp-jit`) from now on, between the
     /// steps that use the rest of the console, which its interpreter still runs. Nothing may differ but the speed. With `lockstep`, each
     /// block of compiled code is compared with the interpreter, which is much slower; the first difference stops the recompiler and is in
-    /// [`Console::rsp_recompiler_report`]. Off by default.
+    /// [`Console::rsp_recompiler_report`]. [`Console::new`] calls it without `lockstep` unless [`Options::rsp_recompiler`] is off.
     ///
     /// # Errors
     /// The recompiler cannot run on this host.
@@ -700,8 +700,8 @@ impl Console {
     }
 
     /// **The code that was hot in this game, as bytes for the front end to keep for it** (one file per game), and to give to
-    /// [`Console::use_hot_code`] at the next start, so that the recompilers compile it before the first frame (`n64-bench/modern/PLAN.md`:
-    /// a load of some seconds is fine, and nothing should be compiled during play). It has a list for each recompiler
+    /// [`Console::use_hot_code`] at the next start, so that the recompilers compile it before the first frame (a load of
+    /// some seconds is fine, and nothing should be compiled during play). It has a list for each recompiler
     /// ([`n64_jit::HotList::join`]). The RSP's recompiler, when it is on, gives its own list of this run; the other lists are given back as
     /// they were given.
     #[must_use]

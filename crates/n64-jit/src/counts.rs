@@ -1,4 +1,4 @@
-//! **Counters before speed** (`modern/PLAN.md`): each front end and the scheduler report them from the first day, so that short calls,
+//! **Counters before speed:** each front end and the scheduler report them from the first day, so that short calls,
 //! compiling during play and fallbacks are seen before any other work. They are for developers, and change nothing that comes out.
 
 /// How many kinds of [`Stop`](crate::Stop) there are.

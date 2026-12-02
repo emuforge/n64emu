@@ -898,7 +898,8 @@ impl Pif for n64_pif::Pif {
     }
 }
 
-/// The RSP at power-on. Its recompiler is put in by [`crate::Console::use_rsp_recompiler`] (feature `rsp-jit`), and is off by default.
+/// The RSP at power-on. Its recompiler is put in by [`crate::Console::use_rsp_recompiler`], which [`crate::Console::new`] calls unless
+/// [`crate::Options::rsp_recompiler`] is off.
 fn new_rsp() -> RealRsp {
     RealRsp::new()
 }

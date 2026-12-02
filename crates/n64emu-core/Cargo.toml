@@ -15,7 +15,7 @@ workspace = true
 [dependencies]
 forge-state.workspace = true
 n64-cart.workspace = true
-# For the scheduler's counters (`CallStats`), and later the recompilers.
+# The scheduler's counters (`CallStats`), and the recompilers' lists of hot code.
 n64-jit.workspace = true
 n64-pif.workspace = true
 n64-rdp.workspace = true

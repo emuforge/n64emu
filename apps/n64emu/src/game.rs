@@ -517,7 +517,7 @@ impl App for Game {
     }
 
     /// **The picture is one frame late** ([`Console::previous_picture`](n64emu_core::Console::previous_picture)): the GPU had a whole frame
-    /// for it, so the console does not wait for it (`n64-bench/modern/PLAN.md`, part 5). It is the same picture that the frame before gave.
+    /// for it, so the console does not wait for it. It is the same picture that the frame before gave.
     /// **It is not copied** where the RDP's GPU is OpenGL's ([`Console::shared_picture`](n64emu_core::Console::shared_picture)).
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         let of_frame = std::mem::replace(&mut self.picture_frame, self.frame);

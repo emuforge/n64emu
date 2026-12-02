@@ -1,4 +1,4 @@
-//! **For developers: how long the scheduler's calls into each part run** (`n64-bench/modern/PLAN.md`, part 2: counters before speed).
+//! **For developers: how long the scheduler's calls into each part run:** counters before speed.
 //!
 //! A recompiler only helps a part that is called for long pieces: each call costs the same glue whatever it runs, so many short calls
 //! lose. The scheduler ([`crate::machine::Machine`], [`crate::bus::Bus`] and [`crate::rcp::Rcp`]) keeps an [`n64_jit::CallStats`] for each

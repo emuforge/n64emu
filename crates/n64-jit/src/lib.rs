@@ -1,10 +1,10 @@
-//! **One recompiler framework for the N64's processor and RSP,** on Cranelift. Off by default: the interpreters in `n64-vr4300` and
-//! `n64-rsp` are the reference, and compiled code has to give exactly what they give, in every state and every call to the rest of the
-//! console. The design is `n64-bench/modern/PLAN.md` (2026-12-02); this crate is its part 1.
+//! **One recompiler framework for the N64's processor and RSP,** on Cranelift. The interpreters in `n64-vr4300` and `n64-rsp` are the
+//! reference, and compiled code has to give exactly what they give, in every state and every call to the rest of the console. Today it
+//! has one front end, the RSP's (`n64-rsp-jit`), which the console uses by default.
 //!
-//! **Why one framework:** the two recompilers that were built apart (the processor's `part-cpu-jit` and the RSP's `part-rsp-run`) both lost
-//! to their interpreters for the same reasons, not because compiled code is slow: they compiled during play, fell back often, and entered
-//! compiled code for tiny pieces. So everything here serves three aims: **enter compiled code rarely, run long, compile nothing during play.**
+//! **Why one framework:** two earlier recompilers, built apart for the processor and for the RSP, both lost to their interpreters for the
+//! same reasons, not because compiled code is slow: they compiled during play, fell back often, and entered compiled code for tiny pieces.
+//! So everything here serves three aims: **enter compiled code rarely, run long, compile nothing during play.**
 //!
 //! # The parts
 //! - [`Engine`]: one Cranelift setup and one code heap of our own. It compiles a [`Unit`]'s function, which a front end describes with
@@ -18,9 +18,9 @@
 //! - [`Counts`] and [`CallStats`]: **counters before speed.** Calls per frame, cycles per call, units compiled during play, fallbacks.
 //!
 //! # Front ends
-//! A front end ([`FrontEnd`]) knows one processor: today the RSP's (`n64-rsp-jit`, side R). The processor's (`n64-vr4300-jit`) was removed
-//! on 2026-12-02, as it never ran faster than the interpreter; it is kept in the tag `archive/cpu-jit-m5`. It
-//! says where a run is ([`FrontEnd::key`]), what a unit is made of ([`FrontEnd::source`]), and how its function goes ([`FrontEnd::build`]).
+//! A front end ([`FrontEnd`]) knows one processor: today the RSP's (`n64-rsp-jit`). The processor has none: the one that was built never
+//! ran faster than its interpreter, and was removed. A front end says where a run is ([`FrontEnd::key`]), what a unit is made of
+//! ([`FrontEnd::source`]), and how its function goes ([`FrontEnd::build`]).
 //! **What depends on the rest of the console is in [`OnHost`],** once for each type of host that the front end runs on (the console's bus,
 //! or a bus that holds the pins while the processor waits): the memories that compiled code reaches ([`OnHost::regions`]), the calls into
 //! Rust ([`OnHost::call`]), the interpreter's step ([`OnHost::interpret`]) and what it did to the limit ([`OnHost::after_step`]). **One
@@ -31,7 +31,7 @@
 //! [`Emit::begin_block`] (or [`Emit::begin_block_by`], with cycles known when it runs), so that a unit leaves before a block that would
 //! pass the limit, and the dispatcher runs the rest with the interpreter. `tests/dispatch.rs` has a made-up front end with all of it, on
 //! two types of host, and a lockstep check.
-
+//!
 //! # Safety
 //! **All `unsafe` code of the recompilers is in this crate,** each block with why it is sound. Compiled code is only as sound as the IR
 //! that it was made from, so **a front end reaches memory only through [`Emit`]'s helpers:** its guest state by offsets that are checked
@@ -47,7 +47,7 @@
 //! - **No state:** a recompiler is in no saved state. After a state is loaded, [`Jit::forget`] drops what may not fit; units stay, as they are
 //!   kept by their words.
 //! - No threads and no files: the app reads and writes the [`HotList`]'s bytes ([`HotList::to_bytes`], [`HotList::from_bytes`]).
-//! - The host has to be x86-64 for now (see `heap.rs`), and little-endian.
+//! - The host has to be x86-64 (see `heap.rs`), and little-endian.
 
 mod cache;
 mod calls;
