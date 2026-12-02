@@ -330,3 +330,30 @@ dispatcher, `attend` and the directory. A recheck cost about 1 µs in Mario (it 
   memory, sound and state of each of 900 frames the reference's (`23ec1b7`) in the four games (`NO_PICTURE=1 EXTRA_B=--jit modern/hashcmp.sh`).
 - **Next:** blocks whose boundary state stays in variables, written only when the unit leaves (`Emit::end_block_by`), entered from the block before without a
   head; blocks that resume after a slow way in compiled code (a step of the interpreter and `attend` as calls); then fewer units of the same code.
+
+### State on 2026-12-02: milestone 4 (the gate)
+
+**Measured before any change, and after slim blocks** (Super Mario 64, second run with the hot list, 900 frames, play only; the host's clock was 4.79 GHz):
+
+| | before | after slim blocks |
+|---|---|---|
+| host cycles for each guest instruction that compiled code runs itself | 59 (9.3 G for 157 M) | 56 (9.0 G for 159 M) |
+| bytes of machine code for each guest instruction compiled | 591 | 560 |
+| µs of compiling for each guest instruction compiled | 120 | 123 |
+| the interpreter alone (`n64emu-dev` without `--jit`): host cycles for each guest instruction that it runs, its slow ways and `attend` included | 46 | 46 |
+
+How: user cycles of the samples whose leaf is compiled code (`n64-jit`'s perf map), against the instructions that ended in compiled code itself (all
+that ended in runs, less those of the interpreter's steps from the dispatcher and of calls from compiled code, which include rounds of loops that wait
+that were passed). The interpreter: the processor's share of a plain run's samples (28.1% of 40.2 G), against its instructions without the rounds passed (about
+247 M of 882 M). An example, `cargo run --release --example ir -p n64-vr4300-jit -- HOTFILE`, compiles the units of a hot list and prints their IR: 80
+of Cranelift's instructions and 461 bytes of machine code for each guest instruction, in units of about 5 guest instructions.
+
+**Slim blocks** (step 1): a head that reads the boundary from memory, and a body that the blocks of a unit enter with it in variables, written only on the
+ways out (`Emit::end_block_by`); one end, whose cycles are known when it runs; a branch's words from the source where its targets' are known, with their lines
+checked with the block's. Exact (below), but **compiled code is not cheaper per instruction than the interpreter, so step 2 was not started.** The cause, from
+the counters and the IR: **units are tiny, and are entered from the dispatcher once for every 6.5 instructions** (24.4 M entries in 900 frames). A unit has
+only what the cache had around its first key when it was made (about 5 instructions in the first 200 of Mario's list), so each entry pays the dispatcher, the
+frame, the switch to its entry and a head, and each exit the stores of the boundary, for a few instructions; and each guest instruction is about 80 IR
+instructions, a load or store of the state for each register that it uses.
+
+**Checked:** the random-program tests in release; the rest below.
