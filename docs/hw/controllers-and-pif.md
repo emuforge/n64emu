@@ -430,8 +430,7 @@ of the RSP, nothing more counts, as such a DMA could write IMEM. A 6105 chosen i
 list or a hash.** In the owner's 977 retail files, the trials found 855 6102, 64 6103, 9 6106, **43 that need IPL2**, and 6 that start with none
 (the 5 Virtual Console dumps above and the Modem): the 43 are those of the 6105's boot code.
 
-**How far the 6105 games get with it** (all 43 files, 1,200 frames each without input, `2c96acd`; the owner's files, 2026-12-01). Nobody has looked
-at their pictures or played them yet:
+**How far the 6105 games get with it** (all 43 files, 1,200 frames each without input, `2c96acd`; the owner's files, 2026-12-01), without input:
 
 | Games | Files | The boot ends | After that, in 1,200 frames | Challenges not answered |
 |---|---|---|---|---|

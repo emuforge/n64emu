@@ -2,12 +2,13 @@
 
 What works today, and what does not. `ROADMAP.md` says what comes next.
 
-**Games start and run, and one has been played.** All parts are joined, and the app has the base from forge. Some of the console was
-measured on one console, and much is still a named guess. Nobody has played a game to its end, and the lab has no results yet.
+**Games start and run, and many have been played.** All parts are joined, and the app has the base from forge. Some of the console was
+measured on one console, and much is still a named guess. The lab has no results yet, so no game is listed as playable there.
 
 ## Games
 
-- **Played:** Super Mario 64 (USA), by the person who started n64emu, on 2026-12-01, with an earlier build of the app (`997c8c2`). All
+- **Played:** many games, by the person who started n64emu, with the builds of 2026-12-02 on an Intel Arc A750, with the render scale and
+  pictures shared with OpenGL. The first was Super Mario 64 (USA), on 2026-12-01, with an earlier build of the app (`997c8c2`). All
   controls and the sound worked. It ran at about 35 frames a second, with the RDP on a device that runs on the CPU (llvmpipe). Since then
   the app takes a GPU by itself (the GPU setting's Automatic, a discrete GPU first). How fast it runs there was not measured in the app.
 - **All of a person's own files, once** (1,190 files, 2026-12-01, build `3078377`, 120 frames each, with no buttons pressed, the RDP on
@@ -25,8 +26,7 @@ measured on one console, and much is still a named guess. Nobody has played a ga
   43 files with the 6105's boot code, 39 end their boot (build `2c96acd`, 1,200 frames each), and 29 of them use the RSP and the RDP in that
   time: Zelda: Ocarina of Time and Majora's Mask, Jet Force Gemini, Mickey's Speedway USA and Star Twins. **Perfect Dark does not end its
   boot,** as its path depends on registers that the 6105's boot code leaves and our start does not know. **Banjo-Tooie draws nothing, and
-  Donkey Kong 64 and Conker's Bad Fur Day stop after their boot,** for a reason that was not looked for. Nobody has looked at these games'
-  pictures or played them.
+  Donkey Kong 64 and Conker's Bad Fur Day stop after their boot,** for a reason that was not looked for.
 - **The 6105's challenge is not answered.** Ten of these files send one, and what a game does without the answer is not known. No source that
   may be used gives the answer. X-Scale's published algorithm is not used: it was made from another emulator's data, and the decision is to
   wait for a way that rests only on clean sources.
@@ -91,7 +91,7 @@ What is still open in it:
 | A Controller Pak that a state takes out | the core then gives the pak that the port had when the game started, or none, so forge keeps that, and copies the one from before the state beside it |
 | The stick's edge on the keyboard | 80 is a guess, to be measured on a console |
 | `--data-dir` | forge-app does not give it to the emulator, so the hot code and the shader lists always go to the default data folder |
-| Pictures with no copy | checked on the Arc A750 with a second Vulkan device in OpenGL's place. In the app, only the way through memory was seen, on a hidden screen whose OpenGL cannot share |
+| Pictures with no copy | used in the app on an Intel Arc A750, and checked there with a second Vulkan device in OpenGL's place. Where OpenGL is on another GPU or cannot share, the picture goes through memory |
 
 `apps/n64emu-lab` is forge's lab of stepped consoles (`forge-sweep`). **Its list of games is empty,** so a sweep runs nothing until the list is made.
 It was tried on our own test program only. Its directions push the stick and the D-pad together, and its RDP runs on a device of the
