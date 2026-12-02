@@ -5,7 +5,7 @@
 use crate::{
     Region,
     memory::Bank,
-    parts::{Parts, Pif, Rsp, RspBus, RspCounts},
+    parts::{Parts, Pif, Rsp, RspBus, RspCounts, RspSpins},
     rcp::Rcp,
     time::{Event, NEVER, PROCESSOR, RCP, of_rcp, to_processor},
     timing::{
@@ -182,6 +182,8 @@ pub(crate) struct Bus<P: Parts> {
     pub(crate) exact_rsp: bool,
     /// The processor is not run for the RSP's stops while it waits ([`crate::machine::Machine`]'s `parked`). Nothing may differ but the speed.
     pub(crate) parks: bool,
+    /// **For developers:** what is counted of the RSP's loops, while it is there.
+    pub(crate) rsp_spins: Option<Box<RspSpins>>,
     /// For the trials: whether the processor reads a word of IMEM that nothing wrote before. It is in no state.
     pub(crate) imem_watch: Option<ImemWatch>,
 }
@@ -236,6 +238,7 @@ impl<P: Parts> Bus<P> {
             guesses: crate::Guesses::default(),
             exact_rsp: false,
             parks: true,
+            rsp_spins: None,
             imem_watch: None,
         };
         new.look_at_rsp();
@@ -275,6 +278,11 @@ impl<P: Parts> Bus<P> {
         match &mut self.rsp_counts {
             None => self.rsp.run_to(time / RCP, &mut self.rcp),
             Some(counts) => self.rsp.run_to_counted(time / RCP, &mut self.rcp, counts),
+        }
+        if let Some(spins) = &mut self.rsp_spins
+            && let Some(place) = self.rsp.place()
+        {
+            spins.note(place);
         }
         let now = &mut self.rcp.devices.now;
         *now = time.max(*now);

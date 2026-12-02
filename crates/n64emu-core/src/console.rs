@@ -475,6 +475,23 @@ impl Console {
         self.machine.bus.rcp.memory.counts
     }
 
+    /// **For developers:** estimates how many of the RSP's cycles are in loops that wait, from now on. The processor stops at each of the
+    /// RSP's steps then, which is slower and changes nothing else.
+    pub fn count_rsp_spins(&mut self, on: bool) {
+        self.machine.bus.rsp_spins = on.then(Box::default);
+        self.stop_for_each_rsp_step(on);
+    }
+
+    /// What was estimated, while it is on: the cycles looked at, those in loops, and those of them while the RSP's DMA ran.
+    #[must_use]
+    pub fn rsp_spins(&self) -> Option<(u64, u64, u64)> {
+        self.machine
+            .bus
+            .rsp_spins
+            .as_ref()
+            .map(|spins| (spins.cycles, spins.spinning, spins.with_dma))
+    }
+
     /// What was counted, while it is on.
     #[must_use]
     pub fn rsp_counts(&self) -> Option<RspCounts> {

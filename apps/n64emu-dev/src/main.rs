@@ -28,6 +28,7 @@
 //! | `--odd-register-writes both\|zeros\|before` | what a write to an RDRAM register at 4 in its 8 bytes gives the chip in the MI's normal mode: the word (`both`, the default), zeros, or what the last such write had in that half |
 //! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
+//! | `--rsp-spins` | estimates how many of the RSP's cycles are spent going around a loop with the same scalar registers, and how many of them while its DMA runs (slower) |
 //! | `--exact-waits` | runs each step of the processor's loops that wait, and passes none. Only the speed may differ |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--isviewer` | IS-Viewer 64 in the cartridge's space (`docs/development.md`): what a program gives it is printed as lines that start with `isviewer `, with `?` for each byte that is not printable ASCII. **It prints what the program wrote: only for our test programs, never for games** |
@@ -78,6 +79,7 @@ struct Run {
     rsp_counts: bool,
     each_rsp_step: bool,
     exact_waits: bool,
+    rsp_spins: bool,
     accesses_memory: bool,
     chips: bool,
     exceptions: bool,
@@ -99,7 +101,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -124,6 +126,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         rsp_counts: false,
         each_rsp_step: false,
         exact_waits: false,
+        rsp_spins: false,
         accesses_memory: false,
         chips: false,
         exceptions: false,
@@ -150,6 +153,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--rsp-counts" => run.rsp_counts = true,
             "--each-rsp-step" => run.each_rsp_step = true,
             "--exact-waits" => run.exact_waits = true,
+            "--rsp-spins" => run.rsp_spins = true,
             "--accesses-memory" => run.accesses_memory = true,
             "--chips" => run.chips = true,
             "--exceptions" => run.exceptions = true,
@@ -563,6 +567,9 @@ fn main() -> ExitCode {
     console.count_rsp(run.rsp_counts);
     console.stop_for_each_rsp_step(run.each_rsp_step);
     console.pass_waits(!run.exact_waits);
+    if run.rsp_spins {
+        console.count_rsp_spins(true);
+    }
     // Until the boot ends, for the list of accesses and IMEM's
     let memory = run.accesses_memory;
     console.probe(Some(Probe { room: run.accesses.max(1 << 20), memory, ..Probe::default() }));
@@ -675,7 +682,7 @@ fn main() -> ExitCode {
     );
     let rdp = console.rdp_counts();
     println!(
-        "rdp commands {} words {} pending_ranges {} most_pending_ranges {} pictures {} writes {} bytes {} ninth_writes {}",
+        "rdp commands {} words {} pending_ranges {} most_pending_ranges {} pictures {} writes {} bytes {} ninth_writes {} rsp_register_reads {}",
         rdp.commands,
         rdp.words,
         rdp.pending_ranges,
@@ -683,13 +690,17 @@ fn main() -> ExitCode {
         rdp.pictures,
         rdp.writes,
         rdp.bytes,
-        rdp.ninth_writes
+        rdp.ninth_writes,
+        rdp.rsp_register_reads
     );
     let users = ["processor", "rsp_dma", "pi_dma", "si_dma", "sound", "fetch", "picture", "state"];
     for (user, [read, write, all]) in users.iter().zip(rdp.finishes) {
         if read + write + all > 0 {
             println!("rdp_finish {user} read {read} write {write} all {all}");
         }
+    }
+    if let Some((cycles, spinning, with_dma)) = console.rsp_spins() {
+        println!("rsp_spins cycles {cycles} spinning {spinning} with_dma {with_dma}");
     }
     if let Some(counts) = console.rsp_counts() {
         let n64emu_core::RspCounts { cycles, near_stops, far_stops, signal_stops, found } = counts;

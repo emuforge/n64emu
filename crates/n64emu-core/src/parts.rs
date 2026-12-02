@@ -116,6 +116,11 @@ pub(crate) trait Processor<P: Parts>: Kept {
 
 /// The RSP, with its memories, registers and DMA. It uses [`RspBus`], which [`Rcp`] is.
 pub(crate) trait Rsp<P: Parts>: Kept {
+    /// **For developers:** where its program is, a number made from its scalar registers, whether its DMA runs, and its time. `None` while
+    /// it is halted, or for a part that has no program.
+    fn place(&self) -> Option<(u16, u64, bool, u64)> {
+        None
+    }
     /// Runs up to this time and at it.
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>);
     /// The same, and counts how often the processor would stop with each of its bounds. It is for developers.
@@ -154,6 +159,40 @@ pub struct RspCounts {
     pub signal_stops: u64,
     /// How often what it found ahead had to be found again.
     pub found: u64,
+}
+
+/// **For developers:** how many of the RSP's steps were spent going around a loop with the same scalar registers, as when it waits for its
+/// DMA or for room for commands. It is an estimate from outside: a place that is seen again within 64 cycles with the same registers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RspSpins {
+    /// Cycles that were looked at.
+    pub cycles: u64,
+    /// Cycles in such loops.
+    pub spinning: u64,
+    /// Those of them while its DMA ran.
+    pub with_dma: u64,
+    last: Vec<(u64, u64)>,
+    clock: u64,
+}
+
+impl RspSpins {
+    /// Notes where it is now.
+    pub(crate) fn note(&mut self, (pc, registers, dma, clock): (u16, u64, bool, u64)) {
+        if self.last.is_empty() {
+            self.last = vec![(0, 0); 1024];
+        }
+        let passed = clock.saturating_sub(self.clock);
+        if self.clock != 0 {
+            self.cycles += passed;
+        }
+        let slot = &mut self.last[usize::from(pc >> 2) & 1023];
+        if slot.0 == registers && clock > slot.1 && clock - slot.1 <= 64 {
+            self.spinning += passed;
+            self.with_dma += if dma { passed } else { 0 };
+        }
+        *slot = (registers, clock);
+        self.clock = clock;
+    }
 }
 
 /// What the RSP is connected to.

@@ -578,6 +578,18 @@ impl<P: Parts> n64_vr4300::Bus for Waiting<'_, P> {
 // The RSP
 
 impl<P: Parts> Rsp<P> for RealRsp {
+    fn place(&self) -> Option<(u16, u64, bool, u64)> {
+        if self.status.halted {
+            return None;
+        }
+        let registers = self
+            .scalar
+            .r
+            .iter()
+            .fold(0u64, |sum, &r| sum.rotate_left(7) ^ u64::from(r))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        Some((self.scalar.pc, registers, self.dma.is_busy(), self.clock))
+    }
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
         Self::run_to(self, at, bus);
     }

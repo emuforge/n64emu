@@ -89,6 +89,8 @@ pub struct RdpCounts {
     pub bytes: u64,
     /// Changes of ninth bits.
     pub ninth_writes: u64,
+    /// The RSP's reads of the command interface's registers, which programs use to wait for room for commands.
+    pub rsp_register_reads: u64,
 }
 
 /// The memory's bytes, and the RDP that shares them.
