@@ -18,7 +18,9 @@ use forge_app::files::{default_data_dir, game_id, replace};
 use forge_app::standalone::{AXES, Axis, Console as App, Input, PLAYERS, Start};
 use forge_state::{StateIo, Stateful};
 use n64_cart::Rom;
-use n64emu_core::{Console, LocalTime, Options, Pad, SETTINGS, SOUND_RATE, StartError, Weaver};
+use n64emu_core::{
+    Console, LocalTime, Options, Pad, Picture, SETTINGS, SOUND_RATE, StartError, Weaver,
+};
 
 use crate::{BEST, DEVICES, GPU};
 
@@ -113,6 +115,8 @@ pub(crate) struct Game {
     pub(crate) frame: u64,
     /// The frame whose picture the last [`App::draw`] started, which the next one shows.
     picture_frame: u64,
+    /// The last picture's width for its height ([`App::square`]).
+    shape: f64,
     /// The reset button is let go after the next frame.
     let_go: bool,
     /// Where the game's hot code is kept, and the bytes that were read from there.
@@ -215,6 +219,7 @@ impl Game {
             sound: Vec::new(),
             frame: 0,
             picture_frame: 0,
+            shape: 4.0 / 3.0,
             let_go: false,
             hot: None,
             unanswered: 0,
@@ -344,6 +349,7 @@ impl App for Game {
     /// for it, so the console does not wait for it (`n64-bench/modern/PLAN.md`, part 5). It is the same picture that the frame before gave.
     fn draw(&mut self, rgba: &mut Vec<u8>) -> Result<(u32, u32), String> {
         let picture = self.console.previous_picture(&mut self.field)?;
+        self.shape = shape(&picture);
         let of_frame = std::mem::replace(&mut self.picture_frame, self.frame);
         let (woven, size) = self.weaver.weave(picture, of_frame, &self.field);
         rgba.clear();
@@ -351,9 +357,10 @@ impl App for Game {
         Ok(size)
     }
 
-    /// The picture is the television's whole active area, which is 4:3.
+    /// **The picture is only what the VI shows** ([`Picture::whole`]), in a television's 4:3 dots, so its shape is that of the last
+    /// picture.
     fn square(&self) -> f64 {
-        4.0 / 3.0
+        self.shape
     }
 
     fn sound(&self) -> &[i16] {
@@ -401,6 +408,16 @@ impl App for Game {
     fn card(&self, port: usize) -> Option<&[u8]> {
         self.console.pak(port)
     }
+}
+
+/// A picture's width for its height on a television: it is `width / whole[0]` of the 4:3 picture's width, and `height / whole[1]` of
+/// its height. Woven fields double both heights, so one field's numbers give the same shape. 4:3 when it has no size.
+fn shape(picture: &Picture) -> f64 {
+    let Picture { width, height, whole: [all_wide, all_high], .. } = *picture;
+    if width == 0 || height == 0 || all_wide == 0 || all_high == 0 {
+        return 4.0 / 3.0;
+    }
+    (4.0 * f64::from(width) * f64::from(all_high)) / (3.0 * f64::from(height) * f64::from(all_wide))
 }
 
 #[cfg(test)]
