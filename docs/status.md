@@ -19,7 +19,8 @@ What works today, and what does not. `ROADMAP.md` says what comes next.
 ## The app
 
 `apps/n64emu` is forge's standalone app (`forge-app`) with a thin layer of ours. It was started on our own test program only, under Xvfb: 120 frames, sound, a
-screenshot, its save, and the security chip from the save on the next start. **No game was run in it, and nobody has played with it.** What forge-app
+screenshot, its save, and the security chip from the save on the next start. On a hidden screen with the RDP on llvmpipe, Super Mario 64 showed its title
+screen and Mario's face with "Press Start" (600 frames in 16.5 s, no errors). **Nobody has played with it.** What forge-app
 does not have yet is marked `GAP` in its code, and is this:
 
 | Missing in forge-app | What the app does until then |
@@ -36,7 +37,9 @@ does not have yet is marked `GAP` in its code, and is this:
 | The console's own reset button | Reset game turns the console off and on |
 | Which controllers are plugged in | only the first one is |
 
-`apps/n64emu-lab` is not there yet.
+`apps/n64emu-lab` is forge's lab of stepped consoles (`forge-sweep`). **Its list of games is empty,** so a sweep runs nothing until the list is made
+from the owner's files. It was tried on our own test program only. Its directions push the stick and the D-pad together, and its RDP runs on a device of the
+CPU type.
 
 ## Commandments not kept yet
 

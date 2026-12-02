@@ -18,8 +18,11 @@ fn cpu_device() -> bool {
     found
 }
 
+/// A game of our own. **The player's time is fixed,** as what is kept has the clock's time, and two consoles made in different seconds would differ.
 fn game(settings: &[i32]) -> Game {
-    Game::load(&file(&end_boot()), settings).unwrap()
+    let mut game = Game::load(&file(&end_boot()), settings).unwrap();
+    game.options.power_on.time = Some(LocalTime(0));
+    game
 }
 
 #[test]

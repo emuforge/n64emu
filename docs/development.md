@@ -59,6 +59,18 @@ It has no window and prints only numbers: how the game started, what the RCP did
 memory, the sound, the state and the picture after each frame. The comment at the top of `apps/n64emu-dev/src/main.rs` lists its options, and
 `program:NAME` runs one of the core's own test programs.
 
+## The lab
+
+```
+cargo build --release -p n64emu-lab
+target/release/n64emu-lab identify GAME|FOLDER...
+target/release/n64emu-lab sweep GAME|FOLDER... --jobs N --out DIR
+```
+
+It is forge's lab of stepped consoles, and `help` lists what it does. It runs only the releases in `apps/n64emu-lab/games.tsv`, each in a process of
+its own. `identify` gives the line's first field: the SHA-1 of the game's data in the console's byte order. Its RDP runs on a Vulkan device of the
+CPU type, so set `MESA_SHADER_CACHE_DIR` as for the tests.
+
 ## This documentation
 
 It is the Markdown in `docs/`, and emuforge.org makes the pages. The harness says
