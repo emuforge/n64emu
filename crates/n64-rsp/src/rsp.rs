@@ -146,13 +146,13 @@ impl Rsp {
     /// DMA, after a reset and after a state was loaded. It takes a few microseconds.
     #[must_use]
     pub fn next_signal(&self) -> Option<u64> {
-        self.signal_bound().0
+        self.signal_bound::<false>().0
     }
 
     /// [`Rsp::next_signal`], and which kind of bound it is: 0 for BREAK or SP_STATUS, 1 for the RDP's registers, 2 for the start of a DMA,
     /// 3 for the end of a DMA's row or a loop that waits, 4 where two of the first three are the same (mostly after a jump to an address in a
     /// register, which could go anywhere), and 5 before IMEM was looked at.
-    pub(crate) fn signal_bound(&self) -> (Option<u64>, usize) {
+    pub(crate) fn signal_bound<const COUNTED: bool>(&self) -> (Option<u64>, usize) {
         if self.status.halted {
             return (None, 3);
         }
@@ -167,26 +167,18 @@ impl Rsp {
             // While nothing is known, it is the next step.
             (Some(self.clock), 5)
         } else {
-            let (pc, next) = (self.scalar.pc, self.scalar.next_pc);
-            let cache = &self.cache;
-            let after = |kind, slack: u64| {
-                let quiet = cache.quiet(kind, pc, next);
-                if quiet == u16::MAX {
-                    u64::MAX
-                } else {
-                    self.clock.saturating_add(u64::from(quiet / 2)).saturating_add(slack)
-                }
+            let times = self.signal_times();
+            let time = times[0].min(times[1]).min(times[2]);
+            let mut kind = if time == times[0] {
+                0
+            } else if time == times[1] {
+                1
+            } else {
+                2
             };
-            let times = [
-                after(Kind::Halt, 0),
-                after(Kind::Dpc, cache.dpc_slack),
-                after(Kind::Dma, cache.dma_slack),
-            ];
-            let mut kind = (0..3).min_by_key(|&kind| times[kind]).unwrap_or(0);
-            if (0..3).filter(|&other| times[other] == times[kind]).count() > 1 {
+            if COUNTED && times.iter().filter(|&&other| other == time).count() > 1 {
                 kind = 4;
             }
-            let time = times.into_iter().min().unwrap_or(u64::MAX);
             ((time != u64::MAX).then_some(time), kind)
         };
         match (dma, program) {
@@ -194,6 +186,26 @@ impl Rsp {
             (Some(dma), None) => (Some(dma), 3),
             (_, program) => (program, kind),
         }
+    }
+
+    /// When the program could at the earliest set the interrupt, write to the RDP plus its slack, and start a DMA plus its slack.
+    #[inline]
+    fn signal_times(&self) -> [u64; 3] {
+        let (pc, next) = (self.scalar.pc, self.scalar.next_pc);
+        let cache = &self.cache;
+        let quiet = if usize::from(next >> 2) % 1024 == (usize::from(pc >> 2) + 1) % 1024 {
+            cache.quiet_signals(pc, &self.scalar.r)
+        } else {
+            [Kind::Halt, Kind::Dpc, Kind::Dma].map(|kind| cache.quiet(kind, pc, next))
+        };
+        let after = |quiet: u16, slack: u64| {
+            if quiet == u16::MAX {
+                u64::MAX
+            } else {
+                self.clock.saturating_add(u64::from(quiet / 2)).saturating_add(slack)
+            }
+        };
+        [after(quiet[0], 0), after(quiet[1], cache.dpc_slack), after(quiet[2], cache.dma_slack)]
     }
 
     /// For developers: how often each kind of instruction was the bound of [`Rsp::next_signal`] at the stops that

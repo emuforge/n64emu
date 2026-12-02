@@ -26,6 +26,11 @@ pub(crate) struct Cache {
     /// ([`Bus::dpc_write_slack`](crate::Bus::dpc_write_slack) and [`Bus::dma_start_slack`](crate::Bus::dma_start_slack)).
     pub(crate) dpc_slack: u64,
     pub(crate) dma_slack: u64,
+    /// For each instruction, how many instructions come before a jump to an address in a register (JR or JALR) when the program goes on
+    /// straight from it, with no other branch, jump or BREAK in between, and `u16::MAX` without one. Our own.
+    jump: Box<[u16; COUNT]>,
+    /// The scalar registers that those instructions in between may write.
+    jump_writes: Box<[u32; COUNT]>,
     /// For developers: how often each kind of instruction was the bound of [`Rsp::next_signal`](crate::Rsp::next_signal) at a stop.
     pub(crate) bounds: [u64; 6],
     /// Whether IMEM changed after `quiet` was found.
@@ -40,6 +45,8 @@ impl Default for Cache {
             decoded: Box::new([Instruction::default(); COUNT]),
             quiet: Box::new([0; COUNT]),
             halt: Box::new([0; COUNT]),
+            jump: Box::new([NEVER; COUNT]),
+            jump_writes: Box::new([0; COUNT]),
             dpc: Box::new([0; COUNT]),
             dma: Box::new([0; COUNT]),
             dpc_slack: 0,
@@ -189,7 +196,63 @@ impl Cache {
         distances(&self.decoded, is_halt, &mut self.halt);
         distances(&self.decoded, is_dpc, &mut self.dpc);
         distances(&self.decoded, is_dma, &mut self.dma);
+        // From the end of each straight run backwards, twice around IMEM, so that runs that wrap are found too.
+        let (mut jump, mut writes) = (NEVER, 0);
+        for step in (0..2 * COUNT).rev() {
+            let index = step % COUNT;
+            let instruction = &self.decoded[index];
+            (jump, writes) = match instruction.op {
+                Op::Jr | Op::Jalr => (0, 0),
+                _ if instruction.has(BRANCH) => (NEVER, 0),
+                _ => (jump.saturating_add(1), writes | scalar_writes(instruction)),
+            };
+            self.jump[index] = jump;
+            self.jump_writes[index] = writes;
+        }
     }
+
+    /// How many instructions run at least from `pc` on before one of these three kinds, with the target of a jump to an address in a
+    /// register known where it is certain: when the program goes on straight to such a jump, and nothing in between writes its register.
+    /// Then that jump's delay slot does not lead anywhere, but to `registers[rs]`. `[u16::MAX; 3]` is never. Not in a delay slot.
+    #[inline]
+    pub(crate) fn quiet_signals(&self, pc: u16, registers: &[u32; 32]) -> [u16; 3] {
+        let index = usize::from(pc >> 2) % COUNT;
+        let mut quiet = [self.halt[index], self.dpc[index], self.dma[index]];
+        let jump = self.jump[index];
+        if jump != NEVER {
+            let at = (index + usize::from(jump)) % COUNT;
+            let rs = (self.decoded[at].word >> 21 & 31) as usize;
+            if self.jump_writes[index] & 1 << rs == 0 {
+                // Up to the delay slot, what the tables say is on this straight way. After it, they say "anywhere", which is now known.
+                let target = (registers[rs] >> 2) as usize % COUNT;
+                let through = jump + 2;
+                for (quiet, table) in quiet.iter_mut().zip([&self.halt, &self.dpc, &self.dma]) {
+                    if *quiet == through {
+                        *quiet = table[target].saturating_add(through);
+                    }
+                }
+            }
+        }
+        quiet
+    }
+}
+
+/// The scalar registers that an instruction may write: RT and RD for all but those that surely write none. More is fine.
+fn scalar_writes(instruction: &Instruction) -> u32 {
+    let op = instruction.op as u8;
+    let none = matches!(
+        instruction.op,
+        Op::Stale
+            | Op::Nothing
+            | Op::Sb
+            | Op::Sh
+            | Op::Sw
+            | Op::Mtc0
+            | Op::Mtc2
+            | Op::Ctc2
+            | Op::Break
+    ) || op >= Op::Lbv as u8;
+    if none { 0 } else { 1 << (instruction.word >> 16 & 31) | 1 << (instruction.word >> 11 & 31) }
 }
 
 /// For each instruction, the shortest way to one that `counts`, over all ways that the program could take. The ways are:

@@ -1,6 +1,7 @@
 //! For developers: how much host time the RSP takes for each of its cycles, with a made-up program that works as microcode does
 //! (vector loads, multiplications, stores, and a loop), run in pieces of a chosen size as the console runs it, with
-//! `next_signal` after each piece. Usage: `cargo run --release -p n64-rsp --example speed [piece] [million cycles]`.
+//! `next_signal` after each piece. Usage: `cargo run --release -p n64-rsp --example speed [piece] [million cycles] [plain]`, where `plain` runs
+//! each step in the plain way, without blocks.
 
 use std::time::Instant;
 
@@ -54,6 +55,7 @@ fn main() {
     let mut arguments = std::env::args().skip(1);
     let piece: u64 = arguments.next().and_then(|a| a.parse().ok()).unwrap_or(8);
     let millions: u64 = arguments.next().and_then(|a| a.parse().ok()).unwrap_or(200);
+    let plain = arguments.next().is_some_and(|a| a == "plain");
     let program = [
         addiu(1, 0, 0),
         addiu(2, 0, 200),
@@ -87,6 +89,7 @@ fn main() {
         *byte = (n * 37 % 251) as u8;
     }
     rsp.forget_code();
+    rsp.set_plain_steps(plain);
     let mut bus = Nothing;
     // Start it, as the processor does.
     rsp.write(0, 0x0404_0010, 1, &mut bus);
@@ -101,7 +104,7 @@ fn main() {
     }
     let seconds = started.elapsed().as_secs_f64();
     println!(
-        "piece {piece} cycles {} seconds {seconds:.3} ns_per_cycle {:.3} check {:x} {signals:x}",
+        "plain {plain} piece {piece} cycles {} seconds {seconds:.3} ns_per_cycle {:.3} check {:x} {signals:x}",
         rsp.clock,
         seconds * 1e9 / rsp.clock as f64,
         rsp.scalar.r[4] ^ rsp.scalar.r[5] ^ u32::from(rsp.vector.r[7].0[3]),
