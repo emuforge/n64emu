@@ -74,6 +74,8 @@ pub struct Rdp {
     generation: u64,
     pending: Vec<Range<u32>>,
     pending_writes: Vec<Range<u32>>,
+    /// The pages of the batch above, which the GPU was not given yet.
+    unsent: Vec<Range<u32>>,
     /// The pages of `written`, as numbers, for the renderer. It keeps its room.
     written_pages: Vec<usize>,
     /// No part of the state.
@@ -132,6 +134,7 @@ impl Rdp {
             generation: 0,
             pending: Vec::new(),
             pending_writes: Vec::new(),
+            unsent: Vec::new(),
             written_pages: Vec::new(),
             overlaps: Overlaps::default(),
             failed: None,
@@ -224,6 +227,7 @@ impl Rdp {
         if self.batch_pages() {
             self.used.ranges(&self.batch_used, &mut self.pending);
             self.written.ranges(&self.batch_written, &mut self.pending_writes);
+            self.batch_used.ranges(&self.batch_used, &mut self.unsent);
         }
     }
 
@@ -288,16 +292,41 @@ impl Rdp {
         self.written.clear();
         self.pending.clear();
         self.pending_writes.clear();
+        self.unsent.clear();
         // The batch is empty now, and its pages are worked out again.
         self.generation += 1;
         self.batch_key = None;
     }
 
     /// Whole pages of RDRAM that commands since the last [`Rdp::finish`] could read or write. It may be too much, and never too little.
-    /// The console calls `finish` before it writes there, the ninth bits of these bytes too.
+    /// The console calls `finish` before it writes there, the ninth bits of these bytes too. **Where they are not in [`Rdp::pending_writes`],
+    /// [`Rdp::send`] is enough** when the write touches [`Rdp::unsent`], and nothing is needed when it does not.
     #[must_use]
     pub fn pending(&self) -> &[Range<u32>] {
         &self.pending
+    }
+
+    /// The pages that the commands which the GPU was not given yet could read or write: a part of [`Rdp::pending`]. Before the console
+    /// writes where they are, and not where [`Rdp::pending_writes`] is, it calls [`Rdp::send`], which does not wait for the GPU.
+    #[must_use]
+    pub fn unsent(&self) -> &[Range<u32>] {
+        &self.unsent
+    }
+
+    /// Gives the GPU the commands that it does not have yet, with the bytes that they read **as they are now**, and does not wait.
+    /// After that, the console can write where only commands read, and [`Rdp::finish`] gives the same bytes as if it had been called
+    /// before that write: commands that were given to the GPU read a copy that was made here.
+    ///
+    /// # Errors
+    /// Vulkan failed, now or before, or `memory` belongs to another [`Rdp`].
+    pub fn send(&mut self, memory: &mut Rdram) -> Result<(), Error> {
+        self.check(memory)?;
+        if self.unsent.is_empty() {
+            return Ok(());
+        }
+        let result = self.run_batch(memory);
+        self.list_pending();
+        self.keep(result)
     }
 
     /// The part of [`Rdp::pending`] that they could write. The console calls `finish` before it reads there.
@@ -322,7 +351,52 @@ impl Rdp {
     ) -> Result<Picture, Error> {
         rgba.clear();
         self.finish(memory)?;
-        let result = self.vi.picture(&mut self.renderer, registers, field, memory, rgba);
+        let result = self.vi.picture(&mut self.renderer, registers, field, memory, rgba, false);
+        self.keep(result)
+    }
+
+    /// Sets the scale of the upscaled picture, an extra beside the exact one: 1 (none, at power-on), 2 or 4. **Nothing exact changes:** RDRAM,
+    /// the ninth bits, states and [`Rdp::picture`] are the same at every scale. Each batch is drawn a second time into an upscaled copy of
+    /// RDRAM on the GPU, which only [`Rdp::picture_scaled`] reads. It is no part of the state, and starts again from the exact RDRAM.
+    ///
+    /// # Errors
+    /// Another scale, or Vulkan failed (also when there is not enough memory for it): then the RDP cannot go on.
+    pub fn set_render_scale(&mut self, scale: u32) -> Result<(), Error> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        if ![1, 2, 4].contains(&scale) {
+            return Err(Error {
+                device_lost: false,
+                message: format!("a scale of {scale} is not 1, 2 or 4"),
+            });
+        }
+        let result = self.renderer.set_scale(scale);
+        self.keep(result)
+    }
+
+    /// The scale of [`Rdp::picture_scaled`].
+    #[must_use]
+    pub fn render_scale(&self) -> u32 {
+        self.renderer.upscaled.as_ref().map_or(1, |up| 1 << up.log2)
+    }
+
+    /// The VI's picture at the scale of [`Rdp::set_render_scale`], from the upscaled copy: as [`Rdp::picture`], with that many times as many
+    /// columns and rows. **It is not exact:** what was drawn is drawn with more pixels, and textures, what the processor wrote and
+    /// what was drawn where color and depth overlap are as large as before. At a scale of 1 it is [`Rdp::picture`].
+    ///
+    /// # Errors
+    /// As [`Rdp::picture`].
+    pub fn picture_scaled(
+        &mut self,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+        rgba: &mut Vec<u8>,
+    ) -> Result<Picture, Error> {
+        rgba.clear();
+        self.finish(memory)?;
+        let result = self.vi.picture(&mut self.renderer, registers, field, memory, rgba, true);
         self.keep(result)
     }
 
@@ -381,6 +455,20 @@ impl Rdp {
     #[must_use]
     pub fn overlaps(&self) -> Overlaps {
         self.overlaps
+    }
+
+    /// The shaders that this RDP used for drawing and pictures, as bytes for a front end to keep, for example one list for each game.
+    /// [`Rdp::compile_ahead`] takes them in the next run. They do not depend on the GPU, and say nothing of the state.
+    #[must_use]
+    pub fn shader_list(&self) -> Vec<u8> {
+        crate::compile::list(&self.renderer.compiler.used())
+    }
+
+    /// Compiles the shaders of a list that [`Rdp::shader_list`] made, on threads of their own, so that the first use of each does not
+    /// wait for it. **It changes no result,** only when the work is done: a shader that is not ready yet is waited for, as without a list.
+    /// Bytes that are no such list, or entries of another version, are ignored.
+    pub fn compile_ahead(&mut self, list: &[u8]) {
+        self.renderer.compiler.ahead(crate::compile::parse(list));
     }
 
     /// For tests: gives the binning shader room for fewer squares, so that a batch can have too many.

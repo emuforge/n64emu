@@ -83,6 +83,8 @@ pub struct RdpCounts {
     pub finishes: [[u64; 3]; USERS],
     /// Pictures.
     pub pictures: u64,
+    /// Calls of `send`: writes where commands that the GPU did not have yet could read.
+    pub sends: u64,
     /// Calls of `write`.
     pub writes: u64,
     /// Their bytes.
@@ -196,13 +198,19 @@ impl<R: Rdp> Memory<R> {
         }
     }
 
-    /// Comes before this part is read, or written.
+    /// Comes before this part is read, or written. **What the RDP could write** has to be finished first. **A write where commands only
+    /// read** needs only that the GPU gets those commands that it does not have yet, with the bytes as they are before the write
+    /// ([`Rdp::send`]): it does not wait for the GPU, and gives the same bytes.
     fn prepare(&mut self, range: &Range<u32>, write: bool) {
         self.hand_over();
         if !self.quiet {
-            let all = if write { self.rdp.pending() } else { self.rdp.pending_writes() };
-            if overlaps(all, range) {
+            if overlaps(self.rdp.pending_writes(), range) {
                 self.finish_for(usize::from(write));
+            } else if write && overlaps(self.rdp.unsent(), range) {
+                self.counts.sends += 1;
+                if let Err(why) = self.rdp.send() {
+                    self.fail(why);
+                }
             }
         }
     }

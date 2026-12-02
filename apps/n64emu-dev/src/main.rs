@@ -38,6 +38,10 @@
 //! | `--own-start-wait CYCLES` | how many cycles our own start waits before the game begins, in place of its guess. `--compare` sets it for its second run to how long the first one took, unless it is given |
 //! | `--own-start-try NAME=VALUE` | a part of our own start with another value, by its name (`n64_pif::boot::OwnStart::try_value`), to find what other chips' boot code leaves with `--compare` |
 //! | `--screenshot FRAME:PATH` | writes the picture after that frame to a PNG file, for a person to look at. It is the only thing that shows the game's own output |
+//! | `--scale 1\|2\|4` | draws everything a second time at that scale, as the RDP's extra beside the exact picture (`docs/hw/rdp.md`). Nothing exact changes |
+//! | `--screenshot-scaled FRAME:PATH` | writes the picture at that scale after that frame to a PNG file, for a person to look at |
+//! | `--scaled-pictures` | makes the picture at that scale after each frame, to time it |
+//! | `--shader-list PATH` | compiles the RDP's shaders in that file ahead, if it is there, and writes the list of those that the run used to it at the end |
 //! | `--entry` | runs to that place first, prints its `entry` line, and goes on from there |
 //! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size). Then the same for COP0's registers, each against the processor's own value after a cold reset |
 //!
@@ -89,6 +93,10 @@ struct Run {
     compare_frames: u64,
     entry: bool,
     screenshots: Vec<(u64, String)>,
+    shader_list: Option<String>,
+    scale: u32,
+    scaled_pictures: bool,
+    scaled_screenshots: Vec<(u64, String)>,
 }
 
 fn usage() -> String {
@@ -101,7 +109,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -136,6 +144,10 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         compare_frames: 0,
         entry: false,
         screenshots: Vec::new(),
+        shader_list: None,
+        scale: 1,
+        scaled_pictures: false,
+        scaled_screenshots: Vec::new(),
     };
     let mut at = 0;
     let value = |at: &mut usize, name: &str| {
@@ -148,6 +160,15 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--frames" => run.frames = number(&value(&mut at, argument)?)?,
             "--seconds" => run.seconds = number(&value(&mut at, argument)?)?,
             "--hashes" => run.hashes = true,
+            "--shader-list" => run.shader_list = Some(value(&mut at, argument)?),
+            "--scale" => run.scale = number(&value(&mut at, argument)?)? as u32,
+            "--scaled-pictures" => run.scaled_pictures = true,
+            "--screenshot-scaled" => {
+                let value = value(&mut at, argument)?;
+                let (frame, path) =
+                    value.split_once(':').ok_or("--screenshot-scaled FRAME:PATH")?;
+                run.scaled_screenshots.push((number(frame)?, path.into()));
+            }
             "--gpu" => run.options.graphics.device = Some(value(&mut at, argument)?),
             "--registers" => run.registers = true,
             "--rsp-counts" => run.rsp_counts = true,
@@ -561,6 +582,15 @@ fn main() -> ExitCode {
     let Some(mut console) = start(&game, &run.options, false) else {
         return ExitCode::from(1);
     };
+    if let Some(path) = &run.shader_list
+        && let Ok(list) = std::fs::read(path)
+    {
+        console.compile_ahead(&list);
+    }
+    if let Err(why) = console.set_render_scale(run.scale) {
+        println!("result scale {why}");
+        return ExitCode::from(1);
+    }
     if run.entry {
         to_entry(&mut console);
     }
@@ -622,6 +652,23 @@ fn main() -> ExitCode {
                 Err(why) => println!("screenshot frame {frames} failed {why}"),
             }
         }
+        if run.scaled_pictures
+            && let Err(why) = console.picture_scaled(&mut rgba)
+        {
+            result = format!("error {why}");
+            break;
+        }
+        for (_, path) in run.scaled_screenshots.iter().filter(|(frame, _)| *frame == frames) {
+            let written =
+                console.picture_scaled(&mut rgba).map_err(|why| why.to_string()).and_then(|made| {
+                    std::fs::write(path, png(made.width, made.height, &rgba))
+                        .map_err(|why| why.to_string())
+                });
+            match written {
+                Ok(()) => println!("screenshot_scaled frame {frames} {path}"),
+                Err(why) => println!("screenshot_scaled frame {frames} failed {why}"),
+            }
+        }
         if run.hashes {
             let sound = sound_hash(console.sound());
             let memory = hash(console.memory());
@@ -659,6 +706,11 @@ fn main() -> ExitCode {
         println!("memory_hash start {start:#x} bytes {} hash {:016x}", part.len(), hash(part));
     }
     println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
+    if let Some(path) = &run.shader_list
+        && let Err(why) = std::fs::write(path, console.shader_list())
+    {
+        println!("shader_list not written: {why}");
+    }
     for stop in console.stops().iter().filter(|stop| stop.count > 0) {
         let apart = stop.cycles / stop.count;
         println!(
@@ -683,7 +735,7 @@ fn main() -> ExitCode {
     );
     let rdp = console.rdp_counts();
     println!(
-        "rdp commands {} words {} pending_ranges {} most_pending_ranges {} pictures {} writes {} bytes {} ninth_writes {} rsp_register_reads {}",
+        "rdp commands {} words {} pending_ranges {} most_pending_ranges {} pictures {} writes {} bytes {} ninth_writes {} rsp_register_reads {} sends {}",
         rdp.commands,
         rdp.words,
         rdp.pending_ranges,
@@ -692,7 +744,8 @@ fn main() -> ExitCode {
         rdp.writes,
         rdp.bytes,
         rdp.ninth_writes,
-        rdp.rsp_register_reads
+        rdp.rsp_register_reads,
+        rdp.sends
     );
     println!(
         "rsp_register_reads each {:?} same_as_before {:?}",

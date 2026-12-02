@@ -173,6 +173,15 @@ impl<P: Parts> Machine<P> {
 
     /// The picture of the field that ended last, or nothing when the VI shows nothing. It changes nothing.
     pub(crate) fn picture(&mut self, rgba: &mut Vec<u8>) -> Result<Option<Picture>, String> {
+        self.picture_at(rgba, false)
+    }
+
+    /// The same, from the RDP's upscaled copy at its scale, with `scaled`.
+    pub(crate) fn picture_at(
+        &mut self,
+        rgba: &mut Vec<u8>,
+        scaled: bool,
+    ) -> Result<Option<Picture>, String> {
         self.check()?;
         let rcp = &mut self.bus.rcp;
         rgba.clear();
@@ -187,7 +196,12 @@ impl<P: Parts> Machine<P> {
         if let Some(why) = rcp.memory.error() {
             return Err(why.into());
         }
-        match rcp.memory.rdp.picture(&registers, field, rgba) {
+        let made = if scaled {
+            rcp.memory.rdp.picture_scaled(&registers, field, rgba)
+        } else {
+            rcp.memory.rdp.picture(&registers, field, rgba)
+        };
+        match made {
             Ok(picture) => Ok((picture.width > 0 && picture.height > 0).then_some(picture)),
             Err(why) => {
                 rcp.memory.fail(why.clone());

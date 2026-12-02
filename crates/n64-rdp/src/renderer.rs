@@ -45,17 +45,18 @@
 //!   color, and after a barrier its depth. When they start at the same address and a color pixel is not 2 bytes, the depth of a pixel is the color of others:
 //!   then the batch reads a copy of what was there before it, and writes only color. [`crate::Rdp::overlaps`] counts both.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::batch::{
-    Batch, Format, GROUP, LOADS, PRIMITIVES, S_CONSTANTS, SIZE, SPANS, STATIC_STATES, TILE,
-    TILE_INSTANCES, Target, wrapped,
+    Batch, Format, GROUP, LOADS, PRIMITIVES, SIZE, SPANS, STATIC_STATES, TILE, TILE_INSTANCES,
+    Target, wrapped,
 };
+use crate::compile::{self, Compiler, Shader};
 use crate::memory::{PAGE, Rdram, pack_ninth, unpack_ninth};
 use crate::vulkan::{Buffer, Groups, Part, Pipeline, Recorder, Submitted};
-use crate::{Error, Gpu, shaders};
+use crate::{Error, Gpu};
 
 /// The blender's divider, as a table from paraLLEl-RDP (its `luts.hpp`): 16 divisors with 2,048 dividends each.
 const DIVIDE: &[u8; 0x8000] = include_bytes!("blender_divide.bin");
@@ -70,6 +71,8 @@ const DATA: usize = 0x8_0000;
 /// After so many batches, or so many primitives, the GPU gets them. Nothing here depends on time.
 const MOST_BATCHES: usize = 8;
 const MOST_PRIMITIVES: usize = 256;
+/// How many submissions the GPU can be behind before the next one waits for the first.
+const MOST_SUBMITTED: usize = 16;
 
 /// Bytes between the N64's order and the order of 32-bit numbers that the GPU has.
 pub(crate) fn swap_words(from: &[u8], to: &mut [u8]) {
@@ -124,9 +127,89 @@ pub(crate) fn ranges(pages: &[usize]) -> Vec<Range<u32>> {
         .collect()
 }
 
+/// Where the rasterizer's flags have the scale's power of two (`RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET` of the shaders).
+const UPSCALING_SHIFT: u32 = 26;
+
+/// The parts of a batch in its buffer, and the TMEM that it draws with.
+struct Parts<'a> {
+    buffer: &'a Arc<Buffer>,
+    places: &'a [Range<usize>],
+    tmem: &'a Arc<Buffer>,
+}
+
 /// A whole buffer.
 fn all(buffer: &Arc<Buffer>) -> Part<'_> {
     Part::all(buffer)
+}
+
+/// RDRAM at a larger scale, for a picture beside the exact one, with its own buffers for the work of a batch. **None of it reaches RDRAM, the
+/// ninth bits, a state or the exact picture:** it is only read by [`crate::Rdp::picture_scaled`].
+#[derive(Clone)]
+pub(crate) struct Upscaled {
+    /// The scale's power of two: 1 or 2.
+    pub(crate) log2: u32,
+    /// One slice of RDRAM and one of the ninth bits for each sample, as the shaders that the base made for this read them.
+    pub(crate) rdram: Arc<Buffer>,
+    pub(crate) hidden: Arc<Buffer>,
+    /// What the upscaled copy last took from the exact RDRAM and ninth bits.
+    reference: Arc<Buffer>,
+    reference_hidden: Arc<Buffer>,
+    spans: Arc<Buffer>,
+    bins: Arc<Buffer>,
+    bins_coarse: Arc<Buffer>,
+    offsets: Arc<Buffer>,
+    work: Arc<Buffer>,
+    counts: Arc<Buffer>,
+    color: Arc<Buffer>,
+    depth: Arc<Buffer>,
+    alpha: Arc<Buffer>,
+    coverage: Arc<Buffer>,
+}
+
+impl Upscaled {
+    fn new(gpu: &Gpu, size: u32, log2: u32) -> Result<Upscaled, Error> {
+        let local = |bytes: usize| gpu.buffer(bytes, false);
+        let (samples, scale) = (1usize << (2 * log2), 1usize << log2);
+        let squares = (SIZE * scale / TILE) * (SIZE * scale / TILE);
+        let instances = compile::scaled_instances(log2);
+        let pixels = instances * TILE * TILE;
+        Ok(Upscaled {
+            log2,
+            rdram: local(size as usize * samples)?,
+            hidden: local(size as usize / 2 * samples)?,
+            reference: local(size as usize)?,
+            reference_hidden: local(size as usize / 2)?,
+            spans: local((SPANS + GROUP) * scale * 64)?,
+            bins: local(PRIMITIVES / 32 * squares * 4)?,
+            bins_coarse: local(squares * 4)?,
+            offsets: local(PRIMITIVES / 32 * squares * 4)?,
+            work: local(STATIC_STATES * instances * 16)?,
+            counts: local((STATIC_STATES + 1) * 16)?,
+            color: local(pixels * 4)?,
+            depth: local(pixels * 4)?,
+            alpha: local(pixels)?,
+            coverage: local(pixels)?,
+        })
+    }
+
+    fn buffers(&self) -> [&Arc<Buffer>; 14] {
+        [
+            &self.rdram,
+            &self.hidden,
+            &self.reference,
+            &self.reference_hidden,
+            &self.spans,
+            &self.bins,
+            &self.bins_coarse,
+            &self.offsets,
+            &self.work,
+            &self.counts,
+            &self.color,
+            &self.depth,
+            &self.alpha,
+            &self.coverage,
+        ]
+    }
 }
 
 pub(crate) struct Renderer {
@@ -156,17 +239,18 @@ pub(crate) struct Renderer {
     data: Arc<Buffer>,
     /// Buffers that this process can reach, used again when the GPU is done with them.
     host: Vec<Arc<Buffer>>,
-    load: Arc<Pipeline>,
-    span_setup: Arc<Pipeline>,
-    binning: Arc<Pipeline>,
-    clear_counts: Arc<Pipeline>,
+    /// How many squares the binning shader can take: all, but less in some tests.
+    squares: u32,
+    /// Compiles every shader, some of them ahead of time.
+    pub(crate) compiler: Compiler,
     /// One for each state, color format, and so on. **Each is compiled before it is used, and nothing is drawn with another in its place.**
-    rasterizers: BTreeMap<[u32; 8], Arc<Pipeline>>,
-    blenders: BTreeMap<(u32, bool, u32), Arc<Pipeline>>,
+    pipelines: HashMap<Shader, Arc<Pipeline>>,
     recorder: Option<Recorder>,
     batches: usize,
     primitives: usize,
     submitted: Vec<Submitted>,
+    /// The upscaled copy, when there is one.
+    pub(crate) upscaled: Option<Upscaled>,
     /// For tests: copies all of RDRAM each time, and not only what is needed.
     pub(crate) copy_all: bool,
     /// For tests: a number that every buffer for the work of one batch or picture is filled with before it, so that a value that the
@@ -174,26 +258,10 @@ pub(crate) struct Renderer {
     pub(crate) poison: Option<u32>,
 }
 
-/// The shader that finds the squares of the primitives. `limit` is how many squares it can take.
-fn binning(gpu: &Gpu, limit: u32) -> Result<Arc<Pipeline>, Error> {
-    let code = if gpu.small_types() { shaders::TILE_BINNING_1 } else { shaders::TILE_BINNING_0 };
-    let constants = [
-        (1, TILE as u32),
-        (2, TILE as u32),
-        (3, PRIMITIVES as u32),
-        (4, SIZE as u32),
-        (5, TILE_INSTANCES as u32),
-        (6, 1),
-        (7, limit.min(TILE_INSTANCES as u32)),
-        (8, STATIC_STATES as u32),
-    ];
-    Pipeline::new(gpu, code, &[8], 12, &constants)
-}
-
 impl Renderer {
     /// For tests: makes the limit of [`binning`] less.
     pub(crate) fn limit_squares(&mut self, limit: u32) -> Result<(), Error> {
-        self.binning = binning(&self.gpu, limit)?;
+        self.squares = limit;
         Ok(())
     }
 
@@ -201,7 +269,8 @@ impl Renderer {
         let local = |bytes: usize| gpu.buffer(bytes, false);
         let squares = (SIZE / TILE) * (SIZE / TILE);
         let pixels = TILE_INSTANCES * TILE * TILE;
-        let group = [(0, GROUP as u32)];
+        let compiler = Compiler::new(gpu, size);
+        compiler.ahead(compile::always());
         let mut renderer = Renderer {
             gpu: gpu.clone(),
             size,
@@ -225,28 +294,14 @@ impl Renderer {
             divide: local(DIVIDE.len())?,
             data: local(DATA)?,
             host: Vec::new(),
-            load: Pipeline::new(
-                gpu,
-                shaders::TMEM_UPDATE,
-                &[3, 1],
-                4,
-                &[(0, GROUP as u32), (1, size)],
-            )?,
-            span_setup: Pipeline::new(
-                gpu,
-                shaders::SPAN_SETUP,
-                &[4, 1],
-                0,
-                &[(0, GROUP as u32), (1, 0)],
-            )?,
-            binning: binning(gpu, TILE_INSTANCES as u32)?,
-            clear_counts: Pipeline::new(gpu, shaders::CLEAR_INDIRECT, &[1], 0, &group)?,
-            rasterizers: BTreeMap::new(),
-            blenders: BTreeMap::new(),
+            squares: TILE_INSTANCES as u32,
+            compiler,
+            pipelines: HashMap::new(),
             recorder: None,
             batches: 0,
             primitives: 0,
             submitted: Vec::new(),
+            upscaled: None,
             copy_all: false,
             poison: None,
         };
@@ -276,6 +331,12 @@ impl Renderer {
         ] {
             recorder.clear(buffer)?;
         }
+        for buffer in self.upscaled.iter().flat_map(Upscaled::buffers) {
+            recorder.clear(buffer)?;
+        }
+        if let Some(up) = self.upscaled.clone() {
+            self.clear_scaled_counts(&mut recorder, &up)?;
+        }
         let host = self.host(DIVIDE.len())?;
         host.with(0..DIVIDE.len(), |bytes| bytes.copy_from_slice(DIVIDE))?;
         recorder.copy(&host, 0, &self.divide, 0, DIVIDE.len())?;
@@ -286,13 +347,86 @@ impl Renderer {
         Ok(())
     }
 
-    fn clear_counts(&self, recorder: &mut Recorder) -> Result<(), Error> {
+    /// Sets the scale of the upscaled picture: 1 is none, 2 or 4. The upscaled copy starts empty, and takes the exact RDRAM where that is not what it
+    /// last took, before each batch and each picture.
+    pub(crate) fn set_scale(&mut self, scale: u32) -> Result<(), Error> {
+        let log2 = match scale {
+            1 => None,
+            2 => Some(1),
+            4 => Some(2),
+            _ => {
+                return Err(Error {
+                    device_lost: false,
+                    message: format!("a scale of {scale} is not 1, 2 or 4"),
+                });
+            }
+        };
+        if self.upscaled.as_ref().map(|up| up.log2) == log2 {
+            return Ok(());
+        }
+        self.upscaled = None;
+        let Some(log2) = log2 else { return Ok(()) };
+        let up = Upscaled::new(&self.gpu, self.size, log2)?;
+        let mut recorder = self.recorder()?;
+        recorder.barrier();
+        for buffer in up.buffers() {
+            recorder.clear(buffer)?;
+        }
+        recorder.barrier();
+        self.clear_scaled_counts(&mut recorder, &up)?;
+        recorder.barrier();
+        self.recorder = Some(recorder);
+        self.upscaled = Some(up);
+        Ok(())
+    }
+
+    fn clear_scaled_counts(&mut self, recorder: &mut Recorder, up: &Upscaled) -> Result<(), Error> {
         let groups = Groups::Direct([(STATIC_STATES / GROUP) as u32, 1, 1]);
-        recorder.run(&self.clear_counts, &[&[Part::all(&self.counts)]], &[], groups)
+        let pipeline = self.pipeline(Shader::ClearCounts)?;
+        recorder.run(&pipeline, &[&[Part::all(&up.counts)]], &[], groups)
+    }
+
+    /// Brings the upscaled copy in step with the exact RDRAM in these bytes: `mode` 0 before a batch or a picture, 1 after a batch (see
+    /// `shaders/upscale_sync.comp`).
+    pub(crate) fn sync_scaled(
+        &mut self,
+        recorder: &mut Recorder,
+        up: &Upscaled,
+        ranges: &[Range<u32>],
+        mode: u32,
+    ) -> Result<(), Error> {
+        let pipeline = self.pipeline(Shader::UpscaleSync(up.log2, mode))?;
+        let set = [
+            all(&self.rdram),
+            all(&self.hidden),
+            all(&up.reference),
+            all(&up.reference_hidden),
+            all(&up.rdram),
+            all(&up.hidden),
+        ];
+        for range in ranges {
+            for part in wrapped(range, self.size) {
+                let (first, end) = (part.start / 8, part.end.div_ceil(8));
+                if end <= first {
+                    continue;
+                }
+                let push = bytes(&[first, end - first]);
+                let groups = Groups::Direct([(end - first).div_ceil(64), 1, 1]);
+                recorder.run(&pipeline, &[&set], &push, groups)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_counts(&mut self, recorder: &mut Recorder) -> Result<(), Error> {
+        let groups = Groups::Direct([(STATIC_STATES / GROUP) as u32, 1, 1]);
+        let pipeline = self.pipeline(Shader::ClearCounts)?;
+        recorder.run(&pipeline, &[&[Part::all(&self.counts)]], &[], groups)
     }
 
     /// A buffer that this process can fill. It has to be recorded before another one is asked for.
     pub(crate) fn host(&mut self, size: usize) -> Result<Arc<Buffer>, Error> {
+        self.reclaim()?;
         if let Some(free) =
             self.host.iter().find(|buffer| buffer.size() >= size && buffer.is_free())
         {
@@ -401,6 +535,7 @@ impl Renderer {
             ];
         }
         let drawn_pages = pages(&drawn, self.size);
+        let image = drawn.clone();
         drawn.extend(batch.loads.iter().cloned());
         let upload = self.changed(memory, &pages(&drawn, self.size), &drawn_pages);
 
@@ -442,10 +577,17 @@ impl Renderer {
             });
         }
 
+        let span_setup = self.pipeline(Shader::SpanSetup)?;
+        let binning = self.pipeline(Shader::Binning(self.squares))?;
+        let load = self.pipeline(Shader::Load)?;
         let mut recorder = self.recorder()?;
         self.fill_with_poison(&mut recorder)?;
         let buffer = self.data.clone();
         self.copy_up(&mut recorder, &upload, &data, &buffer)?;
+        let up = if draws { self.upscaled.clone() } else { None };
+        if let Some(up) = &up {
+            self.sync_scaled(&mut recorder, up, &image, 0)?;
+        }
         let part = |i: usize| Part(&buffer, places[i].clone());
         let [
             triangles,
@@ -468,7 +610,7 @@ impl Renderer {
                 std::slice::from_ref(&jobs),
             ];
             recorder.run(
-                &self.span_setup,
+                &span_setup,
                 &sets,
                 &[],
                 Groups::Direct([(batch.span_jobs.len() / 2) as u32, 1, 1]),
@@ -491,7 +633,7 @@ impl Renderer {
                 target.width.div_ceil(tile * 8),
                 batch.height.div_ceil(tile * 4),
             ];
-            recorder.run(&self.binning, &[&sets], &push, Groups::Direct(groups))?;
+            recorder.run(&binning, &[&sets], &push, Groups::Direct(groups))?;
         }
         let loaded = batch.loaded();
         if loaded != 0 {
@@ -500,11 +642,21 @@ impl Renderer {
                 std::slice::from_ref(&loads),
             ];
             let groups = Groups::Direct([(TMEM / 2 / GROUP) as u32, 1, 1]);
-            recorder.run(&self.load, &sets, &bytes(&[loaded as u32]), groups)?;
+            recorder.run(&load, &sets, &bytes(&[loaded as u32]), groups)?;
         }
         recorder.barrier();
 
         if draws {
+            // New states of a batch are compiled side by side.
+            let new: Vec<Shader> = batch
+                .statics()
+                .iter()
+                .map(|state| Shader::Rasterizer(*state))
+                .filter(|shader| !self.pipelines.contains_key(shader))
+                .collect();
+            if new.len() > 1 {
+                self.compiler.ahead(new);
+            }
             let tmem = if loaded == 0 { self.tmem.clone() } else { self.tmem_after.clone() };
             for (i, state) in batch.statics().iter().enumerate() {
                 let pipeline = self.rasterizer(state)?;
@@ -596,6 +748,14 @@ impl Renderer {
                 recorder.barrier();
             }
             self.clear_counts(&mut recorder)?;
+            // Where color and depth overlap, nothing is drawn upscaled: the next sync takes the exact result.
+            if let Some(up) = &up
+                && passes == [0]
+            {
+                self.sync_scaled(&mut recorder, up, &image, 1)?;
+                let parts = Parts { buffer: &buffer, places: &places, tmem: &tmem };
+                self.draw_scaled(&mut recorder, batch, up, &parts)?;
+            }
         }
         recorder.barrier();
         self.recorder = Some(recorder);
@@ -605,6 +765,137 @@ impl Renderer {
             self.submit()?;
         }
         Ok(())
+    }
+
+    /// Draws a batch again at the upscaled size, after the exact one: the same parts of the batch and TMEM, and the upscaled buffers.
+    fn draw_scaled(
+        &mut self,
+        recorder: &mut Recorder,
+        batch: &Batch,
+        up: &Upscaled,
+        parts: &Parts<'_>,
+    ) -> Result<(), Error> {
+        let target = batch.target;
+        let (log2, scale) = (up.log2, 1u32 << up.log2);
+        let (width, height) = (target.width << log2, batch.height << log2);
+        let span_setup = self.pipeline(Shader::ScaledSpanSetup(log2))?;
+        let binning = self.pipeline(Shader::ScaledBinning(log2))?;
+        let same = target.color == target.depth;
+        let blender = self.pipeline(Shader::ScaledBlender(target.format as u32, same, log2))?;
+        let rasterizers = batch
+            .statics()
+            .iter()
+            .map(|state| {
+                let mut state = *state;
+                state[4] |= log2 << UPSCALING_SHIFT;
+                self.pipeline(Shader::Rasterizer(state))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let part = |i: usize| Part(parts.buffer, parts.places[i].clone());
+        let [
+            triangles,
+            attributes,
+            derived,
+            scissors,
+            statics,
+            blends,
+            tiles,
+            indices,
+            offsets,
+            jobs,
+            _,
+            constants,
+        ] = std::array::from_fn(part);
+
+        let sets: [&[Part<'_>]; 2] = [
+            &[triangles.clone(), attributes.clone(), scissors.clone(), all(&up.spans)],
+            std::slice::from_ref(&jobs),
+        ];
+        let groups = Groups::Direct([(batch.span_jobs.len() / 2) as u32, 1, 1]);
+        recorder.run(&span_setup, &sets, &[], groups)?;
+        let sets = [
+            triangles.clone(),
+            scissors.clone(),
+            indices.clone(),
+            all(&up.bins),
+            all(&up.bins_coarse),
+            all(&up.offsets),
+            all(&up.counts),
+            all(&up.work),
+        ];
+        let push = bytes(&[width, height, batch.primitives() as u32]);
+        let tile = TILE as u32;
+        let groups = [
+            batch.primitives().div_ceil(32) as u32,
+            width.div_ceil(tile * 8),
+            height.div_ceil(tile * 4),
+        ];
+        recorder.run(&binning, &[&sets], &push, Groups::Direct(groups))?;
+        recorder.barrier();
+
+        let size = compile::scaled_instances(log2) * 16;
+        for (i, pipeline) in rasterizers.iter().enumerate() {
+            let first = [
+                triangles.clone(),
+                attributes.clone(),
+                derived.clone(),
+                statics.clone(),
+                indices.clone(),
+                offsets.clone(),
+                all(&up.spans),
+                all(parts.tmem),
+                tiles.clone(),
+                all(&up.color),
+                all(&up.depth),
+                all(&up.alpha),
+                all(&up.coverage),
+            ];
+            let work = [Part(&up.work, i * size..(i + 1) * size)];
+            let sets: [&[Part<'_>]; 3] = [&first, &work, std::slice::from_ref(&constants)];
+            recorder.run(pipeline, &sets, &[], Groups::Indirect(&up.counts, i * 16))?;
+        }
+        recorder.barrier();
+
+        let first = [
+            all(&up.rdram),
+            all(&up.hidden),
+            all(parts.tmem),
+            all(&up.color),
+            all(&up.depth),
+            all(&up.alpha),
+            all(&up.coverage),
+            all(&up.offsets),
+            all(&up.rdram),
+            all(&up.hidden),
+        ];
+        let second = [
+            triangles,
+            attributes,
+            derived,
+            scissors,
+            statics,
+            blends,
+            indices,
+            tiles,
+            all(&up.spans),
+            offsets,
+            all(&self.divide),
+            all(&up.bins),
+            all(&up.bins_coarse),
+        ];
+        let address = match target.format {
+            Format::I4 | Format::I8 => target.color,
+            Format::Rgba5551 | Format::Ia88 => target.color >> 1,
+            Format::Rgba8888 => target.color >> 2,
+        };
+        let groups_of_32 = batch.primitives().div_ceil(32) as u32;
+        let push = bytes(&[address, target.depth >> 1, width, height, (1 << groups_of_32) - 1]);
+        let groups = [width.div_ceil(tile), height.div_ceil(tile), 1];
+        let sets: [&[Part<'_>]; 3] = [&first, &second, std::slice::from_ref(&constants)];
+        recorder.run(&blender, &sets, &push, Groups::Direct(groups))?;
+        recorder.barrier();
+        let _ = scale;
+        self.clear_scaled_counts(recorder, up)
     }
 
     /// For tests: fills the buffers that only hold the work of one batch, if [`Renderer::poison`] says so. RDRAM, its ninth bits, TMEM and the
@@ -661,50 +952,23 @@ impl Renderer {
         Ok(before)
     }
 
-    fn rasterizer(&mut self, state: &[u32; 8]) -> Result<Arc<Pipeline>, Error> {
-        if let Some(there) = self.rasterizers.get(state) {
+    /// A shader's pipeline, which this renderer keeps once it has it.
+    pub(crate) fn pipeline(&mut self, shader: Shader) -> Result<Arc<Pipeline>, Error> {
+        if let Some(there) = self.pipelines.get(&shader) {
             return Ok(there.clone());
         }
-        let [rgb0, alpha0, rgb1, alpha1, flags, dither, size, format] = *state;
-        let code =
-            if self.gpu.small_types() { shaders::RASTERIZER_1 } else { shaders::RASTERIZER_0 };
-        let constants = [
-            (0, TILE as u32),
-            (1, TILE as u32),
-            (2, flags | S_CONSTANTS),
-            (3, rgb0),
-            (4, alpha0),
-            (5, rgb1),
-            (6, alpha1),
-            (7, dither | size << 8 | format << 16),
-        ];
-        let made = Pipeline::new(&self.gpu, code, &[13, 1, 1], 0, &constants)?;
-        self.rasterizers.insert(*state, made.clone());
+        let made = self.compiler.get(shader)?;
+        self.pipelines.insert(shader, made.clone());
         Ok(made)
+    }
+
+    fn rasterizer(&mut self, state: &[u32; 8]) -> Result<Arc<Pipeline>, Error> {
+        self.pipeline(Shader::Rasterizer(*state))
     }
 
     /// `pass` is 0, or 1 and then 2 when color and depth overlap at different addresses.
     fn blender(&mut self, target: Target, pass: u32) -> Result<Arc<Pipeline>, Error> {
-        let key = (target.format as u32, target.color == target.depth, pass);
-        if let Some(there) = self.blenders.get(&key) {
-            return Ok(there.clone());
-        }
-        let code =
-            if self.gpu.small_types() { shaders::DEPTH_BLEND_1 } else { shaders::DEPTH_BLEND_0 };
-        let constants = [
-            (0, self.size),
-            (1, key.0),
-            (2, u32::from(key.1)),
-            (3, TILE as u32),
-            (4, TILE as u32),
-            (5, PRIMITIVES as u32),
-            (6, SIZE as u32),
-            (7, 0),
-            (8, pass),
-        ];
-        let made = Pipeline::new(&self.gpu, code, &[10, 13, 1], 20, &constants)?;
-        self.blenders.insert(key, made.clone());
-        Ok(made)
+        self.pipeline(Shader::Blender(target.format as u32, target.color == target.depth, pass))
     }
 
     /// Gives the GPU what was recorded.
@@ -712,6 +976,22 @@ impl Renderer {
         (self.batches, self.primitives) = (0, 0);
         if let Some(recorder) = self.recorder.take() {
             self.submitted.push(recorder.submit()?);
+        }
+        Ok(())
+    }
+
+    /// Lets go of the submissions that the GPU is done with, from the first on, without waiting. When there are many, it waits for the
+    /// first ones, so that the GPU is never more than [`MOST_SUBMITTED`] submissions behind and their buffers are used again.
+    fn reclaim(&mut self) -> Result<(), Error> {
+        let mut done = 0;
+        for (i, submitted) in self.submitted.iter().enumerate() {
+            if i + MOST_SUBMITTED >= self.submitted.len() && !submitted.is_done()? {
+                break;
+            }
+            done = i + 1;
+        }
+        for submitted in self.submitted.drain(..done) {
+            submitted.wait()?;
         }
         Ok(())
     }

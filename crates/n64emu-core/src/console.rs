@@ -469,6 +469,37 @@ impl Console {
         self.machine.processor.processor.wait_counts()
     }
 
+    /// Sets the scale of the upscaled picture, an extra: 1 (none), 2 or 4. **It changes nothing exact:** memory, states, sound and
+    /// [`Console::picture`] are the same at every scale. Only [`Console::picture_scaled`] shows it.
+    ///
+    /// # Errors
+    /// Another scale, or the RDP cannot make it.
+    pub fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
+        crate::parts::Rdp::set_render_scale(&mut self.machine.bus.rcp.memory.rdp, scale)
+    }
+
+    /// The last frame's picture at the scale of [`Console::set_render_scale`]: not exact, and with that many times as many dots across
+    /// and down. A blank picture is as in [`Console::picture`], at the exact size.
+    ///
+    /// # Errors
+    /// As [`Console::picture`].
+    pub fn picture_scaled(&mut self, rgba: &mut Vec<u8>) -> Result<Picture, String> {
+        let picture = self.machine.picture_at(rgba, true)?;
+        Ok(picture.unwrap_or_else(|| black(self.machine.bus.region(), rgba)))
+    }
+
+    /// The shaders that the RDP used, as bytes for the front end to keep for this game. [`Console::compile_ahead`] takes them in a later run.
+    #[must_use]
+    pub fn shader_list(&self) -> Vec<u8> {
+        crate::parts::Rdp::shader_list(&self.machine.bus.rcp.memory.rdp)
+    }
+
+    /// Compiles the shaders of a list that [`Console::shader_list`] gave, on threads of their own, so that the game does not wait for
+    /// them later. **It changes no result,** only how long the first use of a shader takes. Bytes that are no such list are ignored.
+    pub fn compile_ahead(&mut self, list: &[u8]) {
+        crate::parts::Rdp::compile_ahead(&mut self.machine.bus.rcp.memory.rdp, list);
+    }
+
     /// **For developers:** how the core used the RDP since the console was made.
     #[must_use]
     pub fn rdp_counts(&self) -> crate::RdpCounts {

@@ -245,6 +245,15 @@ pub(crate) trait Rdp: Kept {
     fn pending(&self) -> &[Range<u32>];
     /// What they could write.
     fn pending_writes(&self) -> &[Range<u32>];
+    /// What the commands that the GPU was not given yet could read or write. Before a write there that is not in
+    /// [`Rdp::pending_writes`], [`Rdp::send`] is enough. Without a GPU it is all of [`Rdp::pending`].
+    fn unsent(&self) -> &[Range<u32>] {
+        self.pending()
+    }
+    /// Gives the GPU those commands with the bytes as they are now, and does not wait. Without a GPU it is [`Rdp::finish`].
+    fn send(&mut self) -> Result<(), String> {
+        self.finish()
+    }
     /// The picture of one field, with its filters. It depends on nothing but this, the memory and the state. When it is
     /// interlaced, it has only the field's own rows. It is empty when the VI shows nothing. `rgba` has nothing else in it after.
     fn picture(
@@ -253,6 +262,25 @@ pub(crate) trait Rdp: Kept {
         field: u64,
         rgba: &mut Vec<u8>,
     ) -> Result<Picture, String>;
+    /// Sets the scale of the upscaled picture, an extra that changes nothing exact. An RDP without a GPU has only 1.
+    fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
+        if scale == 1 { Ok(()) } else { Err("this RDP has no upscaled picture".into()) }
+    }
+    /// The picture at that scale. Without one, it is [`Rdp::picture`].
+    fn picture_scaled(
+        &mut self,
+        registers: &[u32; 14],
+        field: u64,
+        rgba: &mut Vec<u8>,
+    ) -> Result<Picture, String> {
+        self.picture(registers, field, rgba)
+    }
+    /// The shaders that were used, for a front end to keep. An RDP without shaders has none.
+    fn shader_list(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    /// Compiles the shaders of such a list ahead. It changes no result.
+    fn compile_ahead(&mut self, _list: &[u8]) {}
 }
 
 /// What is on the parallel bus.
