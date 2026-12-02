@@ -152,25 +152,18 @@ player's own, a GPU that can fail, and its save at load. Each went into forge, f
 
 ## The games that need the console's own program
 
-Of 977 retail files of the person's, 43 have the same boot code, which needs the console's own boot program (IPL2) in the RSP's memory:
-the games with the 6105 chip. That was found from outside: by addresses, counts and hashes, and by putting different words in that memory
+The games with the 6105 chip have boot code that needs the console's own boot program (IPL2) in the RSP's memory. That was found from outside: by addresses, counts and hashes, and by putting different words in that memory
 and seeing how far the boot code goes. **n64emu does not have that program, and will not.**
 
 So the person decided that **these games begin with our own start:** n64emu does itself what their boot code would leave. It was found from
 the other chips' boot code, which runs in n64emu: a game runs twice to its entry, once with its own boot code and once with our start, and
 the developer program prints only **where** the two differ. A guess for each value was then tried, and stayed when the difference went
-away. 26 games of three other chips were compared this way. What only the 6105 does is a named guess. Of the 43 files, 39 now end their
-boot. **Perfect Dark, Banjo-Tooie, Donkey Kong 64 and Conker's Bad Fur Day do not get far yet** ([the PIF](hw/controllers-and-pif.md#our-own-start)).
-
-## The first game played
-
-**On 2026-12-01, the person played Super Mario 64 (USA) in the app,** with the RDP on llvmpipe. All controls and the sound worked, at about
-35 frames a second. Since then, the app chooses a GPU for the RDP by itself (Automatic: a discrete GPU, or else an integrated one, or else
-the CPU).
+away. Games of three other chips were compared this way. What only the 6105 does is a named guess.
+([The PIF](hw/controllers-and-pif.md#our-own-start) has the details.)
 
 ## Speed
 
-**The first build that the person played was slow,** and nobody had timed the whole app on a real game before. **A profile showed where the
+**The first builds were slow,** and nobody had timed the whole app on a real game before. **A profile showed where the
 time went:** the RDP's bookkeeping sorted its lists (21%), the processor spent 60 to 85% of its cycles in loops that wait, and the RSP's
 interpreter took 53%. The RDP's lists became bitmaps (13 times less of the CPU there). Then **the loops that wait were passed,** with the same
 hashes in every frame: in three games, 600 frames took 29 to 54% less time ([architecture](architecture.md#speed)).

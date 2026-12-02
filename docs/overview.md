@@ -1,10 +1,7 @@
 # Nintendo 64 games
 
 n64emu plays Nintendo 64 games from `.z64`, `.n64` and `.v64` files, also in ZIPs. It needs no BIOS, boot ROM or other file.
-**It is new.** The person who started it plays many games with it, with the RDP on a GPU and the render scale. In a test of 1,190 files of a person's own, 120 frames each with no buttons pressed, 1,106 ended
-their boot and none stopped with an error. That does not say that they can be played: most of their pictures were not looked at. The
-games with the 6105 security chip start with [our own start](hw/controllers-and-pif.md#our-own-start), and some of them do not get far yet.
-[Status](status.md) says what works, and what does not.
+**It is new.** [Status](status.md) says what works, and what does not.
 
 ## Where it comes from
 

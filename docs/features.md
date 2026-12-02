@@ -14,11 +14,11 @@ that every emuforge core has, and emulates the Nintendo 64's hardware. **State**
 | A game from its file on the command line, and the base's options | done, in the app, from forge: `--fullscreen`, `--volume`, `--state`, `--data-dir`, `--log`, `--frames`, `--screenshot-at`, `--screenshot-dir`, `--version` and `--help` |
 | The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | done, in the app |
 | Window and fullscreen, aspect ratio, VSync, frame rate on screen, screenshots | done, in the app, from forge |
-| Sound and volume | done, in the app. One person listened to Super Mario 64 |
+| Sound and volume | done, in the app |
 | Gamepads on every port, plugged in at any time, and the keyboard | done, in the app: four controllers, the first always, and the others while they have a gamepad |
 | Standard button mapping, with every control able to be mapped again | done, in the app, from forge, with the stick and the C buttons |
 | The console's own saves | done: EEPROM, SRAM, FlashRAM, the clock, and the player's own Controller Paks |
-| Ten savestate slots for each game, with pictures, and starting from a state | done, in the app, from forge. With games, only Super Mario 64 was tried |
+| Ten savestate slots for each game, with pictures, and starting from a state | done, in the app, from forge |
 | Settings kept between runs, and changed while a game runs | done, in the app. The render scale and the paks change at once. The GPU waits for a reset, as the RDP is made on it |
 | Rewind and fast forward, from forge | started: fast forward (Tab, held), in the app. Rewind is planned |
 | Render scale (a console that draws in 3D) | done: 1x, 2x and 4x, drawn beside the exact picture, so that nothing that the game can see changes ([the RDP](hw/rdp.md)) |

@@ -246,8 +246,7 @@ the player's. A trial passes when the game ends the boot (08h). A trial is over 
 anyway. The console also ends it early when the processor can never go on: **a loop that goes back to exactly the same state, when nothing
 from outside can change it** ([architecture](../architecture.md#the-trials)).
 
-- **Tested with games:** in a fixed random sample of 40 of the owner's files, the trials found the chip of 38, and those games ended their boot
-  with it ([status](../status.md#games)). n64brew's page and libdragon's boot code both give those 5 seconds.
+- n64brew's page and libdragon's boot code both give those 5 seconds.
 - **More than one can pass,** such as with homebrew that does not check anything. Then the first one wins, so the order decides. That is our choice.
 - Trials cannot tell 6101, 6102, 7101 and 7102 apart, as all four have the same seed. They do not need to: between 6102 and 7101, only the region
   makes the difference. That it is the region of the console is a guess.
@@ -427,28 +426,13 @@ that was then tried with `--own-start-try NAME=VALUE`: a guess stayed when the d
 anything wrote it needs IPL2 (`Trial::NeedsIpl2`). If no candidate passes and one needed IPL2, the chip is a 6105 (`ChosenBy::NeedsIpl2`): of the
 known chips, only the 6105 is said to use the RSP at boot, and in the owner's files only its boot code reads IMEM. Once the processor starts a DMA
 of the RSP, nothing more counts, as such a DMA could write IMEM. A 6105 chosen in the CIC setting also gets our start. **No game is recognised by a
-list or a hash.** In the owner's 977 retail files, the trials found 855 6102, 64 6103, 9 6106, **43 that need IPL2**, and 6 that start with none
-(the 5 Virtual Console dumps above and the Modem): the 43 are those of the 6105's boot code.
+list or a hash.** The boot code that needs IPL2 is the 6105's.
 
-**How far the 6105 games get with it** (all 43 files, 1,200 frames each without input, `2c96acd`; the owner's files, 2026-12-01), without input:
+**What our start does not know yet:**
 
-| Games | Files | The boot ends | After that, in 1,200 frames | Challenges not answered |
-|---|---|---|---|---|
-| Zelda: Ocarina of Time, with Master Quest and the GameCube and LodgeNet versions | 16 | yes, at frame 38 or 46 | 1,695 to 2,158 tasks of the RSP and 0.9 to 1.1 million commands of the RDP | 0 |
-| Zelda: Majora's Mask | 7 | yes, at frame 18 or 21 | about 2,000 tasks and 0.8 million commands | 0 |
-| Jet Force Gemini | 2 | yes | 311 and 879 tasks, 0.4 and 1.7 million commands | 1 each |
-| Mickey's Speedway USA, and its Japanese version | 3 | yes | about 1,100 tasks and 0.8 million commands | 1 each |
-| Star Twins (Japan) | 1 | yes | 700 tasks and 150,000 commands | 1 |
-| Banjo-Tooie, and its Japanese version | 4 | yes | about 575 tasks, **no command of the RDP** | 1 each |
-| Donkey Kong 64 and Conker's Bad Fur Day | 5 | yes | **nothing**: no task and no command | 0 |
-| Perfect Dark | 4 | **no** | it uses no device at all | 0 |
-
-- **Perfect Dark** never ends its boot. `n64emu-dev --registers` shows that its path depends on the registers s0, s1, s2, s8 and ra at its
-  entry: those are what the 6105's boot code leaves in them, which our start does not know (it leaves them as at the boot code's start).
-- **The 10 files that send a challenge** send one each in these frames, and the PIF does not answer it. What a game does then is not known.
-- Banjo-Tooie, Donkey Kong 64 and Conker's Bad Fur Day stop after their boot for a reason that was not looked for. All seven, and Perfect
-  Dark, are Rare's. That they check something of the 6105's boot code is a guess.
-- The memory's size at 3F0h in place of 318h changed none of these numbers.
+- **The registers s0, s1, s2, s8 and ra at a game's entry,** which the 6105's boot code leaves and our start leaves as at the boot code's
+  start. `n64emu-dev --registers` shows when a game's path depends on them.
+- **The 6105's answer to a challenge.** The PIF does not answer one, and what a game does then is not known.
 
 ### The region
 

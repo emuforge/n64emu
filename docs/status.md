@@ -2,31 +2,13 @@
 
 What works today, and what does not. `ROADMAP.md` says what comes next.
 
-**Games start and run, and many have been played.** All parts are joined, and the app has the base from forge. Some of the console was
-measured on one console, and much is still a named guess. The lab has no results yet, so no game is listed as playable there.
+All parts are joined, and the app has the base from forge. Some of the console was measured on one console, and much is still a named
+guess. **What games do is in [the compatibility database](https://emuforge.org/emulators/n64emu/compatibility/),** which has no results yet.
 
-## Games
+## Starting games
 
-- **Played:** many games, by the person who started n64emu, with the builds of 2026-12-02 on an Intel Arc A750, with the render scale and
-  pictures shared with OpenGL. The first was Super Mario 64 (USA), on 2026-12-01, with an earlier build of the app (`997c8c2`). All
-  controls and the sound worked. It ran at about 35 frames a second, with the RDP on a device that runs on the CPU (llvmpipe). Since then
-  the app takes a GPU by itself (the GPU setting's Automatic, a discrete GPU first). How fast it runs there was not measured in the app.
-- **All of a person's own files, once** (1,190 files, 2026-12-01, build `3078377`, 120 frames each, with no buttons pressed, the RDP on
-  llvmpipe): no crash, error or time limit. 1,106 ended their boot. 8 are not the ROM of one game. 76 did not end it in 120 frames: the games
-  with the 6105 chip (this was before [our own start](hw/controllers-and-pif.md#our-own-start)), five dumps for the Wii's Virtual Console whose
-  header's checksum does not fit their data, dumps marked as bad, betas and demos, the Nintendo 64 Modem, and Star Wars: Shadows of the
-  Empire, which ends its boot at frame 175. Whether a console takes as long is not known. **Ending the boot does not say that a game can be
-  played,** and the pictures of most of them were not looked at.
-- **A fixed random sample of 40 of the same files** (seed 20261201): 39 ended their boot and used the RSP, DMA, sound and the RDP, 38 with
-  their own boot code and the chip found by trial, and Zelda: Ocarina of Time with our own start. The other is one of the Virtual Console dumps.
-- **Pictures:** Super Mario 64 (USA) shows its title screen and Mario's face with "Press Start" in the app. On a hidden screen, at a render
-  scale of 4x, its edges were sharp and its textures at the console's size, and states with their pictures were saved and loaded.
 - **Games with the 6105 chip begin with [our own start](hw/controllers-and-pif.md#our-own-start),** as their boot code needs the console's own
-  program in the RSP's memory: n64emu does what a boot code leaves, by what the 6102's leaves, with three named guesses for the 6105. Of the
-  43 files with the 6105's boot code, 39 end their boot (build `2c96acd`, 1,200 frames each), and 29 of them use the RSP and the RDP in that
-  time: Zelda: Ocarina of Time and Majora's Mask, Jet Force Gemini, Mickey's Speedway USA and Star Twins. **Perfect Dark does not end its
-  boot,** as its path depends on registers that the 6105's boot code leaves and our start does not know. **Banjo-Tooie draws nothing, and
-  Donkey Kong 64 and Conker's Bad Fur Day stop after their boot,** for a reason that was not looked for.
+  program in the RSP's memory: n64emu does what a boot code leaves, by what the 6102's leaves, with three named guesses for the 6105.
 - **The 6105's challenge is not answered.** Ten of these files send one, and what a game does without the answer is not known. No source that
   may be used gives the answer. X-Scale's published algorithm is not used: it was made from another emulator's data, and the decision is to
   wait for a way that rests only on clean sources.
@@ -106,6 +88,6 @@ and what is missing here. Take a row out when a test shows that it is kept.
 |---|---|
 | 1, 2 | emuforge's interface, the C API, `--core` and libretro, and mapping buttons from a front end. There is only the standalone mode, and no package |
 | 5 | rewind, and of what the base has for a console that draws in 3D, antialiasing (FXAA) and anisotropic filtering. The render scale is there |
-| 6 | savestates have versions, and each crate has tests of its state. With games, only Super Mario 64 was tried in the app |
+| 6 | savestates have versions, and each crate has tests of its state |
 | 8 | the standard for its speed, and its measurement in use, in each mode, from the core to the screen |
 | 9 | the lab's list of games, and so a public record of what games do. Test programs are not run by `tools/check.sh` or CI yet. The published binary is not tested in every mode |
