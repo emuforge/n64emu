@@ -1259,3 +1259,85 @@ fn the_exact_bytes_and_pictures_are_the_same_with_an_upscaled_picture_beside_the
         }
     }
 }
+
+/// Runs a scene with its pictures as [`run_with_pictures`] does, but **without the `finish` right before them,** so that commands are still
+/// pending when they are made. Each picture is made twice: at once, and started to be taken at the next picture, after the one made at once
+/// there. After the last one is started, the commands fill the color image with another color, the console writes over it, and one more
+/// picture is made at once: none of that may change the one that is taken then. Gives the checksums of the pictures made at once and of
+/// those taken later, and how many pictures were made while something was pending.
+fn run_with_late_pictures(gpu: &Gpu, scene: &Scene) -> (Vec<u64>, Vec<u64>, usize) {
+    let mut steps = scene.steps.clone();
+    if let Some(first) = steps.iter().position(|step| matches!(step, Step::Picture(_)))
+        && first > 0
+        && matches!(steps[first - 1], Step::Finish)
+    {
+        steps.remove(first - 1);
+    }
+    let (mut now, mut later, mut pending) = (Vec::new(), Vec::new(), 0);
+    let mut rgba = Vec::new();
+    let (mut rdp, mut memory) = Rdp::new(gpu, scene.size).unwrap();
+    let mut take = |rdp: &mut Rdp, later: &mut Vec<u64>| {
+        if let Some(picture) = rdp.take_picture(&mut rgba).unwrap() {
+            assert_eq!(rgba.len(), picture.width as usize * picture.height as usize * 4);
+            later.push(checksum(&rgba));
+            assert_eq!(rdp.take_picture(&mut rgba).unwrap(), None, "a picture was taken twice");
+        }
+    };
+    let mut last = None;
+    for step in &steps {
+        match step {
+            Step::Write(address, bytes) => {
+                memory.write(*address..address + bytes.len() as u32).copy_from_slice(bytes)
+            }
+            Step::Commands(words) => rdp.commands(words, &mut memory).unwrap(),
+            Step::Finish => rdp.finish(&mut memory).unwrap(),
+            Step::Picture(registers) => {
+                let (registers, field) = (n64_rdp::ViRegisters(*registers), now.len() as u64);
+                pending += usize::from(!rdp.pending().is_empty());
+                let before = rdp.pending().to_vec();
+                let mut picture = Vec::new();
+                rdp.picture(&registers, field, &mut memory, &mut picture).unwrap();
+                assert_eq!(rdp.pending(), before, "a picture finished");
+                now.push(checksum(&picture));
+                take(&mut rdp, &mut later);
+                rdp.start_picture(&registers, field, &mut memory).unwrap();
+                last = Some((registers, field));
+            }
+        }
+    }
+    if let Some((registers, field)) = last {
+        let mut over = List::default();
+        over.color_image(0, 2, 32, lists::COLOR).scissor(0, 0, 32 * 4, 32 * 4, 0, 0);
+        over.modes(&Modes { cycle: 3, ..Modes::default() }).fill_color(0x1234_5678);
+        over.fill_rectangle(0, 0, 31 * 4, 31 * 4).sync_full();
+        rdp.commands(&over.words, &mut memory).unwrap();
+        rdp.finish(&mut memory).unwrap();
+        memory.write(lists::COLOR..lists::COLOR + 0x800).fill(0x5A);
+        rdp.picture(&registers, field, &mut memory, &mut Vec::new()).unwrap();
+    }
+    take(&mut rdp, &mut later);
+    (now, later, pending)
+}
+
+#[test]
+fn a_picture_needs_no_finish_and_one_taken_later_is_the_one_that_was_started() {
+    for (name, kind, gpu) in gpus() {
+        if !device::random_allowed(kind, &name) {
+            println!("not run on {name}: the VI's registers here are random");
+            continue;
+        }
+        let mut pending = 0;
+        for scene in lists::all(1)
+            .iter()
+            .filter(|s| s.steps.iter().any(|step| matches!(step, Step::Picture(_))))
+        {
+            let (_, finished) = run_with_pictures(&gpu, scene, false, true);
+            let (now, later, more) = run_with_late_pictures(&gpu, scene);
+            assert_eq!(now, finished, "{} on {name}: made at once", scene.name);
+            assert_eq!(later, finished, "{} on {name}: taken later", scene.name);
+            pending += more;
+        }
+        assert!(pending > 0, "{name}: no picture was made while commands were pending");
+        println!("{name}: {pending} pictures while commands were pending");
+    }
+}

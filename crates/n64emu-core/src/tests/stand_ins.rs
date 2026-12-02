@@ -482,6 +482,8 @@ pub(super) struct Drawer<W: When> {
     pub words: usize,
     pub finished: usize,
     pub shown: Option<([u32; 14], u64)>,
+    /// The picture that was started and not taken.
+    started: Option<(Vec<u8>, Picture)>,
     when: PhantomData<W>,
 }
 
@@ -557,19 +559,40 @@ impl<W: When> Rdp for Drawer<W> {
     fn pending_writes(&self) -> &[Range<u32>] {
         &self.writes
     }
+    /// The first 8 bytes as they are after all commands, as a GPU's copy of the memory has them, and does not finish.
     fn picture(
         &mut self,
         registers: &[u32; 14],
         field: u64,
         rgba: &mut Vec<u8>,
     ) -> Result<Picture, String> {
-        assert!(self.todo.is_empty(), "shown before it had finished");
         self.shown = Some((*registers, field));
-        rgba.extend_from_slice(&self.memory.bytes[..8]);
+        if self.todo.is_empty() {
+            rgba.extend_from_slice(&self.memory.bytes[..8]);
+        } else {
+            let mut after = self.memory.clone();
+            for copy in &self.todo {
+                after.copy(copy.clone());
+            }
+            rgba.extend_from_slice(&after.bytes[..8]);
+        }
         let odd = registers[4] & 1 != 0;
         let parity = if odd { Parity::Odd } else { Parity::Even };
         let field = (registers[6] & 1 == 0).then_some(parity);
         Ok(Picture { width: 1, height: 2, field })
+    }
+    fn start_picture(&mut self, registers: &[u32; 14], field: u64) -> Result<(), String> {
+        let mut rgba = Vec::new();
+        let picture = self.picture(registers, field, &mut rgba)?;
+        self.started = Some((rgba, picture));
+        Ok(())
+    }
+    fn take_picture(&mut self, rgba: &mut Vec<u8>) -> Result<Option<Picture>, String> {
+        rgba.clear();
+        Ok(self.started.take().map(|(bytes, picture)| {
+            rgba.extend_from_slice(&bytes);
+            picture
+        }))
     }
 }
 

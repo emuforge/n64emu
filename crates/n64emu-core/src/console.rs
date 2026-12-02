@@ -262,6 +262,18 @@ impl Console {
         Ok(picture.unwrap_or_else(|| black(self.machine.bus.region(), rgba)))
     }
 
+    /// **One frame later, without waiting:** puts the picture into `rgba` that the GPU made when this was last called, and starts the
+    /// picture of the frame that ended last, as [`Console::picture`] would make it now. The GPU had a whole frame for it, so the console
+    /// hardly ever waits. It is the same picture as [`Console::picture`] gave then, and changes nothing else. The first call, and a call
+    /// after the VI showed nothing, give a black one.
+    ///
+    /// # Errors
+    /// As [`Console::run_frame`].
+    pub fn previous_picture(&mut self, rgba: &mut Vec<u8>) -> Result<Picture, String> {
+        let picture = self.machine.previous_picture(rgba)?;
+        Ok(picture.unwrap_or_else(|| black(self.machine.bus.region(), rgba)))
+    }
+
     /// The last frame's sound, left and right in turn, with [`SOUND_RATE`](crate::SOUND_RATE) samples a second for each side.
     /// A frame has no fixed number of them.
     #[must_use]
@@ -543,6 +555,18 @@ impl Console {
     #[must_use]
     pub fn rdp_pass_times(&self) -> Vec<(String, f64, u64)> {
         crate::parts::Rdp::pass_times(&self.machine.bus.rcp.memory.rdp)
+    }
+
+    /// **For developers:** why the RDP waited for the GPU since the console was made: by name, how often, and the host's nanoseconds
+    /// while [`Console::time_rdp_waits`] is on. It is in no state.
+    #[must_use]
+    pub fn rdp_waits(&self) -> Vec<(&'static str, u64, u64)> {
+        crate::parts::Rdp::waits(&self.machine.bus.rcp.memory.rdp)
+    }
+
+    /// **For developers:** measures the host's time in each of the RDP's waits for the GPU, or stops. It changes no result.
+    pub fn time_rdp_waits(&mut self, on: bool) {
+        crate::parts::Rdp::time_waits(&mut self.machine.bus.rcp.memory.rdp, on);
     }
 
     /// **For developers:** how the core used the RDP since the console was made.

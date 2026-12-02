@@ -19,7 +19,8 @@ made. The rest of n64emu is written from scratch. The noise, the Vulkan code and
 4. The GPU runs a batch as compute shaders. It works out the spans of each line, and cuts the picture into squares of 8 by 8
    pixels to find which primitives each has. Loads write TMEM. Then each primitive is shaded in its squares, and at last each pixel goes
    through its primitives in their order, with depth, blending and coverage.
-5. **Before its results can be seen, the console calls `finish`.** That waits for the GPU and copies the changed pages to RDRAM.
+5. **Before the console can read its results, it calls `finish`.** That waits for the GPU and copies the changed pages to RDRAM. The picture
+   needs no `finish` (below).
 
 ## RDRAM is there twice
 
@@ -54,13 +55,20 @@ pixel, on the number of the primitive since reset (in the VI, on the number of t
 
 ## The picture
 
-`picture` makes the VI's picture from its registers, after a `finish` of its own. **It depends only on its inputs, RDRAM, the ninth bits and the state,**
+`picture` makes the VI's picture from its registers. **It depends only on its inputs, RDRAM, the ninth bits and the state,**
 and not on the picture before it. It goes through four passes: it reads the image with its coverage, filters edges or takes dither out, then
 the divot filter takes out single pixels that stand out, and at last it is scaled, with gamma if that is on.
 
 - A picture has 640 columns, and 240 rows for NTSC or 288 for PAL.
 - **Interlaced, a picture has only the rows of its field,** and `Picture::field` says which ones. The console puts the fields together.
 - If the VI is off or has nothing to show, the picture has no pixels.
+- **A picture does not `finish`.** The GPU makes it from its own copy of RDRAM, after it was given all commands (`send`) and the pages that the
+  console changed. That copy is what `finish` would have copied back, so the picture is the same, and nothing comes back to RDRAM. Before,
+  each picture waited about 0.3 to 1 ms for that copy (below).
+- **One frame later, without waiting:** `start_picture` starts a picture and does not wait, and `take_picture` gives it later. The GPU does all
+  work in order, so it is the picture of RDRAM as it was at the start, whatever the commands and the console did after that. The console's
+  `previous_picture` takes the one that it started at the last call and starts the next, so a front end shows each picture one frame
+  later and the GPU has a whole frame for it. `picture` in between changes nothing there.
 - **Registers that a game changes from line to line are missing.** A whole picture has the registers that it was given. A game that moves or
   scales single lines this way would show them all alike.
 

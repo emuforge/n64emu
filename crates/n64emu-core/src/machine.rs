@@ -193,22 +193,66 @@ impl<P: Parts> Machine<P> {
         if !rcp.devices.vi.on() {
             return Ok(None);
         }
-        rcp.memory.user = crate::memory::User::Picture;
-        rcp.memory.finish();
-        rcp.memory.user = crate::memory::User::Processor;
+        // The RDP makes it from all commands that have started, and finishes them only where it has to (`n64-rdp`'s `picture`).
+        rcp.memory.hand_over();
         rcp.memory.counts.pictures += 1;
         let (registers, field) = rcp.devices.vi.for_picture();
         if let Some(why) = rcp.memory.error() {
             return Err(why.into());
         }
+        let before = rcp.memory.rdp.waited_nanos();
         let made = if scaled {
             rcp.memory.rdp.picture_scaled(&registers, field, rgba)
         } else {
             rcp.memory.rdp.picture(&registers, field, rgba)
         };
+        let waited = rcp.memory.rdp.waited_nanos().saturating_sub(before);
+        rcp.memory.counts.picture_nanos += waited;
         match made {
             Ok(picture) => Ok((picture.width > 0 && picture.height > 0).then_some(picture)),
             Err(why) => {
+                rcp.memory.fail(why.clone());
+                Err(why)
+            }
+        }
+    }
+
+    /// The picture that the last call started, after the GPU is done with it, or nothing (also when the VI showed nothing then). It
+    /// starts this field's picture, and does not wait for it. A picture that [`Machine::picture`] makes in between changes nothing.
+    pub(crate) fn previous_picture(
+        &mut self,
+        rgba: &mut Vec<u8>,
+    ) -> Result<Option<Picture>, String> {
+        self.check()?;
+        let rcp = &mut self.bus.rcp;
+        rgba.clear();
+        let before = rcp.memory.rdp.waited_nanos();
+        let taken = match rcp.memory.picture_started.take() {
+            Some(true) => rcp.memory.rdp.take_picture(rgba),
+            _ => Ok(None),
+        };
+        let on = rcp.devices.vi.on();
+        let started = match taken {
+            Ok(_) if on => {
+                rcp.memory.hand_over();
+                rcp.memory.counts.pictures += 1;
+                let (registers, field) = rcp.devices.vi.for_picture();
+                match rcp.memory.error() {
+                    Some(why) => Err(why.to_string()),
+                    None => rcp.memory.rdp.start_picture(&registers, field),
+                }
+            }
+            _ => Ok(()),
+        };
+        let waited = rcp.memory.rdp.waited_nanos().saturating_sub(before);
+        rcp.memory.counts.picture_nanos += waited;
+        match (taken, started) {
+            (Ok(picture), Ok(())) => {
+                rcp.memory.picture_started = Some(on);
+                Ok(picture.filter(|picture| picture.width > 0 && picture.height > 0))
+            }
+            (Err(why), _) | (_, Err(why)) => {
+                rgba.clear();
                 rcp.memory.fail(why.clone());
                 Err(why)
             }

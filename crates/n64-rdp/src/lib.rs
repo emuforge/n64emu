@@ -26,6 +26,7 @@ mod vulkan;
 pub use batch::Overlaps;
 pub use memory::{Memory, PAGE, Rdram};
 pub use rdp::{Rdp, RdpState};
+use renderer::Why;
 pub use vulkan::{Device, FrontEnd, Gpu};
 
 /// The VI's registers, in their order from 04400000.
@@ -41,8 +42,8 @@ pub enum Parity {
     Odd,
 }
 
-/// What [`Rdp::picture`] made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What [`Rdp::picture`] made. The default one has no pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Picture {
     /// Pixels in a row.
     pub width: u32,
@@ -50,6 +51,47 @@ pub struct Picture {
     pub height: u32,
     /// The field, if the picture is interlaced. The console weaves the fields, and nothing here keeps the last one.
     pub field: Option<Parity>,
+}
+
+/// **For developers:** how often this process waited for the GPU for one reason, and for how long. Only numbers, in no state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wait {
+    /// How often.
+    pub count: u64,
+    /// The host's time, in nanoseconds, only while [`Rdp::time_waits`] is on.
+    pub nanos: u64,
+}
+
+/// **For developers:** why this process waited for the GPU, since the [`Rdp`] was made. It changes no result, and is in no state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Waits {
+    /// [`Rdp::finish`], also inside of a picture or a state: what the GPU wrote, copied back to RDRAM.
+    pub finish: Wait,
+    /// A picture's own result.
+    pub picture: Wait,
+    /// [`Rdp::save`]'s TMEM, and [`Rdp::load`] or [`Rdp::reset`].
+    pub state: Wait,
+    /// The GPU was so many submissions behind that the oldest one was waited for.
+    pub full: Wait,
+}
+
+impl Waits {
+    /// All of them, by name.
+    #[must_use]
+    pub fn all(&self) -> [(&'static str, Wait); 4] {
+        [
+            ("finish", self.finish),
+            ("picture", self.picture),
+            ("state", self.state),
+            ("full", self.full),
+        ]
+    }
+
+    /// The host's time in all of them, in nanoseconds.
+    #[must_use]
+    pub fn nanos(&self) -> u64 {
+        self.all().iter().map(|(_, wait)| wait.nanos).sum()
+    }
 }
 
 /// What went wrong with Vulkan, or with how a function was called.
