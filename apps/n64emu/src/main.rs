@@ -55,8 +55,10 @@ pub(crate) static BEST: OnceLock<Option<String>> = OnceLock::new();
 /// The emulator's name, which is also the name of forge-app's data folder for it.
 pub(crate) const NAME: &str = "n64emu";
 
-/// The GPU's setting comes after all of the core's.
-pub(crate) const GPU: usize = PLAYER_SETTINGS;
+/// The GPU's setting comes first, and the core's after it ([`CORE`]).
+pub(crate) const GPU: usize = 0;
+/// Where the core's settings begin among the app's.
+pub(crate) const CORE: usize = 1;
 
 /// What the GPU's setting has first, and its default: the best GPU there is ([`BEST`]).
 const AUTOMATIC: &str = "Automatic";
@@ -68,21 +70,18 @@ const CPU: &str = "CPU (slow)";
 /// whole run, as forge-app says.
 fn settings(devices: &[String]) -> Vec<Setting> {
     let leak = |names: Vec<&'static str>| -> &'static [&'static str] { names.leak() };
-    let mut all: Vec<Setting> = SETTINGS[..PLAYER_SETTINGS]
-        .iter()
-        .map(|setting| Setting {
-            name: setting.id,
-            label: setting.name,
-            values: Values::Choice(leak(setting.values.iter().map(|value| value.1).collect())),
-            default: setting.default as i32,
-            at_reset: setting.restart,
-            on_controls: false,
-            // A Controller Pak in every controller, or a Rumble Pak: only one at a time
-            excludes: if setting.id == "pak" { "rumble" } else { "" },
-        })
-        .collect();
+    let core = SETTINGS[..PLAYER_SETTINGS].iter().map(|setting| Setting {
+        name: setting.id,
+        label: setting.name,
+        values: Values::Choice(leak(setting.values.iter().map(|value| value.1).collect())),
+        default: setting.default as i32,
+        at_reset: setting.restart,
+        on_controls: false,
+        // A Controller Pak in every controller, or a Rumble Pak: only one at a time
+        excludes: if setting.id == "pak" { "rumble" } else { "" },
+    });
     let names = devices.iter().map(|name| &*name.clone().leak());
-    all.push(Setting {
+    let gpu = Setting {
         name: "gpu",
         label: "GPU",
         values: Values::Choice(leak([AUTOMATIC, CPU].into_iter().chain(names).collect())),
@@ -91,8 +90,8 @@ fn settings(devices: &[String]) -> Vec<Setting> {
         at_reset: true,
         on_controls: false,
         excludes: "",
-    });
-    all
+    };
+    std::iter::once(gpu).chain(core).collect()
 }
 
 const HELP: &str = "\
@@ -140,10 +139,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_settings_are_all_of_the_core_s_in_its_order_and_the_gpu_after_them() {
+    fn the_settings_are_the_gpu_and_then_the_core_s_in_its_order() {
         let all = settings(&["A GPU".into()]);
-        assert_eq!(all.len(), GPU + 1);
-        for (setting, core) in all.iter().zip(&SETTINGS[..PLAYER_SETTINGS]) {
+        assert_eq!(all.len(), crate::CORE + PLAYER_SETTINGS);
+        for (setting, core) in all[crate::CORE..].iter().zip(&SETTINGS[..PLAYER_SETTINGS]) {
             assert_eq!(
                 (setting.name, setting.label, setting.at_reset),
                 (core.id, core.name, core.restart)

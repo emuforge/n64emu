@@ -27,7 +27,7 @@ use n64emu_core::{
     Weaver,
 };
 
-use crate::{BEST, DEVICES, GPU};
+use crate::{BEST, CORE, DEVICES, GPU};
 
 /// The N64's stick from forge's axis, which is -32767 to 32767: 256 of forge's are one of the N64's. **The N64's range is -128 to 127**
 /// (n64brew, Joybus Protocol). This gives -127 to 127, the same for both ways, so -128 is never given.
@@ -313,13 +313,13 @@ impl Drop for Game {
     }
 }
 
-/// The core's options from the values of the app's settings: the core's in their order, and then the GPU.
+/// The core's options from the values of the app's settings: the GPU, and then the core's in their order.
 pub(crate) fn options(settings: &[i32]) -> Options {
     let mut options = Options::default();
     // Only those that a player sees are in the app's list; the others keep their defaults
     for (at, value) in options.settings.iter_mut().enumerate() {
         *value = settings
-            .get(at)
+            .get(at + CORE)
             .filter(|_| at < PLAYER_SETTINGS)
             .and_then(|&value| usize::try_from(value).ok())
             .unwrap_or(SETTINGS[at].default);
@@ -431,7 +431,8 @@ impl App for Game {
 
     /// Only the paks change while the game runs. The others wait for a reset.
     fn set(&mut self, setting: usize, value: i32) {
-        if let Ok(value) = usize::try_from(value) {
+        // The GPU waits for a restart, so only the core's come here
+        if let (Some(setting), Ok(value)) = (setting.checked_sub(CORE), usize::try_from(value)) {
             self.console.set(setting, value);
         }
         self.keep(true);

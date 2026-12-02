@@ -40,7 +40,7 @@ fn the_stick_is_the_n64_s_at_its_edges_and_centre_and_a_key_pushes_it_to_80() {
 #[test]
 fn the_settings_are_the_core_s_in_their_order_and_those_not_given_are_their_defaults() {
     // A value that a setting does not have is the core's to refuse: it takes the default then
-    let options = options(&[1, 9]);
+    let options = options(&[0, 1]);
     assert_eq!(options.settings[..1], [1]);
     let defaults: Vec<usize> = SETTINGS[1..].iter().map(|setting| setting.default).collect();
     assert_eq!(options.settings[1..], defaults);
@@ -105,9 +105,9 @@ fn a_controller_pak_is_the_player_s_and_a_rumble_pak_is_still_until_its_motor_ru
     }
     let mut game = game();
     assert_eq!(game.card(0), None, "a Rumble Pak, and no Controller Pak before");
-    game.set(0, 1);
+    game.set(CORE, 1);
     assert!(game.card(0).is_some_and(|pak| pak.len() == 32 * 1024));
-    game.set(0, 0);
+    game.set(CORE, 0);
     game.plug(1, true);
     game.step(&[Input::default(); PLAYERS]).unwrap();
     assert!(game.rumbles());
