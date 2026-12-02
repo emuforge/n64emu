@@ -29,6 +29,7 @@ for bug in 0 1; do
   compile vi_divot_$bug vi_divot.comp FETCH_BUG=$bug
 done
 compile vi_scale vi_scale.comp
+compile upscale_sync upscale_sync.comp
 if (($# == 0)); then
   { glslc --version | tr '\n' ';'; echo; cksum -- *.comp *.h build.sh spv/*.spv; } >spv/SUMS
 fi

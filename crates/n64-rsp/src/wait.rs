@@ -79,6 +79,9 @@ pub(crate) struct Wait {
     pub(crate) steady: u64,
     /// While `proven`: whether the rounds read the RDP's registers.
     pub(crate) reads_dpc: bool,
+    /// The time of the last call of [`Bus::set_interrupt`](crate::Bus::set_interrupt) or [`Bus::write_dpc`](crate::Bus::write_dpc),
+    /// for [`Rsp::run_to_signal`](crate::Rsp::run_to_signal), which clears it.
+    pub(crate) signal: Option<u64>,
 }
 
 /// It says nothing about the state.
@@ -118,10 +121,10 @@ impl Wait {
 }
 
 impl Rsp {
-    /// After a step with a jump or branch back that was taken. Passes the whole rounds that end at `limit` or before, when the
+    /// After a step with a jump or branch back that was taken. Without `ASK`, it does not ask the console about the RDP's registers. Passes the whole rounds that end at `limit` or before, when the
     /// last one was the same as the one before. No step may start at `limit`.
     #[inline(never)]
-    pub(crate) fn arrive<B: Bus + ?Sized>(&mut self, limit: u64, bus: &mut B) {
+    pub(crate) fn arrive<const MODE: u8, B: Bus + ?Sized>(&mut self, limit: u64, bus: &mut B) {
         let wait = &mut self.wait;
         let scalar = &self.scalar;
         let same = wait.known
@@ -135,7 +138,8 @@ impl Rsp {
             // The last answer covers all of this round's reads, which all came after the time that it was asked for.
             let covered = wait.dpc_mask & read == read && wait.dpc_last < wait.dpc_until;
             steady = 0;
-            if same {
+            // Without asking, nothing is promised.
+            if same && MODE != crate::run::QUIET {
                 let until = bus.dpc_steady_until(wait.dpc_last, read);
                 (wait.dpc_mask, wait.dpc_until) = (read, until);
                 if covered {
@@ -143,7 +147,8 @@ impl Rsp {
                 }
             }
         }
-        if !same {
+        // Nothing is promised, so the state is not compared either. A console that does not answer costs as before.
+        if !same || steady <= wait.dpc_last {
             wait.known = true;
             wait.pc = scalar.pc;
             wait.next_pc = scalar.next_pc;

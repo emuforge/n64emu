@@ -529,6 +529,10 @@ impl<P: Parts> Processor<P> for Cpu {
     fn freeze(&mut self) {
         self.frozen = true;
     }
+    /// The bus gives 5 pins, as Cause has them.
+    fn sees_pins(&self, pins: u8) -> bool {
+        self.processor.pins() == pins & 0x1F
+    }
 
     fn waits_until(&self) -> Option<u64> {
         if self.frozen || self.watch.is_some() {
@@ -589,6 +593,9 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
     fn interrupts(&self) -> u8 {
         Self::interrupts(self)
     }
+    fn pass_stop(&mut self, waiting: bool) -> bool {
+        Self::pass_stop(self, waiting)
+    }
 }
 
 /// **The bus as it was,** for a processor that waits and catches up: its pins and its stop are those of an earlier time. It is only used
@@ -646,6 +653,19 @@ impl<P: Parts> Rsp<P> for RealRsp {
     }
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
         Self::run_to(self, at, bus);
+    }
+    fn run_to_signal(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
+        Self::run_to_signal(self, at, bus)
+    }
+    fn run_to_call(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
+        Self::run_to_call(self, at, bus)
+    }
+    fn mark(&mut self) -> bool {
+        Self::mark(self);
+        true
+    }
+    fn rewind(&mut self) -> bool {
+        Self::rewind(self)
     }
     fn next_event(&self) -> Option<u64> {
         Self::next_event(self)

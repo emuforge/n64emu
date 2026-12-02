@@ -52,6 +52,7 @@ fn the_rsp_works_again_and_again_for_the_processor_with_its_dma_and_interrupt() 
 /// What DMEM has at an address, as the processor would read it.
 fn dmem(console: &mut Machine<Joined>, address: u32) -> u32 {
     use crate::parts::Rsp;
+    console.bus.behind();
     let cycle = console.bus.rcp.cycle();
     Rsp::read(&mut console.bus.rsp, cycle, address & 0x1FFF | 0x0400_0000, &mut console.bus.rcp)
 }
@@ -240,3 +241,87 @@ fn an_rsp_that_waits_for_dpc_current_sees_the_processor_s_write_as_one_that_stop
 }
 
 const DMEM: u32 = 0x0400_0000;
+
+#[test]
+fn a_processor_that_goes_on_at_the_rsp_s_stops_does_the_same_as_one_that_returns_at_each() {
+    use crate::programs::rsp_waits_for_dpc;
+    let programs = [rsp_rounds(), rsp_waits_for_dpc(40), rsp_waits_for_dpc(900)];
+    for (number, program) in programs.iter().enumerate() {
+        // The states of each frame are the same whether the processor parks or not
+        let mut states: Vec<Vec<Vec<u8>>> = Vec::new();
+        for parks in [true, false] {
+            let mut frames = Vec::new();
+            let mut goes_on = console(program);
+            let mut returns = console(program);
+            returns.bus.passes_stops = false;
+            // With the RSP's stops at its signals, which happen more often
+            for console in [&mut goes_on, &mut returns] {
+                console.bus.parks = parks;
+                console.bus.leads = false;
+            }
+            for frame in 0..3 {
+                goes_on.run_frame(NO_PADS, true).unwrap();
+                returns.run_frame(NO_PADS, true).unwrap();
+                let state = goes_on.save_state().unwrap();
+                assert!(state == returns.save_state().unwrap(), "{number} {parks} {frame}");
+                frames.push(state);
+                assert_eq!(goes_on.sound(), returns.sound());
+            }
+            let rsp = |console: &Machine<Joined>| console.stops()[0].count;
+            assert_eq!(rsp(&goes_on), rsp(&returns), "{number} {parks}");
+            let went_on = goes_on.stops()[0].went_on;
+            assert!(went_on > 5 && returns.stops()[0].went_on == 0, "{number} {parks} {went_on}");
+            states.push(frames);
+        }
+        assert!(states[0] == states[1], "{number}");
+    }
+}
+
+#[test]
+fn an_rsp_that_leads_does_the_same_as_one_that_does_not() {
+    use crate::programs::rsp_waits_for_dpc;
+    let programs = [rsp_rounds(), rsp_waits_for_dpc(40), rsp_waits_for_dpc(900)];
+    let (mut all_led, mut all_undone) = (0, 0);
+    for (number, program) in programs.iter().enumerate() {
+        for parks in [true, false] {
+            let mut leads = console(program);
+            let mut follows = console(program);
+            follows.bus.leads = false;
+            for console in [&mut leads, &mut follows] {
+                console.bus.parks = parks;
+            }
+            for frame in 0..3 {
+                leads.run_frame(NO_PADS, true).unwrap();
+                follows.run_frame(NO_PADS, true).unwrap();
+                let same = leads.save_state().unwrap() == follows.save_state().unwrap();
+                assert!(same, "{number} {parks} {frame}");
+                assert_eq!(leads.sound(), follows.sound());
+            }
+            let [led, undone] = leads.bus.lead_counts;
+            eprintln!("{number} {parks}: led {led} times, undone {undone}");
+            assert_eq!(follows.bus.lead_counts[0], 0);
+            (all_led, all_undone) = (all_led + led, all_undone + undone);
+        }
+    }
+    // A loop that waits for the RDP leads little, as its leads are short
+    assert!(all_led > 1000 && all_undone > 20, "{all_led} {all_undone}");
+}
+
+#[test]
+fn a_parked_processor_sees_an_interrupt_that_came_while_it_was_stopped_however_the_rsp_stops_it() {
+    use crate::programs::rsp_runs_vi_interrupts;
+    let mut plain = console(&rsp_runs_vi_interrupts());
+    let mut each = console(&rsp_runs_vi_interrupts());
+    // At each of the RSP's steps, so that the processor often returns at once after an event
+    each.bus.exact_rsp = true;
+    each.bus.look_at_rsp();
+    for frame in 0..4 {
+        plain.run_frame(NO_PADS, false).unwrap();
+        each.run_frame(NO_PADS, false).unwrap();
+        assert!(plain.save_state().unwrap() == each.save_state().unwrap(), "{frame}");
+    }
+    let memory = plain.memory();
+    let word = |at: usize| u32::from_be_bytes(memory[at..at + 4].try_into().unwrap());
+    assert!(word(0x2000) >= 3 && word(0x3000) != 0, "{}", word(0x2000));
+    assert!(plain.stops()[0].parked > 100 || each.stops()[0].parked > 100);
+}

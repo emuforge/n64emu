@@ -463,3 +463,44 @@ pub fn rsp_waits_for_dpc(delay: u32) -> Vec<u32> {
     boot.extend([&set(T0, 0x8000_1000)[..], &[jr(T0), NOP]].concat());
     boot
 }
+
+/// **The RSP counts for ever, and the processor waits for the VI's interrupts, with nothing else.** The VI interrupts at line 2 of each field,
+/// and the handler keeps Count of the first 16 at 3000h of the memory, counts them at 2000h, and clears the interrupt. The processor waits in
+/// a loop that uses nothing, so a console that parks it has to see each interrupt at its time, however often the RSP stops it.
+pub fn rsp_runs_vi_interrupts() -> Vec<u32> {
+    let rsp = [addiu(T0, T0, 1), beq(ZERO, ZERO, -2), NOP];
+    // The handler, at the vector for interrupts in the memory
+    let mut p = Program::new();
+    p.add([mfc0(K1, 9)]);
+    p.add(set(K0, 0xA000_2000));
+    p.add([lw(T2, 0, K0), addiu(T3, ZERO, 16)]);
+    p.branch(beq(T2, T3, 0), "counted");
+    p.add([sll(T4, T2, 2), addu(T4, T4, K0), sw(K1, 0x1000, T4)]);
+    p.here("counted");
+    p.add([addiu(T2, T2, 1), sw(T2, 0, K0)]);
+    // Writing VI_CURRENT clears it
+    p.add(store(0xA440_0010, 0));
+    p.add([ERET, NOP]);
+    let handler = p.done();
+    let mut main = Vec::new();
+    // The VI: its interrupt at line 2, as the trials have it
+    for (register, value) in [(0x18, 525), (0x1C, 3093), (0x0C, 2), (0x28, 0x25_01FF), (0x00, 2)] {
+        main.extend(store(0xA440_0000 + register, value));
+    }
+    // Only the VI's interrupt
+    main.extend(store(MI_MASK, 0x80));
+    main.extend(store(SP_PC, 0));
+    main.extend(store(SP_STATUS, 0x5));
+    main.extend(store(0xBFC0_07FC, 8));
+    // IE and IM2, without BEV and ERL
+    main.extend([ori(T0, ZERO, 0x401), mtc0(T0, 12), NOP, NOP]);
+    main.extend([beq(ZERO, ZERO, -1), NOP]);
+
+    let mut boot = set_up_memory();
+    boot.extend([mfc0(T0, 16), ori(T0, T0, 3), mtc0(T0, 16)]);
+    boot.extend(copy(0xA400_1000, &rsp));
+    boot.extend(copy(0xA000_0180, &handler));
+    boot.extend(copy(0xA000_1000, &main));
+    boot.extend([&set(T0, 0x8000_1000)[..], &[jr(T0), NOP]].concat());
+    boot
+}

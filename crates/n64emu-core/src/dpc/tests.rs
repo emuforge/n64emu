@@ -404,3 +404,43 @@ fn no_register_reads_otherwise_before_the_time_that_it_is_steady_until() {
     // It has to say more than "the next cycle"
     assert!(longest > 1000 && promised > 1_000_000, "{longest} {promised}");
 }
+
+/// When the next full sync is really done, if it is before `horizon`, with nothing else written.
+fn sync_time(dpc: &Dpc, memory: &Memory, horizon: u64) -> u64 {
+    let (mut dpc, mut memory) = (dpc.clone(), memory.clone());
+    let synced = memory.synced;
+    while dpc.next() < horizon {
+        let at = dpc.next();
+        dpc.run_to(at, &mut memory);
+        if memory.synced != synced {
+            return at;
+        }
+    }
+    NEVER
+}
+
+#[test]
+fn a_write_never_brings_a_full_sync_nearer_than_sync_after_write() {
+    let mut numbers = Numbers(14);
+    let (mut nearer, mut tight) = (0, u64::MAX);
+    for round in 0..300 {
+        let (mut memory, Writes(writes)) = random(&mut numbers);
+        let mut dpc = Dpc::default();
+        let mut dmem = [0; 4096];
+        dmem.iter_mut().for_each(|byte| *byte = numbers.next() as u8 & 0x2F);
+        for &(at, register, value) in &writes {
+            dpc.run_to(at, &mut memory);
+            let horizon = at + 100_000;
+            let before = sync_time(&dpc, &memory, horizon);
+            dpc.write::<Memory>(at, register, value, &dmem);
+            let after = sync_time(&dpc, &memory, horizon);
+            assert!(after >= before.min(at + SYNC_AFTER_WRITE), "{round} {at} {before} {after}");
+            if after < before {
+                nearer += 1;
+                tight = tight.min(after - at);
+            }
+        }
+    }
+    // Writes do bring syncs nearer, and some as near as it says
+    assert!(nearer > 100 && tight == SYNC_AFTER_WRITE, "{nearer} {tight}");
+}
