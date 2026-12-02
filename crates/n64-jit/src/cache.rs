@@ -45,8 +45,9 @@ pub struct UnitId(pub u32);
 
 /// The units of one game (one [`Jit`](crate::Jit)), by their sources. A unit is never removed: the heap is not given back.
 ///
-/// **The same source can have more than one unit,** when a key was wanted that the first one has no entry for: the later one has more
-/// entries, and [`CodeCache::find`] gives the latest. The earlier one stays good for the keys that enter it.
+/// **The same source can have more than one unit:** a unit grows by pieces. When a key is wanted that no unit of its source has an entry
+/// for, a new piece is made with its entries ([`FrontEnd::entries_beside`](crate::FrontEnd::entries_beside)), beside the others, which
+/// stay good for the keys that enter them. [`CodeCache::find`] gives the latest, and [`CodeCache::all`] all of them.
 #[derive(Debug, Default)]
 pub struct CodeCache {
     pub(crate) units: Vec<(Source, Unit, Vec<u64>)>,
@@ -63,6 +64,16 @@ impl CodeCache {
             .rev()
             .copied()
             .find(|id| self.units.get(id.0 as usize).is_some_and(|unit| unit.0 == *source))
+    }
+
+    /// **All units made from this source,** the earliest first: a unit can be made of pieces, each with entries of its own.
+    pub fn all<'a>(&'a self, source: &'a Source) -> impl Iterator<Item = UnitId> + 'a {
+        self.by_bucket
+            .get(&source.bucket())
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|id| self.units.get(id.0 as usize).is_some_and(|unit| unit.0 == *source))
     }
 
     /// Adds a unit, with the key of each of its entries in order (entry `n` is `keys[n]`).

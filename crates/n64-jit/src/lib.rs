@@ -70,6 +70,9 @@ pub use jit::{Check, FrontEnd, Jit, OnHost, RunEnd};
 /// Cranelift's IR, for front ends: they build with these and need no dependency of their own on Cranelift.
 pub mod ir {
     pub use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-    pub use cranelift_codegen::ir::{Block, InstBuilder, MemFlags, TrapCode, Type, Value, types};
+    pub use cranelift_codegen::ir::{
+        Block, BlockArg, ConstantData, Endianness, InstBuilder, MemFlags, TrapCode, Type, Value,
+        types,
+    };
     pub use cranelift_frontend::{FunctionBuilder, Switch, Variable};
 }

@@ -115,7 +115,7 @@ pub const REGIONS: usize = 4;
 pub struct RawFrame {
     /// The guest state, of the front end's type.
     pub(crate) state: *mut u8,
-    /// The rest of the console, of the front end's type.
+    /// The rest of the console: a pointer to a `&mut H` of the host's type `H`, which can be unsized.
     pub(crate) host: *mut u8,
     /// The table of calls into Rust: one [`Slot`] for each.
     pub(crate) calls: *const Slot,

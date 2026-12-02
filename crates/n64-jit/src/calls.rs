@@ -17,7 +17,7 @@ use crate::jit::OnHost;
 pub type CallFn<F, H> = for<'a> fn(&mut Call<'a, F, H>, u64, u64) -> u64;
 
 /// What a [`CallFn`] is given: the state, the rest of the console, and the time left before the limit.
-pub struct Call<'a, F: FrontEnd, H> {
+pub struct Call<'a, F: FrontEnd, H: ?Sized> {
     /// The guest state.
     pub state: &'a mut F::State,
     /// The rest of the console.
@@ -25,7 +25,7 @@ pub struct Call<'a, F: FrontEnd, H> {
     pub(crate) frame: &'a mut RawFrame,
 }
 
-impl<F: FrontEnd, H> Call<'_, F, H> {
+impl<F: FrontEnd, H: ?Sized> Call<'_, F, H> {
     /// The guest cycles that are left before the limit, after what the unit spent so far. It is current: a unit writes it before each call.
     #[must_use]
     pub fn left(&self) -> i64 {
@@ -62,28 +62,29 @@ impl<F: FrontEnd, H> Call<'_, F, H> {
 }
 
 /// **The table of calls for a host of type `H`:** what the frame points to while a unit runs on such a host.
-pub(crate) fn slots<F: OnHost<H>, H>() -> Box<[Slot]> {
+pub(crate) fn slots<F: OnHost<H>, H: ?Sized>() -> Box<[Slot]> {
     (0..F::CALL_COUNT).map(|number| slot::<F, H>(F::call(number))).collect()
 }
 
 /// Whether a table is the one for a host of type `H`, entry by entry. Then it can be used for it, whatever host it was made for.
-pub(crate) fn are_slots<F: OnHost<H>, H>(slots: &[Slot]) -> bool {
+pub(crate) fn are_slots<F: OnHost<H>, H: ?Sized>(slots: &[Slot]) -> bool {
     slots.len() == F::CALL_COUNT
         && slots.iter().enumerate().all(|(number, have)| *have == slot::<F, H>(F::call(number)))
 }
 
-fn slot<F: OnHost<H>, H>(function: CallFn<F, H>) -> Slot {
+fn slot<F: OnHost<H>, H: ?Sized>(function: CallFn<F, H>) -> Slot {
     Slot { trampoline: trampoline::<F, H> as *const u8, function: function as *const u8 }
 }
 
 /// What compiled code calls for a slot of a table of [`slots`] for `F` and `H`.
 ///
 /// # Safety
-/// `frame` is the frame that the engine made for a run with a front end of type `F` on a host of type `H`, with pointers from its
-/// `&mut F::State` and `&mut H`, which it does not use while compiled code runs. Compiled code does not touch memory while this runs, so
+/// `frame` is the frame that the engine made for a run with a front end of type `F` on a host of type `H`, with a pointer from its
+/// `&mut F::State` and one to a `&mut H` on its stack (a host can be unsized, so the frame points to the reference), which it does not use
+/// while compiled code runs. Compiled code does not touch memory while this runs, so
 /// the references made here are the only ones. `slot` is one of a table that [`slots`] made for `F` and `H` (or that [`are_slots`] found to
 /// be equal to one), whose `function` is a [`CallFn<F, H>`].
-unsafe extern "C" fn trampoline<F: OnHost<H>, H>(
+unsafe extern "C" fn trampoline<F: OnHost<H>, H: ?Sized>(
     frame: *mut RawFrame,
     slot: *const Slot,
     a: u64,
@@ -94,10 +95,10 @@ unsafe extern "C" fn trampoline<F: OnHost<H>, H>(
     // SAFETY: `slot` made `function` from a `CallFn<F, H>`, and this trampoline is only in slots made for `F` and `H`.
     let function: CallFn<F, H> =
         unsafe { std::mem::transmute::<*const u8, CallFn<F, H>>(slot.function) };
-    // SAFETY: as above: the frame's state and host are a `&mut F::State` and a `&mut H` that nothing else uses now, and they are not
-    // inside the frame, which lives on the engine's stack.
-    let (state, host) =
-        unsafe { (&mut *frame.state.cast::<F::State>(), &mut *frame.host.cast::<H>()) };
+    // SAFETY: as above: the frame's state is a `&mut F::State` and its host points to a `&mut H` on the engine's stack, which nothing else
+    // uses now; neither is inside the frame.
+    let (state, host): (&mut F::State, &mut H) =
+        unsafe { (&mut *frame.state.cast::<F::State>(), &mut **frame.host.cast::<&mut H>()) };
     let result =
         function(&mut Call { state: &mut *state, host: &mut *host, frame: &mut *frame }, a, b);
     frame.regions = F::regions(state, host);

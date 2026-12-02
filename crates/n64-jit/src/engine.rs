@@ -232,7 +232,7 @@ impl Engine {
     /// # Panics
     /// If `unit` is another engine's or was made for a front end with a smaller state, or fewer regions or calls, or the unit returned a
     /// number that is no [`Stop`] (a fault in its code).
-    pub fn enter<F: OnHost<H>, H>(
+    pub fn enter<F: OnHost<H>, H: ?Sized>(
         &self,
         unit: Unit,
         entry: u32,
@@ -248,7 +248,7 @@ impl Engine {
     /// The same, with a table of calls that [`crate::calls::slots`] made for `F` and `H` (or one that is equal to it), and how many
     /// cycles calls into Rust moved the limit earlier ([`Call::stop_within`](crate::Call::stop_within)), for the dispatcher, which keeps
     /// the limit for the rest of its run.
-    pub(crate) fn enter_with<F: OnHost<H>, H>(
+    pub(crate) fn enter_with<F: OnHost<H>, H: ?Sized>(
         &self,
         unit: Unit,
         entry: u32,
@@ -262,9 +262,11 @@ impl Engine {
         debug_assert!(unit.fits::<F>(), "a unit made for another front end");
         debug_assert!(crate::calls::are_slots::<F, H>(slots), "a table of calls of another host");
         let regions = F::regions(state, host);
+        // The frame points to this reference, which is thin whether the host is sized or not
+        let mut host: &mut H = host;
         let mut frame = RawFrame {
             state: std::ptr::from_mut(state).cast(),
-            host: std::ptr::from_mut(host).cast(),
+            host: (&raw mut host).cast(),
             calls: slots.as_ptr(),
             left,
             budget: left,
@@ -275,8 +277,9 @@ impl Engine {
             regions,
         };
         // SAFETY: `unit.code` is the start of a function that `compile` copied into this engine's heap, which is never given back while the
-        // engine lives (checked above), and which has the signature `Code`. The frame lives on this stack for the whole call; its state and
-        // host come from the `&mut` given here, which are not used until the call returns (only the trampolines of `slots`, which were made
+        // engine lives (checked above), and which has the signature `Code`. The frame lives on this stack for the whole call, and so does the
+        // reference to the host that it points to; its state and host come from the `&mut` given here, which are not used until the call
+        // returns (only the trampolines of `slots`, which were made
         // for `F` and `H`, make references from them while compiled code waits). Compiled code reaches memory only through the frame, by
         // `Emit`'s checked offsets and masked regions, and calls only entries below the number that `Emit::call` checked against
         // `F::CALL_COUNT`, which `slots` has, for the state, regions and calls of `F` (`Unit::fits`); that is the contract of `Emit`, which

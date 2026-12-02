@@ -27,6 +27,8 @@ struct Toy {
     time: u64,
     /// The page whose words the front end checked last, plus 1: 0 for none. The interpreter alone never sets it, so it is not compared.
     owner: u64,
+    /// How often [`FrontEnd::place`] was called, which the interpreter alone never does either.
+    placed: u64,
     data: [u8; 256],
     /// The code, 4 bytes for each word, little-endian.
     code: Vec<u8>,
@@ -129,6 +131,8 @@ struct Front {
     notes: u64,
     /// More entries than the wanted one: the page's words 0, 4, 8 and 12.
     more_entries: bool,
+    /// Pieces that were made beside others ([`FrontEnd::build_beside`]).
+    beside: u64,
 }
 
 /// What the note of a fallback is.
@@ -161,7 +165,7 @@ impl AsHost for Borrowed<'_> {
 }
 
 /// `OUT`'s call: the host notes the value, the cycle is spent here, and the run stops or its limit comes earlier, as the host says.
-fn out<H: AsHost>(call: &mut Call<'_, Front, H>, value: u64, _: u64) -> u64 {
+fn out<H: AsHost + ?Sized>(call: &mut Call<'_, Front, H>, value: u64, _: u64) -> u64 {
     let (stop, pull) = call.host.host().out(value);
     call.spend(1);
     if pull {
@@ -179,7 +183,7 @@ fn register(n: usize) -> usize {
 
 impl Front {
     fn new(fault: bool) -> Self {
-        Self { fault, sources: 0, rechecks: false, notes: 0, more_entries: false }
+        Self { fault, sources: 0, rechecks: false, notes: 0, more_entries: false, beside: 0 }
     }
 
     /// **The interpreter's step,** on the host itself.
@@ -366,6 +370,12 @@ impl FrontEnd for Front {
         state.time += cycles;
     }
 
+    /// Compiled code writes the key itself; this checks that the exit says the same.
+    fn place(state: &mut Toy, next: u64) {
+        assert_eq!(state.pc, next);
+        state.placed += 1;
+    }
+
     /// The page of the key, but none for the last page, which the interpreter always runs. It marks the page as checked.
     fn source(&mut self, state: &mut Toy, key: u64) -> Option<Source> {
         self.sources += 1;
@@ -435,6 +445,25 @@ impl FrontEnd for Front {
         Ok(())
     }
 
+    /// A piece has only the wanted entry, and its code goes on at the others' entries by leaving for them.
+    fn entries_beside(&mut self, source: &Source, wanted: u64, known: &[u64]) -> Vec<u64> {
+        assert!(!known.is_empty() && !known.contains(&wanted));
+        let _ = source;
+        vec![wanted]
+    }
+
+    fn build_beside(
+        &mut self,
+        source: &Source,
+        entries: &[u64],
+        known: &[u64],
+        emit: &mut Emit<'_>,
+    ) -> Result<(), Error> {
+        assert!(!known.is_empty());
+        self.beside += 1;
+        self.build(source, entries, emit)
+    }
+
     /// The words of the page are compared again, and it is marked again, if it rechecks at all.
     fn recheck(&mut self, state: &mut Toy, _: u64, source: &Source) -> bool {
         let page = source.address;
@@ -452,7 +481,7 @@ impl FrontEnd for Front {
     }
 }
 
-impl<H: AsHost> OnHost<H> for Front {
+impl<H: AsHost + ?Sized> OnHost<H> for Front {
     fn call(_: usize) -> CallFn<Self, H> {
         out::<H>
     }
@@ -559,6 +588,7 @@ fn start(numbers: &mut Numbers) -> (Toy, Host) {
         pc: numbers.below(CODE),
         time: numbers.below(1000),
         owner: 0,
+        placed: 0,
         data: [0; 256],
         code: Vec::new(),
     };
@@ -599,6 +629,8 @@ fn runs_give_what_the_interpreter_alone_gives_for_the_same_limits() {
     }
     let counts = jit.counts();
     eprintln!("{counts:#?}");
+    // Units grew by pieces, and each exit had its key placed
+    assert!(counts.pieces > 10 && jit.front.beside == counts.pieces, "{counts:?}");
     // Units ran, the interpreter ran keys without one and SLOW, and units chained and stopped before the limit
     assert!(counts.compiled_in_play > 50 && counts.compiled_cycles > 100_000, "{counts:?}");
     assert!(
@@ -656,6 +688,7 @@ fn loop_program() -> (Toy, Host) {
         pc: 0,
         time: 0,
         owner: 0,
+        placed: 0,
         data: [0; 256],
         code: vec![0; CODE as usize * 4],
     };
@@ -900,4 +933,21 @@ fn the_directory_learns_every_entry_of_a_unit_when_it_is_made() {
     // Key 4 was learned when page 0's unit was made at key 0, so only the two pages were asked for
     assert_eq!(jit.front.sources, 2);
     assert!(jit.counts().entries > 100);
+}
+
+#[test]
+fn a_host_that_is_not_sized_works_as_any_other() {
+    let mut numbers = Numbers(0x5EED);
+    let mut jit = jit(false, Check::Off);
+    let (mut toy, mut host) = start(&mut numbers);
+    let (mut alone, mut alone_host) = (toy.clone(), host.clone());
+    let mut reference = Front::new(false);
+    for run in 0..60 {
+        let limit = toy.time + 1 + numbers.below(400);
+        let unsized_host: &mut dyn AsHost = &mut host;
+        let end = jit.run(&mut toy, unsized_host, limit);
+        let expected = interpreter(&mut reference, &mut alone, &mut alone_host, limit);
+        assert_eq!((end, &toy, &host.log), (expected, &alone, &alone_host.log), "{run}");
+    }
+    assert!(jit.counts().entries > 0 && toy.placed == jit.counts().entries);
 }
