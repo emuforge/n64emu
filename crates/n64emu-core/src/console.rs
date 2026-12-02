@@ -12,10 +12,11 @@ use crate::{
 
 pub use n64_pif::boot::{ChosenBy, Cic, KeptCic};
 
-/// Which GPU the RDP uses. It is opened when the console is made. **Nothing uses it yet,** as the RDP is not joined.
+/// Which GPU the RDP uses. It is opened when the console is made. **The core never takes the first one that it finds.**
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Graphics {
-    /// The name of a Vulkan device, or a part of it. Without one, the RDP's crate chooses.
+    /// The name of a Vulkan device, as [`graphics_devices`](crate::graphics_devices) gives it, or a part of it that only one device has.
+    /// Without one, it is a device that runs on the CPU, such as Mesa's llvmpipe.
     pub device: Option<String>,
 }
 
@@ -101,11 +102,13 @@ pub enum StartError {
     /// **What batteries kept cannot be read.** It can be damaged, or from a newer build. The front end keeps that file as it is. It may
     /// start the game without it only if it does not write over it.
     Save(String),
+    /// The GPU that [`Graphics`] names is not there, or cannot be used.
+    Graphics(String),
 }
 
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Game(why) | Self::Save(why)) = self;
+        let (Self::Game(why) | Self::Save(why) | Self::Graphics(why)) = self;
         f.write_str(why)
     }
 }
@@ -159,7 +162,7 @@ impl Save {
     }
 }
 
-/// A Nintendo 64 with a game in it. **There is no picture yet,** as the RDP is not joined.
+/// A Nintendo 64 with a game in it. Its RDP runs on the GPU that [`Graphics`] names.
 pub struct Console {
     machine: Machine<Joined>,
     cic: (Cic, ChosenBy),

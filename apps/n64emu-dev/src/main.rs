@@ -13,7 +13,8 @@
 //! | `--seconds S` | and at most so many seconds of the computer's time (60) |
 //! | `--region R`, `--memory M`, `--save S`, `--cic C` | the settings of the same names, by the ids of their values |
 //! | `--unknown-register N=VALUE` | a value for a processor register at the start of the boot code that no source gives. It is for the search of what it has to be, and never a setting for players |
-//! | `--hashes` | prints the hashes of the memory, the sound and the state after each frame |
+//! | `--gpu NAME` | the Vulkan device of the RDP, by its name or a part of it that only one device has. Without it, a device of the CPU type (llvmpipe) |
+//! | `--hashes` | prints the hashes of the memory, the sound, the state and the picture, with the picture's size, after each frame |
 //! | `--accesses N` | prints the first N accesses of the processor before the game ends its boot, to devices, the PIF and RDRAM's registers: the time, the address, the size, whether it is a write, and for RDRAM which chip the model chose (`chip 0`, `chip all`, `chip none`) |
 //! | `--accesses-memory` | the same list also has the accesses to RDRAM itself |
 //! | `--registers-without-chip zero\|hang` | what a read of an RDRAM chip's register gives that no chip answers. `zero` is the default, from what the pages make likelier |
@@ -26,7 +27,7 @@
 //! not keep values, and this program prints only counts, times, addresses, sizes and hashes. Hashes are 64-bit FNV-1a, which cannot be
 //! turned back into what they were made from in any useful way.
 //!
-//! The last line is `result` with why it ended: `frames`, `seconds`, `error` and what it was, or `game` or `save` when it could not start.
+//! The last line is `result` with why it ended: `frames`, `seconds`, `error` and what it was, or `game`, `save` or `graphics` when it could not start.
 
 use std::{
     io::Read,
@@ -65,7 +66,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang\n  --unknown-register N=VALUE\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang\n  --unknown-register N=VALUE\n{}",
         settings.join("\n")
     )
 }
@@ -102,6 +103,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--frames" => run.frames = number(&value(&mut at, argument)?)?,
             "--seconds" => run.seconds = number(&value(&mut at, argument)?)?,
             "--hashes" => run.hashes = true,
+            "--gpu" => run.options.graphics.device = Some(value(&mut at, argument)?),
             "--registers" => run.registers = true,
             "--rsp-counts" => run.rsp_counts = true,
             "--each-rsp-step" => run.each_rsp_step = true,
@@ -196,6 +198,10 @@ fn start(game: &[u8], options: &Options, quiet: bool) -> Option<Console> {
             println!("result save {why}");
             None
         }
+        Err(StartError::Graphics(why)) => {
+            println!("result graphics {why}");
+            None
+        }
     }
 }
 
@@ -283,6 +289,7 @@ fn main() -> ExitCode {
     let mut boot_ended = false;
     let mut result = "frames".to_string();
     let mut frames = 0;
+    let mut rgba = Vec::new();
     while frames < run.frames {
         if began.elapsed() >= limit {
             result = "seconds".into();
@@ -304,7 +311,13 @@ fn main() -> ExitCode {
             let sound = sound_hash(console.sound());
             let memory = hash(console.memory());
             let state = console.save_state().map(|state| hash(&state)).unwrap_or(0);
-            println!("frame {frames} memory {memory:016x} sound {sound:016x} state {state:016x}");
+            let (picture, size) = match console.picture(&mut rgba) {
+                Ok(made) => (hash(&rgba), format!("{}x{}", made.width, made.height)),
+                Err(_) => (0, "none".into()),
+            };
+            println!(
+                "frame {frames} memory {memory:016x} sound {sound:016x} state {state:016x} picture {picture:016x} {size}"
+            );
         }
     }
     let seconds = began.elapsed().as_secs_f64();
