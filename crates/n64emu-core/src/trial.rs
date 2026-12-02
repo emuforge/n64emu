@@ -57,6 +57,7 @@ pub(crate) fn run(
         boot: state.clone(),
         reset: state,
     });
+    console.bus.imem_watch = Some(crate::bus::ImemWatch::default());
     let result = finish(&mut console, boot::TRIAL_CYCLES);
     (result, console.bus.rcp.cycle())
 }
@@ -70,6 +71,9 @@ fn finish(console: &mut Scratch, limit: u64) -> Trial {
         }
         if console.bus.rcp.pif.boot_ended() {
             return Trial::Passed;
+        }
+        if console.bus.imem_watch.as_ref().is_some_and(|watch| watch.read_unknown) {
+            return Trial::NeedsIpl2;
         }
         if console.bus.rcp.cycle() >= limit {
             return Trial::TimeIsUp;

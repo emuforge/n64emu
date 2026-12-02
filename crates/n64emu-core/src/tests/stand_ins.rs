@@ -76,9 +76,9 @@ consoles!((Script, Copier, Late), (Script, Copier, Early));
 pub(super) type Simple = With<Script, Copier, Late>;
 
 pub(super) fn boot() -> Boot {
-    let start = Start { pc: 0xFFFF_FFFF_A400_0040, registers: [0; 32], cop0: [None; 32] };
+    let start = Start { pc: 0xFFFF_FFFF_A400_0040, registers: [0; 32], cop0: [None; 32], wait: 0 };
     let domain = Domain { latency: 64, pulse: 18, page: 7, release: 3 };
-    Boot { start, rsp: vec![0; 0x2000].into_boxed_slice().try_into().unwrap(), domain }
+    Boot { start, rsp: vec![0; 0x2000].into_boxed_slice().try_into().unwrap(), domain, own: None }
 }
 
 /// Makes a console with memory that is set up.

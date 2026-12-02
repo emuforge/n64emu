@@ -39,6 +39,12 @@ pub struct Options {
     pub unknown: Unknown,
     /// **For developers, and never a setting for players:** which way the console goes where no source says it.
     pub guesses: Guesses,
+    /// **For developers, and never a setting for players:** how many cycles our own start waits before the game begins, in place of its
+    /// guess ([`n64_pif::boot::OwnStart::wait`]). It is so that a game can be compared with its own boot code at the same time.
+    pub own_start_wait: Option<u64>,
+    /// **For developers, and never a setting for players:** parts of our own start with other values, by their names
+    /// ([`n64_pif::boot::OwnStart::try_value`]), to find what the boot code of other chips leaves.
+    pub own_start_tries: Vec<(String, u64)>,
 }
 
 impl Default for Options {
@@ -52,6 +58,8 @@ impl Default for Options {
             graphics: Graphics::default(),
             unknown: Unknown::default(),
             guesses: Guesses::default(),
+            own_start_wait: None,
+            own_start_tries: Vec::new(),
         }
     }
 }
@@ -199,6 +207,9 @@ pub struct Console {
     kept_cic: Option<KeptCic>,
     /// The Controller Paks that are not plugged in.
     paks: [Option<Vec<u8>>; 4],
+    /// The game's first 64 bytes, for developers.
+    header: [u8; 64],
+    own_start: bool,
 }
 
 impl Console {
@@ -208,11 +219,13 @@ impl Console {
     /// # Errors
     /// Why it cannot be started. When it is [`StartError::Save`], the saves have to be left as they are.
     pub fn new(game: &[u8], options: &Options) -> Result<Self, StartError> {
-        let joined::Start { set, cic, by, kept } = joined::start(game, options)?;
+        let joined::Start { set, cic, by, kept, header, own } = joined::start(game, options)?;
         let mut machine = Machine::new(set);
         machine.bus.guesses = options.guesses;
         machine.bus.rcp.memory.ninth_bits = options.guesses.ninth_bits;
-        let mut new = Self { machine, cic: (cic, by), kept_cic: kept, paks: options.paks.clone() };
+        let paks = options.paks.clone();
+        let mut new =
+            Self { machine, cic: (cic, by), kept_cic: kept, paks, header, own_start: own };
         new.plug(0, true);
         // All paks are looked at first, so that a bad one is not found after something has run
         for (port, data) in options.paks.iter().enumerate() {
@@ -272,6 +285,13 @@ impl Console {
     #[must_use]
     pub fn cic(&self) -> (Cic, ChosenBy) {
         self.cic
+    }
+
+    /// Whether the game began with our own start, which does what its boot code would leave, and not with its own boot code (the
+    /// setting `own_start`, and `docs/hw/controllers-and-pif.md`).
+    #[must_use]
+    pub const fn own_start(&self) -> bool {
+        self.own_start
     }
 
     /// Presses the reset button, or lets it go. The game is warned first, and it starts again after the button was let go.
@@ -481,5 +501,8 @@ pub(crate) fn black(region: Region, rgba: &mut Vec<u8>) -> Picture {
     Picture { width, height, field: None }
 }
 
+mod snapshot;
 #[cfg(test)]
 mod tests;
+
+pub use snapshot::{GENERAL, Snapshot};

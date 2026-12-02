@@ -49,8 +49,8 @@ use forge_state::state_enum;
 pub use ai::SOUND_RATE;
 pub use bus::{Access, Chip, Probe, Stops};
 pub use console::{
-    ChosenBy, Cic, Console, Graphics, Guesses, Loaded, NinthBits, OddRegisterWrites, Options,
-    StartError,
+    ChosenBy, Cic, Console, GENERAL, Graphics, Guesses, Loaded, NinthBits, OddRegisterWrites,
+    Options, Snapshot, StartError,
 };
 pub use joined::{Exception, Unknown};
 pub use parts::RspCounts;

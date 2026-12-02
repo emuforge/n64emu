@@ -31,6 +31,11 @@
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--isviewer` | IS-Viewer 64 in the cartridge's space (`docs/development.md`): what a program gives it is printed as lines that start with `isviewer `, with `?` for each byte that is not printable ASCII. **It prints what the program wrote: only for our test programs, never for games** |
 //! | `--exceptions` | prints each exception that the processor takes before the boot ends: its cycle, its kind (Cause's ExcCode and its name), the vector, EPC (ErrorEPC for an NMI), BadVAddr for the exceptions of addresses and the TLB, whether it was in a delay slot, Cause's interrupt pins, and Status's IE, EXL, ERL and BEV, Cause's CE and Status's CU bits; and before them each change of Status (up to a thousand): its cycle, the address of the instruction and the new value. After a line `after_boot`, the same for the rest of the run, up to a thousand of each. The processor runs one instruction at a time then, which is slower and changes nothing else |
+//! | `--compare ID=VALUE` | runs the game twice to where its boot code jumps to the game (the first instruction outside of the RSP's memories), once as the other options say and once with that setting changed (such as `own_start=always`), and prints only where the two differ: `differs NAME` for a register, `differs NAME START+LENGTH hash A B` for a range of a memory, a count for each memory, and in ranges of up to 64 bytes the addresses of the words that differ. **It never prints a value** of a register or a memory. Each run's line `entry` says whether it got there, at which cycle, and which chips' rule for the entry gives that address (`docs/hw/controllers-and-pif.md`) |
+//! | `--own-start-wait CYCLES` | how many cycles our own start waits before the game begins, in place of its guess. `--compare` sets it for its second run to how long the first one took, unless it is given |
+//! | `--own-start-try NAME=VALUE` | a part of our own start with another value, by its name (`n64_pif::boot::OwnStart::try_value`), to find what other chips' boot code leaves with `--compare` |
+//! | `--screenshot FRAME:PATH` | writes the picture after that frame to a PNG file, for a person to look at. It is the only thing that shows the game's own output |
+//! | `--entry` | runs to that place first, prints its `entry` line, and goes on from there |
 //! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size). Then the same for COP0's registers, each against the processor's own value after a cold reset |
 //!
 //! **It never prints a value that was read or written,** nor anything of IMEM, DMEM, the game's code or data: the core's [`Probe`] does
@@ -75,6 +80,9 @@ struct Run {
     exceptions: bool,
     isviewer: bool,
     memory_hashes: Vec<(usize, usize)>,
+    compare: Option<(usize, usize)>,
+    entry: bool,
+    screenshots: Vec<(u64, String)>,
 }
 
 fn usage() -> String {
@@ -87,7 +95,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --compare ID=VALUE  --entry  --own-start-wait CYCLES  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -116,6 +124,9 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         exceptions: false,
         isviewer: false,
         memory_hashes: Vec::new(),
+        compare: None,
+        entry: false,
+        screenshots: Vec::new(),
     };
     let mut at = 0;
     let value = |at: &mut usize, name: &str| {
@@ -136,6 +147,28 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--chips" => run.chips = true,
             "--exceptions" => run.exceptions = true,
             "--isviewer" => run.isviewer = true,
+            "--entry" => run.entry = true,
+            "--screenshot" => {
+                let given = value(&mut at, argument)?;
+                let (frame, path) = given.split_once(':').ok_or("FRAME:PATH")?;
+                run.screenshots.push((number(frame)?, path.into()));
+            }
+            "--own-start-try" => {
+                let given = value(&mut at, argument)?;
+                let (name, value) = given.split_once('=').ok_or("NAME=VALUE")?;
+                run.options.own_start_tries.push((name.into(), number(value)?));
+            }
+            "--own-start-wait" => {
+                run.options.own_start_wait = Some(number(&value(&mut at, argument)?)?);
+            }
+            "--compare" => {
+                let given = value(&mut at, argument)?;
+                let (id, wanted) = given.split_once('=').ok_or("ID=VALUE")?;
+                let place = SETTINGS.iter().position(|setting| setting.id == id);
+                let place = place.ok_or(format!("not a setting: {id}"))?;
+                let found = SETTINGS[place].values.iter().position(|value| value.0 == wanted);
+                run.compare = Some((place, found.ok_or(format!("not a value: {wanted}"))?));
+            }
             "--ninth-bits" => {
                 run.options.guesses.ninth_bits = match value(&mut at, argument)?.as_str() {
                     "odd-byte" => n64emu_core::NinthBits::OddByte,
@@ -268,7 +301,8 @@ fn start(game: &[u8], options: &Options, quiet: bool) -> Option<Console> {
             if !quiet {
                 let (cic, by) = console.cic();
                 let seconds = began.elapsed().as_secs_f64();
-                println!("cic {cic:?} chosen_by {by:?} start_seconds {seconds:.3}");
+                let own = console.own_start();
+                println!("cic {cic:?} chosen_by {by:?} start_seconds {seconds:.3} own_start {own}");
                 println!("region {:?}", console.region());
             }
             Some(console)
@@ -488,9 +522,22 @@ fn main() -> ExitCode {
     if run.registers {
         registers(&game, &run);
     }
+    if let Some((place, value)) = run.compare {
+        // The second waits as long as the first took, so that both are at the same time
+        let Some(one) = at_entry(&game, &run.options) else { return ExitCode::from(1) };
+        let mut options = run.options.clone();
+        options.settings[place] = value;
+        options.own_start_wait = Some(run.options.own_start_wait.unwrap_or(one.cycle));
+        let Some(other) = at_entry(&game, &options) else { return ExitCode::from(1) };
+        print_differences(&one, &other);
+        return ExitCode::SUCCESS;
+    }
     let Some(mut console) = start(&game, &run.options, false) else {
         return ExitCode::from(1);
     };
+    if run.entry {
+        to_entry(&mut console);
+    }
     console.count_rsp(run.rsp_counts);
     console.stop_for_each_rsp_step(run.each_rsp_step);
     // Until the boot ends, for the list of accesses and IMEM's
@@ -532,6 +579,17 @@ fn main() -> ExitCode {
             }
             if run.chips {
                 print_chips(&console);
+            }
+        }
+        for (_, path) in run.screenshots.iter().filter(|(frame, _)| *frame == frames) {
+            let written =
+                console.picture(&mut rgba).map_err(|why| why.to_string()).and_then(|made| {
+                    std::fs::write(path, png(made.width, made.height, &rgba))
+                        .map_err(|why| why.to_string())
+                });
+            match written {
+                Ok(()) => println!("screenshot frame {frames} {path}"),
+                Err(why) => println!("screenshot frame {frames} failed {why}"),
             }
         }
         if run.hashes {
@@ -586,6 +644,146 @@ fn main() -> ExitCode {
     }
     println!("result {result}");
     ExitCode::SUCCESS
+}
+
+/// The longest that the boot code may take: the PIF's 5 seconds, and one more (93.75 million cycles each).
+const ENTRY_CYCLES: u64 = 6 * 93_750_000;
+
+/// Runs to where the boot code jumps to the game, and prints the `entry` line: never the address itself.
+fn to_entry(console: &mut Console) -> bool {
+    let reached = console.run_to_entry(ENTRY_CYCLES);
+    let rules = console.entry_rules();
+    let rules = if rules.is_empty() { "none".into() } else { rules.join(",") };
+    let (segment, place) = console.pc_place();
+    println!(
+        "entry reached {reached} cycle {} rules {rules} segment {segment} place {place}",
+        console.cycle()
+    );
+    reached
+}
+
+/// A console made with these options, at the game's entry.
+fn at_entry(game: &[u8], options: &Options) -> Option<n64emu_core::Snapshot> {
+    let mut console = start(game, options, false)?;
+    to_entry(&mut console);
+    Some(console.snapshot())
+}
+
+/// How finely memories are compared: blocks of 4 KiB, and in a block that differs, pieces of 16 bytes.
+const BLOCK: usize = 0x1000;
+const PIECE: usize = 16;
+/// In ranges of up to so many bytes, the words that differ are named.
+const WORDS: usize = 0x40;
+/// At most so many ranges are printed for each memory.
+const RANGES: usize = 64;
+
+/// Prints where two snapshots differ: only names, ranges, counts and hashes.
+fn print_differences(one: &n64emu_core::Snapshot, other: &n64emu_core::Snapshot) {
+    println!("cycles {} {}", one.cycle, other.cycle);
+    for ((name, a), (_, b)) in one.registers.iter().zip(&other.registers) {
+        if a != b {
+            println!("differs {name}");
+        }
+    }
+    for ((name, a), (_, b)) in one.memories.iter().zip(&other.memories) {
+        let name = name.replace(' ', "_");
+        if a.len() != b.len() {
+            println!("differs {name} length");
+            continue;
+        }
+        if a == b {
+            continue;
+        }
+        // Runs of pieces that differ, inside blocks that differ
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut blocks = 0;
+        for start in (0..a.len()).step_by(BLOCK) {
+            let end = (start + BLOCK).min(a.len());
+            if a[start..end] == b[start..end] {
+                continue;
+            }
+            blocks += 1;
+            for piece in (start..end).step_by(PIECE) {
+                let piece_end = (piece + PIECE).min(end);
+                if a[piece..piece_end] != b[piece..piece_end] {
+                    match ranges.last_mut() {
+                        Some(last) if last.1 == piece => last.1 = piece_end,
+                        _ => ranges.push((piece, piece_end)),
+                    }
+                }
+            }
+        }
+        let bytes: usize = ranges.iter().map(|(start, end)| end - start).sum();
+        println!("differs {name} blocks {blocks} ranges {} bytes_in_them {bytes}", ranges.len());
+        // In a short range, which words differ: only their addresses
+        let words: Vec<String> = ranges
+            .iter()
+            .filter(|(start, end)| end - start <= WORDS)
+            .flat_map(|&(start, end)| (start..end).step_by(4))
+            .filter(|&at| a.get(at..at + 4) != b.get(at..at + 4))
+            .map(|at| format!("{at:#x}"))
+            .collect();
+        if !words.is_empty() {
+            println!("differs {name} words {}", words.join(","));
+        }
+        for &(start, end) in ranges.iter().take(RANGES) {
+            println!(
+                "differs {name} {start:#x}+{:#x} hash {:016x} {:016x}",
+                end - start,
+                hash(&a[start..end]),
+                hash(&b[start..end])
+            );
+        }
+    }
+}
+
+/// A PNG file of a picture with four bytes for each dot, without compression, so that it needs no library: its data is in stored blocks
+/// of DEFLATE (RFC 1950, 1951 and the PNG specification).
+fn png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0u32, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+                if crc & 1 != 0 { crc >> 1 ^ 0xEDB8_8320 } else { crc >> 1 }
+            })
+        })
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let sum = crc(&out[start..]);
+        out.extend(sum.to_be_bytes());
+    }
+    let row = width as usize * 4;
+    let mut raw = Vec::with_capacity((row + 1) * height as usize);
+    for line in rgba.chunks(row.max(1)).take(height as usize) {
+        raw.push(0);
+        raw.extend(line);
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(0xFFFF).collect();
+    for (at, block) in blocks.iter().enumerate() {
+        zlib.push(u8::from(at + 1 == blocks.len()));
+        let length = block.len() as u16;
+        zlib.extend(length.to_le_bytes());
+        zlib.extend((!length).to_le_bytes());
+        zlib.extend(*block);
+    }
+    let (a, b) = raw.iter().fold((1u32, 0u32), |(a, b), &byte| {
+        let a = (a + u32::from(byte)) % 65_521;
+        (a, (b + a) % 65_521)
+    });
+    zlib.extend((b << 16 | a).to_be_bytes());
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut header = Vec::new();
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &header);
+    chunk(&mut out, b"IDAT", &zlib);
+    chunk(&mut out, b"IEND", &[]);
+    out
 }
 
 /// The model's state of each RDRAM chip.

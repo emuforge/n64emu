@@ -287,6 +287,9 @@ pub enum Trial {
     NeverGoesOn,
     /// [`TRIAL_CYCLES`] are over.
     TimeIsUp,
+    /// **The boot code read a word of IMEM before anything wrote it.** On the console, IMEM then has the PIF's own boot program (IPL2,
+    /// n64brew's PIF-NUS), which n64emu does not have, so no seed can make this boot code run here. The trial ends there.
+    NeedsIpl2,
 }
 
 /// Who chose the chip.
@@ -300,6 +303,10 @@ pub enum ChosenBy {
     Trial,
     /// **No candidate passed,** so it is 6102. The player should be told, as the game probably does not start.
     Nobody,
+    /// **No candidate passed, and the boot code needs IPL2** ([`Trial::NeedsIpl2`]), so it is a 6105: of the known chips, only the 6105's boot
+    /// code is said to use the RSP at boot (n64brew's CIC-NUS), and in the owner's files only it was seen to read IMEM. The game starts with our
+    /// own start ([`OwnStart`]). **That a boot code which does this is a 6105's is a guess,** from that page and those files.
+    NeedsIpl2,
 }
 
 /// Which chip the cartridge has, and who says so.
@@ -329,14 +336,16 @@ impl KeptCic {
 }
 
 impl Choice {
-    /// What to keep with the save. Only a trial that passed is kept.
+    /// What to keep with the save. Only what trials found is kept.
     #[must_use]
     pub fn to_keep(self, game: &str) -> Option<KeptCic> {
-        (self.by == ChosenBy::Trial).then(|| KeptCic { game: game.into(), cic: self.cic })
+        matches!(self.by, ChosenBy::Trial | ChosenBy::NeedsIpl2)
+            .then(|| KeptCic { game: game.into(), cic: self.cic })
     }
 }
 
-/// Finds out which chip a cartridge has: the player's setting, then what was kept for this game, then trials. **No game
+/// Finds out which chip a cartridge has: the player's setting, then what was kept for this game, then trials. When no trial passes but
+/// a boot code needs IPL2 ([`Trial::NeedsIpl2`]), it is a 6105 ([`ChosenBy::NeedsIpl2`]). **No game
 /// is recognised, and no boot code is read:** the boot code of a cartridge checks its ROM with the chip's seed itself, and
 /// stops when it is another one, as it does on the console.
 ///
@@ -358,8 +367,229 @@ pub fn choose(
     if let Some(kept) = kept.filter(|k| k.game == game) {
         return Choice { cic: kept.cic, by: ChosenBy::Kept };
     }
-    match Cic::CANDIDATES.into_iter().find(|&cic| trial(cic) == Trial::Passed) {
-        Some(cic) => Choice { cic, by: ChosenBy::Trial },
-        None => Choice { cic: Cic::C6102, by: ChosenBy::Nobody },
+    let mut needs_ipl2 = false;
+    for cic in Cic::CANDIDATES {
+        match trial(cic) {
+            Trial::Passed => return Choice { cic, by: ChosenBy::Trial },
+            Trial::NeedsIpl2 => needs_ipl2 = true,
+            Trial::NeverGoesOn | Trial::TimeIsUp => {}
+        }
+    }
+    if needs_ipl2 {
+        Choice { cic: Cic::C6105, by: ChosenBy::NeedsIpl2 }
+    } else {
+        Choice { cic: Cic::C6102, by: ChosenBy::Nobody }
+    }
+}
+
+// Our own start
+
+/// Where the game starts, and where its first megabyte goes, for each kind of boot code: n64brew's CIC-NUS ("Game Entrypoint") and
+/// ROM_Header ("Boot Address"). A 7102's address is fixed, and the others take the header's word at 8, less 1 or 2 MiB for some.
+#[must_use]
+pub fn entry(cic: Cic, rom: &[u8]) -> u64 {
+    let word = rom_word(rom, 8);
+    let address = match cic {
+        Cic::C7102 => 0x8000_0480,
+        Cic::C6103 => word.wrapping_sub(0x10_0000),
+        Cic::C6106 => word.wrapping_sub(0x20_0000),
+        Cic::C6101 | Cic::C6102 | Cic::C6105 => word,
+    };
+    // A 32-bit address, as the processor has it in its 64 bits
+    address as i32 as u64
+}
+
+/// **What a game's boot code (IPL3) leaves when it jumps to the game, done by n64emu itself: "our own start".** It is for the games
+/// whose boot code cannot run here (the 6105's, which needs the maker's program in IMEM), and for developers.
+///
+/// It was found by comparing, in n64emu, what the boot code of the 6102, 6103 and 6106 leaves with what this leaves, by hashes and the
+/// names of registers, without looking at any code or value of theirs (`docs/hw/controllers-and-pif.md`, "Our own start").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnStart {
+    /// Where the processor goes: the game's entry ([`entry`]).
+    pub entry: u64,
+    /// The bytes of the ROM that are copied into RDRAM, from this offset of the ROM.
+    pub copy_from: usize,
+    /// To this physical address.
+    pub copy_to: u32,
+    /// How many.
+    pub copy_length: usize,
+    /// The processor's registers.
+    pub registers: [u64; 32],
+    /// COP0's registers that are given.
+    pub cop0: [Option<u64>; 32],
+    /// The RSP's DMEM.
+    pub dmem: [u8; 4096],
+    /// Its IMEM.
+    pub imem: [u8; 4096],
+    /// The PI's settings for domain 1.
+    pub pi: PiSettings,
+    /// The PIF's RAM.
+    pub pif_ram: [u8; 64],
+    /// Words in RDRAM besides the copy: a physical address, and its value.
+    pub words: Vec<(u32, u32)>,
+    /// How RDRAM and its interface are set up ([`Rdram`]).
+    pub rdram: Rdram,
+    /// How many bytes the MI's repeated writes have, minus one, as the set-up leaves it.
+    pub mi_repeat: u32,
+    /// The PI's address registers, as the copy leaves them: `PI_DRAM_ADDR` and `PI_CART_ADDR`.
+    pub pi_addresses: (u32, u32),
+    /// How many cycles of the processor pass before the game begins ([`WAIT`]).
+    pub wait: u64,
+    /// The ROM's first 64 bytes, for [`OwnStart::try_value`].
+    header: [u8; 64],
+}
+
+/// A word of the ROM, or 0 where it has none.
+fn rom_word(rom: &[u8], at: usize) -> u32 {
+    rom.get(at..at + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// **How long our own start takes, in cycles of the processor: a guess.** It is about how long the 6102's boot code takes in n64emu (32.5 to
+/// 32.9 million cycles in 120 games, about 0.35 s), so that a game begins at about the same time as with its own. How long the 6105's
+/// takes is not known.
+pub const WAIT: u64 = 32_600_000;
+
+/// How our own start leaves RDRAM's chips and its interface (RI). The chips are those of 2 MiB, which all known consoles have, one after
+/// the other from address 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rdram {
+    /// Each chip's Delay register.
+    pub delay: u32,
+    /// Each chip's Mode register, as it is written.
+    pub mode: u32,
+    /// Each chip's RasInterval register.
+    pub ras_interval: u32,
+    /// Each chip's RefRow register.
+    pub ref_row: u32,
+    /// `RI_MODE`, `RI_CONFIG`, `RI_SELECT`, `RI_REFRESH`, `RI_LATENCY` and `RI_ERROR`.
+    pub ri: [u32; 6],
+}
+
+impl OwnStart {
+    /// **For developers:** changes one part of it by its name, to try another value: `wait`, `chip_delay`, `chip_mode`, `chip_ras_interval`,
+    /// `chip_ref_row`, `ri_mode`, `ri_config`, `ri_select`, `ri_refresh`, `ri_latency`, `ri_error`, `mi_repeat`, `pi_dram`, `pi_cart`,
+    /// `entry`, `copy_to`, `dmem_zero` (zeros in DMEM, from the upper 16 bits of the value, as many as its lower 16 bits), a processor register as `rN`, or a word of RDRAM as `word:ADDRESS` (a physical address, given in hex).
+    /// It says whether there is such a part.
+    pub fn try_value(&mut self, name: &str, value: u64) -> bool {
+        let word = value as u32;
+        let rdram = &mut self.rdram;
+        match name {
+            "wait" => self.wait = value,
+            "chip_delay" => rdram.delay = word,
+            "chip_mode" => rdram.mode = word,
+            "chip_ras_interval" => rdram.ras_interval = word,
+            "chip_ref_row" => rdram.ref_row = word,
+            "ri_mode" => rdram.ri[0] = word,
+            "ri_config" => rdram.ri[1] = word,
+            "ri_select" => rdram.ri[2] = word,
+            "ri_refresh" => rdram.ri[3] = word,
+            "ri_latency" => rdram.ri[4] = word,
+            "ri_error" => rdram.ri[5] = word,
+            "mi_repeat" => self.mi_repeat = word,
+            "pi_dram" => self.pi_addresses.0 = word,
+            "pi_cart" => self.pi_addresses.1 = word,
+            "entry" => self.entry = value,
+            "copy_to" => self.copy_to = word,
+            "header_word" => {
+                // The header's entry, as it is, in RDRAM: a word there with this value
+                let address = rom_word(&self.header, 8) & 0x1FFF_FFFF;
+                self.words.retain(|&(at, _)| at != address);
+                self.words.push((address, word));
+            }
+            "header_word_rom" => {
+                let address = rom_word(&self.header, 8) & 0x1FFF_FFFF;
+                self.words.retain(|&(at, _)| at != address);
+                self.words.push((address, rom_word(&self.header, 8)));
+            }
+            "pi_dram_header" => {
+                self.pi_addresses.0 = (rom_word(&self.header, 8) & 0x1FFF_FFFF).wrapping_add(word)
+            }
+            "dmem_zero" => {
+                let (from, length) = ((word >> 16) as usize, (word & 0xFFFF) as usize);
+                let Some(part) = self.dmem.get_mut(from..from.saturating_add(length)) else {
+                    return false;
+                };
+                part.fill(0);
+            }
+            _ => {
+                if let Some(number) = name.strip_prefix('r').and_then(|n| n.parse::<usize>().ok()) {
+                    let Some(register) = self.registers.get_mut(number) else { return false };
+                    *register = value;
+                } else if let Some(address) = name.strip_prefix("word:") {
+                    let Ok(address) = u32::from_str_radix(address.trim_start_matches("0x"), 16)
+                    else {
+                        return false;
+                    };
+                    self.words.retain(|&(at, _)| at != address);
+                    self.words.push((address, word));
+                } else {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// The six bits of an RDRAM chip's current control in its Mode register (n64brew, RDRAM: bits 6, 14, 22, 7, 15 and 23, from the lowest).
+const fn spread_current(current: u32) -> u32 {
+    (current & 1) << 6
+        | (current >> 1 & 1) << 14
+        | (current >> 2 & 1) << 22
+        | (current >> 3 & 1) << 7
+        | (current >> 4 & 1) << 15
+        | (current >> 5 & 1) << 23
+}
+
+/// Our own start, for this chip, region and memory. `rom` is the game's data. `reset` is after the NMI.
+#[must_use]
+pub fn own_start(
+    cic: Cic,
+    region: Region,
+    reset: bool,
+    rom: &[u8],
+    memory: u32,
+    unknown: &Unknown,
+) -> OwnStart {
+    let mut begin = begin(cic, region, reset, rom, unknown);
+    begin.dmem[0x40..].fill(0);
+    let entry = entry(cic, rom);
+    let copy_to = entry as u32 & 0x1FFF_FFFF;
+    let large = memory > 4 << 20;
+    // n64brew's RDRAM page: 63634h, and a bit for each chip from bit 19 on. Bit 16 changes with each refresh, and the boot code
+    // leaves it so with 8 MiB, and clear with 4 MiB
+    let chips = (1 << (memory >> 21).min(16)) - 1;
+    let refresh = 0x6_3634 | chips << 19 | u32::from(large) << 16;
+    OwnStart {
+        entry,
+        copy_from: 0x1000,
+        copy_to,
+        copy_length: 0x10_0000,
+        registers: begin.registers,
+        cop0: begin.cop0,
+        dmem: begin.dmem,
+        imem: begin.imem,
+        pi: begin.pi,
+        pif_ram: begin.pif_ram,
+        words: vec![
+            (0x300, begin.registers[20] as u32),
+            (0x304, begin.registers[19] as u32),
+            (0x308, 0xB000_0000),
+            (0x30C, begin.registers[21] as u32),
+            (0x314, begin.registers[23] as u32),
+            (0x318, memory),
+        ],
+        rdram: Rdram {
+            delay: 0x2838_1808,
+            mode: 0xC600_0000 | spread_current(44),
+            ras_interval: 0,
+            ref_row: 0,
+            ri: [0x0E, 0x40, 0x14, refresh, 0xF, if large { 5 } else { 1 }],
+        },
+        mi_repeat: 0x0F,
+        pi_addresses: (copy_to + 0x10_0000, 0x1000_000C),
+        wait: WAIT,
+        header: std::array::from_fn(|n| rom.get(n).copied().unwrap_or(0)),
     }
 }
