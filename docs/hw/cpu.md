@@ -326,5 +326,7 @@ dispatcher, `attend` and the directory. A recheck cost about 1 µs in Mario (it 
 - **Units of at most 96 instructions** (768 before): 131.9 and 130.5 G, and 13.9 s of compiling at the start against 15.7 to 16.1 s. Kept. Still 10,286 units of
   about 6.5 KB of machine code each, about 1.4 ms of compiling each: **the code of a block is too large,** with its stores at each end (three times, for the waits of
   its first instruction), its head that reads everything from memory, and two fetches for each branch.
+- **Checked on `4d2d26a`:** the random-program tests in debug and release; lockstep on Banjo-Kazooie, 900 frames: 126,993,977 blocks compared, no difference;
+  memory, sound and state of each of 900 frames the reference's (`23ec1b7`) in the four games (`NO_PICTURE=1 EXTRA_B=--jit modern/hashcmp.sh`).
 - **Next:** blocks whose boundary state stays in variables, written only when the unit leaves (`Emit::end_block_by`), entered from the block before without a
   head; blocks that resume after a slow way in compiled code (a step of the interpreter and `attend` as calls); then fewer units of the same code.
