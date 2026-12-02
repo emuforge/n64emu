@@ -655,6 +655,16 @@ impl Vr4300 {
         if address.rotate_right(2) >> 3 == self.scratch.fetch_line {
             return Some(self.code.word(address));
         }
+        // Another line of kseg0 that the cache has: what `fetch_slow` would find, without looking at the rest.
+        let offset = address.wrapping_sub(KSEG0);
+        if offset < self.scratch.fetch_direct
+            && offset & 3 == 0
+            && self.pipe.fault == Fault::None
+            && self.code.has(InstructionCache::line(address), offset as u32)
+        {
+            self.scratch.fetch_line = address >> 5;
+            return Some(self.code.word(address));
+        }
         self.fetch_slow(bus, address, 1)
     }
 

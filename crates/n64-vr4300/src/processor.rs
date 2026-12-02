@@ -23,7 +23,7 @@ use crate::buffer::Buffer;
 use crate::cache::{DataCache, InstructionCache};
 use crate::cop0::{self, Cop0, status};
 use crate::cop1::Cop1;
-use crate::instruction::{Existence, Instruction, Kind, Needs};
+use crate::instruction::{self, Existence, Instruction, Kind, Needs};
 use crate::space::{Mode, SEGMENT, Space};
 use crate::tlb::Tlb;
 use crate::wait::Watch;
@@ -264,6 +264,8 @@ pub struct Scratch {
     pub fetch_line: u64,
     /// How much of kseg0 loads and stores can use without looking at anything but the cache: all of it or nothing.
     pub direct: u64,
+    /// The same for instruction fetches.
+    pub fetch_direct: u64,
     /// Where ERET goes.
     pub target: u64,
     /// How many cycles of its EX the current instruction has had already.
@@ -290,6 +292,11 @@ pub struct Scratch {
     pub effects: u64,
     /// The last branch back, to find loops that wait.
     pub watch: Watch,
+    /// What [`Instruction::needs`] gave with FR = 1, for the word in `needed_words` at the same place. The place is that of the
+    /// instruction's address in the instruction cache, but it is only kept by its word.
+    pub needs: [Needs; 4096],
+    /// The words of `needs`.
+    pub needed_words: [u32; 4096],
 }
 
 impl PartialEq for Scratch {
@@ -306,6 +313,7 @@ impl Default for Scratch {
             limit: 0,
             fetch_line: u64::MAX,
             direct: 0,
+            fetch_direct: 0,
             target: 0,
             ahead: 0,
             wide: true,
@@ -324,6 +332,9 @@ impl Default for Scratch {
             pages: [Remembered::default(); PAGES],
             effects: 0,
             watch: Watch::new(true),
+            // What the word 0 needs.
+            needs: [0; 4096],
+            needed_words: [0; 4096],
         }
     }
 }
@@ -579,6 +590,12 @@ impl Vr4300 {
             && !self.scratch.probing
             && !self.scratch.careful;
         self.scratch.direct = if is_direct { SEGMENT } else { 0 };
+        // What `Vr4300::can_remember_line` asks for, in Kernel mode, where the order of bytes is never reversed.
+        let fetches_direct = mode == Mode::Kernel
+            && kseg0_cached
+            && !self.scratch.careful
+            && self.cop0.status & status::ITS == 0;
+        self.scratch.fetch_direct = if fetches_direct { SEGMENT } else { 0 };
         self.scratch.fetch_line = u64::MAX;
         self.scratch.limit = 0;
     }
@@ -825,7 +842,7 @@ impl Vr4300 {
             return true;
         }
         let needed = std::mem::take(&mut self.pipe.needed);
-        if needed != 0 && needed & Instruction(self.pipe.word).needs(self.has_wide_floats()) != 0 {
+        if needed != 0 && needed & self.needs_now() != 0 {
             // The interlock starts when DC is done, and needs one cycle. RF can wait at the same time.
             let fetch = self.pipe.waited_fetch;
             self.pipe.waited = fetch.saturating_sub(1);
@@ -841,6 +858,19 @@ impl Vr4300 {
         self.pipe.waited = 0;
         self.pipe.waited_fetch = 0;
         true
+    }
+
+    /// What the current instruction needs at the start of its EX, as [`Instruction::needs`] gives it. It is kept for the
+    /// word, so that it is found only once while the word stays in the instruction cache.
+    #[inline(always)]
+    fn needs_now(&mut self) -> Needs {
+        let (at, word) = ((self.pipe.pc >> 2 & 4095) as usize, self.pipe.word);
+        if self.scratch.needed_words[at] != word {
+            self.scratch.needed_words[at] = word;
+            self.scratch.needs[at] = Instruction(word).needs(true);
+        }
+        let needs = self.scratch.needs[at];
+        if self.has_wide_floats() { needs } else { instruction::pair_floats(needs) }
     }
 
     /// Whether there are 32 floating point registers of 64 bits (FR in Status).
@@ -897,9 +927,14 @@ impl Vr4300 {
                 self.pipe.word = self.pipe.next_word;
                 self.now += 1;
                 self.instructions += 1;
-                match self.fetch(bus, flow.after) {
-                    Some(word) => self.pipe.next_word = word,
-                    None => self.pipe.stage = Stage::Fetch,
+                // The same line as before, without a call.
+                if flow.after.rotate_right(2) >> 3 == self.scratch.fetch_line {
+                    self.pipe.next_word = self.code.word(flow.after);
+                } else {
+                    match self.fetch(bus, flow.after) {
+                        Some(word) => self.pipe.next_word = word,
+                        None => self.pipe.stage = Stage::Fetch,
+                    }
                 }
                 if back {
                     self.branched_back();
