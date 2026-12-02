@@ -173,11 +173,98 @@ impl<P: Parts> Machine<P> {
                 }
             }
             None => {
-                let next = self.bus.rcp.events.next();
+                let (next, first, pins) = (
+                    self.bus.rcp.events.next(),
+                    self.bus.rcp.events.first(),
+                    self.bus.interrupts(),
+                );
                 self.bus.advance(next);
+                if self.bus.rcp.calls.is_some() {
+                    self.count_wait_event(first, pins, to_processor(next) >= until);
+                }
             }
         }
         self.for_processor();
+    }
+
+    /// **For the counters:** a processor that waits was not parked at this event ([`Part::ProcessorWaits`]): whether the event changed
+    /// what it sees. `own_end`: its wait ends by itself first.
+    fn count_wait_event(&mut self, event: Event, pins: u8, own_end: bool) {
+        /// Each event's reasons, by [`Event`] and then as below.
+        const REASONS: [[&str; 5]; 8] = [
+            [
+                "the RSP: the wait's own end comes first",
+                "the RSP: the PIF does something to it",
+                "the RSP: the frame ends",
+                "the RSP: its pins change",
+                "the RSP: its pins stay",
+            ],
+            [
+                "the RDP's full sync: the wait's own end comes first",
+                "the RDP's full sync: the PIF does something to it",
+                "the RDP's full sync: the frame ends",
+                "the RDP's full sync: its pins change",
+                "the RDP's full sync: its pins stay",
+            ],
+            [
+                "PI: the wait's own end comes first",
+                "PI: the PIF does something to it",
+                "PI: the frame ends",
+                "PI: its pins change",
+                "PI: its pins stay",
+            ],
+            [
+                "SI: the wait's own end comes first",
+                "SI: the PIF does something to it",
+                "SI: the frame ends",
+                "SI: its pins change",
+                "SI: its pins stay",
+            ],
+            [
+                "PIF: the wait's own end comes first",
+                "PIF: the PIF does something to it",
+                "PIF: the frame ends",
+                "PIF: its pins change",
+                "PIF: its pins stay",
+            ],
+            [
+                "AI: the wait's own end comes first",
+                "AI: the PIF does something to it",
+                "AI: the frame ends",
+                "AI: its pins change",
+                "AI: its pins stay",
+            ],
+            [
+                "a line of the picture: the wait's own end comes first",
+                "a line of the picture: the PIF does something to it",
+                "a line of the picture: the frame ends",
+                "a line of the picture: its pins change",
+                "a line of the picture: its pins stay",
+            ],
+            [
+                "the limit of a frame: the wait's own end comes first",
+                "the limit of a frame: the PIF does something to it",
+                "the limit of a frame: the frame ends",
+                "the limit of a frame: its pins change",
+                "the limit of a frame: its pins stay",
+            ],
+        ];
+        let rcp = &self.bus.rcp;
+        let why = if own_end {
+            0
+        } else if !rcp.for_processor.is_empty() {
+            1
+        } else if rcp.frame_ended {
+            2
+        } else if self.bus.interrupts() != pins {
+            3
+        } else {
+            4
+        };
+        let reason = REASONS[event as usize][why];
+        if let Some(calls) = &mut self.bus.rcp.calls {
+            calls.reason(Part::ProcessorWaits, reason, false, crate::calls::SHORT);
+        }
     }
 
     /// Runs one frame.

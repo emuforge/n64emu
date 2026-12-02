@@ -377,6 +377,19 @@ impl<P: Parts> Bus<P> {
             *now = time.max(*now);
             return;
         }
+        if !needed
+            && self.rcp.calls.is_some()
+            && !self.rsp.halted()
+            && let Some(far) = self.rsp.far_event()
+            && let Some(calls) = &mut self.rcp.calls
+        {
+            let why = if far > time / RCP {
+                "no call of the bus by then"
+            } else {
+                "a call of the bus could come by then"
+            };
+            calls.reason(Part::RspFar, why, false, crate::calls::SHORT);
+        }
         self.rsp_ran = time / RCP;
         // It can call the bus now, which ends what it can undo
         if self.lead.take().is_some() {
@@ -420,6 +433,9 @@ impl<P: Parts> Bus<P> {
             return;
         }
         let to = from + self.lead_window;
+        if let Some(calls) = &mut self.rcp.calls {
+            calls.lead_channel = Some(self.rcp.devices.bank.channel.clone());
+        }
         let reached =
             count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToCall, Why::Stop, |rsp, rcp| {
                 rsp.run_to_call(to, rcp)
@@ -487,6 +503,9 @@ impl<P: Parts> Bus<P> {
     /// left behind then.
     pub(crate) fn run_rsp_to_signal(&mut self, bound: u64) -> u64 {
         self.lead = None;
+        if let Some(calls) = &mut self.rcp.calls {
+            calls.last_signal = None;
+        }
         // At the start of a cycle, so that a signal in the last one is at the time given too
         let cycle =
             count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToSignal, Why::Stop, |rsp, rcp| {
@@ -495,11 +514,12 @@ impl<P: Parts> Bus<P> {
         if let Some(calls) = &mut self.rcp.calls
             && let (false, cycles) = calls.last_rsp
         {
-            if cycle >= bound / RCP {
-                calls.reason(Part::RspRunToSignal, "its bound", false, cycles);
-            } else {
-                calls.pend(Part::RspRunToSignal, cycle, cycles);
-            }
+            let why = match calls.last_signal {
+                _ if cycle >= bound / RCP => "its bound",
+                Some(signal) => signal.signal_name(),
+                None => "before its bound, with no signal",
+            };
+            calls.reason(Part::RspRunToSignal, why, false, cycles);
         }
         let time = of_rcp(cycle);
         let stops = &mut self.stops[Event::Rsp as usize];
