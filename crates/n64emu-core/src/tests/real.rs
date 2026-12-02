@@ -52,6 +52,7 @@ fn the_rsp_works_again_and_again_for_the_processor_with_its_dma_and_interrupt() 
 /// What DMEM has at an address, as the processor would read it.
 fn dmem(console: &mut Machine<Joined>, address: u32) -> u32 {
     use crate::parts::Rsp;
+    console.bus.behind();
     let cycle = console.bus.rcp.cycle();
     Rsp::read(&mut console.bus.rsp, cycle, address & 0x1FFF | 0x0400_0000, &mut console.bus.rcp)
 }
@@ -253,8 +254,10 @@ fn a_processor_that_goes_on_at_the_rsp_s_stops_does_the_same_as_one_that_returns
             let mut goes_on = console(program);
             let mut returns = console(program);
             returns.bus.passes_stops = false;
+            // With the RSP's stops at its signals, which happen more often
             for console in [&mut goes_on, &mut returns] {
                 console.bus.parks = parks;
+                console.bus.leads = false;
             }
             for frame in 0..3 {
                 goes_on.run_frame(NO_PADS, true).unwrap();
@@ -272,4 +275,34 @@ fn a_processor_that_goes_on_at_the_rsp_s_stops_does_the_same_as_one_that_returns
         }
         assert!(states[0] == states[1], "{number}");
     }
+}
+
+#[test]
+fn an_rsp_that_leads_does_the_same_as_one_that_does_not() {
+    use crate::programs::rsp_waits_for_dpc;
+    let programs = [rsp_rounds(), rsp_waits_for_dpc(40), rsp_waits_for_dpc(900)];
+    let (mut all_led, mut all_undone) = (0, 0);
+    for (number, program) in programs.iter().enumerate() {
+        for parks in [true, false] {
+            let mut leads = console(program);
+            let mut follows = console(program);
+            follows.bus.leads = false;
+            for console in [&mut leads, &mut follows] {
+                console.bus.parks = parks;
+            }
+            for frame in 0..3 {
+                leads.run_frame(NO_PADS, true).unwrap();
+                follows.run_frame(NO_PADS, true).unwrap();
+                let same = leads.save_state().unwrap() == follows.save_state().unwrap();
+                assert!(same, "{number} {parks} {frame}");
+                assert_eq!(leads.sound(), follows.sound());
+            }
+            let [led, undone] = leads.bus.lead_counts;
+            eprintln!("{number} {parks}: led {led} times, undone {undone}");
+            assert_eq!(follows.bus.lead_counts[0], 0);
+            (all_led, all_undone) = (all_led + led, all_undone + undone);
+        }
+    }
+    // A loop that waits for the RDP leads little, as its leads are short
+    assert!(all_led > 1000 && all_undone > 20, "{all_led} {all_undone}");
 }

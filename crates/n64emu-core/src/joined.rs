@@ -599,6 +599,16 @@ impl<P: Parts> Rsp<P> for RealRsp {
     fn run_to_signal(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
         Self::run_to_signal(self, at, bus)
     }
+    fn run_to_call(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
+        Self::run_to_call(self, at, bus)
+    }
+    fn mark(&mut self) -> bool {
+        Self::mark(self);
+        true
+    }
+    fn rewind(&mut self) -> bool {
+        Self::rewind(self)
+    }
     fn next_event(&self) -> Option<u64> {
         Self::next_event(self)
     }
@@ -664,15 +674,6 @@ impl<P: Parts> n64_rsp::Bus for Rcp<P> {
     }
     fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
         RspBus::dpc_steady_until(self, at, registers)
-    }
-    /// Nothing sees such a write before a full sync that it brings is done, and that is never nearer ([`crate::dpc::SYNC_AFTER_WRITE`]).
-    /// Everything else that it does is seen only by an access, which runs the RSP up to its time first.
-    fn dpc_write_slack(&self) -> u64 {
-        crate::dpc::SYNC_AFTER_WRITE
-    }
-    /// A row takes [`crate::timing::RSP_DMA_START`] before its first request at the least ([`RspBus::dma_time`]).
-    fn dma_start_slack(&self) -> u64 {
-        crate::timing::RSP_DMA_START
     }
 }
 
