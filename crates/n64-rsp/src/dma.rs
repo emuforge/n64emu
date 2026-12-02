@@ -155,6 +155,8 @@ impl Rsp {
         let Dma { current, busy, due, .. } = &mut self.dma;
         let write = *busy == Direction::Write;
         let time = bus.dma_time(at, current.ram_address % RAM_END, current.bytes(), write);
+        self.accesses.rows_started += 1;
+        self.accesses.call(at);
         *due = at.saturating_add(u64::from(time.max(1)));
     }
 
@@ -163,6 +165,8 @@ impl Rsp {
     #[inline(never)]
     pub(crate) fn finish_row<B: Bus + ?Sized>(&mut self, bus: &mut B) {
         let at = self.dma.due;
+        self.accesses.rows_ended += 1;
+        self.accesses.call(at);
         self.wait.forget();
         self.mark.forget();
         let Dma { current, busy, .. } = &mut self.dma;

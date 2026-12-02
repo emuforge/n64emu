@@ -24,7 +24,7 @@
 use crate::decode::{BRANCH, Instruction, LOAD, STORE};
 
 /// What one of the last steps left behind for those after it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Stage {
     /// Whether it had a load.
     pub load: bool,
@@ -35,7 +35,7 @@ pub struct Stage {
 }
 
 /// What is between two steps.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Pipeline {
     /// Whether the next step can have only one instruction.
     pub single: bool,
@@ -66,6 +66,15 @@ impl Step {
 }
 
 impl Pipeline {
+    /// The pipeline after a delay slot whose jump or branch was taken, to this address: a cycle of nothing, and an instruction at an odd
+    /// word is then alone. As the interpreter's step does it.
+    #[must_use]
+    pub fn jumped(mut self, target: u16) -> Self {
+        self.stall();
+        self.single |= target & 4 != 0;
+        self
+    }
+
     /// A step of nothing. The caller counts the cycle.
     #[inline(always)]
     pub(crate) fn stall(&mut self) {

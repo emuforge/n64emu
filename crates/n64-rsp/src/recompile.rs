@@ -1,0 +1,271 @@
+//! **What a recompiler of the RSP gets.** Our own. The recompiler itself, with all that it compiles, is the crate `n64-rsp-jit`, on the
+//! framework `n64-jit`; this module is all that the interpreter gives it, and all of it is safe.
+//!
+//! - **The hook:** [`Rsp::set_recompiler`] puts a [`Recompiler`] into the RSP. [`Rsp::run_to`] and the others then ask it to run from
+//!   each place that is no delay slot, up to the time that they may run to ([`Recompiler::run`]), and run a step or a block themselves
+//!   where it runs nothing. **It never gets the [`Bus`](crate::Bus):** compiled code makes no call of it, and leaves before every
+//!   instruction that would. So the console's protocol ([`Rsp::run_to`], [`Rsp::run_to_call`], [`Rsp::run_to_signal`], [`Rsp::mark`]
+//!   and the others) is the interpreter's own, and only how fast the steps between such calls run changes.
+//! - **How long a step takes and what runs beside what:** [`plan_step`], the interpreter's own rules ([`crate::pipeline`],
+//!   [`Instruction::pairs_with`]), for code that is made ahead.
+//! - **What compiled code calls for what it does not do itself:** [`Rsp::execute_alone`], [`Rsp::store_follows`],
+//!   [`Rsp::read_own_register`], [`Rsp::write_own_register`] and [`Rsp::arrive_compiled`].
+//! - **Where fields that are not public are,** for compiled code that reads and writes them in place: [`Rsp::offsets`].
+//! - **When IMEM may have changed:** [`Rsp::code_epoch`].
+
+use crate::decode::{BRANCH, Instruction, decode};
+use crate::pipeline::{Pipeline, Step as Issue};
+use crate::transfer::Memory;
+use crate::{Bus, Rsp};
+
+/// A recompiler, which the RSP asks to run its program between calls of the [`Bus`](crate::Bus).
+pub trait Recompiler {
+    /// **Runs compiled code from where the program is,** if it has some, up to `limit` and not at it: each step that starts before
+    /// `limit` may run, and none after. The program is not in a delay slot, and its address is a multiple of 4. It leaves the RSP as the
+    /// interpreter would have left it after the same steps, and stops before any step that would call the [`Bus`](crate::Bus). `false` if
+    /// it ran nothing: then the interpreter does the next step or block.
+    fn run(&mut self, rsp: &mut Rsp, limit: u64) -> bool;
+
+    /// For developers: one call of [`Rsp::run_to`] (or of the others) ended, in which the program ran for these cycles. It changes nothing.
+    fn called(&mut self, cycles: u64) {
+        let _ = cycles;
+    }
+
+    /// For developers: what it did, as text of one or more lines that start with `rsp_jit`.
+    fn report(&self) -> String {
+        String::new()
+    }
+}
+
+/// Where the recompiler is kept. A copy of the RSP has none, and it is not in a state.
+#[derive(Default)]
+pub(crate) struct Slot(Option<Box<dyn Recompiler>>);
+
+impl Slot {
+    /// Whether there is one.
+    #[inline(always)]
+    pub(crate) fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Takes it out, for a call.
+    #[inline(always)]
+    pub(crate) fn take(&mut self) -> Option<Box<dyn Recompiler>> {
+        self.0.take()
+    }
+
+    /// Puts it back.
+    #[inline(always)]
+    pub(crate) fn set(&mut self, recompiler: Box<dyn Recompiler>) {
+        self.0 = Some(recompiler);
+    }
+
+    /// A call of [`Rsp::run_to`] or of the others ended.
+    #[inline(always)]
+    pub(crate) fn called(&mut self, cycles: u64) {
+        if let Some(recompiler) = &mut self.0 {
+            recompiler.called(cycles);
+        }
+    }
+}
+
+impl Clone for Slot {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+/// It says nothing about the state.
+impl PartialEq for Slot {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl core::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.is_some() { "Recompiler" } else { "None" })
+    }
+}
+
+/// A console for instructions that call none of it.
+struct Nothing;
+
+impl Bus for Nothing {
+    fn dma_time(&mut self, _: u64, _: u32, _: usize, _: bool) -> u32 {
+        1
+    }
+    fn dma_read(&mut self, _: u64, _: u32, _: &mut [u8]) {}
+    fn dma_write(&mut self, _: u64, _: u32, _: &[u8]) {}
+    fn read_dpc(&mut self, _: u64, _: u8) -> u32 {
+        0
+    }
+    fn write_dpc(&mut self, _: u64, _: u8, _: u32, _: &[u8; 4096]) {}
+    fn set_interrupt(&mut self, _: u64, _: bool) {}
+}
+
+/// One step as the interpreter finds it: its first instruction, the second one if two run beside each other, and its cycles if no branch
+/// was taken before it (the delay slot of a branch that is taken takes one more).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Planned {
+    /// The first instruction.
+    pub first: Instruction,
+    /// The second one, at the next word.
+    pub second: Option<Instruction>,
+    /// Its cycles.
+    pub cycles: u32,
+}
+
+/// **The step at `pc` of this program, with the pipeline before it,** as the interpreter runs it: which instructions run beside each other,
+/// and how long they take. `pipeline` becomes the one after the step, if no branch was taken before it. This is the same code as the
+/// interpreter's own steps and blocks, so a recompiler that times its code with it has the interpreter's time.
+#[must_use]
+pub fn plan_step(imem: &Memory, pc: u16, pipeline: &mut Pipeline) -> Planned {
+    let word = |pc: u16| {
+        let at = usize::from(pc & 0xffc);
+        u32::from_be_bytes([imem[at], imem[at + 1], imem[at + 2], imem[at + 3]])
+    };
+    let first = decode(word(pc));
+    let mut issue = Issue::default();
+    issue.issue(&first);
+    let mut second = None;
+    if !pipeline.single && !first.has(BRANCH) {
+        let next = decode(word(pc.wrapping_add(4) & 0xfff));
+        if first.pairs_with(&next) {
+            issue.issue(&next);
+            second = Some(next);
+        }
+    }
+    let cycles = pipeline.finish(&issue);
+    Planned { first, second, cycles }
+}
+
+/// Where fields of [`Rsp`] that are not public are, in bytes from its start ([`Rsp::offsets`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offsets {
+    /// The count of instructions that loops that wait need (`u32`): each instruction with [`UNSEEN`](crate::decode::UNSEEN) adds one, and
+    /// it wraps.
+    pub unseen: usize,
+    /// The lines of DMEM that a mark has copied, one bit for each 64 bytes (`u64`): before a store to a line whose bit is not set,
+    /// [`Rsp::store_follows`] has to be called.
+    pub copied: usize,
+    /// Where a recompiler writes the key of where the program goes on when its code leaves (`u64`, [`Rsp::compiled_key`]).
+    pub key: usize,
+}
+
+impl Rsp {
+    /// Uses this recompiler from now on, or none. It stays through [`Rsp::reset`], and a copy of the RSP has none.
+    pub fn set_recompiler(&mut self, recompiler: Option<Box<dyn Recompiler>>) {
+        self.recompiler = Slot(recompiler);
+    }
+
+    /// For developers: what the recompiler did ([`Recompiler::report`]), if there is one.
+    #[must_use]
+    pub fn recompiler_report(&self) -> Option<String> {
+        self.recompiler.0.as_ref().map(|recompiler| recompiler.report() + &self.accesses.report())
+    }
+
+    /// For a recompiler: does what one instruction does that calls no [`Bus`](crate::Bus) and is no branch, as the interpreter does,
+    /// with the registers and memories as they are in the fields.
+    pub fn execute_alone(&mut self, word: u32) {
+        let op = decode(word).op;
+        let at = self.clock;
+        self.execute_word(op, word, at, &mut Nothing);
+    }
+
+    /// For a recompiler: what the interpreter does after a step with a jump or branch back that was taken, for loops that wait. `limit` is
+    /// as for [`Recompiler::run`]. The fields have to be as the interpreter's are at that point: the program counter in the delay slot,
+    /// the time at the end of the step. It can move the time on, by rounds of the loop that are passed. It asks the console nothing, as
+    /// [`Rsp::run_to_call`] does not: a round that read the RDP's registers is then not passed.
+    pub fn arrive_compiled(&mut self, limit: u64) {
+        self.arrive::<{ crate::run::QUIET }, Nothing>(limit, &mut Nothing);
+    }
+
+    /// **For a recompiler: the check for loops that wait after a branch back is left to the interpreter,** which does it right after
+    /// [`Recompiler::run`] returns, as [`Rsp::run_to`] would, asking the console about the RDP's registers. The fields have to be as for
+    /// [`Rsp::arrive_compiled`], and the run has to end there. For a round that read the RDP's registers ([`Rsp::dpc_read_pending`]):
+    /// without the console, the check finds nothing, and such loops would not be passed.
+    pub fn defer_arrive(&mut self) {
+        self.wait.deferred = true;
+    }
+
+    /// Whether the program read the RDP's registers since the last branch back that was taken: then the check for loops that wait asks
+    /// the console ([`Rsp::defer_arrive`]).
+    #[must_use]
+    pub fn dpc_read_pending(&self) -> bool {
+        self.wait.dpc_read_pending()
+    }
+
+    /// For a recompiler: a store of the program to DMEM at this address follows, which [`Rsp::mark`] has to know of. Only needed when
+    /// [`Offsets::copied`] does not have all bits of the store's lines ([`Rsp::store_lines`]).
+    pub fn store_follows(&mut self, address: u32) {
+        self.will_store(address);
+    }
+
+    /// The lines of DMEM that a store at this address can write, one bit for each 64 bytes, as [`Rsp::store_follows`] counts them.
+    #[must_use]
+    pub const fn store_lines(address: u32) -> u64 {
+        let start = (address & 0xff0) as usize;
+        1u64 << (start >> 6) | 1u64 << (((start + 39) & 0xfff) >> 6)
+    }
+
+    /// For a recompiler: MFC0 from one of the RSP's own registers (0 to 7), which calls no [`Bus`](crate::Bus). Reading the semaphore
+    /// (7) sets it.
+    pub fn read_own_register(&mut self, register: u8) -> u32 {
+        self.read_cop0(self.clock, register & 7, &mut Nothing)
+    }
+
+    /// For a recompiler: MTC0 to one of the RSP's own registers that call no [`Bus`](crate::Bus) and change no time: the DMA's two
+    /// addresses (0 and 1), the two that only read (5 and 6) and the semaphore (7). Others are ignored here, as they can start a DMA, halt
+    /// or set the interrupt: a recompiler leaves them to the interpreter.
+    pub fn write_own_register(&mut self, register: u8, value: u32) {
+        if matches!(register, 0 | 1 | 5..=7) {
+            self.write_cop0(self.clock, register, value, &mut Nothing);
+        }
+    }
+
+    /// Where fields that are not public are, for compiled code.
+    #[must_use]
+    pub const fn offsets() -> Offsets {
+        Offsets {
+            unseen: core::mem::offset_of!(Rsp, wait)
+                + core::mem::offset_of!(crate::wait::Wait, unseen),
+            copied: core::mem::offset_of!(Rsp, mark)
+                + core::mem::offset_of!(crate::mark::Mark, copied),
+            key: core::mem::offset_of!(Rsp, blocks)
+                + core::mem::offset_of!(crate::block::Blocks, key),
+        }
+    }
+
+    /// **A number that changes whenever IMEM may have changed:** a write of the processor, a DMA into IMEM, a reset, a loaded state, and
+    /// [`Rsp::forget_code`]. It can change without a change of IMEM too. A recompiler compares IMEM again when it changes.
+    #[must_use]
+    pub fn code_epoch(&self) -> u64 {
+        self.blocks.epoch
+    }
+
+    /// **Where the program goes on, as a recompiler's key, when its code left and did not write the program counter and pipeline
+    /// themselves,** or `u64::MAX`. It is the recompiler's to write ([`Offsets::key`]) and to put into the fields before anything else
+    /// runs; the RSP only keeps it. It is in no state; a copy has it too.
+    #[must_use]
+    pub fn compiled_key(&self) -> u64 {
+        self.blocks.key
+    }
+
+    /// Sets it.
+    pub fn set_compiled_key(&mut self, key: u64) {
+        self.blocks.key = key;
+    }
+
+    /// For a recompiler: something else than the interpreter moved the program on, so a block of the interpreter that was left before its
+    /// end is not gone on with. Call it before the interpreter runs again after compiled code.
+    pub fn leave_block(&mut self) {
+        self.blocks.leave();
+    }
+
+    /// For tests: the count of instructions that loops that wait need ([`Offsets::unseen`]).
+    #[must_use]
+    pub fn unseen_count(&self) -> u32 {
+        self.wait.unseen
+    }
+}

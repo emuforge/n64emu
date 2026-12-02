@@ -41,13 +41,15 @@ pub struct Console {
     pub calls: Vec<(u64, Call)>,
     /// What each row takes, when it is not what it takes by itself.
     pub time: Option<u32>,
+    /// It lets a lead make reads of the RDP's registers ahead (`Bus::may_call_ahead`).
+    pub ahead: bool,
 }
 
 impl Default for Console {
     fn default() -> Self {
         let mut random = Random::new(5);
         let ram = (0..0x10000).map(|_| random.next() as u8).collect();
-        Self { ram, dpc: [0; 8], calls: Vec::new(), time: None }
+        Self { ram, dpc: [0; 8], calls: Vec::new(), time: None, ahead: false }
     }
 }
 
@@ -82,6 +84,10 @@ impl Bus for Console {
     fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]) {
         self.calls.push((at, Call::WriteDpc(register, value ^ u32::from(dmem[0]))));
         self.dpc[usize::from(register)] = value;
+    }
+
+    fn may_call_ahead(&mut self, _: n64_rsp::CallKind, _: u64) -> bool {
+        self.ahead
     }
 
     fn set_interrupt(&mut self, at: u64, on: bool) {

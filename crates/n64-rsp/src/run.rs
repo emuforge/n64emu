@@ -57,11 +57,12 @@ impl Rsp {
         self.wait.signal.take().unwrap_or(at)
     }
 
-    /// **The same as [`Rsp::run_to`], but it makes no call of the [`Bus`] at all** (but for its two slacks). It stops at the end of the
-    /// last cycle before the first one in which it would make one, and gives that cycle: the state is then the same as after `run_to`
-    /// with it, and [`Rsp::next_event`] is the cycle after it. That can be the time that it was run up to before, when the next cycle has
-    /// a call. Without a call up to `at`, it gives `at`. A loop that waits for the RDP is not passed here, as that asks the console. Our own,
-    /// for a console that lets the RSP run ahead of the processor ([`Rsp::mark`]).
+    /// **The same as [`Rsp::run_to`], but it makes no call of the [`Bus`]** (but for its two slacks, and those that the console lets
+    /// through: [`Bus::may_call_ahead`]). It stops at the end of the last cycle before the first one in which it would make another, and
+    /// gives that cycle: the state is then the same as after `run_to` with it, and [`Rsp::next_event`] is the cycle after it. That can be
+    /// the time that it was run up to before, when the next cycle has a call. Without a call up to `at`, it gives `at`. A loop that waits for
+    /// the RDP is passed here only if the console lets [`Bus::dpc_steady_until`] through. Our own, for a console that lets the RSP run ahead
+    /// of the processor ([`Rsp::mark`]).
     pub fn run_to_call<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) -> u64 {
         self.run::<QUIET, B>(at, bus).unwrap_or(at)
     }
@@ -71,9 +72,20 @@ impl Rsp {
     #[inline(always)]
     fn run<const MODE: u8, B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) -> Option<u64> {
         let mut stop = None;
+        let (start, running) = (self.clock, !self.status.halted);
         'run: loop {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
                 let pc = self.scalar.pc;
+                if !self.scalar.delay && pc & 3 == 0 && self.recompiler.is_some() {
+                    let ran = self.run_region(at);
+                    // The check for loops that wait after a branch that compiled code took, with the console.
+                    if core::mem::take(&mut self.wait.deferred) {
+                        self.arrive::<MODE, B>(at.saturating_add(1).min(self.dma.due), bus);
+                    }
+                    if ran {
+                        continue;
+                    }
+                }
                 if !(self.blocks.plain
                     || pc & 3 != 0
                     || self.scalar.delay && !self.blocks.resumes(pc))
@@ -84,7 +96,7 @@ impl Rsp {
                     }
                 } else {
                     self.blocks.leave();
-                    if MODE == QUIET && self.step_calls() {
+                    if MODE == QUIET && self.step_calls(bus) {
                         stop = Some(self.clock.saturating_sub(1));
                         break 'run;
                     }
@@ -109,20 +121,46 @@ impl Rsp {
         }
         self.cache.set_slack(bus.dpc_write_slack(), bus.dma_start_slack());
         self.look_ahead();
+        if running && self.recompiler.is_some() {
+            self.recompiler.called(self.clock.saturating_sub(start));
+        }
         stop
     }
 
+    /// Runs compiled code from here, if the recompiler has some, up to `at` and not at or after the DMA row's end. Whether it ran any.
+    #[inline(never)]
+    fn run_region(&mut self, at: u64) -> bool {
+        let Some(mut recompiler) = self.recompiler.take() else { return false };
+        self.wait.deferred = false;
+        self.blocks.leave();
+        let limit = at.saturating_add(1).min(self.dma.due);
+        let ran = recompiler.run(self, limit);
+        // The interpreter's steps in the run could have left a block, and compiled code went on after them.
+        self.blocks.leave();
+        self.recompiler.set(recompiler);
+        ran
+    }
+
     /// Whether the step that comes next would call the [`Bus`]: it is decided at its start, as all that it does is.
-    fn step_calls(&mut self) -> bool {
+    fn step_calls<B: Bus + ?Sized>(&mut self, bus: &mut B) -> bool {
         let first = self.fetch(self.scalar.pc);
-        if self.calls(first.op, first.word) {
+        if self.stops_for(first.op, first.word, bus) {
             return true;
         }
         if self.pipeline.single || first.has(BRANCH) {
             return false;
         }
         let second = self.fetch(self.scalar.pc.wrapping_add(4));
-        first.pairs_with(&second) && self.calls(second.op, second.word)
+        first.pairs_with(&second) && self.stops_for(second.op, second.word, bus)
+    }
+
+    /// Whether [`Rsp::run_to_call`] stops before this instruction: it would call the [`Bus`], and it is no read of the RDP's registers
+    /// that the console lets through ([`Bus::may_call_ahead`]). Asked at the step's time.
+    #[inline]
+    pub(crate) fn stops_for<B: Bus + ?Sized>(&self, op: Op, word: u32, bus: &mut B) -> bool {
+        self.calls(op, word)
+            && !(op == Op::Mfc0
+                && bus.may_call_ahead(crate::CallKind::ReadDpc((word >> 11 & 7) as u8), self.clock))
     }
 
     /// Whether this instruction would call the [`Bus`] if it ran now: MFC0 from the RDP, MTC0 to the RDP, to a DMA's length while

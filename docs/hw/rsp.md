@@ -100,22 +100,46 @@ Halting the RSP does not stop a DMA. A reset does, and nothing of the row that r
   the RSP first runs up to its time.
 - **The state is all that the RSP has,** also in the middle of a row. What it finds ahead from IMEM is not in it.
 
-What an instruction does is kept apart from how it is found and timed, so that a recompiler can be added in a crate of its own. There is none yet.
+What an instruction does is kept apart from how it is found and timed, so that a recompiler can be added in a crate of its own: `n64-rsp-jit`, below.
 
-## A recompiler: the plan
+## The recompiler (`n64-rsp-jit`)
 
-**Nothing of it is built, and the owner decides how far it goes.** In Super Mario 64 (USA), the RSP's functions take about 53% of the developer program's time in
-900 frames, about 15 ns of host time for each of its cycles, and the core runs it in pieces of about 8 cycles.
+**Off by default, for developers** (`n64emu-dev --rsp-jit`, in a build with the feature `rsp-jit`). It is the RSP's front end on `n64-jit`, the recompiler
+framework that the processor's recompiler shares, and has no `unsafe` code of its own. The interpreter stays, runs every step that uses the rest of the console,
+and is the reference.
 
-1. **Blocks, in safe Rust in this crate:** the steps from an address up to a branch and its delay slot, with their cycles found ahead from the pipeline's
-   state at the start, kept for each address and state, and forgotten when IMEM changes. Running one does no fetching, pairing or pipeline work.
-2. **Machine code, only if the owner wants it after that,** in a crate of its own that has all of the `unsafe` (`n64-rsp-jit`), behind a trait of this crate. As in
-   ares's recompiler, the scalar unit and the time would be machine code, and the vector unit would call this crate's own functions. The way to make the code would most likely be
-   `dynasm` (MPL-2.0), as a new dependency of the workspace.
-3. **The interpreter stays, and is the reference.** A switch runs it alone. The same random tests compare both after each call, and the hashes of each frame in games.
+- **One unit per microcode,** entered by a key that has the program counter and the whole pipeline (`key.rs`), so that the time of each step is the
+  interpreter's from where it starts. A microcode is a family of IMEM's contents that agree on every word that its units were made from, each compared in full:
+  games change words of IMEM that are no code between tasks (Super Mario 64 (USA) changes the word at `0xEC0` in each task), so all of IMEM would be a new
+  unit for each task. A unit's entries are the places where runs started or came back from the interpreter, and all that can be reached from them by branches
+  and jumps whose targets are known; a place is made an entry the second time that it is asked about, and the unit is then made again.
+- **Nodes:** the steps from a place up to a branch and its delay slot, timed and paired when compiling by the interpreter's own rules
+  (`n64_rsp::recompile::plan_step`). A node runs only whole: if a step of it would start at or after the limit, the interpreter runs those steps. The scalar
+  registers are Cranelift values within a node and are written back at its end; the vector unit is `i16x8` SIMD for its common calculations, and the
+  interpreter's own functions for the others. A jump to an address in a register goes on through a table of the unit's nodes.
+- **It never calls the console.** It leaves before each step that would (MFC0 from and MTC0 to the RDP's registers, MTC0 that can start a DMA, set the
+  interrupt or halt, and BREAK), and `n64-rsp` runs that step with the console, so `run_to`, `run_to_call`, `run_to_signal`, `mark` and `rewind` keep
+  the interpreter's protocol. After a branch back it does the interpreter's check for loops that wait; after a round that read the RDP's registers it leaves
+  that check to the interpreter, which asks the console, so such loops are passed as without it, and **the scheduler calls the RSP exactly as often.**
+- **Checked:** every node against the interpreter from the same state on random programs (lockstep), whole runs with accesses, leads that are taken back and
+  runs to a signal against the interpreter in any pieces, and games (below).
 
-Without any cost of the RSP, those 900 frames would take about half as long. A recompiler with the vector unit as calls is guessed to make the whole about 1.4 to 1.6
-times as fast. That is a guess from a profile, not a measurement.
+**Counters, 900 frames** (`n64emu-dev --rsp-jit --calls`, build `78f3159`, 2026-12-02). The hashes of all 900 frames were the same as the interpreter's
+(the reference build `23ec1b7`), and the scheduler's calls of the RSP the same in number and length as the interpreter's.
+
+| | Super Mario 64 (USA) | Banjo-Kazooie (USA) |
+|---|---|---|
+| The RSP's own runs (`n64-rsp`'s `run_to` and the others, with a program) per frame, RCP cycles each | 4,923 × 90.6 | 14,876 × 47.4 |
+| Runs of the recompiler that ran compiled code, per frame | 4,579 | 7,371 |
+| Its cycles in compiled code | 96.7% | 42.9% (most of the rest are rounds of loops that poll the RDP, which the interpreter passes) |
+| Units compiled during play (no list of hot code yet), and their time | 43, 14.8 s | 35, 7.9 s |
+| Microcodes (families) | 9 | 6 |
+
+**What the program accessed, per frame** (`rsp_accesses`, COP0's registers): Super Mario 64 reads SP_DMA_BUSY 4,835 times, SP_DMA_FULL 1,125, SP_STATUS
+1,079, DPC_CURRENT and DPC_STATUS 622 each, and writes the DMA's addresses 1,127 each, SP_DMA_RDLEN 438, SP_DMA_WRLEN 689 and DPC_END 621; 1,130 rows of DMA
+start and end. Banjo-Kazooie reads DPC_CURRENT and DPC_STATUS 10,700 times each, in loops that wait for the RDP. Between two calls of the console the RSP
+runs a median of 16 to 32 cycles in Super Mario 64 and 8 to 16 in Banjo-Kazooie. **So runs end at the console, not in compiled code:** calls that end
+sooner (reads of the RDP's registers, the ends of DMA rows) are the scheduler's to make cheaper (`Bus::may_call_ahead` lets a lead read the RDP's registers).
 
 ## How it was checked
 

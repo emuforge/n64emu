@@ -14,3 +14,7 @@ workspace = true
 
 [dependencies]
 n64emu-core = { path = "../../crates/n64emu-core" }
+
+[features]
+# For developers: `--rsp-jit`, the RSP's recompiler (crates/n64-rsp-jit). Off by default.
+rsp-jit = ["n64emu-core/rsp-jit"]

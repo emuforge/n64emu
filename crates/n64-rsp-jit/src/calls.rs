@@ -1,0 +1,83 @@
+//! **What units call in Rust,** through `n64-jit`'s table ([`n64_jit::Calls`]): only the RSP itself, never the console. Each is the
+//! interpreter's own function (`n64_rsp::recompile`). During a unit, the state's time is that of its entry: a call that needs the time
+//! adds what the unit spent ([`Call::spent`]).
+
+use n64_jit::{Call, CallFn};
+
+use crate::front::Front;
+use crate::key;
+
+/// A store to DMEM follows at the address `a`, whose lines a mark has not copied ([`n64_rsp::Rsp::store_follows`]).
+pub const STORE: u32 = 0;
+/// The interpreter does the instruction `a`: one that calls no bus and is no branch, with the registers as they are in the state.
+pub const EXECUTE: u32 = 1;
+/// MFC0 from the RSP's own register `a`; gives its value.
+pub const READ: u32 = 2;
+/// MTC0 of the value `b` to the RSP's own register `a` (0, 1, 5, 6 or 7).
+pub const WRITE: u32 = 3;
+/// **After a step with a jump or branch back that was taken,** for loops that wait ([`arrive`]): `a` is the key of the delay slot with
+/// the pipeline after the step, and `b` has the target in its lowest 12 bits and, from bit 16 on, the cycles of the unit's node up to the
+/// end of the step that were not spent yet.
+pub const ARRIVE: u32 = 4;
+
+/// The table, in the order of the numbers above.
+pub fn table() -> [CallFn<Front>; 5] {
+    [store, execute, read, write, arrive]
+}
+
+fn store(call: &mut Call<'_, Front>, address: u64, _: u64) -> u64 {
+    call.state.store_follows(address as u32);
+    0
+}
+
+fn execute(call: &mut Call<'_, Front>, word: u64, _: u64) -> u64 {
+    call.state.execute_alone(word as u32);
+    0
+}
+
+fn read(call: &mut Call<'_, Front>, register: u64, _: u64) -> u64 {
+    u64::from(call.state.read_own_register(register as u8))
+}
+
+fn write(call: &mut Call<'_, Front>, register: u64, value: u64) -> u64 {
+    call.state.write_own_register(register as u8, value as u32);
+    0
+}
+
+/// **What the interpreter does after a step with a jump or branch back that was taken** ([`n64_rsp::Rsp::arrive_compiled`]), which can
+/// pass rounds of a loop that waits and move the time on. The unit wrote back all registers and the count of instructions for it first.
+///
+/// It spends the node's cycles up to the end of the step, and the rounds that were passed. **If no step may start after that** (the limit
+/// was reached by passing rounds), it asks the unit to stop now, in the delay slot ([`Call::stop_now`]): the state is then left as the
+/// interpreter's is there (the program counter in the delay slot, the target next, the pipeline after the step), and the unit leaves with
+/// [`Stop::Contact`](n64_jit::Stop::Contact) at [`key::NONE`].
+fn arrive(call: &mut Call<'_, Front>, slot: u64, packed: u64) -> u64 {
+    let pending = packed >> 16 & 0xffff;
+    let target = (packed & key::PC_MASK) as u16;
+    let entry = call.state.clock;
+    let spent = call.spent();
+    // The limit is the same all through a unit's run: where it was entered, and the cycles that it was given.
+    let limit = entry + spent + u64::try_from(call.left()).unwrap_or(0);
+    let now = entry + spent + pending;
+    let rsp = &mut *call.state;
+    // The fields are the state from here; a later end of a block writes its key again.
+    rsp.set_compiled_key(key::NONE);
+    key::place(rsp, slot);
+    rsp.scalar.next_pc = target;
+    rsp.scalar.delay = true;
+    rsp.clock = now;
+    // A round that read the RDP's registers: the interpreter does the check with the console, after the run, which ends here.
+    let deferred = rsp.dpc_read_pending();
+    if deferred {
+        rsp.defer_arrive();
+    } else {
+        rsp.arrive_compiled(limit);
+    }
+    let reached = rsp.clock;
+    rsp.clock = entry;
+    call.spend(reached - entry - spent);
+    if reached >= limit || deferred {
+        call.stop_now();
+    }
+    0
+}
