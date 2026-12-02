@@ -300,7 +300,7 @@ impl Cpu {
                 self.processor.pc() != pc && is_vector(self.processor.pc()) && !is_vector(pc);
             if went {
                 let exception = self.exception();
-                if let Some(watch) = &mut self.watch {
+                if let Some(watch) = self.watch.as_mut().filter(|watch| watch.len() < 1000) {
                     watch.push(exception);
                 }
             }

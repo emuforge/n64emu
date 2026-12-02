@@ -149,6 +149,7 @@ fn integer(value: f64, rounding: Rounding, lowest: f64, end: f64) -> Outcome<u64
 #[test]
 fn conversions_to_integers_are_the_hosts_in_each_mode() {
     let word = 2f64.powi(31);
+    // An L result is less than 2^53 in size: -2^53 gives E (as measured on the owner's console)
     let long = 2f64.powi(53);
     let narrow =
         |outcome: Outcome<u64>| Outcome { bits: outcome.bits as u32, flags: outcome.flags };
@@ -157,7 +158,7 @@ fn conversions_to_integers_are_the_hosts_in_each_mode() {
         for rounding in common::ROUNDINGS {
             let expected = narrow(integer(value, rounding, -word, word));
             assert_eq!(n64_fpu::cvt_w_s(x, rounding), expected, "{value:e}");
-            let expected = integer(value, rounding, -long, long);
+            let expected = integer(value, rounding, 1.0 - long, long);
             assert_eq!(n64_fpu::cvt_l_s(x, rounding), expected, "{value:e}");
         }
     };
@@ -174,7 +175,7 @@ fn conversions_to_integers_are_the_hosts_in_each_mode() {
         for rounding in common::ROUNDINGS {
             let expected = narrow(integer(value, rounding, -word, word));
             assert_eq!(n64_fpu::cvt_w_d(x, rounding), expected, "{value:e}");
-            let expected = integer(value, rounding, -long, long);
+            let expected = integer(value, rounding, 1.0 - long, long);
             assert_eq!(n64_fpu::cvt_l_d(x, rounding), expected, "{value:e}");
         }
     }

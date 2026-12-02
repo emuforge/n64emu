@@ -171,8 +171,8 @@ fn a_write_to_the_parallel_bus_goes_on_by_itself_and_is_seen_by_reads_until_it_i
     console.bus.write(0, 0x1000_0000, Size::Word, 0x1234_5678);
     console.bus.write(6, 0x1000_0004, Size::Word, 0xFFFF_FFFF);
     assert_ne!(console.bus.rcp.cartridge.bytes[4..8], [0xFF; 4]);
-    // 79 cycles for the address and 23 for each half
-    let end = (79 + 46) * RCP / PROCESSOR;
+    // LAT + 1 and more cycles for the address, and 23 for each half
+    let end = ((crate::timing::PI_ADDRESS + 65 + 46) * RCP - 1) / PROCESSOR;
     assert_eq!(console.bus.read(end, 0x0460_0010, Size::Word).0, 2);
     assert_eq!(console.bus.read(end + 1, 0x0460_0010, Size::Word).0, 0);
     assert_eq!(console.bus.read(end + 1, 0x0460_0004, Size::Word).0, 0x1000_0004);
@@ -223,7 +223,7 @@ fn a_line_that_is_repeated_repeats_only_its_last_8_bytes() {
 }
 
 #[test]
-fn the_ninth_bits_are_read_and_written_in_ebus_mode_and_left_alone_otherwise() {
+fn the_ninth_bits_are_read_and_written_in_ebus_mode() {
     let (_, values) = run(&[
         Do::Write(0x1000, Size::Word, VALUE),
         Do::Write(0x0430_0000, Size::Word, 1 << 10),
@@ -239,6 +239,27 @@ fn the_ninth_bits_are_read_and_written_in_ebus_mode_and_left_alone_otherwise() {
     ]);
     assert_eq!([values[2], values[4], values[7]], [0xF, 0x5, 0x5]);
     assert_eq!(values[9], 0x5);
+}
+
+/// As on the owner's console (n64-bench/console/m2-2026-12-01.txt, group 4), and with 16 bits whose two bytes differ, which it did not have.
+#[test]
+fn a_write_gives_each_byte_that_it_stores_bit_0_of_the_second_byte_of_its_16_bits() {
+    let (on, off) =
+        (Do::Write(0x0430_0000, Size::Word, 1 << 10), Do::Write(0x0430_0000, Size::Word, 1 << 9));
+    let read = Do::Read(0x1000, Size::Word);
+    let bytes = (0..4).map(|byte| Do::Write(0x1000 + byte, Size::Byte, 0x7F));
+    let mut todo = vec![Do::Write(0x1000, Size::Word, 0x7F7F_7F7F), on, read, off];
+    todo.extend([Do::Write(0x1000, Size::Word, 0x8080_8080), on, read, off]);
+    todo.extend([Do::Write(0x1000, Size::Word, 0)].into_iter().chain(bytes).chain([on, read, off]));
+    todo.extend([
+        Do::Write(0x1000, Size::Half, 0x0001),
+        Do::Write(0x1002, Size::Half, 0x0100),
+        on,
+        read,
+        off,
+    ]);
+    let (_, values) = run(&todo);
+    assert_eq!([values[2], values[6], values[14], values[19]], [0xF, 0, 0x5, 0xC]);
 }
 
 #[test]
@@ -313,7 +334,7 @@ fn the_memory_takes_as_long_as_n64brew_measured() {
         Box::new(|console, at, address| {
             let cycle = (at * PROCESSOR).div_ceil(RCP);
             let channel = &mut console.bus.rcp.devices.bank.channel;
-            let end = channel.long(cycle, address, 1 << 11, true);
+            let end = channel.long(cycle + crate::timing::RSP_DMA_START, address, 1 << 11, true);
             ((end * RCP).div_ceil(PROCESSOR) - at) as u32
         }),
     );
@@ -388,7 +409,8 @@ fn a_write_that_makes_the_stop_earlier_stops_a_processor_that_is_already_past_it
     assert!(console.bus.stop_at() > 1000);
     console.step();
     let row = console.processor.stops[0];
-    assert!((401..500).contains(&row), "{row}");
+    // After the write, and well before the stop that the processor had
+    assert!((401..1000).contains(&row), "{row}");
     // Everything is at the row's end, and not at the processor's time
     let now = console.bus.rcp.devices.now;
     assert_eq!(now.div_ceil(PROCESSOR), row);

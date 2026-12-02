@@ -802,7 +802,8 @@ impl<P: Parts> RspBus for Rcp<P> {
         self.rsp_calls(at);
         self.run_rdp();
         self.activity.rsp_rows += 1;
-        let until = self.devices.bank.channel.long(at, address & 0xFF_FFFF, bytes as u32, write);
+        let start = at + crate::timing::RSP_DMA_START;
+        let until = self.devices.bank.channel.long(start, address & 0xFF_FFFF, bytes as u32, write);
         u32::try_from(until - at).unwrap_or(u32::MAX)
     }
 

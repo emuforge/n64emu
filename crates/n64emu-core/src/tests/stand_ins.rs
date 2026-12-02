@@ -343,10 +343,11 @@ impl<P: Parts> Rsp<P> for Copier {
         self.until
     }
 
-    /// The interrupt comes at the end of the last row. Each row takes a cycle at least.
+    /// The interrupt comes at the end of the last row. Each row takes [`crate::timing::RSP_DMA_START`] and a cycle at least.
     fn next_signal(&self) -> Option<u64> {
         let rows = (u64::from(self.left) * 2).saturating_sub(u64::from(!self.reads));
-        self.until.map(|until| until + rows.saturating_sub(1))
+        let row = crate::timing::RSP_DMA_START + 1;
+        self.until.map(|until| until + rows.saturating_sub(1) * row)
     }
 
     fn read(&mut self, at: u64, address: u32, bus: &mut Rcp<P>) -> u32 {

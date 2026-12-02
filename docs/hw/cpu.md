@@ -62,7 +62,10 @@ changes its instructions.
 - The data cache has 512 lines of 16 bytes, and writes a line back when it is replaced (11.3). The doubleword with what the program
   needs comes first (12.12.2). After a load, the pipeline goes on as soon as that is there (11.3.2). A store waits for the whole line (4.6.7). Another access to the line waits until
   it is complete, and so does the bus.
-- All operations of CACHE in the manual's table (16.6) are there.
+- All operations of CACHE in the manual's table (16.6) are there. **Four of them were measured** on the data cache of one console, the owner's
+  (`n64-bench/console/m2-2026-12-01.txt`): Index_Write_Back_Invalidate and Hit_Write_Back_Invalidate write a dirty line back and not a clean
+  one, Hit_Write_Back writes nothing of a clean line and keeps it, and Hit_Invalidate drops a dirty line without writing it. n64emu gives the
+  same 24 figures.
 
 **The write buffer** has 4 doublewords (4.9). It takes stores that go around the caches, and lines that are written back. The pipeline only waits
 when it is full. Requests go out in order, so a read comes after all earlier writes (12.4.1). Only the dirty line that a miss replaces goes out
@@ -117,17 +120,26 @@ Time:
 
 CP0 and memory:
 
-- **MTC0 and DMTC0** have an effect from the second instruction after them. It follows from the stages that read and write CP0 (4.6.9), and
-  fits chapter 19, which is meant for programs and also covers other processors. The results of TLB instructions are there at once.
+- **MTC0 and DMTC0** have an effect from the next instruction on (`CP0_WRITE`). **Measured for Count** on one console, the owner's
+  (`n64-bench/console/m2-2026-12-01.txt`, our program `tools/console/m2.c`): MFC0 right after MTC0 to Count read the new value. CP0 is written
+  in WB and read in DC (4.6.9), which is the same cycle for the next instruction. That the other registers are the same is a guess. Chapter 19
+  asks for more instructions between them, as it is meant for programs and also covers other processors. The results of TLB instructions are
+  there at once.
 - **32-bit addresses:** only the low 32 bits of an address count, in all modes. The manual says so for Kernel mode.
 - **LLbit** is cleared when the linked line leaves the data cache. LL works in the same way without the cache.
 - **After a bus error,** the line is not valid, and its old contents are gone. A dirty old line is still written back. Fill in CACHE raises a data bus error.
-- **When Count and Compare are made equal** by writing one of them, the timer's interrupt comes at once. Count goes up with even cycles.
+- **When Count and Compare are made equal** by writing one of them, the timer's interrupt comes at once, and it stays after 0 is written to
+  Cause. Writing Compare clears it. **These were measured** on the owner's console (the same record): Count written equal to Compare and one
+  below it set IP7, one above it did not, and so does n64emu. **Count goes up with even cycles, which the same record does not fit:** read
+  0 to 4 instructions after it was written, it was 0, 0, 0, 1 and 1 there, and is 0, 1, 1, 2 and 2 in n64emu. On the console it goes up 3 cycles
+  after the write, and every 2 after that. With 5 instructions or more, the next line of the instruction cache comes in between on the
+  console, and one instruction later in n64emu. Neither is changed yet.
 - **A shut down TLB** finds nothing. TLBP finds nothing if several entries match. PageMask values that are not in table 5-7 are used as they are. Bits of a frame's number that are inside of a
   page do not count.
 - **MTC0 to a 64-bit register** writes its 32 bits with their sign, and DMFC0 reads a 32-bit one in the same way. Registers
   that do not exist are 0.
-- **The revisions** in PRId and FCR0 are 0, and KSU = 3 is User mode. When other exceptions come, CE in Cause is 0.
+- **PRId is `0B10` and FCR0 `0A00`,** as one console, the owner's, has them (`n64-bench/console/m1-2026-12-01.txt`): other consoles may have
+  other revisions. KSU = 3 is User mode. When other exceptions come, CE in Cause is 0.
 - **With the order of bytes reversed,** the two instructions of a doubleword change places too.
 - **After turning on and after a reset:** registers and caches are 0 at first. The TLB's entries are for addresses that are never looked for. Resets keep the caches,
   and lose the writes that wait.

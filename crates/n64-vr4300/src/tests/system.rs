@@ -64,12 +64,18 @@ fn moves_to_and_from_cp0_have_32_or_64_bits() {
 }
 
 #[test]
-fn what_mtc0_writes_is_there_for_the_second_instruction_after_it() {
+fn what_mtc0_writes_is_there_for_the_next_instruction() {
+    // As Count was on the owner's console (n64-bench/console/m2-2026-12-01.txt)
     let wired = register::WIRED;
     let words = [mtc0(1, wired), mfc0(2, wired), mfc0(3, wired), NOP];
     let mut rig = Rig::new(&words).with(&[(1, 9)]);
     rig.run_words(4);
-    assert_eq!((rig.cpu.register(2), rig.cpu.register(3)), (0, 9));
+    assert_eq!((rig.cpu.register(2), rig.cpu.register(3)), (9, 9));
+    let count = register::COUNT;
+    let words = [mtc0(0, count), mfc0(2, count), NOP];
+    let mut rig = Rig::new(&words).with_system(count, 0x1234_5678);
+    rig.run_words(3);
+    assert_eq!(rig.cpu.register(2), 0);
     // One after the other, each in its time.
     let [epc, error] = [register::EPC, register::ERROR_EPC];
     let words =

@@ -14,14 +14,21 @@ Each domain has four settings. They say how long an access takes, in cycles of t
 
 | Part | Cycles |
 |---|---|
-| The address | 14, then LAT + 1. The page says that ALE_L is high for at least 14 cycles. That this is all of it is a guess |
+| The address | 45, then LAT + 1. The page says that ALE_L is high for at least 14 cycles. **45 is fitted to one console** (below) |
 | Each 16 bits | PWD + 1, then RLS + 1 |
 | A new address | at the start, and at each page of 2^(PGS + 2) bytes |
 
 Domain 2 is for `05000000` to `05FFFFFF` and `08000000` to `0FFFFFFF`, and domain 1 for the rest. **n64brew's two pages do not agree about
 `05000000`:** the Memory map says domain 1, the PI's page domain 2, with a table. n64emu takes the table, which is a guess.
 
-With the settings of all official cartridges (64, 18, 7, 3), 512 bytes take 5,967 cycles: about 5.4 MB a second.
+With the settings of all official cartridges (64, 18, 7, 3), 512 bytes take 5,998 cycles: about 5.3 MB a second.
+
+**The address's time is fitted to our own measurement on one console, the owner's** (`n64-bench/console/m2-2026-12-01.txt`, from our program
+[`tools/console/m2.c`](../../tools/console/m2.c)). With those settings, a DMA of 128 and of 512 bytes from the cartridge into RDRAM, with one
+address each, took 1,209 and 4,577 Count ticks at the least of 32 (one tick each 2 cycles of the processor). With 14 cycles for the address,
+n64emu gave 1,190 and 4,549, and with 45 it gives 1,214 and 4,573. The difference between the two lengths was right before, so the time of each
+16 bits is as the settings say. The program sees the end only when it reads PI_STATUS, about every 12 ticks, so values near 45 give the same.
+Where the 31 cycles more than the page's 14 are spent is not known.
 
 ### Direct accesses
 
@@ -75,14 +82,18 @@ reading, and it is a guess for writing). The states of the SI's machines in SI_S
 
 **Source:** n64brew's Audio Interface page.
 
-- **A sample lasts DACRATE + 1 clocks of the VI** (the page's rule). **Its example contradicts it:** it gives 44,136 Hz for 1103, which is 1103
-  clocks. n64emu follows the rule (`SAMPLE_MORE` in `timing.rs`), and the other is on the console list. A sample is never shorter than 132
-  clocks, a limit of ours: the page says that a bit has to be 66 times faster than a sample.
+- **A sample lasts DACRATE + 1 clocks of the VI** (the page's rule, `SAMPLE_MORE` in `timing.rs`). **Measured** on one console, the owner's
+  (`n64-bench/console/m2-2026-12-01.txt`): our program played two lengths at DACRATE 1103 and 599, which give 1.178 and 1.034 clocks more than
+  DACRATE without either clock's rate (1 means the rule). **The page's example is wrong:** it gives 44,136 Hz for 1103, which is 1103 clocks. A
+  sample is never shorter than 132 clocks, a limit of ours: the page says that a bit has to be 66 times faster than a sample.
 - **Two buffers:** one that plays and one that waits. A third is lost, and a length of 0 is no buffer (guesses). The interrupt comes when a buffer
   **begins**. AI_LENGTH reads what is left of the one that plays, and AI_STATUS says whether one waits and one plays.
 - **The fault at 8 KiB:** when a buffer ends at a multiple of 8 KiB, the next one plays from 8 KiB further on, also when it comes later (the page).
 - Samples are read from RDRAM 8 bytes at a time, left and then right (a guess), at the time that each pair plays. **Guesses:** a buffer ends when
   its last sample has been played, nothing plays while DMA is off or the bit clock is 0, and there is silence when nothing plays.
+  **The same record does not fit the first of them:** on the console, AI_LENGTH read 0 at most 31 Count ticks before AI_STATUS's BUSY
+  cleared (for 130,560 bytes, never at all before it), and in n64emu it reads 0 two samples before, when the last 8 bytes are read. It is not
+  changed yet: the times until BUSY clears do not fit either way better.
 - AI_STATUS's count goes down from DACRATE / 2 two times in each sample. Where in a sample it is at a time is a guess. The bit clock is too fast
   to be read, as the page says, and reads as 0.
 

@@ -169,15 +169,14 @@ pub struct Unknown {
 /// found this on the owner's file (`--registers` and `--unknown-register`), by addresses and counts only.
 pub const STACK: u64 = 0xFFFF_FFFF_A400_1FF0;
 
-/// **Status (COP0 register 12) at the start of IPL3: a guess, `24400004h`: CU1 and FR set, and ERL and BEV as a cold reset leaves them.** No
-/// source gives it. The evidence is our own measurement program (`tools/console/m1.c`) with libdragon's IPL3 (release r10), which ran on the
-/// owner's console. In n64emu, that IPL3 changes no bit of Status before its first instruction of the FPU, at `A4000608h`, so without CU1 it takes
-/// Coprocessor Unusable there, and the console would have stopped. With CU1 and without FR, it later runs where there is no memory
-/// (`7FFFF818h`), which it does not on the console. With both, it changes no bit of Status at all, and our program starts. Whether FR is set on
-/// the console, or our processor does with FR 0 what the console does not, the program cannot tell. Whether games' own boot code does the same
-/// with it is checked on a sample of games (docs/hw/controllers-and-pif.md). CU0 makes no difference here, as ERL puts the processor in kernel
-/// mode, and is not set.
-pub const STATUS: u64 = 0x2440_0004;
+/// **Status (COP0 register 12) at the start of IPL3: `34000000h`, CU0, CU1 and FR set, and all else clear (BEV and ERL too).** It is what
+/// our own program 2 (`tools/console/m2.c`) read at its own start on one console, the owner's (n64-bench/console/m2-2026-12-01.txt), after
+/// libdragon's IPL3 (release r10). **That the IPL3 found the same is a guess:** in n64emu, that IPL3 changes no bit of Status from its start
+/// to our program's, with this value and with the others that were tried, so it would have had to take another way on the console. Program 1
+/// (`tools/console/m1.c`) showed before that CU1 has to be set: without it, that IPL3 takes Coprocessor Unusable at its first instruction of
+/// the FPU (`A4000608h`), and with CU1 but without FR it later runs where there is no memory (`7FFFF818h`). What games' own boot code finds
+/// is not known, and they are checked on a sample.
+pub const STATUS: u64 = 0x3400_0000;
 
 impl Default for Unknown {
     fn default() -> Self {

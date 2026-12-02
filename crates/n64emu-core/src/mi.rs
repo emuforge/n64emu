@@ -83,7 +83,12 @@ impl Mi {
         };
         match register {
             0 => {
-                self.count = (value & 0x7F) as u8;
+                // **Only a write that sets the repeat mode changes its count.** n64brew's table has the count as written by every write. Our
+                // program 2 on the owner's console (n64-bench/console/m2-2026-12-01.txt) read 0Fh after writing only 400h and 200h, which is
+                // what the boot code had left, and n64emu reads the same with this rule.
+                if value & 1 << 8 != 0 {
+                    self.count = (value & 0x7F) as u8;
+                }
                 self.repeat = choose(self.repeat, 7, 8);
                 self.ebus = choose(self.ebus, 9, 10);
                 self.upper = choose(self.upper, 12, 13);
@@ -148,12 +153,24 @@ mod tests {
         mi.write(0, 0x10F);
         assert_eq!(mi.read(0), 0x8F);
         mi.write(0, 1 << 10 | 1 << 13);
-        assert_eq!(mi.read(0), 0x380);
+        assert_eq!(mi.read(0), 0x38F);
         mi.write(0, 1 << 7 | 1 << 9 | 1 << 12);
         assert!(mi.plain());
         mi.set(Interrupt::Dp, true);
         mi.write(0, 1 << 11);
         assert!(!mi.has(Interrupt::Dp));
+    }
+
+    /// As on the owner's console (n64-bench/console/m2-2026-12-01.txt)
+    #[test]
+    fn only_a_write_that_sets_the_repeat_mode_changes_its_count() {
+        let mut mi = Mi::default();
+        mi.write(0, 0x100 | 15);
+        mi.write(0, 0x80);
+        for value in [0x400, 0x200, 0x7F] {
+            mi.write(0, value);
+            assert_eq!(mi.read(0) & 0x7F, 15);
+        }
     }
 
     #[test]
