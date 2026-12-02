@@ -356,4 +356,5 @@ only what the cache had around its first key when it was made (about 5 instructi
 frame, the switch to its entry and a head, and each exit the stores of the boundary, for a few instructions; and each guest instruction is about 80 IR
 instructions, a load or store of the state for each register that it uses.
 
-**Checked:** the random-program tests in release; the rest below.
+**Checked** on slim blocks: the random-program tests in debug and release; lockstep on Mario Kart 64, 900 frames: 29,625,336 blocks compared, no difference;
+`NO_PICTURE=1 EXTRA_B=--jit modern/hashcmp.sh` against `23ec1b7`: SAME on the four games.
