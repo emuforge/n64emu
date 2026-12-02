@@ -27,6 +27,14 @@ const XBUS: u32 = 1;
 const FREEZE: u32 = 2;
 const FLUSH: u32 = 4;
 
+/// **A write of a register never brings a full sync nearer than this many cycles after it,** unless it was already nearer. What a write
+/// starts begins in the next cycle at the earliest, and a full sync is done [`SYNC_FULL`] cycles after its word ([`COMMAND_WORD`]).
+/// So the RSP's writes of the registers can be seen this late at the earliest, by anything that does not access the console: a full sync's
+/// interrupt is all that they bring about by themselves. A test checks it from random states.
+// Only its test uses it: the slack that it was for is off, as Mario Kart 64 differed with it (not found why)
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const SYNC_AFTER_WRITE: u64 = 1 + COMMAND_WORD + SYNC_FULL;
+
 /// What [`Dpc::run_to`] needs of the console.
 pub(crate) trait Fetch {
     /// How many words a command has that starts with this one.

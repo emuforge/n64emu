@@ -222,6 +222,16 @@ impl parts::Rdp for RealRdp {
         self.rdp.pending_writes()
     }
 
+    fn unsent(&self) -> &[Range<u32>] {
+        self.rdp.unsent()
+    }
+
+    fn send(&mut self) -> Result<(), String> {
+        self.failed()?;
+        let done = self.rdp.send(&mut self.rdram);
+        self.note(done)
+    }
+
     fn picture(
         &mut self,
         registers: &[u32; 14],
@@ -236,6 +246,36 @@ impl parts::Rdp for RealRdp {
             n64_rdp::Parity::Odd => Parity::Odd,
         });
         Ok(Picture { width, height, field })
+    }
+
+    fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
+        self.failed()?;
+        let done = self.rdp.set_render_scale(scale);
+        self.note(done)
+    }
+
+    fn picture_scaled(
+        &mut self,
+        registers: &[u32; 14],
+        field: u64,
+        rgba: &mut Vec<u8>,
+    ) -> Result<Picture, String> {
+        self.failed()?;
+        let made = self.rdp.picture_scaled(&ViRegisters(*registers), field, &mut self.rdram, rgba);
+        let n64_rdp::Picture { width, height, field } = self.note(made)?;
+        let field = field.map(|field| match field {
+            n64_rdp::Parity::Even => Parity::Even,
+            n64_rdp::Parity::Odd => Parity::Odd,
+        });
+        Ok(Picture { width, height, field })
+    }
+
+    fn shader_list(&self) -> Vec<u8> {
+        self.rdp.shader_list()
+    }
+
+    fn compile_ahead(&mut self, list: &[u8]) {
+        self.rdp.compile_ahead(list);
     }
 }
 

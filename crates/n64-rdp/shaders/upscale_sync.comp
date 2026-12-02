@@ -1,0 +1,54 @@
+#version 450
+// n64emu's own (not ported): keeps the upscaled copy of RDRAM in step with the exact one, for the picture at a larger scale.
+//
+// RDRAM and its ninth bits are there three times: the exact ones that the console sees, a reference with what the upscaled copy last took from
+// them, and the upscaled copy with SAMPLES slices of each. One invocation looks at 8 bytes of RDRAM and their 4 ninth bytes.
+// MODE 0, before a batch or a picture: where the exact bytes are not the reference, something other than the RDP's upscaled drawing changed them
+// (the console, or the exact drawing of a pass that is not upscaled), so every slice takes them, and so does the reference.
+// MODE 1, after a batch was drawn exactly: the reference takes the exact bytes, so that what the batch drew is not taken over the upscaled drawing.
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint RDRAM_SIZE = 8u * 1024u * 1024u;
+layout(constant_id = 1) const uint SAMPLES = 4u;
+layout(constant_id = 2) const uint MODE = 0u;
+
+layout(set = 0, binding = 0, std430) readonly buffer Exact { uint words[]; } exact;
+layout(set = 0, binding = 1, std430) readonly buffer ExactHidden { uint words[]; } exact_hidden;
+layout(set = 0, binding = 2, std430) buffer Reference { uint words[]; } reference;
+layout(set = 0, binding = 3, std430) buffer ReferenceHidden { uint words[]; } reference_hidden;
+layout(set = 0, binding = 4, std430) writeonly buffer Scaled { uint words[]; } scaled;
+layout(set = 0, binding = 5, std430) writeonly buffer ScaledHidden { uint words[]; } scaled_hidden;
+
+layout(push_constant, std430) uniform Registers
+{
+    // In units of 8 bytes.
+    uint first;
+    uint count;
+} registers;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= registers.count)
+        return;
+    uint unit = (registers.first + i) & (RDRAM_SIZE / 8u - 1u);
+    uvec2 words = uvec2(exact.words[2u * unit], exact.words[2u * unit + 1u]);
+    uint hidden = exact_hidden.words[unit];
+    if (MODE == 0u)
+    {
+        uvec2 known = uvec2(reference.words[2u * unit], reference.words[2u * unit + 1u]);
+        if (all(equal(words, known)) && hidden == reference_hidden.words[unit])
+            return;
+        for (uint s = 0u; s < SAMPLES; s++)
+        {
+            uint at = s * (RDRAM_SIZE / 4u) + 2u * unit;
+            scaled.words[at] = words.x;
+            scaled.words[at + 1u] = words.y;
+            scaled_hidden.words[s * (RDRAM_SIZE / 8u) + unit] = hidden;
+        }
+    }
+    reference.words[2u * unit] = words.x;
+    reference.words[2u * unit + 1u] = words.y;
+    reference_hidden.words[unit] = hidden;
+}

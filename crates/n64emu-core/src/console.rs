@@ -456,6 +456,40 @@ impl Console {
         self.machine.bus.look_at_rsp();
     }
 
+    /// **For developers, and inexact:** the RSP stops the processor no earlier than `cycles` RCP cycles after the last stop or access,
+    /// whatever its signals say, so that both run in pieces at least that long. Games run otherwise then. 0, the default, is off. It is for
+    /// measuring how much longer pieces could give.
+    pub fn set_quantum(&mut self, cycles: u64) {
+        self.machine.bus.quantum = cycles;
+        self.machine.bus.look_at_rsp();
+    }
+
+    /// **For developers:** starts a trace of the RSP's calls, the processor's accesses and the events (as hashes), with lines kept for
+    /// the RCP's cycles in `window`.
+    pub fn trace(&mut self, window: (u64, u64)) {
+        self.machine.bus.rcp.trace =
+            Some(Box::new(crate::rcp::Trace { window, ..Default::default() }));
+    }
+
+    /// The trace so far, and its lines, which are taken.
+    pub fn take_trace(&mut self) -> Option<(u64, u64, Vec<String>)> {
+        let trace = self.machine.bus.rcp.trace.as_mut()?;
+        Some((trace.hash, trace.count, std::mem::take(&mut trace.lines)))
+    }
+
+    /// **For developers:** whether the RSP may lead the processor up to its next call of the bus (the default), and how often it led and had
+    /// to be undone. Nothing may differ but the speed.
+    pub fn lead_rsp(&mut self, on: bool) {
+        self.machine.bus.leads = on;
+        self.machine.bus.behind();
+    }
+
+    /// **For developers:** how often the RSP led, and how often that was undone.
+    #[must_use]
+    pub fn lead_counts(&self) -> [u64; 2] {
+        self.machine.bus.lead_counts
+    }
+
     /// **For developers:** whether the processor's loops that wait are passed (the default), or each of their steps is run. Nothing may differ
     /// but the speed. It is so that both can be compared.
     pub fn pass_waits(&mut self, passes: bool) {
@@ -467,6 +501,37 @@ impl Console {
     #[must_use]
     pub fn wait_counts(&self) -> crate::WaitCounts {
         self.machine.processor.processor.wait_counts()
+    }
+
+    /// Sets the scale of the upscaled picture, an extra: 1 (none), 2 or 4. **It changes nothing exact:** memory, states, sound and
+    /// [`Console::picture`] are the same at every scale. Only [`Console::picture_scaled`] shows it.
+    ///
+    /// # Errors
+    /// Another scale, or the RDP cannot make it.
+    pub fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
+        crate::parts::Rdp::set_render_scale(&mut self.machine.bus.rcp.memory.rdp, scale)
+    }
+
+    /// The last frame's picture at the scale of [`Console::set_render_scale`]: not exact, and with that many times as many dots across
+    /// and down. A blank picture is as in [`Console::picture`], at the exact size.
+    ///
+    /// # Errors
+    /// As [`Console::picture`].
+    pub fn picture_scaled(&mut self, rgba: &mut Vec<u8>) -> Result<Picture, String> {
+        let picture = self.machine.picture_at(rgba, true)?;
+        Ok(picture.unwrap_or_else(|| black(self.machine.bus.region(), rgba)))
+    }
+
+    /// The shaders that the RDP used, as bytes for the front end to keep for this game. [`Console::compile_ahead`] takes them in a later run.
+    #[must_use]
+    pub fn shader_list(&self) -> Vec<u8> {
+        crate::parts::Rdp::shader_list(&self.machine.bus.rcp.memory.rdp)
+    }
+
+    /// Compiles the shaders of a list that [`Console::shader_list`] gave, on threads of their own, so that the game does not wait for
+    /// them later. **It changes no result,** only how long the first use of a shader takes. Bytes that are no such list are ignored.
+    pub fn compile_ahead(&mut self, list: &[u8]) {
+        crate::parts::Rdp::compile_ahead(&mut self.machine.bus.rcp.memory.rdp, list);
     }
 
     /// **For developers:** how the core used the RDP since the console was made.

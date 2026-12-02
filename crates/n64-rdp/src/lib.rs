@@ -15,6 +15,7 @@
 #![deny(unsafe_code)]
 
 mod batch;
+mod compile;
 mod memory;
 mod rdp;
 mod renderer;

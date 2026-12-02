@@ -104,6 +104,11 @@ pub(crate) trait Processor<P: Parts>: Kept {
     fn waits_until(&self) -> Option<u64> {
         None
     }
+    /// Whether it has seen these interrupt pins: [`Processor::waits_until`] holds only while the bus's pins are those that it saw last.
+    fn sees_pins(&self, pins: u8) -> bool {
+        let _ = pins;
+        true
+    }
     /// Runs up to `stop`, which is not after [`Bus::stop_at`], with these interrupt pins in place of the bus's. It is only called while it
     /// waits, before `stop` and [`Processor::waits_until`], so that it uses nothing of the bus.
     fn run_held(&mut self, bus: &mut Bus<P>, pins: u8, stop: u64) {
@@ -127,6 +132,31 @@ pub(crate) trait Rsp<P: Parts>: Kept {
     fn run_to_counted(&mut self, at: u64, bus: &mut Rcp<P>, counts: &mut RspCounts) {
         let _ = counts;
         self.run_to(at, bus);
+    }
+    /// **Runs up to `at` at the most, and returns at the first cycle at which it could have called [`RspBus::set_interrupt`] or
+    /// [`RspBus::write_dpc`],** with the cycle that it ran up to, which is not before its last time. It is the same as [`Rsp::run_to`] of that
+    /// cycle. It can return earlier than its first such call, and never later. The default goes up to [`Rsp::next_signal`].
+    fn run_to_signal(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
+        let to = self.next_signal().map_or(at, |signal| signal.min(at));
+        self.run_to(to, bus);
+        to
+    }
+    /// **Runs up to `at` at the most, and makes no call of the bus at all:** it stops at the end of the last cycle before the first one in
+    /// which it would make one, and gives that cycle. It is the same as [`Rsp::run_to`] of it. It can stop earlier, and gives at least its own
+    /// time. The default goes up to just before [`Rsp::next_event`], which is never later than such a call.
+    fn run_to_call(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
+        let to = self.next_event().map_or(at, |event| event.saturating_sub(1).min(at));
+        self.run_to(to, bus);
+        to
+    }
+    /// **Remembers the state as it is now, cheaply,** for [`Rsp::rewind`]. `false`: it cannot, and the console does not let it lead.
+    fn mark(&mut self) -> bool {
+        false
+    }
+    /// **Goes back to the state at the last mark,** as after `run_to` up to its time. It is only asked when the RSP made no call of the bus
+    /// and had no access since. `false`: there is no mark.
+    fn rewind(&mut self) -> bool {
+        false
     }
     /// The first time at which [`Rsp::run_to`] can use anything of the bus, or what can be seen of it changes by itself. It can be
     /// too early, and never too late. `None` is never. It is after the last call, and every call here can change it.
@@ -237,6 +267,15 @@ pub(crate) trait Rdp: Kept {
     fn pending(&self) -> &[Range<u32>];
     /// What they could write.
     fn pending_writes(&self) -> &[Range<u32>];
+    /// What the commands that the GPU was not given yet could read or write. Before a write there that is not in
+    /// [`Rdp::pending_writes`], [`Rdp::send`] is enough. Without a GPU it is all of [`Rdp::pending`].
+    fn unsent(&self) -> &[Range<u32>] {
+        self.pending()
+    }
+    /// Gives the GPU those commands with the bytes as they are now, and does not wait. Without a GPU it is [`Rdp::finish`].
+    fn send(&mut self) -> Result<(), String> {
+        self.finish()
+    }
     /// The picture of one field, with its filters. It depends on nothing but this, the memory and the state. When it is
     /// interlaced, it has only the field's own rows. It is empty when the VI shows nothing. `rgba` has nothing else in it after.
     fn picture(
@@ -245,6 +284,25 @@ pub(crate) trait Rdp: Kept {
         field: u64,
         rgba: &mut Vec<u8>,
     ) -> Result<Picture, String>;
+    /// Sets the scale of the upscaled picture, an extra that changes nothing exact. An RDP without a GPU has only 1.
+    fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
+        if scale == 1 { Ok(()) } else { Err("this RDP has no upscaled picture".into()) }
+    }
+    /// The picture at that scale. Without one, it is [`Rdp::picture`].
+    fn picture_scaled(
+        &mut self,
+        registers: &[u32; 14],
+        field: u64,
+        rgba: &mut Vec<u8>,
+    ) -> Result<Picture, String> {
+        self.picture(registers, field, rgba)
+    }
+    /// The shaders that were used, for a front end to keep. An RDP without shaders has none.
+    fn shader_list(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    /// Compiles the shaders of such a list ahead. It changes no result.
+    fn compile_ahead(&mut self, _list: &[u8]) {}
 }
 
 /// What is on the parallel bus.

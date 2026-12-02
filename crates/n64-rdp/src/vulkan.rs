@@ -931,6 +931,13 @@ impl Recorder {
 pub(crate) struct Submitted(Used);
 
 impl Submitted {
+    /// Whether the GPU is done with it, without waiting.
+    pub(crate) fn is_done(&self) -> Result<bool, Error> {
+        // SAFETY: the fence was submitted with this work, and nobody else changes it.
+        unsafe { self.0.gpu.0.device.get_fence_status(self.0.fence) }
+            .map_err(|e| error("asking the GPU", e))
+    }
+
     /// Waits until it is done. After that, this process can use its buffers again.
     pub(crate) fn wait(mut self) -> Result<(), Error> {
         // SAFETY: the fence was submitted with this work, and nobody else changes it.
