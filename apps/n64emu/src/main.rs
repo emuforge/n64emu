@@ -76,6 +76,8 @@ fn settings(devices: &[String]) -> Vec<Setting> {
             values: Values::Choice(leak(setting.values.iter().map(|value| value.1).collect())),
             default: setting.default as i32,
             at_reset: setting.restart,
+            // What is plugged into each controller is with the controls
+            on_controls: setting.id.starts_with("pak"),
         })
         .collect();
     let names = devices.iter().map(|name| &*name.clone().leak());
@@ -86,6 +88,7 @@ fn settings(devices: &[String]) -> Vec<Setting> {
         default: 0,
         // The RDP is made on it
         at_reset: true,
+        on_controls: false,
     });
     all
 }

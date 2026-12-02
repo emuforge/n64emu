@@ -14,7 +14,7 @@ workspace = true
 
 [dependencies]
 # The same commit as forge-state's in the workspace.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "ebaceb8da95558ed3c7e1a9d0369bac8315ca338" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "3a816200a0e39b164a27e374c6b672721e4a0a7d" }
 forge-state.workspace = true
 # forge-app's own, for its log.
 log = "0.4.29"
