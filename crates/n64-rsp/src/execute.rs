@@ -46,69 +46,51 @@ impl Rsp {
     /// Does what an instruction does, but for its time and for going on to the next one. `at` is the
     /// time of its step. If it is a jump or a branch that is taken, it gives the address to go to
     /// after the delay slot. [`Scalar::pc`](crate::Scalar::pc) has to be the instruction's own.
-    #[inline]
+    #[inline(always)]
     pub fn execute<B: Bus + ?Sized>(
         &mut self,
         instruction: &Instruction,
         at: u64,
         bus: &mut B,
     ) -> Option<u16> {
-        let word = instruction.word;
+        self.execute_word(instruction.op, instruction.word, at, bus)
+    }
+
+    /// The same, with only what [`Rsp::execute`] uses of a decoded instruction: what it is, and its opcode. The vector unit's
+    /// calculations, loads and stores are in functions of their own, so that this one stays small.
+    #[inline]
+    pub(crate) fn execute_word<B: Bus + ?Sized>(
+        &mut self,
+        op: Op,
+        word: u32,
+        at: u64,
+        bus: &mut B,
+    ) -> Option<u16> {
+        let kind = op as u8;
+        if kind >= Op::Vmulf as u8 {
+            self.calculate(op, word);
+            return None;
+        }
+        if kind >= Op::Lbv as u8 {
+            self.transfer(op, word);
+            return None;
+        }
         let rs = (word >> 21 & 31) as usize;
         let rt = (word >> 16 & 31) as usize;
         let rd = (word >> 11 & 31) as usize;
         let sa = word >> 6 & 31;
-        // The same fields for the vector unit. VT is RT, and VS is RD.
-        let vd = sa as usize;
-        let (low, high) = (word >> 7 & 15, word >> 21 & 15);
         let unsigned = word & 0xffff;
         let immediate = i32::from((word as u16).cast_signed());
-        // Seven bits with their sign.
-        let offset = (word << 25).cast_signed() >> 25;
-
         let pc = u32::from(self.scalar.pc);
-        let relative = pc.wrapping_add(4).wrapping_add((immediate << 2).cast_unsigned());
+        let relative = || pc.wrapping_add(4).wrapping_add((immediate << 2).cast_unsigned());
         let link = (pc + 8) & 0xfff;
         let r = &mut self.scalar.r;
         let (s, t_) = (r[rs], r[rt]);
         let address = s.wrapping_add(immediate.cast_unsigned());
-        let (vector, dmem) = (&mut self.vector, &mut *self.dmem);
+        let dmem = &mut *self.dmem;
         let mut target = None;
 
-        // A load or store of the vector unit. The offset counts in units of its size.
-        macro_rules! load {
-            ($f:expr, $shift:literal) => {
-                $f(&mut vector.r[rt], dmem, s.wrapping_add((offset << $shift).cast_unsigned()), low)
-            };
-        }
-        macro_rules! store {
-            ($f:expr, $shift:literal) => {
-                $f(&vector.r[rt], dmem, s.wrapping_add((offset << $shift).cast_unsigned()), low)
-            };
-        }
-        // A calculation of the vector unit.
-        macro_rules! vector {
-            ($f:ident) => {{
-                let (vs, vt) = (vector.r[rd], vector.r[rt].select(high));
-                vector.r[vd] = vector.$f(&vs, &vt);
-            }};
-        }
-        macro_rules! logic {
-            ($f:expr) => {{
-                let (vs, vt) = (vector.r[rd], vector.r[rt].select(high));
-                vector.r[vd] = vector.logic(&vs, &vt, $f);
-            }};
-        }
-        macro_rules! divide {
-            ($low:literal, $f:ident) => {{
-                let vt = vector.r[rt];
-                vector.divide(vd, rd, &vt, high, $low, $f);
-            }};
-        }
-
-        match instruction.op {
-            Op::Stale | Op::Nothing | Op::Vnop => {}
-
+        match op {
             Op::Sll => r[rd] = t_ << sa,
             Op::Srl => r[rd] = t_ >> sa,
             Op::Sra => r[rd] = (t_.cast_signed() >> sa).cast_unsigned(),
@@ -142,19 +124,19 @@ impl Rsp {
                 r[rd] = link;
                 target = Some(s);
             }
-            Op::Beq => target = (s == t_).then_some(relative),
-            Op::Bne => target = (s != t_).then_some(relative),
-            Op::Blez => target = (s.cast_signed() <= 0).then_some(relative),
-            Op::Bgtz => target = (s.cast_signed() > 0).then_some(relative),
-            Op::Bltz => target = (s.cast_signed() < 0).then_some(relative),
-            Op::Bgez => target = (s.cast_signed() >= 0).then_some(relative),
+            Op::Beq => target = (s == t_).then(relative),
+            Op::Bne => target = (s != t_).then(relative),
+            Op::Blez => target = (s.cast_signed() <= 0).then(relative),
+            Op::Bgtz => target = (s.cast_signed() > 0).then(relative),
+            Op::Bltz => target = (s.cast_signed() < 0).then(relative),
+            Op::Bgez => target = (s.cast_signed() >= 0).then(relative),
             Op::Bltzal => {
                 r[31] = link;
-                target = (s.cast_signed() < 0).then_some(relative);
+                target = (s.cast_signed() < 0).then(relative);
             }
             Op::Bgezal => {
                 r[31] = link;
-                target = (s.cast_signed() >= 0).then_some(relative);
+                target = (s.cast_signed() >= 0).then(relative);
             }
             Op::Break => self.halt_by_break(at, bus),
 
@@ -174,11 +156,51 @@ impl Rsp {
 
             Op::Mfc0 => self.scalar.r[rt] = self.read_cop0(at, rd as u8, bus),
             Op::Mtc0 => self.write_cop0(at, rd as u8, t_, bus),
-            Op::Mfc2 => r[rt] = vector.bytes(rd, low as usize),
-            Op::Mtc2 => vector.set_bytes(rd, low as usize, t_),
-            Op::Cfc2 => r[rt] = vector.control(rd),
-            Op::Ctc2 => vector.set_control(rd, t_),
+            Op::Mfc2 | Op::Mtc2 | Op::Cfc2 | Op::Ctc2 => self.move2(op, word),
+            _ => {}
+        }
+        self.scalar.r[0] = 0;
+        target.map(|address| (address & 0xfff) as u16)
+    }
 
+    /// MFC2, MTC2, CFC2 and CTC2.
+    #[inline(never)]
+    fn move2(&mut self, op: Op, word: u32) {
+        let rt = (word >> 16 & 31) as usize;
+        let rd = (word >> 11 & 31) as usize;
+        let low = (word >> 7 & 15) as usize;
+        let (r, vector) = (&mut self.scalar.r, &mut self.vector);
+        match op {
+            Op::Mfc2 => r[rt] = vector.bytes(rd, low),
+            Op::Mtc2 => vector.set_bytes(rd, low, r[rt]),
+            Op::Cfc2 => r[rt] = vector.control(rd),
+            _ => vector.set_control(rd, r[rt]),
+        }
+        self.scalar.r[0] = 0;
+    }
+
+    /// A load or store of the vector unit.
+    #[inline(never)]
+    fn transfer(&mut self, op: Op, word: u32) {
+        let rt = (word >> 16 & 31) as usize;
+        let low = word >> 7 & 15;
+        // Seven bits with their sign.
+        let offset = (word << 25).cast_signed() >> 25;
+        let s = self.scalar.r[(word >> 21 & 31) as usize];
+        let (vector, dmem) = (&mut self.vector, &mut *self.dmem);
+
+        // The offset counts in units of its size.
+        macro_rules! load {
+            ($f:expr, $shift:literal) => {
+                $f(&mut vector.r[rt], dmem, s.wrapping_add((offset << $shift).cast_unsigned()), low)
+            };
+        }
+        macro_rules! store {
+            ($f:expr, $shift:literal) => {
+                $f(&vector.r[rt], dmem, s.wrapping_add((offset << $shift).cast_unsigned()), low)
+            };
+        }
+        match op {
             Op::Lbv => load!(t::load_bytes::<1>, 0),
             Op::Lsv => load!(t::load_bytes::<2>, 1),
             Op::Llv => load!(t::load_bytes::<4>, 2),
@@ -208,7 +230,39 @@ impl Rsp {
                 let address = s.wrapping_add((offset << 4).cast_unsigned());
                 t::stv(&vector.r, rt, dmem, address, low);
             }
+            _ => {}
+        }
+    }
 
+    /// A calculation of the vector unit.
+    #[inline(never)]
+    fn calculate(&mut self, op: Op, word: u32) {
+        let rt = (word >> 16 & 31) as usize;
+        let rd = (word >> 11 & 31) as usize;
+        // VT is RT, and VS is RD.
+        let vd = (word >> 6 & 31) as usize;
+        let high = word >> 21 & 15;
+        let vector = &mut self.vector;
+
+        macro_rules! vector {
+            ($f:ident) => {{
+                let (vs, vt) = (vector.r[rd], vector.r[rt].select(high));
+                vector.r[vd] = vector.$f(&vs, &vt);
+            }};
+        }
+        macro_rules! logic {
+            ($f:expr) => {{
+                let (vs, vt) = (vector.r[rd], vector.r[rt].select(high));
+                vector.r[vd] = vector.logic(&vs, &vt, $f);
+            }};
+        }
+        macro_rules! divide {
+            ($low:literal, $f:ident) => {{
+                let vt = vector.r[rt];
+                vector.divide(vd, rd, &vt, high, $low, $f);
+            }};
+        }
+        match op {
             Op::Vmulf => vector!(vmulf),
             Op::Vmulu => vector!(vmulu),
             Op::Vmulq => vector!(vmulq),
@@ -264,8 +318,8 @@ impl Rsp {
                 let vt = vector.r[rt];
                 vector.divide_high(vd, rd, &vt, high);
             }
+            // VNOP, and in this function nothing else.
+            _ => {}
         }
-        self.scalar.r[0] = 0;
-        target.map(|address| (address & 0xfff) as u16)
     }
 }

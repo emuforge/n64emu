@@ -16,8 +16,18 @@ pub(crate) struct Cache {
     decoded: Box<[Instruction; COUNT]>,
     /// For each instruction, how many others come before one that can be seen from outside.
     quiet: Box<[u16; COUNT]>,
-    /// The same, before one that can set the interrupt or write to the RDP's registers.
-    signal: Box<[u16; COUNT]>,
+    /// The same, before BREAK or MTC0 to SP_STATUS, which can set the interrupt.
+    halt: Box<[u16; COUNT]>,
+    /// The same, before MTC0 to the RDP's registers.
+    dpc: Box<[u16; COUNT]>,
+    /// The same, before MTC0 to SP_DMA_RD_LEN, which can start a DMA into IMEM.
+    dma: Box<[u16; COUNT]>,
+    /// How much later than a write to the RDP's registers, and than the start of a DMA, the console needs to know of them
+    /// ([`Bus::dpc_write_slack`](crate::Bus::dpc_write_slack) and [`Bus::dma_start_slack`](crate::Bus::dma_start_slack)).
+    pub(crate) dpc_slack: u64,
+    pub(crate) dma_slack: u64,
+    /// For developers: how often each kind of instruction was the bound of [`Rsp::next_signal`](crate::Rsp::next_signal) at a stop.
+    pub(crate) bounds: [u64; 6],
     /// Whether IMEM changed after `quiet` was found.
     stale: bool,
     /// How often `quiet` was found.
@@ -29,7 +39,12 @@ impl Default for Cache {
         Self {
             decoded: Box::new([Instruction::default(); COUNT]),
             quiet: Box::new([0; COUNT]),
-            signal: Box::new([0; COUNT]),
+            halt: Box::new([0; COUNT]),
+            dpc: Box::new([0; COUNT]),
+            dma: Box::new([0; COUNT]),
+            dpc_slack: 0,
+            dma_slack: 0,
+            bounds: [0; 6],
             stale: true,
             found: 0,
         }
@@ -60,19 +75,31 @@ fn word(imem: &Memory, index: usize) -> u32 {
 pub(crate) enum Kind {
     /// What can be seen from outside, or see something outside.
     Seen,
-    /// What can set the interrupt or write to the RDP's registers.
-    Signal,
+    /// What can set the interrupt: BREAK and MTC0 to SP_STATUS.
+    Halt,
+    /// MTC0 to the RDP's registers.
+    Dpc,
+    /// MTC0 to SP_DMA_RD_LEN, as a DMA into IMEM changes the program.
+    Dma,
 }
 
-/// Whether an instruction can set the interrupt or write to the RDP's registers: BREAK, MTC0 to SP_STATUS, and MTC0
-/// to the RDP's registers. **MTC0 to SP_DMA_RD_LEN counts too,** as a DMA into IMEM changes the program.
-fn is_signal(instruction: &Instruction) -> bool {
-    let register = instruction.word >> 11 & 15;
+/// BREAK and MTC0 to SP_STATUS, which can set the interrupt.
+fn is_halt(instruction: &Instruction) -> bool {
     match instruction.op {
         Op::Break => true,
-        Op::Mtc0 => register & 8 != 0 || register == 2 || register == 4,
+        Op::Mtc0 => instruction.word >> 11 & 15 == 4,
         _ => false,
     }
+}
+
+/// MTC0 to the RDP's registers.
+fn is_dpc(instruction: &Instruction) -> bool {
+    instruction.op == Op::Mtc0 && instruction.word >> 11 & 8 != 0
+}
+
+/// MTC0 to SP_DMA_RD_LEN.
+fn is_dma(instruction: &Instruction) -> bool {
+    instruction.op == Op::Mtc0 && instruction.word >> 11 & 15 == 2
 }
 
 /// Whether something outside could see this instruction, or it could see something outside: it can halt,
@@ -123,7 +150,9 @@ impl Cache {
     pub(crate) fn quiet(&self, kind: Kind, pc: u16, next: u16) -> u16 {
         let table = match kind {
             Kind::Seen => &self.quiet,
-            Kind::Signal => &self.signal,
+            Kind::Halt => &self.halt,
+            Kind::Dpc => &self.dpc,
+            Kind::Dma => &self.dma,
         };
         let index = usize::from(pc >> 2) % COUNT;
         let here = table[index];
@@ -157,7 +186,9 @@ impl Cache {
             self.fetch(imem, (index * 4) as u16);
         }
         distances(&self.decoded, is_seen, &mut self.quiet);
-        distances(&self.decoded, is_signal, &mut self.signal);
+        distances(&self.decoded, is_halt, &mut self.halt);
+        distances(&self.decoded, is_dpc, &mut self.dpc);
+        distances(&self.decoded, is_dma, &mut self.dma);
     }
 }
 

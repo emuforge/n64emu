@@ -128,6 +128,14 @@ pub(crate) trait Rsp<P: Parts>: Kept {
         let _ = counts;
         self.run_to(at, bus);
     }
+    /// **Runs up to `at` at the most, and returns at the first cycle at which it could have called [`RspBus::set_interrupt`] or
+    /// [`RspBus::write_dpc`],** with the cycle that it ran up to, which is not before its last time. It is the same as [`Rsp::run_to`] of that
+    /// cycle. It can return earlier than its first such call, and never later. The default goes up to [`Rsp::next_signal`].
+    fn run_to_signal(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
+        let to = self.next_signal().map_or(at, |signal| signal.min(at));
+        self.run_to(to, bus);
+        to
+    }
     /// The first time at which [`Rsp::run_to`] can use anything of the bus, or what can be seen of it changes by itself. It can be
     /// too early, and never too late. `None` is never. It is after the last call, and every call here can change it.
     fn next_event(&self) -> Option<u64>;

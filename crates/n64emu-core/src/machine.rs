@@ -126,8 +126,16 @@ impl<P: Parts> Machine<P> {
                 break;
             }
             let pins = self.bus.interrupts();
-            self.bus.advance(next);
-            last = Some((pins, next));
+            // Up to the next other event, or the processor's own time, and not at them: there, the processor has to be there too
+            let other = self.bus.rcp.events.after_rsp();
+            let at = if other <= next || self.bus.counts_rsp() {
+                self.bus.advance(next);
+                next
+            } else {
+                let bound = (other - 1).min((until - 1) * PROCESSOR);
+                self.bus.run_rsp_to_signal(bound)
+            };
+            last = Some((pins, at));
             let rcp = &self.bus.rcp;
             if self.bus.interrupts() != pins || !rcp.for_processor.is_empty() || rcp.frame_ended {
                 break;
