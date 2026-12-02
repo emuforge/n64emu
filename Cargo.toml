@@ -17,7 +17,7 @@ publish = false
 
 [workspace.dependencies]
 # How all state is saved.
-forge-state = { git = "https://github.com/emuforge/forge", rev = "226274a7f5a54308e66028ca9803d1413347c443" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "80b9b575954dcc0f226e82925d863a32fca87d7f" }
 n64-cart = { path = "crates/n64-cart" }
 n64-fpu = { path = "crates/n64-fpu" }
 n64-pif = { path = "crates/n64-pif" }
@@ -41,10 +41,3 @@ lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
 
-# TEMPORARY: forge's branch `n64-input` (13caf83), which is not pushed yet, from its local worktree. It has what n64emu's app needs of
-# forge-app (sticks, 32 buttons, rumble, the reset button, plugs, the player's own saves, and frames that can fail). It is replaced by a
-# pinned commit of forge when that is pushed, and nothing is published with it.
-[patch."https://github.com/emuforge/forge"]
-forge-app = { path = "/home/thelamer/emuforge/n64-bench/w-forge/crates/forge-app" }
-forge-state = { path = "/home/thelamer/emuforge/n64-bench/w-forge/crates/forge-state" }
-forge-sweep = { path = "/home/thelamer/emuforge/n64-bench/w-forge/crates/forge-sweep" }
