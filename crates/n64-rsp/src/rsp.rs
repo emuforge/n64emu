@@ -76,6 +76,7 @@ pub struct Rsp {
     pub(crate) wait: Wait,
     pub(crate) blocks: Blocks,
     pub(crate) mark: Mark,
+    pub(crate) recompiler: crate::recompile::Slot,
 }
 
 impl Default for Rsp {
@@ -93,6 +94,7 @@ impl Default for Rsp {
             wait: Wait::default(),
             blocks: Blocks::default(),
             mark: Mark::default(),
+            recompiler: crate::recompile::Slot::default(),
         }
     }
 }
@@ -111,7 +113,8 @@ impl Rsp {
     /// **Halting does not stop a DMA,** as in the base.
     pub fn reset(&mut self, at: u64) {
         let (exact, plain) = (self.wait.exact, self.blocks.plain);
-        *self = Self { clock: at, ..Self::default() };
+        let recompiler = core::mem::take(&mut self.recompiler);
+        *self = Self { clock: at, recompiler, ..Self::default() };
         self.wait.exact = exact;
         self.blocks.plain = plain;
     }

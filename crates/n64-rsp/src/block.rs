@@ -33,7 +33,17 @@ struct Planned {
     cycles: u8,
     first_word: u32,
     second_word: u32,
+    /// The address after it, when no branch was taken.
+    after: u16,
+    /// How many steps from this one on can run in compiled code ([`crate::recompile`]): ones without a branch, BREAK, COP0's
+    /// registers or a delay slot. 0 if this one cannot.
+    plain_run: u8,
 }
+
+/// No code was asked for yet for the run of steps that starts here.
+pub(crate) const NOT_YET: u32 = u32::MAX - 1;
+/// There is no code for it.
+pub(crate) const NO_CODE: u32 = u32::MAX;
 
 /// How many of a step's instructions have [`UNSEEN`]: 0 to 2.
 const UNSEEN_COUNT: u8 = 3;
@@ -64,6 +74,8 @@ pub(crate) struct Blocks {
     steps: Box<[Planned]>,
     /// The pipeline after each step, if no branch was taken before it.
     pipelines: Box<[Pipeline]>,
+    /// For each step, the recompiler's code for the run of steps that starts there ([`NOT_YET`], [`NO_CODE`]).
+    code: Box<[u32]>,
     /// The first step that is not used.
     used: usize,
     /// It goes on when IMEM changes. 0 is never valid.
@@ -82,6 +94,7 @@ impl Default for Blocks {
             headers: vec![Header::default(); COUNT].into_boxed_slice(),
             steps: vec![Planned::default(); ROOM].into_boxed_slice(),
             pipelines: vec![Pipeline::default(); ROOM].into_boxed_slice(),
+            code: vec![NOT_YET; ROOM].into_boxed_slice(),
             used: 0,
             generation: 1,
             plain: false,
@@ -166,7 +179,18 @@ impl Rsp {
         let mut limit = at.saturating_add(1).min(self.dma.due);
         let mut n = start;
         loop {
-            let Planned { first, second, flags, cycles, first_word, second_word } =
+            if self.recompiler.is_some() && self.blocks.steps[n].plain_run >= 2 {
+                n = self.run_compiled(n, limit);
+                if self.clock >= limit || n == end {
+                    self.pipeline = self.blocks.pipelines[n - 1];
+                    if n < end {
+                        self.blocks.resume = Some((self.scalar.pc, n, end));
+                    }
+                    return false;
+                }
+                continue;
+            }
+            let Planned { first, second, flags, cycles, first_word, second_word, .. } =
                 self.blocks.steps[n];
             if MODE == QUIET
                 && flags & CALL_STEP != 0
@@ -229,6 +253,45 @@ impl Rsp {
         }
     }
 
+    /// Runs the steps from `n` on in compiled code, at least one, and further ones while the time is before `limit`. Gives the step after them.
+    #[inline(never)]
+    fn run_compiled(&mut self, n: usize, limit: u64) -> usize {
+        let Some(mut recompiler) = self.recompiler.take() else { return n };
+        let mut code = self.blocks.code[n];
+        if code == NOT_YET {
+            let length = usize::from(self.blocks.steps[n].plain_run);
+            let steps: Vec<crate::recompile::Planned> = self.blocks.steps[n..n + length]
+                .iter()
+                .map(|step| crate::recompile::Planned {
+                    first: step.first_word,
+                    second: (step.flags & PAIRED != 0).then_some(step.second_word),
+                    cycles: step.cycles,
+                })
+                .collect();
+            code = recompiler.compile(&steps).unwrap_or(NO_CODE);
+            self.blocks.code[n] = code;
+        }
+        if code == NO_CODE {
+            self.recompiler.set(recompiler);
+            self.blocks.steps[n].plain_run = 0;
+            return n;
+        }
+        let ran = recompiler.run(code, self, limit - self.clock).max(1);
+        self.recompiler.set(recompiler);
+        let mut clock = self.clock;
+        let mut unseen = 0;
+        for step in &self.blocks.steps[n..n + ran] {
+            clock += u64::from(step.cycles);
+            unseen += u32::from(step.flags & UNSEEN_COUNT);
+        }
+        self.clock = clock;
+        self.wait.unseen = self.wait.unseen.wrapping_add(unseen);
+        let after = self.blocks.steps[n + ran - 1].after;
+        self.scalar.pc = after;
+        self.scalar.next_pc = (after + 4) & 0xfff;
+        n + ran
+    }
+
     /// Finds the block that starts at this instruction with the pipeline as it is, and keeps it.
     #[cold]
     #[inline(never)]
@@ -273,8 +336,11 @@ impl Rsp {
                 cycles: cycles as u8,
                 first_word: first.word,
                 second_word: second.word,
+                after: (pc + if paired { 8 } else { 4 }) & 0xfff,
+                plain_run: 0,
             };
             self.blocks.pipelines[start + length] = pipeline;
+            self.blocks.code[start + length] = NOT_YET;
             length += 1;
             pc = (pc + if paired { 8 } else { 4 }) & 0xfff;
             // The delay slot was the last one.
@@ -282,6 +348,19 @@ impl Rsp {
                 break;
             }
             after_branch = flags & BRANCH != 0;
+        }
+        // The runs of steps that compiled code can do, from the end backwards. A delay slot is never one, as its time depends on
+        // the branch.
+        let mut run = 0u8;
+        for n in (start..start + length).rev() {
+            let flags = self.blocks.steps[n].flags;
+            let after_branch = n > start && self.blocks.steps[n - 1].flags & BRANCH_STEP != 0;
+            run = if flags & (BRANCH_STEP | SEEN_STEP | CALL_STEP) != 0 || after_branch {
+                0
+            } else {
+                run + 1
+            };
+            self.blocks.steps[n].plain_run = run;
         }
         self.blocks.used += length;
         let header = Header {

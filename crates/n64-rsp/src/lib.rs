@@ -89,6 +89,7 @@ mod dma;
 mod execute;
 mod mark;
 pub mod pipeline;
+pub mod recompile;
 mod registers;
 mod rsp;
 mod run;

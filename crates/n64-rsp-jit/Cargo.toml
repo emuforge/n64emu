@@ -1,0 +1,21 @@
+[package]
+name = "n64-rsp-jit"
+description = "An experimental recompiler for the RSP, on Cranelift. Off by default; the interpreter in n64-rsp is the reference."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+n64-rsp.workspace = true
+cranelift-codegen = "0.128.4"
+cranelift-frontend = "0.128.4"
+cranelift-jit = "0.128.4"
+cranelift-module = "0.128.4"
+cranelift-native = "0.128.4"

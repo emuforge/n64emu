@@ -237,7 +237,7 @@ pub(crate) fn start_with<D: MadeRdp>(
     });
     let set = Set {
         processor: Cpu::default(),
-        rsp: RealRsp::new(),
+        rsp: new_rsp(),
         rdp,
         cartridge,
         pif,
@@ -889,4 +889,13 @@ mod tests {
             assert_eq!(name, id);
         }
     }
+}
+
+/// The RSP, with the experimental recompiler when the feature `rsp-jit` is on.
+fn new_rsp() -> RealRsp {
+    #[allow(unused_mut, reason = "only with the recompiler")]
+    let mut rsp = RealRsp::new();
+    #[cfg(feature = "rsp-jit")]
+    rsp.set_recompiler(Some(Box::new(n64_rsp_jit::Jit::new())));
+    rsp
 }
