@@ -1,6 +1,5 @@
 //! A front end of its own for tests: a second Vulkan instance and device of the same GPU, which imports the shared buffers and semaphores as
 //! OpenGL would, and copies each picture to the host. It does exactly what the protocol of `Rdp::share` asks of a front end.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::os::fd::IntoRawFd;
@@ -34,7 +33,6 @@ pub struct Importer {
     host_size: u64,
     /// The buffer that it shows, which it gives back when it shows anything else.
     shown: Option<u32>,
-    memory_fd: ash::khr::external_memory_fd::Device,
     semaphore_fd: ash::khr::external_semaphore_fd::Device,
 }
 
@@ -109,7 +107,6 @@ impl Importer {
                 .unwrap();
             let (host, host_memory, host_bytes) = Importer::host_buffer(&device, &kinds);
             Some(Importer {
-                memory_fd: ash::khr::external_memory_fd::Device::new(&instance, &device),
                 semaphore_fd: ash::khr::external_semaphore_fd::Device::new(&instance, &device),
                 _entry: entry,
                 instance,

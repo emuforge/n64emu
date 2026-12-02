@@ -2,6 +2,7 @@
 //!
 //! A [`Scene`] is what a console would do with the RDP: write memory, give commands, wait, and take pictures. It is the same each time
 //! for one name. `export` writes scenes as files, for a program that runs the original on them (see `docs/hw/rdp.md`).
+// Each test program uses only a part of this module.
 #![allow(dead_code)]
 
 /// One thing that a scene does.

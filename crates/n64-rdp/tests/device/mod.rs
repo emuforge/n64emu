@@ -19,6 +19,7 @@
 //! when it is not set. For example: `MESA_SHADER_CACHE_DIR=target/shader-cache cargo test -p n64-rdp`.
 //!
 //! **A Vulkan error is a failed test and gives no result.** It is not tried again, and nothing that was read back after it is compared.
+// Each test program uses only a part of this module.
 #![allow(dead_code)]
 
 /// The environment variable with the exact name of a device that is not of the CPU type.

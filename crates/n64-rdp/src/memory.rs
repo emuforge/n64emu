@@ -24,7 +24,7 @@ pub trait Memory {
     /// The ninth bits, one for each byte of RDRAM. Bit 7 of the first byte here is the ninth bit of byte 0 of RDRAM, bit 6 that of byte 1, and so on.
     ///
     /// The RDP keeps two of them for each 16-bit unit of RDRAM, as one number from 0 to 3. Nothing is lost between the two forms. **That the
-    /// higher bit of that number is the ninth bit of the first byte is a guess.** The base does not need to know, and no source that was used says.
+    /// higher bit of that number is the ninth bit of the first byte is a guess.** paraLLEl-RDP does not need to know, and no source that was used says.
     fn ninth(&self) -> &[u8];
 
     /// Lends ninth bits to be written, and marks them as changed. The range is in bytes of what [`Memory::ninth`] gives, so
@@ -172,7 +172,7 @@ pub struct Rdram {
 }
 
 impl Rdram {
-    /// Zeros, with ninth bits that are all 1 (one for each byte). **That is the base's choice for power-on,** and not a fact about the console.
+    /// Zeros, with ninth bits that are all 1 (one for each byte). **That is paraLLEl-RDP's choice for power-on,** and not a fact about the console.
     pub(crate) fn new(size: u32, owner: Arc<()>) -> Rdram {
         let (size, pages) = (size as usize, (size / PAGE) as usize);
         Rdram {

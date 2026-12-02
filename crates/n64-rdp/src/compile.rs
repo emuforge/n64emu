@@ -44,7 +44,7 @@ pub(crate) fn scaled_instances(log2: u32) -> usize {
 }
 
 /// What every game uses, compiled as soon as an RDP is made. The rasterizer is the one that fills and copies, which all seven
-/// games of the bench used (measured on 2026-12-02); the blenders are for 16-bit color, and the VI's stages are those of a
+/// games that were measured used (2026-12-02); the blenders are for 16-bit color, and the VI's stages are those of a
 /// 16-bit picture with antialiasing and dither filter, which Super Mario 64 and Ocarina of Time showed.
 pub(crate) fn always() -> Vec<Shader> {
     let fill = Shader::Rasterizer([0, 0, 0, 0, 0x1000, 0, 0, 0]);

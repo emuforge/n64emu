@@ -2,7 +2,6 @@
 //!
 //! A seed's kind is `seed % 10`. Most kinds keep color and depth apart, as one primitive at a time is drawn where they overlap, and that
 //! hides much of what batches do. Kind 8 makes them overlap, start at one address, and go past the end of RDRAM.
-#![allow(dead_code)]
 
 use crate::lists::{List, Random};
 
