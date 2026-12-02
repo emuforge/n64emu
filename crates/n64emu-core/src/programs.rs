@@ -1,10 +1,9 @@
 //! **Small programs of our own, for tests and the developer program.** Only a few instructions are here, by the formats of NEC's manual
 //! (chapters 16 and 17). Those for the RSP are the same ones. They are no part of what a game uses.
 //!
-//! **The addresses of the RSP's registers are from what an agent knew from its training,** as n64brew's Memory map only names their area. The
-//! tests show that the RSP's crate takes them so: SP_MEM_ADDR is 04040000, SP_DRAM_ADDR 04040004, SP_RD_LEN 04040008 (from RDRAM to DMEM),
-//! SP_STATUS 04040010 (a write: bit 0 clears the halt, 3 clears the interrupt, 8 sets the interrupt at a break), SP_DMA_BUSY 04040018, and the
-//! program counter 04080000.
+//! **The RSP's registers are from n64brew's page Reality Signal Processor/Interface:** SP_DMA_SPADDR is 04040000 (bit 12 chooses IMEM),
+//! SP_DMA_RAMADDR 04040004, SP_DMA_RDLEN 04040008 (from RDRAM to the RSP), SP_STATUS 04040010 (a write: bit 0 clears the halt, bit 3 clears the
+//! interrupt, bit 8 sets the interrupt at a BREAK; a read: bit 0 is the halt), SP_DMA_BUSY 04040018, and SP_PC 04080000.
 
 use std::sync::Arc;
 

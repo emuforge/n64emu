@@ -304,6 +304,7 @@ impl<P: Parts> Rsp<P> for RealRsp {
     fn fits(read: &Self, at: u64) -> bool {
         Self::fits(read, at)
     }
+    /// Bit 0 of SP_STATUS (n64brew, Reality Signal Processor/Interface).
     fn halted(&self) -> bool {
         self.status() & 1 != 0
     }
