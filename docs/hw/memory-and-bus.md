@@ -1,0 +1,128 @@
+# Memory and the bus
+
+The processor reaches everything through the RCP. The RCP decides what is at an address, how long an access takes, and who gets the main
+memory (RDRAM) when several want it. This page says how n64emu does that. The code is in `crates/n64emu-core`: `bus.rs`, `memory.rs`,
+`rdram.rs` and `mi.rs`. **All its numbers that are guesses are in one file, `timing.rs`,** so that a measurement can replace each.
+
+## What is where
+
+| Physical address | What is there | Source |
+|---|---|---|
+| `00000000` to `03EFFFFF` | RDRAM: 4 MiB, or 8 MiB with the Expansion Pak (a setting) | n64brew, Memory map |
+| `03F00000` to `03FFFFFF` | the chips' registers. From `03F80000`, a write goes to all chips | Memory map, RDRAM Interface |
+| `04000000` to `040BFFFF` | the RSP: DMEM, IMEM, registers, program counter | Memory map |
+| `04100000`, `04200000` | the RDP's command interface ([VI and DPC](vi-and-dpc.md)), and its tests (read as 0) | Reality Display Processor/Interface |
+| `04300000` to `048FFFFF` | MI, VI, AI, PI, RI, SI. Each one's registers repeat in its megabyte | Memory map |
+| `05000000` to `1FBFFFFF`, `1FD00000` to `7FFFFFFF` | the parallel bus ([PI](pi-si-ai.md)) | Memory map, Parallel Interface |
+| `1FC00000` to `1FCFFFFF` | the PIF, through the SI | Memory map, Serial Interface |
+| `040C0000` to `040FFFFF`, `04900000` to `04FFFFFF`, `80000000` and up | nothing. A read never gets an answer, so the processor stops until a reset. A write is lost (a guess for what the processor does then) | Memory map |
+
+The bus finds the place with one comparison for RDRAM, which most accesses are, and then a `match` on bits 20 and up.
+
+### How the RCP takes each size of access
+
+- **RDRAM takes every size,** and writes only the bytes that are stored.
+- **Everything else takes 32 bits.** For a read, the device gives its word, and the processor takes its part. For a write, the device takes
+  the whole word that the processor drove, also for a byte or a halfword. **That word has the stored part at its place in big-endian order,
+  and more of the register to the left of it** (NEC's manual, figure 1-4). What is to the right is 0, a guess.
+- **n64brew contradicts itself here.** The Memory map has both `S0 << 8` and `S0 << 16` for a byte at offset 1. The MIPS Interface page's
+  examples of repeated writes have `<< 8` for that byte, and `<< 16` for a halfword at offset 2, where the manual's order has no shift. n64emu
+  follows the manual. **This is on the list for the owner's console.**
+- A 64-bit store gives a device its high word, and a 64-bit read of a device never gets an answer (Memory map). A store of part of a word
+  (`SWL` and others) gives a device the whole word that holds its bytes, which is a guess.
+- **The parallel bus has its own fault** (Memory map): it ignores only the lowest bit of the address, so a halfword at `10000002` is the one at `10000004`.
+- Only RDRAM answers the cache's line reads and writes. Elsewhere a line read never gets an answer (Memory map), and a line write is lost.
+
+## RDRAM
+
+### The chips
+
+A console has chips of 2 MiB, two of them, and the Expansion Pak has two more (n64brew, RDRAM). **At power-on, no chip answers:** a
+game's own boot code finds them through their registers, gives each its place and turns it on. n64emu has what that needs, from n64brew's
+RDRAM and RDRAM Interface pages and their list of the steps (which the owner allowed, as they rest on boot code):
+
+- A register write to one chip reaches the first chip of the chain that is still off, or one that is on at that place. One to `03F80000` reaches all.
+- **Delay is wrong after a reset,** so a normal write gives the chip garbage. Each chip takes 4 bytes at the time that its Delay says, from what
+  the RI sends. So the MI's repeated write of 16 bytes sets it, as the steps do.
+- Registers that are not at a multiple of 8 need the MI's upper mode.
+- **Current:** a chip gives what is read only when its current is enough. When it is set by hand and is too low, it reads zeros. That threshold
+  (`ENOUGH` in `rdram.rs`) is a guess, as real chips all differ. The way the steps find the current works with it.
+- What a chip says it is, is the value that n64brew shows from a console (`B4190010`). Its maker is NEC, a choice.
+- Where no chip answers, reads give 0, and the RI notes it in RI_ERROR. **n64brew shows other values there on a console too,** whose origin
+  is not known, so n64emu does not have them.
+
+`tests/real.rs` runs our own program that does these steps with the real processor (`programs::set_up_memory`).
+
+### How long an access takes
+
+**The numbers of the chip are from NEC's data book of 1995, for the uPD488170L** (pages 298 and 299), in its clocks of 4 ns, four of which are
+a cycle of the RCP. NEC's chip is one of those that n64brew lists. Whether the console's chips have the same numbers is not known.
+
+| | NEC's clocks |
+|---|---|
+| From a request to its data, when the row is open | 10 for a read, 4 for a write |
+| More, when another row was open and nothing was written to it | 22 |
+| More, when it was written to | 30 |
+| 8 bytes | 4 |
+| After a read, after a write | 2, 4 |
+
+The RI keeps which row of each bank of 1 MiB is open, and whether it was written to (RDRAM Interface, "Bank Status Tracking"). n64emu keeps
+the same, and RI_BANK_STATUS shows it. A refresh comes at each line of the picture when RI_REFRESH has it on (RDRAM Interface). It takes as many
+cycles as that register says for a clean or a dirty bank, and leaves the rows open but no longer written to (NEC, 8.2.2).
+
+**The rest are guesses, fitted to measurements that someone else made** on a console and published on n64brew's MIPS Interface page. They
+were not made by us, and we do not know with which console, and with what else was running:
+
+| n64brew measured, for 1 MiB | n64emu | The guesses that were fitted |
+|---|---|---|
+| 64-bit writes without the cache: 25.7 ms | within 3% | 6 cycles from SysAD to a write's request, 3 after it |
+| Repeated writes of 128 bytes: 3.80 ms | within 3% | the same |
+| The RSP's DMA: 2.58 ms | within 3% | 1 cycle between two bursts of 128 bytes |
+
+A test (`the_memory_takes_as_long_as_n64brew_measured`) checks all three. A read has 4 cycles from SysAD to its request, and 2 from its
+data to SysAD, which are guesses with no measurement behind them. **How long the RSP's DMA really takes is on the list for the owner's console.**
+
+### Who gets the memory
+
+**Whoever asks first is served first, which is a guess.** A transfer of a DMA is long, so others can come between its bursts of 128 bytes:
+a short access during one waits for the end of the burst, and the DMA is not made longer. The VI reads each line in bursts that are spread over
+the line, which is also a guess. How many lines it reads for its filters is not known, so it is one. While the RDP draws, each short access waits 8
+cycles more, half a burst, as how often the RDP uses the memory is not known.
+
+**This is a model, so that time grows with what uses the memory.** It is no measurement of how the RCP chooses.
+
+## The MI
+
+Its interrupt line goes to the processor's first pin, when a bit of MI_INTERRUPT is in MI_MASK (MIPS Interface). Each bit of the mask has one
+bit that sets it and one that clears it, and both together do nothing. MI_VERSION is `02020102`, which the page says most consoles have.
+
+Its modes change what the processor's accesses to RDRAM do (MIPS Interface):
+
+- **Repeat:** the next write is repeated, as many bytes as the mode says, and then the mode ends. The RI loses a carry from bit 2 to bit 3, so a
+  write that begins in the middle of 8 bytes can end early, or write nothing. A word is repeated twice in 8 bytes, a line gives its last 8. Reads
+  are as usual, as the page only says that they can hang.
+- **EBus:** the ninth bits. A read gives the 4 ninth bits of its word in its lowest 4 bits, and 0 in the others. A write writes the bytes and the
+  ninth bits of the bytes that it stores. Both are guesses: the page only says that the 4 bits are mapped there.
+- **Upper:** a word always goes through the upper half of the 8 bytes. It matters for the chips' registers. For memory, a read takes the word at
+  the multiple of 8 (a guess).
+- **A normal write leaves the ninth bits as they are.** The MI page says that they appear to be each byte's sign. That is not settled, so this
+  is a guess, and on the list for the console.
+
+## How long a register takes
+
+An access to a register of the RCP takes 6 of the processor's cycles, and one of the MI 2 (Memory map: "5-6", and "about 2"). The RSP's memories
+take the same, as a guess.
+
+## Sources
+
+| Page or document | What was used | What was not, and why |
+|---|---|---|
+| n64brew, Memory map | the map, sizes, what hangs, the PI's halfword fault, times of registers | the byte lanes, where its two examples contradict each other and the manual. "In official documentation, this region is named ...": a name, not used |
+| n64brew, MIPS Interface | the registers, the modes, the measurements of time | the byte lanes of its examples, as above |
+| n64brew, RDRAM Interface | the RI's registers, banks, errors, the dropped carry, refresh | **the page cites libultra's header for a name (RI_WERROR)**, and nothing from that is used. RI_SELECT's values are from the boot code, which the owner allowed |
+| n64brew, RDRAM | the chips, their registers, Delay after a reset, the steps to set them up | **its pseudocode of a libultra function** (how much memory there is) was seen and is not used. The current's own steps are not run, only a threshold that they find |
+| NEC, 1995 data book, uPD488170L | the times above | |
+| NEC, VR4300 User's Manual | the order of bytes on SysAD | |
+
+**What we need and could not find:** how the RCP chooses between those who want the memory, how long the VI and the RDP use it, whether the
+console's chips have NEC's times, and what is read where no chip answers.
