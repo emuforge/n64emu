@@ -91,6 +91,7 @@ savestate keeps that. What a write without an answer does is not known, and not 
 | Index_Write_Back_Invalidate | 16.6: it writes back a line that is not invalid. 11.3.1 and figure 11-6: only dirty lines are written back | only dirty lines |
 | using what MTC1 wrote | 7.5.1: it has an interlock. 7.5.6: it has none | none |
 | 64-bit floating point instructions in 32-bit User and Supervisor mode | their pages and 6.4.13: reserved. Figure 17-3: "unimplemented operation" | reserved |
+| codes of COP1 with a gamma, such as format 18 | figure 16-1: reserved instructions. Figure 17-3: unimplemented operations | figure 17-3 |
 | the immediate of TLTIU and TGEIU | table 3-18: no sign. 16.6: with its sign | with its sign |
 | the vector of a TLB miss | 6.4.8 goes by the space of the address. 5.2.2 to 5.2.4 can be read as the mode | by the address |
 | Random | it is read-only, and its bit 5 can be written (5.4.2) | only bit 5 can be written |
@@ -136,8 +137,10 @@ Instructions:
 - **32-bit instructions with registers that are not sign-extended** do what the manual's formulas say. It calls the result meaningless.
 - **Divisions by zero,** but for DIV: B.1.6 has values without naming an instruction. The most negative number divided by -1 gives itself.
 - **What the manual calls undefined for floating point registers:** with FR = 0, an odd number in arithmetic or with 64 bits is the even one before it. A 32-bit result leaves the upper half as it was.
-- **A branch in a delay slot** counts its own target and return address from its own address. Neither CP2 nor CFC0 and CTC0 have any instructions. Codes of CACHE that are not in the
+- **A branch in a delay slot** counts its own target and return address from its own address. Codes of CACHE that are not in the
   table do nothing.
+- **CFC0 and CTC0** do nothing. Figure 16-1 names them, and their pages only say that they are "not valid for CP0", with no exception.
+- **CP2's instructions,** which figure 16-1 names, need CU2 (6.4.12), and then do nothing. BC2's condition is false. Only CP3's are reserved instructions (1.4.5).
 - **Hazards of HI and LO** (MFHI or MFLO right before a multiplication or division) do nothing. A branch right after a comparison waits, and sees its result. A change of FCR31 is seen at once.
 
 ## What is missing
@@ -152,7 +155,8 @@ Instructions:
 
 ## How it is tested
 
-The tests have a small bus and a small assembler. They check each group of instructions, the order of exceptions, the TLB, the caches and the
+The tests have a small bus and a small assembler. They run every encoding of the opcode tables (figures 16-1 and 17-3) with random free fields, after a cold reset, and check that what
+the tables name is no reserved instruction. They also check each group of instructions, the order of exceptions, the TLB, the caches and the
 times in the table above. What they expect comes from the manual. Where that says nothing, they check what n64emu does, so that a change of a guess is
 seen.
 

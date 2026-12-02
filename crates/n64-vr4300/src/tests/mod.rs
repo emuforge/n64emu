@@ -3,6 +3,7 @@
 
 mod asm;
 mod caches;
+mod decoder;
 mod exceptions;
 mod floats;
 mod integer;
