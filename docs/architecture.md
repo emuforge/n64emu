@@ -3,8 +3,9 @@
 How n64emu is put together, and how its parts run and talk to each other. [The hardware](hw/README.md) has a page for each part, with
 where its facts are from.
 
-**Where it is:** the processor, the RSP, cartridges, the PIF and all of the core are joined. The RDP is not yet: in its place is a
-part that gives its commands their time and draws nothing (`NoRdp`), so there is no picture.
+**Where it is:** all parts are joined. The RDP runs on the Vulkan device that the console's options name, and without a name on one that runs on the
+CPU. The trials that find the security chip, and the core's own tests that are not about the RDP, have a part in its place that gives commands their
+time and draws nothing (`NoRdp`), so that they need no GPU.
 
 ## The parts
 
@@ -17,7 +18,8 @@ part that gives its commands their time and draws nothing (`NoRdp`), so there is
 | `crates/n64-cart` | cartridges: file formats, and ROM, SRAM and FlashRAM on the parallel bus | the game's file |
 | `crates/n64-pif` | the PIF: the joybus with controllers, paks, EEPROM and the clock, the CIC, and the state in which a game starts | the buttons, and the player's time |
 | `crates/n64emu-core` | the console: time, the bus, RDRAM and its timing, MI, PI, SI, AI, VI, RI, the RDP's command interface, frames, states and saves, and all that joins the parts | a game and the buttons |
-| `apps/n64emu-dev` | runs the core for developers, without a picture, and prints numbers: how a game starts, what the RCP does, stops, and hashes of each frame | a game's file |
+| `apps/n64emu` | the standalone app: forge's `forge-app`, with a thin layer that turns its input, settings, saves and states into the core's | a game's file, a window, sound and gamepads |
+| `apps/n64emu-dev` | runs the core for developers, without a window, and prints numbers: how a game starts, what the RCP does, stops, and hashes of each frame and its picture | a game's file |
 
 No other crate knows of the core. **The core meets each part through a trait of its own** (`parts.rs`), and `joined.rs` puts the real ones
 behind them. Tests use simple parts in their place, so that what is between them can be seen.
@@ -69,10 +71,17 @@ the same as if it had run all the time. Tests compare both, from random states.
 The processor, the RSP's and PI's and SI's DMA, the AI and the RDP's fetches all use RDRAM through one place (`memory.rs`), with a model of
 how long each takes and who waits for whom ([Memory and the bus](hw/memory-and-bus.md)).
 
-The RDP's crate does its work on the GPU whenever it can, and **how long that takes is never seen.** The core gives it each command when the
+**The RDP's part is `real_rdp.rs`:** `n64-rdp`'s RDP and its memory, behind the core's trait. RDRAM's bytes are in its memory, and so are their ninth
+bits, one for each byte, which the core sees as four for each word (the bit order is one constant there). The RDP's crate does its work on the GPU whenever it can, and **how long that takes is never seen.** The core gives it each command when the
 emulated RDP starts it, and from then on, what it does can be seen (a guess). **Before anything reads what the commands since the last
 `finish` could write, or writes what they could use, the core calls `finish`.** A test runs the same programs with a GPU that does each command at
 once and with one that does nothing until `finish`, and both end in the same state.
+
+**The GPU is chosen by name, and never as the first one found.** `Graphics::device` is the name of a Vulkan device, or a part of it that only one
+device has. Without one, it is the first device of the CPU type, such as llvmpipe, and no other. `graphics_devices` lists them for a front end.
+
+**After any error of the GPU, every call of the RDP fails with it,** and the console stops and says why. It goes on only from a whole state: then a
+new RDP is made, on the same device or on one that is opened again if it was lost, and all of RDRAM is written again.
 
 ## Frames
 
@@ -102,7 +111,8 @@ it knows how any boot code works. **Which candidate passes first is the order of
 ## States and saves
 
 **A state is everything that a game can see,** from all parts, each in sections of its own with versions. It is taken after everything has
-caught up and the GPU has finished. **When one is loaded, all of it is read into copies and checked first,** together with whether its parts fit each other
+caught up and the GPU has finished. The RDP's part is in `n64-rdp`'s own section (the ninth bits, TMEM and what commands set), and RDRAM's bytes are the
+core's. It is read into a copy that was made with the RDP, so that its sizes are right, and only taken by the RDP when the rest is right. **When one is loaded, all of it is read into copies and checked first,** together with whether its parts fit each other
 in time. Only then do they take the place of what was there. So a state that cannot be used changes nothing.
 
 What batteries keep is part of a state, as games work with that memory. So **`load_state` gives back the saves that it replaced** (`Loaded`),
@@ -115,3 +125,10 @@ was taken out loses what it was given after the last time the app wrote it,** as
 There is no work on speed yet. The developer program prints how often the processor stops, and for what. With our own program that keeps the
 RSP busy all the time, it stops about 200,000 times in a frame for the RSP, 7 cycles apart. Before the RSP ran late, it was 508,000, 2 cycles
 apart. These are counts with one program, and they say nothing of games.
+
+## The app
+
+`apps/n64emu` is forge's standalone app, and writes no app of its own. Its layer (`game.rs`) turns what forge holds into the console's controller, the
+core's settings into `Options`, the cartridge's save and the Controller Paks into one file, and fields into whole pictures with `Weaver`. **The console is
+made when forge gives the save,** as the security chip that a trial found is kept in it, or when it is first used. What forge-app does not have yet is
+marked `GAP` in the code, and listed in [the status](status.md#the-app).
