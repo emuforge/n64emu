@@ -143,3 +143,30 @@ fn hot_code_is_read_from_the_game_s_file_and_written_back_when_it_changed() {
     assert!(!path.exists());
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+fn the_shader_list_is_kept_per_game_and_a_shorter_one_never_replaces_it() {
+    if !cpu_device() {
+        return;
+    }
+    let folder = std::env::temp_dir().join(format!("n64emu-shaders-test-{}", std::process::id()));
+    let path = shaders_path(&folder, "abc");
+    assert_eq!(path, folder.join("shaders").join("abc.shaders"));
+    // A list that is longer than what this run makes (and no real one: the RDP ignores it) stays as it is
+    let long = vec![0x5a; 4096];
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &long).unwrap();
+    let mut short = game();
+    short.read_shaders(path.clone());
+    assert!(short.console.shader_list().len() < long.len());
+    drop(short);
+    assert_eq!(std::fs::read(&path).unwrap(), long);
+    // Without a file, nothing is compiled ahead, and a run's list is written when it has something
+    std::fs::remove_file(&path).unwrap();
+    let mut fresh = game();
+    fresh.read_shaders(path.clone());
+    let made = fresh.console.shader_list();
+    drop(fresh);
+    assert_eq!(path.exists(), !made.is_empty());
+    let _ = std::fs::remove_dir_all(&folder);
+}

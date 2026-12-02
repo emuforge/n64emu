@@ -10,6 +10,10 @@
 //!   data folder for n64emu ([`default_data_dir`]). It is read before the first frame, and written when the game is closed if it changed. A
 //!   file that cannot be read or written is only logged: it changes no result, only how soon code runs compiled. **A data folder given to
 //!   forge-app with `--data-dir` is not seen here,** as forge-app does not give it to the emulator; the default is used then too.
+//! - **The RDP's shaders** ([`Console::shader_list`]) are kept the same way, in `shaders/<game id>.shaders`, and compiled on threads of their
+//!   own before the first frame ([`Console::compile_ahead`]), so that a shader that the game used before costs nothing when it is first
+//!   used again. As the list may have only the shaders that this run used, it is written only when it is not shorter than the one read,
+//!   so that a short run does not make it smaller.
 
 use forge_app::clock::local_time;
 use std::path::{Path, PathBuf};
@@ -121,6 +125,8 @@ pub(crate) struct Game {
     let_go: bool,
     /// Where the game's hot code is kept, and the bytes that were read from there.
     hot: Option<(PathBuf, Vec<u8>)>,
+    /// Where the RDP's list of shaders is kept, and the bytes that were read from there.
+    shaders: Option<(PathBuf, Vec<u8>)>,
     /// How many challenges of the 6105 the core had not answered when it was last looked at. It is looked at once a second, and each new one is
     /// logged, as a game that gets no answer may stop working later (`docs/hw/controllers-and-pif.md`).
     unanswered: u64,
@@ -138,6 +144,7 @@ impl Game {
         let mut game = Self::with(file, data, options, start)?;
         if let Some(folder) = default_data_dir(crate::NAME) {
             game.read_hot(hot_path(&folder, &id));
+            game.read_shaders(shaders_path(&folder, &id));
         }
         // **For developers, with the feature `rsp-jit`:** the RSP's recompiler, on in such a build, after the hot code was read so that
         // it compiles that list now. Off in the standard build.
@@ -176,6 +183,37 @@ impl Game {
             Ok(()) => *before = now,
             Err(why) => {
                 log::warn!(target: "core", "the hot code could not be written to {}: {why}", path.display())
+            }
+        }
+    }
+
+    /// Compiles the RDP's shaders in this file ahead, if it is there, and keeps where it is for [`Game::write_shaders`].
+    pub(crate) fn read_shaders(&mut self, path: PathBuf) {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(why) => {
+                log::warn!(target: "core", "the shaders in {} cannot be read: {why}", path.display());
+                Vec::new()
+            }
+        };
+        if !bytes.is_empty() {
+            self.console.compile_ahead(&bytes);
+        }
+        self.shaders = Some((path, bytes));
+    }
+
+    /// Writes the RDP's list of shaders to the file that it was read from, if it changed and is not shorter.
+    pub(crate) fn write_shaders(&mut self) {
+        let Some((path, before)) = &mut self.shaders else { return };
+        let now = self.console.shader_list();
+        if now == *before || now.len() < before.len() {
+            return;
+        }
+        match replace(path, &now) {
+            Ok(()) => *before = now,
+            Err(why) => {
+                log::warn!(target: "core", "the shaders could not be written to {}: {why}", path.display())
             }
         }
     }
@@ -228,6 +266,7 @@ impl Game {
             shape: 4.0 / 3.0,
             let_go: false,
             hot: None,
+            shaders: None,
             unanswered: 0,
         })
     }
@@ -261,6 +300,11 @@ impl Game {
     }
 }
 
+/// **Where a game's list of the RDP's shaders is kept** in a data folder: `shaders/<game id>.shaders`.
+pub(crate) fn shaders_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("shaders").join(format!("{id}.shaders"))
+}
+
 /// **Where a game's hot code is kept** in a data folder: `hot/<game id>.hot`.
 pub(crate) fn hot_path(data_dir: &Path, id: &str) -> PathBuf {
     data_dir.join("hot").join(format!("{id}.hot"))
@@ -270,6 +314,7 @@ impl Drop for Game {
     /// The hot code is kept when the game is closed.
     fn drop(&mut self) {
         self.write_hot();
+        self.write_shaders();
     }
 }
 
