@@ -178,8 +178,8 @@ impl Rsp {
                 self.blocks.steps[n];
             if MODE == QUIET
                 && flags & CALL_STEP != 0
-                && (self.calls(first, first_word)
-                    || flags & PAIRED != 0 && self.calls(second, second_word))
+                && (self.stops_for(first, first_word, bus)
+                    || flags & PAIRED != 0 && self.stops_for(second, second_word, bus))
             {
                 // It stops before this step, as if the time were up just before it.
                 if n > start {

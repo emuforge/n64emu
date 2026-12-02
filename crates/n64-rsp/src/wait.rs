@@ -146,7 +146,10 @@ impl Rsp {
             let covered = wait.dpc_mask & read == read && wait.dpc_last < wait.dpc_until;
             steady = 0;
             // Without asking, nothing is promised.
-            if same && MODE != crate::run::QUIET {
+            if same
+                && (MODE != crate::run::QUIET
+                    || bus.may_call_ahead(crate::CallKind::DpcSteady, wait.dpc_last))
+            {
                 let until = bus.dpc_steady_until(wait.dpc_last, read);
                 self.accesses.dpc_asks += 1;
                 (wait.dpc_mask, wait.dpc_until) = (read, until);

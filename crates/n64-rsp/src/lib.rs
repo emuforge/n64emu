@@ -103,6 +103,15 @@ pub use dma::{Direction, Dma, Transfer, row_cycles};
 pub use registers::Status;
 pub use rsp::{Rsp, Scalar};
 
+/// The calls of the [`Bus`] that [`Rsp::run_to_call`] can ask to make ahead ([`Bus::may_call_ahead`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallKind {
+    /// [`Bus::read_dpc`] of this register (0 to 7).
+    ReadDpc(u8),
+    /// [`Bus::dpc_steady_until`], for a loop that waits and reads the RDP's registers.
+    DpcSteady,
+}
+
 /// What the RSP is connected to. Each call has `at`, the RCP cycle at which it happens.
 pub trait Bus {
     /// How many RCP cycles a row of a DMA takes that starts now. **It is called once for each row, when the row starts,**
@@ -141,6 +150,16 @@ pub trait Bus {
     fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
         let _ = registers;
         at
+    }
+
+    /// **Whether [`Rsp::run_to_call`] may make this call now, ahead of the processor** (a lead), instead of stopping before it. The
+    /// default, `false`, stops before every call. Only reads that change nothing in the console should be let through: a read of
+    /// the RDP's registers ([`CallKind::ReadDpc`], at the step's time) and [`Bus::dpc_steady_until`] ([`CallKind::DpcSteady`], at the
+    /// time that it is asked for). [`Rsp::rewind`] stays right after them. For a console that answers them exactly at a time in its future
+    /// (the scheduler, side S). Our own.
+    fn may_call_ahead(&mut self, call: CallKind, at: u64) -> bool {
+        let _ = (call, at);
+        false
     }
 
     /// Writes one. **It can start the RDP on commands that are in RDRAM or in DMEM,** so the RSP gives its DMEM too.
