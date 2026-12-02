@@ -63,12 +63,17 @@ the divot filter takes out single pixels that stand out, and at last it is scale
 - **Interlaced, a picture has only the rows of its field,** and `Picture::field` says which ones. The console puts the fields together.
 - If the VI is off or has nothing to show, the picture has no pixels.
 - **A picture does not `finish`.** The GPU makes it from its own copy of RDRAM, after it was given all commands (`send`) and the pages that the
-  console changed. That copy is what `finish` would have copied back, so the picture is the same, and nothing comes back to RDRAM. Before,
-  each picture waited about 0.3 to 1 ms for that copy (below).
+  console changed. That copy is what `finish` would have copied back, so the picture is the same, and nothing comes back to RDRAM.
 - **One frame later, without waiting:** `start_picture` starts a picture and does not wait, and `take_picture` gives it later. The GPU does all
   work in order, so it is the picture of RDRAM as it was at the start, whatever the commands and the console did after that. The console's
   `previous_picture` takes the one that it started at the last call and starts the next, so a front end shows each picture one frame
   later and the GPU has a whole frame for it. `picture` in between changes nothing there.
+- **Measured on 2026-12-02** (Arc A750, 900 frames each of Super Mario 64, GoldenEye 007, Banjo-Kazooie and Mario Kart 64, all USA, a picture
+  after each frame, `n64emu-dev --pictures --rdp-waits`): before, a picture waited twice, for the copy back (425 to 639 times, 0.6 to 1.0 ms
+  each) and for its result (638 to 868 times, about 0.5 ms each). One frame later, 6 to 76 of the pictures still found the GPU busy, for
+  0.001 to 0.013 ms a frame. What is left is the console reading what the RDP wrote: in Banjo-Kazooie 422 reads by the processor (one in
+  most frames), and in Mario Kart 64 107 writes by the RSP's DMA where the RDP writes. Each picture and every frame's hashes are the same
+  as before, both ways. The host's user cycles did not change: the waits were sleeps.
 - **Registers that a game changes from line to line are missing.** A whole picture has the registers that it was given. A game that moves or
   scales single lines this way would show them all alike.
 
