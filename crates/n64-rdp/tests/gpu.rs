@@ -524,8 +524,6 @@ fn run_seed(
     };
     let (mut rdp, mut memory) = new();
     let kept = kept();
-    // Time spent checking pages, for `N64_RDP_TIMING`.
-    let mut checking = std::time::Duration::ZERO;
     let (mut sums, mut rgba, mut lists, mut commands, mut drawn) =
         (Vec::new(), Vec::new(), 0, 0, 0);
     let inside = |list: &[std::ops::Range<u32>], at: u32| list.iter().any(|w| w.contains(&at));
@@ -540,9 +538,7 @@ fn run_seed(
             broken::Act::Commands(words) => {
                 let (words, next) = keep(words, commands, kept.as_deref());
                 commands = next;
-                let clock = std::time::Instant::now();
                 let before = (memory.bytes().to_vec(), memory.ninth().to_vec());
-                checking += clock.elapsed();
                 rdp.commands(&words, &mut memory).unwrap_or_else(|e| failed(&what, &e));
                 let writes = rdp.pending_writes().to_vec();
                 for write in &writes {
@@ -554,7 +550,6 @@ fn run_seed(
                     );
                 }
                 rdp.finish(&mut memory).unwrap_or_else(|e| failed(&what, &e));
-                let clock = std::time::Instant::now();
                 // Nothing outside of what `pending_writes` named changed: with `copy_all`, whole pages come back, so a byte that commands
                 // wrote outside of it shows here.
                 let mut outside = Vec::new();
@@ -577,7 +572,6 @@ fn run_seed(
                 }
                 drawn += before.0.iter().zip(memory.bytes()).filter(|(a, b)| a != b).count();
                 sums.push(checksum(memory.bytes()) ^ checksum(memory.ninth()).rotate_left(1));
-                checking += clock.elapsed();
                 lists += 1;
                 if way.move_after == Some(lists) {
                     let state = rdp.save(&mut memory).unwrap_or_else(|e| failed(&what, &e));
@@ -626,9 +620,6 @@ fn run_seed(
             commands_kept(seed, kept.as_deref())
         );
     }
-    if std::env::var("N64_RDP_TIMING").is_ok() {
-        println!("TIMING {way:?}: checking {:.3} s", checking.as_secs_f64());
-    }
     (sums, rdp.overlaps(), drawn)
 }
 
@@ -665,18 +656,7 @@ fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
     let lists = seed.acts.iter().filter(|a| matches!(a, broken::Act::Commands(_))).count();
     let pictures = seed.acts.iter().filter(|a| matches!(a, broken::Act::Picture(_))).count();
     let mut ran = 0;
-    let timing = std::env::var("N64_RDP_TIMING").is_ok();
-    let clock = std::time::Instant::now();
-    let tell = |what: &str, clock: &mut std::time::Instant| {
-        if timing {
-            println!("TIMING {what}: {:.3} s", clock.elapsed().as_secs_f64());
-        }
-        *clock = std::time::Instant::now();
-    };
-    let mut clock = clock;
-    let devices = gpus();
-    tell("finding and opening the device", &mut clock);
-    for (name, kind, gpu) in devices {
+    for (name, kind, gpu) in gpus() {
         if !device::random_allowed(kind, &name) {
             println!(
                 "not run on {name}: random commands are for a CPU device, or one that {} names",
@@ -685,7 +665,6 @@ fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
             continue;
         }
         let (plain, overlaps, drawn) = run_seed(&name, &gpu, number, &seed, Way::default());
-        tell("the plain run", &mut clock);
         println!(
             "sums of seed {number}: {:016x}",
             checksum(&plain.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
@@ -695,9 +674,7 @@ fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
         let unguarded = if kind == device::Kind::Cpu && !only_plain {
             let found =
                 n64_rdp::Device::all().unwrap().into_iter().find(|d| d.name() == name).unwrap();
-            let opened = found.open_for_tests(false, false).unwrap_or_else(|e| failed(&name, &e));
-            tell("opening the device again", &mut clock);
-            opened
+            found.open_for_tests(false, false).unwrap_or_else(|e| failed(&name, &e))
         } else {
             gpu.clone()
         };
@@ -715,7 +692,6 @@ fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
         ];
         for (gpu, way) in ways.into_iter().filter(|_| !only_plain) {
             let (sums, _, _) = run_seed(&name, gpu, number, &seed, way);
-            tell(&format!("the run {way:?}"), &mut clock);
             if let Some(i) =
                 (0..plain.len().max(sums.len())).find(|i| plain.get(*i) != sums.get(*i))
             {
@@ -800,7 +776,7 @@ fn many_seeds_each_in_a_process_of_its_own() {
         format!("a CPU device ({})", std::env::var("VK_DRIVER_FILES").unwrap_or_default())
     });
     let main_threads = std::env::var("N64_RDP_MAIN_THREADS").ok();
-    // Such as "2102 seeds 0 to 2101 of run4, with its old runner; none failed".
+    // Such as "2102 seeds 0 to 2101 of an earlier run; none failed".
     let earlier = std::env::var("N64_RDP_EARLIER").unwrap_or_else(|_| "0".into());
     let earlier_passed: u64 = earlier.split(' ').next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let (mut timed_out, mut failures, mut last_report) =
