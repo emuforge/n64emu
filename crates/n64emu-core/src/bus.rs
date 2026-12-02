@@ -99,6 +99,22 @@ pub struct Access {
     pub write: bool,
     /// The [`Probe::hash`] after it, which also has the value. **The value itself is not kept.**
     pub hash: u64,
+    /// Which RDRAM chip it was for, as the console's model has it, for the memory and its registers.
+    pub chip: Chip,
+}
+
+/// Which RDRAM chip an access was for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Chip {
+    /// It was not for one.
+    #[default]
+    NotRdram,
+    /// None answers.
+    Nobody,
+    /// This one, counted from the first of the chain.
+    One(u8),
+    /// All of them: a broadcast write to the registers.
+    All,
 }
 
 /// **For developers: notes each access of the processor.** It keeps the time, the address and the size, and a hash of all of it with the
@@ -106,7 +122,8 @@ pub struct Access {
 /// of a state, and costs one comparison for each access while it is off.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Probe {
-    /// The accesses, as far as there is room. Those to the main memory are only in the hash, unless `memory` is set.
+    /// The accesses, as far as there is room. Those to the main memory are only in the hash, unless `memory` is set. Those to its chips'
+    /// registers are always there.
     pub accesses: Vec<Access>,
     /// How many there can be.
     pub room: usize,
@@ -119,7 +136,7 @@ pub struct Probe {
 }
 
 impl Probe {
-    fn note(&mut self, at: u64, address: u32, bytes: u8, write: bool, value: u64) {
+    fn note(&mut self, at: u64, address: u32, bytes: u8, write: bool, value: u64, chip: Chip) {
         let mut hash = self.hash;
         for part in [at, u64::from(address), u64::from(bytes) << 1 | u64::from(write), value] {
             // FNV-1a, 8 bytes at a time
@@ -127,9 +144,9 @@ impl Probe {
         }
         self.hash = hash;
         self.count += 1;
-        let kept = self.memory || address >= 0x0400_0000;
+        let kept = self.memory || address >= MEMORY_END;
         if kept && self.accesses.len() < self.room {
-            self.accesses.push(Access { at, address, bytes, write, hash });
+            self.accesses.push(Access { at, address, bytes, write, hash, chip });
         }
     }
 }
@@ -142,6 +159,8 @@ pub(crate) struct Bus<P: Parts> {
     pub(crate) probe: Option<Box<Probe>>,
     /// **For developers:** what [`Rsp::run_to_counted`] counts, when this is there.
     pub(crate) rsp_counts: Option<RspCounts>,
+    /// Which way it goes where no source says it.
+    pub(crate) guesses: crate::Guesses,
     /// **For tests:** the processor stops at each of the RSP's events, and not only at its signals. Nothing may differ but the speed.
     pub(crate) exact_rsp: bool,
 }
@@ -154,8 +173,16 @@ fn fold(words: &[u32]) -> u64 {
 impl<P: Parts> Bus<P> {
     pub(crate) fn new(rsp: P::Rsp, rcp: Rcp<P>) -> Self {
         let stops = NAMES.map(|name| Stops { name, ..Stops::default() });
-        let mut new =
-            Self { rsp, rcp, stops, last_stop: 0, probe: None, rsp_counts: None, exact_rsp: false };
+        let mut new = Self {
+            rsp,
+            rcp,
+            stops,
+            last_stop: 0,
+            probe: None,
+            rsp_counts: None,
+            guesses: crate::Guesses::default(),
+            exact_rsp: false,
+        };
         new.look_at_rsp();
         new
     }
@@ -347,17 +374,24 @@ impl<P: Parts> Bus<P> {
 
     /// Reads one. The chip's 4 bytes are the first ones of 8, so a register that is not at a multiple of 8 needs
     /// upper mode. **Guess:** the others are 0.
-    fn read_chip(&mut self, address: u32, size: Size) -> u64 {
+    /// Without a chip, it is `None` when that hangs ([`crate::Guesses`]).
+    fn read_chip(&mut self, address: u32, size: Size) -> Option<u64> {
         let Bank { chips, ri, .. } = &mut self.rcp.devices.bank;
-        let word = chips.read(address).unwrap_or_else(|| {
-            ri.note(crate::rdram::NO_CHIP);
-            0
-        });
-        match size {
+        let word = match chips.read(address) {
+            Some(word) => word,
+            None => {
+                ri.note(crate::rdram::NO_CHIP);
+                if self.guesses.registers_without_chip_hang {
+                    return None;
+                }
+                0
+            }
+        };
+        Some(match size {
             Size::Double => u64::from(word) << 32,
             _ if self.rcp.devices.mi.upper || address & 4 == 0 => size.take(address, word),
             _ => 0,
-        }
+        })
     }
 
     /// Writes one, or several.
@@ -445,7 +479,8 @@ impl<P: Parts> Bus<P> {
     pub(crate) fn read(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
         let (value, cycles) = self.read_inner(at, address, size);
         if let Some(probe) = &mut self.probe {
-            probe.note(at, address, size.bytes() as u8, false, value);
+            let chip = self.rcp.devices.bank.chips.target(address, false);
+            probe.note(at, address, size.bytes() as u8, false, value, chip);
         }
         if cycles == NO_ANSWER {
             self.rcp.activity.no_answer(address);
@@ -459,7 +494,10 @@ impl<P: Parts> Bus<P> {
             let value = if address < MEMORY_END {
                 self.read_memory(address, size)
             } else {
-                self.read_chip(address, size)
+                match self.read_chip(address, size) {
+                    Some(value) => value,
+                    None => return (0, NO_ANSWER),
+                }
             };
             let bytes = size.bytes() as u32;
             let words = u64::from(bytes.div_ceil(4));
@@ -477,7 +515,8 @@ impl<P: Parts> Bus<P> {
     /// Writes, and gives how many cycles pass until the next access can begin. `value` is the whole register.
     pub(crate) fn write(&mut self, at: u64, address: u32, size: Size, value: u64) -> u32 {
         if let Some(probe) = &mut self.probe {
-            probe.note(at, address, size.bytes() as u8, true, value);
+            let chip = self.rcp.devices.bank.chips.target(address, true);
+            probe.note(at, address, size.bytes() as u8, true, value, chip);
         }
         let start = self.arrive(at);
         if address >= 0x0400_0000 {
@@ -504,7 +543,8 @@ impl<P: Parts> Bus<P> {
     /// other stores. No page has this case. A repeated write repeats the word.
     pub(crate) fn write_masked(&mut self, at: u64, address: u32, value: u64, mask: u8) -> u32 {
         if let Some(probe) = &mut self.probe {
-            probe.note(at, address, mask.count_ones() as u8, true, value & u64::from(mask));
+            let chip = self.rcp.devices.bank.chips.target(address, true);
+            probe.note(at, address, mask.count_ones() as u8, true, value & u64::from(mask), chip);
         }
         let start = self.arrive(at);
         let second = mask & 0xF0 == 0;
@@ -531,11 +571,12 @@ impl<P: Parts> Bus<P> {
     }
 
     /// Fills a line of a cache: 4 words for data, until the first two are there, or 8 for instructions, until all are.
-    /// **Only the memory answers this,** and not its registers (a guess for these).
+    /// Only the memory answers this, and its registers by the guess in [`crate::Guesses`].
     pub(crate) fn read_line(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
         let cycles = self.read_line_inner(at, address, line);
         if let Some(probe) = &mut self.probe {
-            probe.note(at, address, line.len() as u8 * 4, false, fold(line));
+            let chip = self.rcp.devices.bank.chips.target(address, false);
+            probe.note(at, address, line.len() as u8 * 4, false, fold(line), chip);
         }
         if cycles == NO_ANSWER {
             self.rcp.activity.no_answer(address);
@@ -545,6 +586,13 @@ impl<P: Parts> Bus<P> {
 
     fn read_line_inner(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
         let start = self.arrive(at);
+        if (MEMORY_END..0x0400_0000).contains(&address) && !self.guesses.register_lines_hang {
+            line.fill(0);
+            let Some(word) = self.read_chip(address, Size::Word) else { return NO_ANSWER };
+            line[0] = word as u32;
+            let words = if line.len() > 4 { 8 } else { 2 };
+            return self.read_time(at, start, address, 4, words);
+        }
         if address >= MEMORY_END {
             return NO_ANSWER;
         }
@@ -562,7 +610,8 @@ impl<P: Parts> Bus<P> {
     /// Writes back a line of the data cache. **Outside of the memory, it is lost,** as other writes that nothing answers.
     pub(crate) fn write_line(&mut self, at: u64, address: u32, line: &[u32; 4]) -> u32 {
         if let Some(probe) = &mut self.probe {
-            probe.note(at, address, 16, true, fold(line));
+            let chip = self.rcp.devices.bank.chips.target(address, true);
+            probe.note(at, address, 16, true, fold(line), chip);
         }
         let start = self.arrive(at);
         if address >= MEMORY_END {

@@ -132,6 +132,42 @@ pub fn set_up_memory() -> Vec<u32> {
     words
 }
 
+/// **What the probe showed a cartridge's own boot code doing first, and then reads of the first chip's first register.** The device accesses are
+/// those that the developer program printed, by address only. The values written are ours: RI_SELECT's are those that n64brew's RDRAM
+/// Interface page gives for the boot code, and the rest are 0 or the page's usual ones. Then the processor reads `03F00000` without the cache,
+/// in upper mode, and as a line of its data cache. It stores what it read at DMEM's F00h, F04h and F08h, and ends the boot.
+pub fn rdram_registers_first() -> Vec<u32> {
+    const RI: u32 = 0xA470_0000;
+    const MI_MODE: u32 = 0xA430_0000;
+    let mut words = [&set(T0, RI + 0x0C)[..], &[lw(T1, 0, T0)]].concat();
+    for (register, value) in [(0x04, 0x40), (0x08, 0), (0x0C, 0x14), (0x00, 0), (0x00, 0x0E)] {
+        words.extend(store(RI + register, value));
+    }
+    words.extend(store(MI_MODE, 0x10F));
+    words.extend([&set(T0, 0xA430_0004)[..], &[lw(T1, 0, T0)]].concat());
+    words.extend(store(MI_MODE, 0x2000));
+    words.extend(store(MI_MODE, 0x1000));
+    words.extend(store(RI + 0x10, 0x6_3634));
+    words.extend([&set(T0, RI + 0x10)[..], &[lw(T1, 0, T0)]].concat());
+    // The reads, which keep what they read in T2
+    let read = |from: u32, to: u32| -> Vec<u32> {
+        [&set(T0, from)[..], &[lw(T2, 0, T0)], &set(T0, DMEM_RESULTS + to), &[sw(T2, 0, T0)]]
+            .concat()
+    };
+    words.extend(read(0xA3F0_0000, 0));
+    words.extend(store(MI_MODE, 0x2000));
+    words.extend(read(0xA3F0_0000, 4));
+    words.extend(store(MI_MODE, 0x1000));
+    // KSEG0 is cached (K0 is 3), so this load fills a line
+    words.extend([mfc0(T0, 16), ori(T0, T0, 3), mtc0(T0, 16)]);
+    words.extend(read(0x83F0_0000, 8));
+    words.extend(end_boot());
+    words
+}
+
+/// Where [`rdram_registers_first`] keeps what it read.
+pub const DMEM_RESULTS: u32 = 0xA400_0F00;
+
 /// What the RSP does in [`rsp_rounds`]: it adds up the first 256 bytes of DMEM, puts the sum at 800h, and stops with an interrupt.
 const RSP_SUM: [u32; 9] = [
     addiu(T0, ZERO, 0),

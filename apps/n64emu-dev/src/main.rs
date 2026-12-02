@@ -4,7 +4,8 @@
 //! n64emu-dev [options] GAME
 //! ```
 //!
-//! `GAME` is a file, `-` for standard input, or `program:NAME` for one of the core's own test programs (`end-boot`, `rsp-rounds`).
+//! `GAME` is a file, `-` for standard input, or `program:NAME` for one of the core's own test programs (`end-boot`, `rsp-rounds`,
+//! `rdram-registers`).
 //!
 //! | Option | What it does |
 //! |---|---|
@@ -13,7 +14,10 @@
 //! | `--region R`, `--memory M`, `--save S`, `--cic C` | the settings of the same names, by the ids of their values |
 //! | `--unknown-register N=VALUE` | a value for a processor register at the start of the boot code that no source gives. It is for the search of what it has to be, and never a setting for players |
 //! | `--hashes` | prints the hashes of the memory, the sound and the state after each frame |
-//! | `--accesses N` | prints the first N accesses of the processor to devices and the PIF before the game ends its boot: the time, the address, the size, and whether it is a write |
+//! | `--accesses N` | prints the first N accesses of the processor before the game ends its boot, to devices, the PIF and RDRAM's registers: the time, the address, the size, whether it is a write, and for RDRAM which chip the model chose (`chip 0`, `chip all`, `chip none`) |
+//! | `--accesses-memory` | the same list also has the accesses to RDRAM itself |
+//! | `--registers-without-chip zero\|hang` | what a read of an RDRAM chip's register gives that no chip answers. `zero` is the default, from what the pages make likelier |
+//! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size) |
@@ -31,8 +35,8 @@ use std::{
 };
 
 use n64emu_core::{
-    Console, Options, Pad, Probe, SETTINGS, StartError,
-    programs::{end_boot, file, rsp_rounds},
+    Chip, Console, Options, Pad, Probe, SETTINGS, StartError,
+    programs::{end_boot, file, rdram_registers_first, rsp_rounds},
 };
 
 const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];
@@ -48,6 +52,7 @@ struct Run {
     registers: bool,
     rsp_counts: bool,
     each_rsp_step: bool,
+    accesses_memory: bool,
 }
 
 fn usage() -> String {
@@ -60,7 +65,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds\n  --frames N  --seconds S  --hashes  --accesses N  --registers  --rsp-counts  --each-rsp-step\n  --unknown-register N=VALUE\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang\n  --unknown-register N=VALUE\n{}",
         settings.join("\n")
     )
 }
@@ -84,6 +89,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         registers: false,
         rsp_counts: false,
         each_rsp_step: false,
+        accesses_memory: false,
     };
     let mut at = 0;
     let value = |at: &mut usize, name: &str| {
@@ -99,6 +105,23 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--registers" => run.registers = true,
             "--rsp-counts" => run.rsp_counts = true,
             "--each-rsp-step" => run.each_rsp_step = true,
+            "--accesses-memory" => run.accesses_memory = true,
+            "--registers-without-chip" => {
+                let hang = match value(&mut at, argument)?.as_str() {
+                    "zero" => false,
+                    "hang" => true,
+                    other => return Err(format!("zero or hang, not {other}")),
+                };
+                run.options.guesses.registers_without_chip_hang = hang;
+            }
+            "--register-lines" => {
+                let hang = match value(&mut at, argument)?.as_str() {
+                    "answer" => false,
+                    "hang" => true,
+                    other => return Err(format!("answer or hang, not {other}")),
+                };
+                run.options.guesses.register_lines_hang = hang;
+            }
             "--accesses" => run.accesses = number(&value(&mut at, argument)?)? as usize,
             "--unknown-register" => {
                 let given = value(&mut at, argument)?;
@@ -136,6 +159,7 @@ fn read_game(name: &str) -> Result<Vec<u8>, String> {
         }
         "program:end-boot" => Ok(file(&end_boot())),
         "program:rsp-rounds" => Ok(file(&rsp_rounds())),
+        "program:rdram-registers" => Ok(file(&rdram_registers_first())),
         _ => std::fs::read(name).map_err(|why| format!("{name}: {why}")),
     }
 }
@@ -251,7 +275,8 @@ fn main() -> ExitCode {
     console.count_rsp(run.rsp_counts);
     console.stop_for_each_rsp_step(run.each_rsp_step);
     if run.accesses > 0 {
-        console.probe(Some(Probe { room: run.accesses, ..Probe::default() }));
+        let memory = run.accesses_memory;
+        console.probe(Some(Probe { room: run.accesses, memory, ..Probe::default() }));
     }
     let limit = Duration::from_secs(run.seconds);
     let began = Instant::now();
@@ -311,8 +336,14 @@ fn main() -> ExitCode {
 fn print_accesses(probe: &Probe) {
     for access in &probe.accesses {
         let kind = if access.write { "write" } else { "read" };
+        let chip = match access.chip {
+            Chip::NotRdram => String::new(),
+            Chip::Nobody => " chip none".into(),
+            Chip::All => " chip all".into(),
+            Chip::One(chip) => format!(" chip {chip}"),
+        };
         println!(
-            "access cycle {} address {:#010x} bytes {} {kind}",
+            "access cycle {} address {:#010x} bytes {} {kind}{chip}",
             access.at, access.address, access.bytes
         );
     }

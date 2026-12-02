@@ -146,7 +146,7 @@ impl PiSettings {
 }
 
 /// **Everything at the start of IPL3 that no source gives, in one place.** It is fixed, so that each start is the same.
-/// The default is 0 for all of it, which is a guess. Other values can be tried here.
+/// The default is 0 for all of it but the stack pointer ([`STACK`]), which is a guess. Other values can be tried here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unknown {
     /// The processor's registers. Those that are known are not taken from here ([`Begin::known`]).
@@ -159,9 +159,17 @@ pub struct Unknown {
     pub pif_ram: [u8; 64],
 }
 
+/// **The stack pointer (register 29) at the start of IPL3: a guess, `A4001FF0`, near the end of IMEM.** No source gives it. The only evidence:
+/// one game's own boot code (Super Mario 64, USA) uses it at its 12th access. With 0, the access misses the TLB and the processor goes to the
+/// vector at `1FC00200`. With `A4000FF0`, `A4001FF0` and `A4001FFC`, it goes on, so any value in DMEM or IMEM did for that game. The developer program
+/// found this on the owner's file (`--registers` and `--unknown-register`), by addresses and counts only.
+pub const STACK: u64 = 0xFFFF_FFFF_A400_1FF0;
+
 impl Default for Unknown {
     fn default() -> Self {
-        Self { registers: [0; 32], dmem: [0; 64], imem: [0; 4096], pif_ram: [0; 64] }
+        let mut registers = [0; 32];
+        registers[29] = STACK;
+        Self { registers, dmem: [0; 64], imem: [0; 4096], pif_ram: [0; 64] }
     }
 }
 

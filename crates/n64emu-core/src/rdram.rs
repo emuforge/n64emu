@@ -51,7 +51,7 @@ const ENOUGH: u32 = 12;
 
 /// One chip.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Chip {
+struct Device {
     /// DeviceId, as it is written.
     id: u32,
     delay: u32,
@@ -60,9 +60,9 @@ struct Chip {
     ras_interval: u32,
     address_select: u32,
 }
-state_struct!(Chip { id, delay, mode, ref_row, ras_interval, address_select });
+state_struct!(Device { id, delay, mode, ref_row, ras_interval, address_select });
 
-impl Default for Chip {
+impl Default for Device {
     fn default() -> Self {
         Self {
             id: 0,
@@ -95,7 +95,7 @@ fn spread(current: u32) -> u32 {
         | (current >> 5 & 1) << 23
 }
 
-impl Chip {
+impl Device {
     fn enabled(&self) -> bool {
         self.mode & 1 << 25 != 0
     }
@@ -159,7 +159,7 @@ impl Chip {
 /// All chips, in the order in which they are connected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Chips {
-    chips: Vec<Chip>,
+    chips: Vec<Device>,
     /// Which chip answers in each 2 MiB. It follows from the registers.
     places: [u8; PLACES],
     /// Whether what is read from each chip is right. So does this.
@@ -172,7 +172,7 @@ impl Chips {
     /// As they are when the console is turned on: no chip answers but to what sets it up.
     pub(crate) fn new(size: u32) -> Self {
         let mut new = Self {
-            chips: vec![Chip::default(); (size >> CHIP_BITS) as usize],
+            chips: vec![Device::default(); (size >> CHIP_BITS) as usize],
             places: [NONE; PLACES],
             readable: [false; 4],
             straight: false,
@@ -230,6 +230,33 @@ impl Chips {
     /// The number of the register that an address has. They repeat, but for Row, which takes the upper half.
     fn register(address: u32) -> u32 {
         if address & 0x200 != 0 { 128 } else { address >> 2 & 0xF }
+    }
+
+    /// Which chip an access is for, for a developer's probe, by the same rules as the accesses. The chips' state is as it was before.
+    pub(crate) fn target(&self, address: u32, write: bool) -> crate::Chip {
+        use crate::Chip;
+        let one = |at: usize| Chip::One(at as u8);
+        if address < 0x03F0_0000 {
+            let found = self.find(address);
+            return found.map_or(Chip::Nobody, |(place, _)| one((place >> CHIP_BITS) as usize));
+        }
+        if address >= 0x0400_0000 {
+            return Chip::NotRdram;
+        }
+        if write && address & 0x8_0000 != 0 {
+            return Chip::All;
+        }
+        let place = address >> 10 & 0x1FF;
+        let here = |chip: &Device| chip.place() >> 1 == place >> 1;
+        let found = if write {
+            // As in `write`: the first one at the place, among those up to the first that is off
+            let off = self.chips.iter().position(|chip| !chip.enabled());
+            let reached = off.map_or(self.chips.len(), |off| off + 1);
+            self.chips[..reached].iter().position(here)
+        } else {
+            self.chips.iter().position(|chip| chip.enabled() && here(chip))
+        };
+        found.map_or(Chip::Nobody, one)
     }
 
     /// Reads a register. It is the first four bytes of the eight that the RI takes.

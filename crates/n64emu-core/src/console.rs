@@ -36,6 +36,8 @@ pub struct Options {
     pub graphics: Graphics,
     /// **For developers, and never a setting for players:** what the console has when the game's boot code begins, where no source says it.
     pub unknown: Unknown,
+    /// **For developers, and never a setting for players:** which way the console goes where no source says it.
+    pub guesses: Guesses,
 }
 
 impl Default for Options {
@@ -48,6 +50,7 @@ impl Default for Options {
             paks: [const { None }; 4],
             graphics: Graphics::default(),
             unknown: Unknown::default(),
+            guesses: Guesses::default(),
         }
     }
 }
@@ -68,6 +71,25 @@ impl Options {
     /// How many bytes of memory it has.
     pub(crate) fn memory(&self) -> u32 {
         [8 << 20, 4 << 20][self.value(MEMORY)]
+    }
+}
+
+/// **For developers, and never a setting for players:** the way chosen for things that no source says, where one could make a game hang. The
+/// defaults are those that the sources make likelier (`timing.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Guesses {
+    /// A read of an RDRAM chip's register that no chip answers never gets an answer, and is not 0.
+    pub registers_without_chip_hang: bool,
+    /// A read of a cache line in the range of RDRAM's registers never gets an answer.
+    pub register_lines_hang: bool,
+}
+
+impl Default for Guesses {
+    fn default() -> Self {
+        Self {
+            registers_without_chip_hang: crate::timing::REGISTERS_WITHOUT_CHIP_HANG,
+            register_lines_hang: crate::timing::REGISTER_LINES_HANG,
+        }
     }
 }
 
@@ -154,12 +176,9 @@ impl Console {
     /// Why it cannot be started. When it is [`StartError::Save`], the saves have to be left as they are.
     pub fn new(game: &[u8], options: &Options) -> Result<Self, StartError> {
         let joined::Start { set, cic, by, kept } = joined::start(game, options)?;
-        let mut new = Self {
-            machine: Machine::new(set),
-            cic: (cic, by),
-            kept_cic: kept,
-            paks: options.paks.clone(),
-        };
+        let mut machine = Machine::new(set);
+        machine.bus.guesses = options.guesses;
+        let mut new = Self { machine, cic: (cic, by), kept_cic: kept, paks: options.paks.clone() };
         new.plug(0, true);
         // All paks are looked at first, so that a bad one is not found after something has run
         for (port, data) in options.paks.iter().enumerate() {

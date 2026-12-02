@@ -171,7 +171,9 @@ fn the_boot_code_begins_where_it_was_copied_to_with_the_flags_and_the_seed() {
                     _ => Known::No,
                 };
                 assert!((0..32).all(|n| begin.known[n] == known(n)));
-                assert!((0..32).all(|n| (19..23).contains(&n) || begin.registers[n] == 0));
+                // What is not known is 0 by default, but for the stack pointer, which is a guess of its own
+                let default = |n| if n == 29 { n64_pif::boot::STACK } else { 0 };
+                assert!((0..32).all(|n| (19..23).contains(&n) || begin.registers[n] == default(n)));
             }
         }
     }

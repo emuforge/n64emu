@@ -276,8 +276,13 @@ memory and starts the game.
 **libdragon does not say where any of this is from. It shows what its own IPL3 expects, and not what the console does.** `Begin::known` says for each
 register whether its value is only known from there. Only r0 is certain.
 
-**These are gaps,** and all of them are in one place, `boot::Unknown`. They are fixed values, 0 by default, so that each start is the same and
+**These are gaps,** and all of them are in one place, `boot::Unknown`. They are fixed values, 0 by default but for one, so that each start is the same and
 other values can be tried:
+
+- **The stack pointer (r29) is `A4001FF0` by default, near the end of IMEM: a guess** (`boot::STACK`). No source gives it. The only evidence is one
+  game's own boot code (Super Mario 64, USA), which uses it at its 12th access. With 0, that access misses the TLB and the processor goes to the
+  vector at `1FC00200`. With `A4000FF0`, `A4001FF0` and `A4001FFC`, it goes on, so any value in DMEM or IMEM did for that game. The developer
+  program found this on the owner's file, by addresses and counts only.
 
 - s7, which has a version. libdragon's IPL3 uses it, but does not say its value.
 - All other registers.
