@@ -585,8 +585,26 @@ impl Rdp {
     /// "between" is the time between batches in one submission, which is nearly none.
     #[must_use]
     pub fn pass_times(&self) -> Vec<(String, f64, u64)> {
-        let times = self.renderer.gpu().pass_times().unwrap_or_default();
-        times.into_iter().map(|(name, (ns, count))| (name.to_string(), ns / 1e6, count)).collect()
+        let Some(times) = self.renderer.gpu().pass_times() else { return Vec::new() };
+        let mut out: Vec<(String, f64, u64)> = times
+            .passes
+            .into_iter()
+            .map(|(name, (ns, count))| (name.to_string(), ns / 1e6, count))
+            .collect();
+        let timeline = match (times.first, times.last_end) {
+            (Some(first), Some(end)) => {
+                end.wrapping_sub(first) as f64 * self.renderer.gpu().timestamp_period() / 1e6
+            }
+            _ => 0.0,
+        };
+        out.extend([
+            ("=submissions".to_string(), times.span / 1e6, times.submissions),
+            ("=dispatches".to_string(), 0.0, times.dispatches),
+            ("=copies".to_string(), 0.0, times.copies),
+            ("=idle_between".to_string(), times.idle / 1e6, times.submissions.saturating_sub(1)),
+            ("=timeline".to_string(), timeline, 1),
+        ]);
+        out
     }
 
     /// **For developers:** how often this process waited for the GPU since this [`Rdp`] was made, and why. It is in no state.

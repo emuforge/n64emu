@@ -256,8 +256,22 @@ struct Inner {
     times: Mutex<Option<PassTimes>>,
 }
 
-/// The GPU's time in each pass, by name: nanoseconds and how often.
-pub(crate) type PassTimes = std::collections::BTreeMap<&'static str, (f64, u64)>;
+/// The GPU's time in each pass, by name (nanoseconds and how often), and of whole submissions.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PassTimes {
+    pub(crate) passes: std::collections::BTreeMap<&'static str, (f64, u64)>,
+    /// Submissions, and the GPU's time from the start of each to its end, in nanoseconds.
+    pub(crate) submissions: u64,
+    pub(crate) span: f64,
+    /// Dispatches and copies in them.
+    pub(crate) dispatches: u64,
+    pub(crate) copies: u64,
+    /// Nanoseconds between the end of one submission and the start of the next, which the GPU did not spend on them.
+    pub(crate) idle: f64,
+    /// The first timestamp and the last end, for the time from the first submission to the last.
+    pub(crate) first: Option<u64>,
+    pub(crate) last_end: Option<u64>,
+}
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -364,12 +378,17 @@ impl Gpu {
     /// **For developers:** starts or stops measuring the GPU's time in each pass. Measuring changes no result.
     pub(crate) fn time_passes(&self, on: bool) {
         let mut times = self.0.times.lock().unwrap_or_else(PoisonError::into_inner);
-        *times = (on && self.0.timestamp_period.is_some()).then(PassTimes::new);
+        *times = (on && self.0.timestamp_period.is_some()).then(PassTimes::default);
     }
 
     /// What was measured so far, or `None`.
     pub(crate) fn pass_times(&self) -> Option<PassTimes> {
         self.0.times.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Nanoseconds for each step of a timestamp, or 0 without them.
+    pub(crate) fn timestamp_period(&self) -> f64 {
+        self.0.timestamp_period.unwrap_or(0.0)
     }
 
     fn measuring(&self) -> bool {
@@ -665,6 +684,9 @@ struct Used {
     /// Timestamps, when passes are measured: the pool and the name of each one after the first. A name is the pass before it.
     queries: vk::QueryPool,
     labels: Vec<&'static str>,
+    /// Dispatches and copies that were recorded.
+    dispatches: u32,
+    copies: u32,
 }
 
 impl Used {
@@ -692,10 +714,20 @@ impl Used {
         let Some(times) = times.as_mut() else { return };
         for (i, label) in self.labels.iter().enumerate().skip(1) {
             let ns = stamps[i].wrapping_sub(stamps[i - 1]) as f64 * period;
-            let entry = times.entry(label).or_insert((0.0, 0));
+            let entry = times.passes.entry(label).or_insert((0.0, 0));
             entry.0 += ns;
             entry.1 += 1;
         }
+        let (start, end) = (stamps[0], stamps[count - 1]);
+        times.submissions += 1;
+        times.span += end.wrapping_sub(start) as f64 * period;
+        times.dispatches += u64::from(self.dispatches);
+        times.copies += u64::from(self.copies);
+        if let Some(last) = times.last_end {
+            times.idle += (start.saturating_sub(last)) as f64 * period;
+        }
+        times.first.get_or_insert(start);
+        times.last_end = Some(end);
     }
 }
 
@@ -759,6 +791,8 @@ impl Recorder {
             running: false,
             queries: vk::QueryPool::null(),
             labels: Vec::new(),
+            dispatches: 0,
+            copies: 0,
         };
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::TRANSIENT)
@@ -784,7 +818,9 @@ impl Recorder {
                 .map_err(|e| error("beginning a command buffer", e))?;
             commands
         };
-        Ok(Recorder { used, commands, sets_left: 0, pools_begun: 0 })
+        let mut recorder = Recorder { used, commands, sets_left: 0, pools_begun: 0 };
+        recorder.mark("start");
+        Ok(recorder)
     }
 
     /// A recorder with the objects of a finished submission, which were emptied.
@@ -796,7 +832,9 @@ impl Recorder {
         // only this recorder uses it.
         unsafe { used.gpu.0.device.begin_command_buffer(commands, &begin) }
             .map_err(|e| error("beginning a command buffer", e))?;
-        Ok(Recorder { used, commands, sets_left: 0, pools_begun: 0 })
+        let mut recorder = Recorder { used, commands, sets_left: 0, pools_begun: 0 };
+        recorder.mark("start");
+        Ok(recorder)
     }
 
     /// **For developers:** marks the end of a pass by its name, when passes are measured. The first mark of a recorder starts the clock.
@@ -870,6 +908,7 @@ impl Recorder {
             .src_offset(from_start as u64)
             .dst_offset(to_start as u64)
             .size(length as u64)];
+        self.used.copies += 1;
         // SAFETY: both buffers are this device's and are kept, they are not the same, and both ranges are inside of them.
         unsafe {
             self.used.gpu.0.device.cmd_copy_buffer(self.commands, from.buffer, to.buffer, &region)
@@ -1030,6 +1069,7 @@ impl Recorder {
                     push,
                 );
             }
+            self.used.dispatches += 1;
             match groups {
                 Groups::Direct([x, y, z]) => d.cmd_dispatch(self.commands, x, y, z),
                 Groups::Indirect(buffer, start) => {
@@ -1044,6 +1084,7 @@ impl Recorder {
     pub(crate) fn submit(mut self) -> Result<Submitted, Error> {
         self.barrier();
         self.barrier_to(vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
+        self.mark("rest");
         let gpu = self.used.gpu.clone();
         let commands = [self.commands];
         let info = [vk::SubmitInfo::default().command_buffers(&commands)];
@@ -1091,6 +1132,7 @@ impl Submitted {
         }
         used.pipelines.clear();
         used.labels.clear();
+        (used.dispatches, used.copies) = (0, 0);
         // SAFETY: the GPU is done with all that was recorded (the fence was waited for), so the pools, the fence and the query pool can be
         // reset or destroyed. Only this process has them. Sets from the descriptor pools are not used after this.
         let reset = unsafe {

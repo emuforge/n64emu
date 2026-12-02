@@ -86,6 +86,11 @@ the divot filter takes out single pixels that stand out, and at last it is scale
 - **Registers that a game changes from line to line are missing.** A whole picture has the registers that it was given. A game that moves or
   scales single lines this way would show them all alike.
 
+- **The GPU's time, measured on 2026-12-02** (Arc A750, 900 frames at 60 a second, late pictures, `n64emu-dev --pace 60 --gpu-times`):
+  Super Mario 64 0.83 ms a frame (1.8 submissions and 16 dispatches a frame), GoldenEye 007 1.98 ms (2.5 submissions, 33 dispatches).
+  The kernel's own count for the process (`drm-engine-render` in `/proc/PID/fdinfo`, which GPU monitors read) agrees within about 3 %,
+  so its render engine is busy 6 % and 12 % of the time. The VI's six passes take about 0.3 ms of it.
+
 ## The same bytes each time
 
 - Nothing depends on how long the GPU takes or when a shader was compiled. **Each shader is compiled before it is used,** and nothing else is drawn in
