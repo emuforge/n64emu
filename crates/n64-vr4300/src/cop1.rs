@@ -6,7 +6,7 @@ use crate::instruction::{self, Instruction};
 use crate::processor::{Exception, Halt, Outcome, Vr4300};
 use crate::timing::{self, Operand};
 
-/// FCR0: implementation 0Ah and revision 0. **Measured on one console, the owner's** (US, NTSC: n64-bench/console/m1-2026-12-01.txt, read by
+/// FCR0: implementation 0Ah and revision 0. **Measured on one console, the owner's** (US, NTSC: record `m1-2026-12-01`, read by
 /// our program `tools/console/m1.c`); other consoles may have others. Its implementation is not PRId's 0Bh.
 pub const IMPLEMENTATION: u32 = 0x0A00;
 

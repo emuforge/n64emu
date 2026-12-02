@@ -664,7 +664,7 @@ fn a_32_bit_integer_is_in_range_after_rounding_or_left_to_software() {
     assert_eq!(cvt_w_s(s(-2_147_483_904.0), zero).flags, E);
 }
 
-/// The pages of the conversions. -2^53 gives E, as on one console, the owner's (n64-bench/console/m2-2026-12-01.txt).
+/// The pages of the conversions. -2^53 gives E, as on one console, the owner's (record `m2-2026-12-01`).
 #[test]
 fn a_64_bit_integer_is_less_than_2_to_the_53_in_size_or_is_left_to_software() {
     let limit = 1i64 << 53;

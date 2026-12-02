@@ -10,7 +10,7 @@ pub(crate) const WORD: core::ops::RangeInclusive<i64> = i32::MIN as i64..=i32::M
 ///
 /// The instructions' pages say that the conversion is left to software "if any of bits 53 to 62 of the
 /// result" is 1. Each negative result would have them, so they are read as being about the size. **-2^53 was
-/// measured** on one console, the owner's (n64-bench/console/m2-2026-12-01.txt, our program `tools/console/m2.c`):
+/// measured** on one console, the owner's (record `m2-2026-12-01`, our program `tools/console/m2.c`):
 /// CVT.L.D of it gives E. Reading them as "bits 63 to 53 all the same", as 7.5.2 explains the same sentence for
 /// the other direction, would have converted it.
 pub(crate) const LONG: core::ops::RangeInclusive<i64> = 1 - (1 << 53)..=(1 << 53) - 1;

@@ -189,7 +189,7 @@ pub const STACK: u64 = 0xFFFF_FFFF_A400_1FF0;
 pub const T3: u64 = ENTRY;
 
 /// **Status (COP0 register 12) at the start of IPL3: `34000000h`, CU0, CU1 and FR set, and all else clear (BEV and ERL too).** It is what
-/// our own program 2 (`tools/console/m2.c`) read at its own start on one console, the owner's (n64-bench/console/m2-2026-12-01.txt), after
+/// our own program 2 (`tools/console/m2.c`) read at its own start on one console, the owner's (record `m2-2026-12-01`), after
 /// libdragon's IPL3 (release r10). **That the IPL3 found the same is a guess:** in n64emu, that IPL3 changes no bit of Status from its start
 /// to our program's, with this value and with the others that were tried, so it would have had to take another way on the console. Program 1
 /// (`tools/console/m1.c`) showed before that CU1 has to be set: without it, that IPL3 takes Coprocessor Unusable at its first instruction of

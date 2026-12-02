@@ -241,7 +241,7 @@ fn the_ninth_bits_are_read_and_written_in_ebus_mode() {
     assert_eq!(values[9], 0x5);
 }
 
-/// As on the owner's console (n64-bench/console/m2-2026-12-01.txt, group 4), and with 16 bits whose two bytes differ, which it did not have.
+/// As on the owner's console (record `m2-2026-12-01`, group 4), and with 16 bits whose two bytes differ, which it did not have.
 #[test]
 fn a_write_gives_each_byte_that_it_stores_bit_0_of_the_second_byte_of_its_16_bits() {
     let (on, off) =

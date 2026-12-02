@@ -167,7 +167,7 @@ fn the_control_registers_keep_their_bits() {
     assert_eq!(rig.cpu.register(2), 0x0180_007F);
 }
 
-/// PRId and FCR0 as they were read on one console, the owner's (n64-bench/console/m1-2026-12-01.txt), with MFC0 and CFC1.
+/// PRId and FCR0 as they were read on one console, the owner's (record `m1-2026-12-01`), with MFC0 and CFC1.
 #[test]
 fn prid_and_fcr0_are_those_of_the_console_that_was_measured() {
     let words = [mfc0(2, register::PRID), cop(1, 2, 3, 0), NOP];

@@ -89,7 +89,7 @@ impl Mi {
         match register {
             0 => {
                 // **Only a write that sets the repeat mode changes its count.** n64brew's table has the count as written by every write. Our
-                // program 2 on the owner's console (n64-bench/console/m2-2026-12-01.txt) read 0Fh after writing only 400h and 200h, which is
+                // program 2 on the owner's console (record `m2-2026-12-01`) read 0Fh after writing only 400h and 200h, which is
                 // what the boot code had left, and n64emu reads the same with this rule.
                 if value & 1 << 8 != 0 {
                     self.count = (value & 0x7F) as u8;
@@ -166,7 +166,7 @@ mod tests {
         assert!(!mi.has(Interrupt::Dp));
     }
 
-    /// As on the owner's console (n64-bench/console/m2-2026-12-01.txt)
+    /// As on the owner's console (record `m2-2026-12-01`)
     #[test]
     fn only_a_write_that_sets_the_repeat_mode_changes_its_count() {
         let mut mi = Mi::default();

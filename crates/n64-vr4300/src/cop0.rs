@@ -68,7 +68,7 @@ pub mod register {
 }
 
 /// PRId: the processor is a VR4300 (5.4.5), implementation 0Bh and revision 10h. **The revision was measured on one console, the owner's**
-/// (US, NTSC: n64-bench/console/m1-2026-12-01.txt, read by our program `tools/console/m1.c`); other consoles may have others.
+/// (US, NTSC: record `m1-2026-12-01`, read by our program `tools/console/m1.c`); other consoles may have others.
 pub const PRID: u32 = 0x0B10;
 
 /// The bits of Config that never change: EC, which says that PClock is 1.5 times MasterClock (as they are in this

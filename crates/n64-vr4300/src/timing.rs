@@ -81,7 +81,7 @@ pub const REFILL: u64 = 3;
 pub const RETURN: u64 = 2;
 
 /// How many instructions after MTC0 and DMTC0 still see the old value: none. **Measured for Count on one console, the owner's**
-/// (n64-bench/console/m2-2026-12-01.txt, our program `tools/console/m2.c`): MFC0 right after MTC0 to Count read the new value. CP0's
+/// (record `m2-2026-12-01`, our program `tools/console/m2.c`): MFC0 right after MTC0 to Count read the new value. CP0's
 /// registers are written in WB and read in DC (4.6.9), which is the same cycle for the next instruction, and the write comes first. **That the
 /// other registers are the same is a guess.** Chapter 19 says that MFC0 may not be the next one, as it has to be right for other processors
 /// too.
