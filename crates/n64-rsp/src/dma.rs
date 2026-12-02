@@ -110,8 +110,8 @@ impl Dma {
     }
 }
 
-/// How many RCP cycles a row of this many bytes takes when nothing else uses RDRAM, as in the base:
-/// 8 bytes in each cycle. [`Bus::dma_time`] can use it.
+/// How many RCP cycles a row of this many bytes takes in the base, without contention: 8 bytes in each cycle. **The console uses
+/// its own model in its place** in [`Bus::dma_time`]. Tests use this one.
 ///
 /// **This is all of the time of a row.** The base has no more time for starting a transfer, or between
 /// two rows or transfers, and neither the RSP nor this function adds any. Whether the console has such a gap is not known.

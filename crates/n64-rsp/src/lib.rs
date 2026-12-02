@@ -33,6 +33,31 @@
 //! - DMEM, IMEM, the semaphore and the program counter are not in it. Others can only see those with an access, which runs up to its time first.
 //!   [`Bus::write_dpc`] has DMEM as it is at that time.
 //!
+//! **`next_signal(&self) -> Option<u64>`: the first time at which `run_to` could call [`Bus::set_interrupt`] or [`Bus::write_dpc`].**
+//! It can be too early, and never too late, and is always later than the last call. Each call can change it, so ask again after each.
+//! It reaches as far as the program in IMEM allows: [`Rsp::next_signal`] says how. `None` is never, until the processor writes something.
+//!
+//! # What the console may rely on, when it lets the RSP get behind
+//!
+//! **Between two calls of `run_to`, nothing about the RSP can be seen but through `read` and `write`, if the console calls `run_to(at)` before
+//! both.** The RSP does nothing by itself: all that it does happens in `run_to`. Its calls of [`Bus`] then have times in the past. So this
+//! only works if the console also runs it up to the time before anything else that the RSP could see or change, as below. Then only
+//! `set_interrupt` and `write_dpc` have to stop the processor, and `next_signal` says when.
+//!
+//! What has to come after `run_to(at)`, as the RSP could have done it before `at`, or could see it:
+//! - **Anything that uses RDRAM:** the processor, the RDP, and every DMA, also those of PI and SI. `dma_read` and `dma_write` are at a row's end, and
+//!   `dma_time` is at its start, so the record of who uses RDRAM has to be in time order too.
+//! - **Anything that changes what `read_dpc` gives,** as the RSP reads the RDP's registers at its own times. If the RDP's registers move on with time
+//!   (as a running RDP does), `read_dpc` has to give them as they are at its `at`, and not as they are when it is called.
+//! - **The RDP reading commands from DMEM** after `write_dpc`. The `dmem` that `write_dpc` gets is only DMEM at that time. If the RDP reads it later,
+//!   the RSP has to be run up to that time first, and then [`Rsp::dmem`] is right.
+//! - **The processor's accesses** to the RSP, and also to the RDP's registers and to MI, where the interrupt is.
+//! - **Savestates, a reset, and the end of a frame** that is hashed or shown. A state saved without `run_to` is right, but it is from the RSP's own
+//!   time, and [`Rsp::fits`] refuses it. A reset without it loses what the RSP would have done.
+//! - **A debugger or a tool** that looks at [`Rsp`]'s fields.
+//!
+//! **Nothing else could be a problem here.** The RSP has no clock or interrupt of its own that the console has to take, and halting it is an access.
+//!
 //! **`run_to_counted(at, bus, &mut counts)`** is for developers. It does the same as `run_to`, and also counts how often the
 //! console would have to stop, with `next_event` and with a bound that looks further ahead (`far_event`), which is not used. [`Counts`] says what is
 //! counted. It is no part of the state, and only costs time where it is called.
@@ -41,7 +66,7 @@
 //! section. What is found ahead is not in it, and loading forgets it. **After loading, call `fits(at)`** with the time that the state was saved at, after
 //! `run_to(at)`. If it is false, the state cannot be used. A state from the middle of a DMA's row does not call `dma_time` again.
 //!
-//! [`row_cycles`] is how many cycles a row takes when nothing else uses RDRAM. It is all of its time, and there is none between rows.
+//! [`row_cycles`] is the base's time for a row without contention. It is all of the row's time, with nothing between rows. The console uses its own model in its place.
 //!
 //! **Times do not go back:** each call has the same `at` as the one before, or a later one. A loaded state goes on from the time that it was saved at.
 //!
@@ -78,8 +103,8 @@ pub trait Bus {
     /// is written. With 0, the row takes one cycle.
     ///
     /// **It may change nothing that others can see,** but for the console's own record of who uses RDRAM. The RSP adds
-    /// nothing between rows, as in the base. Whether the console does is not known.
-    /// [`row_cycles`] gives the time when nothing else uses RDRAM.
+    /// nothing between rows, as in the base. Whether the console does is not known. [`row_cycles`] is the base's time without contention.
+    /// The console uses its own model in its place.
     ///
     /// The time that it gave is in the state, so a state from the middle of a row does not call it again.
     fn dma_time(&mut self, at: u64, address: u32, bytes: usize, write: bool) -> u32;

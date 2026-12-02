@@ -1,13 +1,14 @@
 //! Counts for developers: how often the rest of the console would have to stop for the RSP. The
 //! standard way to run it does not use any of this, and no result depends on it.
 
+use crate::cache::Kind;
 use crate::{Bus, Rsp};
 
 /// What [`Rsp::run_to_counted`] counts. It is not part of any state.
 ///
 /// A stop is when the console has run up to the time of an event, lets the RSP run up to it, and asks for
 /// the next one. `cycles / near_stops` is how far ahead [`Rsp::next_event`] is on average, and `cycles / far_stops` how
-/// far [`Rsp::far_event`] would be.
+/// far [`Rsp::far_event`] would be, and `cycles / signal_stops` how far [`Rsp::next_signal`] is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     /// The cycles that the program's steps took. Time in which only a DMA ran is not in them, but its stops are.
@@ -16,7 +17,9 @@ pub struct Counts {
     pub near_stops: u64,
     /// The stops with the shortest way through the program, as [`Rsp::far_event`] has them.
     pub far_stops: u64,
-    /// How often that had to be found again for a change of IMEM.
+    /// The stops with [`Rsp::next_signal`], which only looks for the interrupt and writes to the RDP's registers.
+    pub signal_stops: u64,
+    /// How often what is found ahead had to be found again for a change of IMEM.
     pub found: u64,
 }
 
@@ -32,7 +35,7 @@ impl Rsp {
             None
         } else {
             self.cache.look_ahead(&self.imem);
-            let quiet = self.cache.quiet(self.scalar.pc, self.scalar.next_pc);
+            let quiet = self.cache.quiet(Kind::Seen, self.scalar.pc, self.scalar.next_pc);
             (quiet != u16::MAX).then(|| self.clock.saturating_add(u64::from(quiet / 2)))
         };
         self.earlier(program)
@@ -42,11 +45,16 @@ impl Rsp {
     pub fn run_to_counted<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B, counts: &mut Counts) {
         let before = self.cache.times_found();
         let mut far = self.far_event();
+        let mut signal = self.next_signal();
         while let Some(next) = self.next_event().filter(|&next| next <= at) {
             // It can be between two steps. Then there is nothing to do, but it is a stop.
             if far.is_some_and(|far| far < next) {
                 counts.far_stops += 1;
                 far = self.far_event();
+            }
+            if signal.is_some_and(|signal| signal < next) {
+                counts.signal_stops += 1;
+                signal = self.next_signal();
             }
             let clock = self.clock;
             self.run_to(next, bus);
@@ -54,6 +62,10 @@ impl Rsp {
             if far.is_some_and(|far| far <= next) {
                 counts.far_stops += 1;
                 far = self.far_event();
+            }
+            if signal.is_some_and(|signal| signal <= next) {
+                counts.signal_stops += 1;
+                signal = self.next_signal();
             }
             counts.cycles += self.clock - clock;
         }
