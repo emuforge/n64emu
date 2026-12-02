@@ -8,9 +8,9 @@
 //!   for all others. A key where a block of a unit that was made before starts gets that unit's source again while the cache has that
 //!   block's lines with the same words, so that `n64-jit` finds the unit by its words and enters it there, instead of making another one
 //!   that overlaps it. The unit's other blocks check their own lines when they run.
-//! - **Lines are checked by their words:** each line's words get a number of this recompiler's own ([`Owners`]). When a unit is looked for,
-//!   the lines of its window are compared with the cache again before the next step of the interpreter, and get their numbers in the
-//!   processor ([`Vr4300::set_line_owner`]). A line that is written loses it, and its blocks leave with [`Stop::Changed`] until it has
+//! - **Lines are checked by their words:** each line's words get a number of this recompiler's own ([`Owners`]). When a unit is looked for, and
+//!   when one of its blocks found a line with another owner ([`FrontEnd::recheck`]), the lines of its source are compared with the cache,
+//!   and those with the same words get their numbers in the processor ([`Vr4300::set_line_owner`]). A line that is written loses it, and its blocks leave with [`Stop::Changed`] until it has
 //!   the same words again.
 //! - **The time:** compiled code writes the processor's time and count of instructions itself, as it needs them when it leaves in the
 //!   middle of a block, so [`FrontEnd::spend`] adds nothing.
@@ -55,14 +55,6 @@ impl Owners {
     }
 }
 
-/// A line that gets its owner at the next step, if the cache has its words then.
-#[derive(Clone, Copy, Debug)]
-struct Pending {
-    physical: u32,
-    words: [u32; 8],
-    owner: u64,
-}
-
 /// **For developers:** what the front end counted, besides `n64-jit`'s counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrontCounts {
@@ -83,7 +75,6 @@ pub struct FrontCounts {
 #[derive(Default)]
 pub struct Front {
     owners: Owners,
-    pending: Vec<Pending>,
     /// The sources that were made, and for each key where one of their blocks starts, those that have it.
     sources: Vec<Source>,
     /// The number of each of them.
@@ -170,6 +161,25 @@ const fn window_of(source: &Source) -> (u32, bool) {
 }
 
 impl Front {
+    /// **The lines of a source that the cache has with its words get their owners** in the processor, compared word by word.
+    fn own_lines(&mut self, state: &mut Vr4300, source: &Source) {
+        let (window, _) = window_of(source);
+        for (line, chunk) in source.words.chunks(8).enumerate() {
+            if chunk.iter().all(|&word| word == NOT_CACHED) {
+                continue;
+            }
+            let physical = window + 32 * line as u32;
+            let words: [u32; 8] = chunk.try_into().unwrap_or([0; 8]);
+            if state.cached_line(kseg0(physical), physical) == Some(&words) {
+                let owner = self.owners.of(physical, words);
+                state.set_line_owner((physical >> 5 & 511) as usize, owner);
+                self.counts.owned += 1;
+            } else {
+                self.counts.not_owned += 1;
+            }
+        }
+    }
+
     /// Keeps a source, once, for the keys where its blocks start, with the lines that each block needs, and the keys inside its blocks.
     fn remember(&mut self, plan: &Unit, source: &Source) {
         if self.known.contains_key(source) {
@@ -240,17 +250,18 @@ impl FrontEnd for Front {
                 source
             }
         };
-        // Its lines get their owners before the next step, if the cache still has them then.
-        self.pending.clear();
-        for (line, chunk) in source.words.chunks(8).enumerate() {
-            if chunk.iter().any(|&word| word != NOT_CACHED) {
-                let physical = window + 32 * line as u32;
-                let words: [u32; 8] = chunk.try_into().unwrap_or([0; 8]);
-                let owner = self.owners.of(physical, words);
-                self.pending.push(Pending { physical, words, owner });
-            }
-        }
+        self.own_lines(state, &source);
         Some(source)
+    }
+
+    /// **A block found a line with another owner:** the source's lines that the cache has with the same words get their owners again,
+    /// and the block goes on if all of its own are among them.
+    fn recheck(&mut self, state: &mut Vr4300, key: u64, source: &Source) -> bool {
+        self.own_lines(state, source);
+        let Some(&at) = self.known.get(source) else { return false };
+        let lines =
+            self.starts.get(&key).and_then(|known| known.iter().find(|(other, _)| *other == at));
+        lines.is_some_and(|(_, lines)| lines_are_cached(state, source, lines))
     }
 
     fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
@@ -342,16 +353,6 @@ impl<B: Bus> OnHost<B> for Front {
     /// ([`Vr4300::block_attend`]); if the processor has reached the end of its run then, the run of `n64-jit` ends after this
     /// ([`FrontEnd::after_step`]).
     fn interpret(&mut self, state: &mut Vr4300, host: &mut B) {
-        if !self.pending.is_empty() {
-            for line in std::mem::take(&mut self.pending) {
-                if state.cached_line(kseg0(line.physical), line.physical) == Some(&line.words) {
-                    state.set_line_owner((line.physical >> 5 & 511) as usize, line.owner);
-                    self.counts.owned += 1;
-                } else {
-                    self.counts.not_owned += 1;
-                }
-            }
-        }
         if let Some(reason) = Reason::of(state.take_exit_note()) {
             self.counts.reasons[reason as usize - 1] += 1;
             let word = state.current_word();
