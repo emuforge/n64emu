@@ -87,6 +87,19 @@ pub(crate) const SYNC_FULL: u64 = 64;
 /// For how many dots a cycle is enough when the RDP fills or copies.
 pub(crate) const FILLED_DOTS: u64 = 4;
 
+// What no page says about RDRAM's registers. A developer can choose the other way for each ([`crate::Guesses`]).
+
+/// **A read of a chip's register that no chip answers gives 0, and does not hang.** No page says it for registers. n64brew's RDRAM Interface
+/// page says it for the memory ("reads will return zero"), and its RDRAM page that a chip answers register reads only after it was given an
+/// id and turned on. That the RI does the same for both is the likelier reading.
+pub(crate) const REGISTERS_WITHOUT_CHIP_HANG: bool = false;
+
+/// **A read of a cache line in the registers' range is answered.** The Memory map says that "the RDRAM area" is the only one that answers
+/// cached accesses, in its section about the memory alone, and does not say whether it means the registers. The RI page says that the RI
+/// turns every access from 00000000 to 03FFFFFF into RDRAM's packets, which is the likelier reading. A chip's register has 32 bits, so the
+/// line has its word first and 0 after it, which is a guess.
+pub(crate) const REGISTER_LINES_HANG: bool = false;
+
 // Limits. They are choices, so that each frame ends, and say nothing about the console.
 
 /// The shortest line of the picture, in video clocks.

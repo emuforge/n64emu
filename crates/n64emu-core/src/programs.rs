@@ -1,10 +1,9 @@
 //! **Small programs of our own, for tests and the developer program.** Only a few instructions are here, by the formats of NEC's manual
 //! (chapters 16 and 17). Those for the RSP are the same ones. They are no part of what a game uses.
 //!
-//! **The addresses of the RSP's registers are from what an agent knew from its training,** as n64brew's Memory map only names their area. The
-//! tests show that the RSP's crate takes them so: SP_MEM_ADDR is 04040000, SP_DRAM_ADDR 04040004, SP_RD_LEN 04040008 (from RDRAM to DMEM),
-//! SP_STATUS 04040010 (a write: bit 0 clears the halt, 3 clears the interrupt, 8 sets the interrupt at a break), SP_DMA_BUSY 04040018, and the
-//! program counter 04080000.
+//! **The RSP's registers are from n64brew's page Reality Signal Processor/Interface:** SP_DMA_SPADDR is 04040000 (bit 12 chooses IMEM),
+//! SP_DMA_RAMADDR 04040004, SP_DMA_RDLEN 04040008 (from RDRAM to the RSP), SP_STATUS 04040010 (a write: bit 0 clears the halt, bit 3 clears the
+//! interrupt, bit 8 sets the interrupt at a BREAK; a read: bit 0 is the halt), SP_DMA_BUSY 04040018, and SP_PC 04080000.
 
 use std::sync::Arc;
 
@@ -131,6 +130,42 @@ pub fn set_up_memory() -> Vec<u32> {
     words.extend(store(0xA470_0010, 0x6_3634));
     words
 }
+
+/// **What the probe showed a cartridge's own boot code doing first, and then reads of the first chip's first register.** The device accesses are
+/// those that the developer program printed, by address only. The values written are ours: RI_SELECT's are those that n64brew's RDRAM
+/// Interface page gives for the boot code, and the rest are 0 or the page's usual ones. Then the processor reads `03F00000` without the cache,
+/// in upper mode, and as a line of its data cache. It stores what it read at DMEM's F00h, F04h and F08h, and ends the boot.
+pub fn rdram_registers_first() -> Vec<u32> {
+    const RI: u32 = 0xA470_0000;
+    const MI_MODE: u32 = 0xA430_0000;
+    let mut words = [&set(T0, RI + 0x0C)[..], &[lw(T1, 0, T0)]].concat();
+    for (register, value) in [(0x04, 0x40), (0x08, 0), (0x0C, 0x14), (0x00, 0), (0x00, 0x0E)] {
+        words.extend(store(RI + register, value));
+    }
+    words.extend(store(MI_MODE, 0x10F));
+    words.extend([&set(T0, 0xA430_0004)[..], &[lw(T1, 0, T0)]].concat());
+    words.extend(store(MI_MODE, 0x2000));
+    words.extend(store(MI_MODE, 0x1000));
+    words.extend(store(RI + 0x10, 0x6_3634));
+    words.extend([&set(T0, RI + 0x10)[..], &[lw(T1, 0, T0)]].concat());
+    // The reads, which keep what they read in T2
+    let read = |from: u32, to: u32| -> Vec<u32> {
+        [&set(T0, from)[..], &[lw(T2, 0, T0)], &set(T0, DMEM_RESULTS + to), &[sw(T2, 0, T0)]]
+            .concat()
+    };
+    words.extend(read(0xA3F0_0000, 0));
+    words.extend(store(MI_MODE, 0x2000));
+    words.extend(read(0xA3F0_0000, 4));
+    words.extend(store(MI_MODE, 0x1000));
+    // KSEG0 is cached (K0 is 3), so this load fills a line
+    words.extend([mfc0(T0, 16), ori(T0, T0, 3), mtc0(T0, 16)]);
+    words.extend(read(0x83F0_0000, 8));
+    words.extend(end_boot());
+    words
+}
+
+/// Where [`rdram_registers_first`] keeps what it read.
+pub const DMEM_RESULTS: u32 = 0xA400_0F00;
 
 /// What the RSP does in [`rsp_rounds`]: it adds up the first 256 bytes of DMEM, puts the sum at 800h, and stops with an interrupt.
 const RSP_SUM: [u32; 9] = [

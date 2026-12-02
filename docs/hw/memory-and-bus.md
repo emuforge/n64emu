@@ -32,6 +32,10 @@ The bus finds the place with one comparison for RDRAM, which most accesses are, 
   (`SWL` and others) gives a device the whole word that holds its bytes, which is a guess.
 - **The parallel bus has its own fault** (Memory map): it ignores only the lowest bit of the address, so a halfword at `10000002` is the one at `10000004`.
 - Only RDRAM answers the cache's line reads and writes. Elsewhere a line read never gets an answer (Memory map), and a line write is lost.
+  **For the range of RDRAM's registers, the pages do not settle it:** the Memory map says that "the RDRAM area" answers cached accesses, in its section
+  about the memory alone. The RI's page says that the RI turns every access from `00000000` to `03FFFFFF` into RDRAM's packets. That is the likelier
+  reading, so a line read there is answered: the register's word first, and 0 after it (a guess). A developer can choose that it hangs instead
+  (`Guesses::register_lines_hang`).
 
 ## RDRAM
 
@@ -50,6 +54,11 @@ RDRAM and RDRAM Interface pages and their list of the steps (which the owner all
 - What a chip says it is, is the value that n64brew shows from a console (`B4190010`). Its maker is NEC, a choice.
 - Where no chip answers, reads give 0, and the RI notes it in RI_ERROR. **n64brew shows other values there on a console too,** whose origin
   is not known, so n64emu does not have them.
+- **A read of a register that no chip answers also gives 0, and does not hang.** No page says it for registers. The RI's page says it for the memory,
+  and the RDRAM page that a chip answers register reads only after it has an id and is on. That the RI does the same for both is the likelier reading. A
+  developer can choose that it hangs instead (`Guesses::registers_without_chip_hang`).
+- **After power-on,** each chip's DeviceId is 0 and it is off (Mode's DeviceEnable is 0), as the RDRAM page's tables have it. Only the first chip
+  of the chain that is off takes a register write that is not to all, and only at its place. Writes to all reach every chip.
 
 `tests/real.rs` runs our own program that does these steps with the real processor (`programs::set_up_memory`).
 
