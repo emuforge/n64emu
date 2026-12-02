@@ -334,3 +334,85 @@ fn a_known_target_of_a_jump_to_a_register_keeps_next_signal_right() {
     println!("{signals} signals");
     assert!(signals > 1000, "{signals}");
 }
+
+/// `run_to_call` makes no call, stops just before the first cycle that has one, and is then the same as `run_to` up to there.
+#[test]
+fn running_to_a_call_makes_none_and_stops_where_run_to_would_be() {
+    let mut random = Random::new(35);
+    let mut stops = 0;
+    for round in 0..600 {
+        let (mut rsp, mut console) = start(&mut random, round % 3);
+        let (mut exact, mut its_console) = (rsp.clone(), console.clone());
+        exact.set_plain_steps(random.below(2) == 0);
+        let mut at = 10;
+        for _ in 0..40 {
+            let size = 1 << random.below(12);
+            let until = at + u64::from(random.below(size));
+            let calls = console.calls.len();
+            let reached = rsp.run_to_call(until, &mut console);
+            assert_eq!(console.calls.len(), calls, "round {round}: a call before {reached}");
+            assert!(
+                reached >= at && reached <= until,
+                "round {round}: {reached} from {at} to {until}"
+            );
+            exact.run_to(reached, &mut its_console);
+            assert!(rsp == exact, "round {round} at {reached}");
+            assert_eq!(console, its_console, "round {round} at {reached}");
+            at = reached;
+            if reached < until {
+                stops += 1;
+                assert_eq!(rsp.next_event(), Some(reached + 1), "round {round}");
+                // The cycle with the call, with calls.
+                let calls = its_console.calls.len();
+                exact.run_to(reached + 1, &mut its_console);
+                assert!(
+                    its_console.calls.len() > calls,
+                    "round {round}: no call at {}",
+                    reached + 1
+                );
+                rsp.run_to(reached + 1, &mut console);
+                assert!(rsp == exact && console == its_console, "round {round} at {}", reached + 1);
+                at = reached + 1;
+            }
+            if random.below(4) == 0 {
+                let (kind, value) = (random.next(), random.next());
+                let read = access(&mut rsp, &mut console, at, kind, value);
+                assert_eq!(access(&mut exact, &mut its_console, at, kind, value), read);
+            }
+        }
+    }
+    println!("{stops} stops before calls");
+    assert!(stops > 3000, "{stops}");
+}
+
+/// A rewind makes the RSP the same as a copy made at the mark, after any run without calls, again and again.
+#[test]
+fn a_rewind_gives_the_state_of_the_mark() {
+    let mut random = Random::new(36);
+    let mut rewinds = 0;
+    for round in 0..600 {
+        let (mut rsp, mut console) = start(&mut random, round % 3);
+        let mut at = 10 + u64::from(random.below(500));
+        rsp.run_to(at, &mut console);
+        assert!(!Rsp::new().rewind());
+        rsp.mark();
+        let (copy, its_console) = (rsp.clone(), console.clone());
+        for _ in 0..1 + random.below(4) {
+            let size = 1 << random.below(12);
+            let reached = rsp.run_to_call(at + u64::from(random.below(size)), &mut console);
+            assert!(rsp.rewind(), "round {round}");
+            assert!(rsp == copy, "round {round}: not the same after running to {reached}");
+            rewinds += 1;
+        }
+        // It goes on the same as the copy.
+        let mut copy = (copy, its_console);
+        at += 1 + u64::from(random.below(2000));
+        rsp.run_to(at, &mut console);
+        copy.0.run_to(at, &mut copy.1);
+        assert!(rsp == copy.0 && console == copy.1, "round {round}");
+        // An access forgets the mark.
+        access(&mut rsp, &mut console, at, random.next(), random.next());
+        assert!(!rsp.rewind(), "round {round}");
+    }
+    assert!(rewinds > 1000, "{rewinds}");
+}

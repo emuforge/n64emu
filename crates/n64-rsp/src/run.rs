@@ -21,7 +21,14 @@
 
 //! How the RSP runs: what comes next, which instructions run beside each other, and when.
 
-use crate::decode::{BRANCH, Instruction, UNSEEN};
+use crate::decode::{BRANCH, Instruction, Op, UNSEEN};
+
+/// How [`Rsp::run`] runs: as [`Rsp::run_to`] does.
+pub(crate) const PLAIN: u8 = 0;
+/// As [`Rsp::run_to_signal`] does.
+pub(crate) const SIGNAL: u8 = 1;
+/// As [`Rsp::run_to_call`] does.
+pub(crate) const QUIET: u8 = 2;
 use crate::pipeline::Step;
 use crate::{Bus, Rsp};
 
@@ -37,7 +44,7 @@ impl Rsp {
     ///
     /// At the same time, a DMA's row ends before a step starts.
     pub fn run_to<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
-        self.run::<false, B>(at, bus);
+        self.run::<PLAIN, B>(at, bus);
     }
 
     /// **The same as [`Rsp::run_to`], but it stops right after the step in which it called [`Bus::set_interrupt`] or
@@ -46,13 +53,24 @@ impl Rsp {
     /// see or change what the RSP does in between, and stop only where it really signals. Our own.
     pub fn run_to_signal<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) -> u64 {
         self.wait.signal = None;
-        self.run::<true, B>(at, bus);
+        self.run::<SIGNAL, B>(at, bus);
         self.wait.signal.take().unwrap_or(at)
     }
 
-    /// Both of them. With `SIGNAL`, it stops after a step with a signal.
+    /// **The same as [`Rsp::run_to`], but it makes no call of the [`Bus`] at all** (but for its two slacks). It stops at the end of the
+    /// last cycle before the first one in which it would make one, and gives that cycle: the state is then the same as after `run_to`
+    /// with it, and [`Rsp::next_event`] is the cycle after it. That can be the time that it was run up to before, when the next cycle has
+    /// a call. Without a call up to `at`, it gives `at`. A loop that waits for the RDP is not passed here, as that asks the console. Our own,
+    /// for a console that lets the RSP run ahead of the processor ([`Rsp::mark`]).
+    pub fn run_to_call<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) -> u64 {
+        self.run::<QUIET, B>(at, bus).unwrap_or(at)
+    }
+
+    /// All three of them: [`PLAIN`], [`SIGNAL`] stops after a step with a signal, and [`QUIET`] before a cycle with a call, whose time
+    /// less one it gives.
     #[inline(always)]
-    fn run<const SIGNAL: bool, B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
+    fn run<const MODE: u8, B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) -> Option<u64> {
+        let mut stop = None;
         'run: loop {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
                 let pc = self.scalar.pc;
@@ -60,26 +78,69 @@ impl Rsp {
                     || pc & 3 != 0
                     || self.scalar.delay && !self.blocks.resumes(pc))
                 {
-                    self.run_block::<SIGNAL, B>(at, bus);
+                    if self.run_block::<MODE, B>(at, bus) {
+                        stop = Some(self.clock.saturating_sub(1));
+                        break 'run;
+                    }
                 } else {
                     self.blocks.leave();
+                    if MODE == QUIET && self.step_calls() {
+                        stop = Some(self.clock.saturating_sub(1));
+                        break 'run;
+                    }
                     self.step(bus);
                     // A jump or branch back was taken.
                     if self.scalar.delay && self.scalar.next_pc < self.scalar.pc {
-                        self.arrive(at.saturating_add(1).min(self.dma.due), bus);
+                        self.arrive::<MODE, B>(at.saturating_add(1).min(self.dma.due), bus);
                     }
                 }
-                if SIGNAL && self.wait.signal.is_some() {
+                if MODE == SIGNAL && self.wait.signal.is_some() {
                     break 'run;
                 }
             }
             if self.dma.due > at || !self.dma.is_busy() {
                 break;
             }
+            if MODE == QUIET {
+                stop = Some(self.dma.due - 1);
+                break;
+            }
             self.finish_row(bus);
         }
         self.cache.set_slack(bus.dpc_write_slack(), bus.dma_start_slack());
         self.look_ahead();
+        stop
+    }
+
+    /// Whether the step that comes next would call the [`Bus`]: it is decided at its start, as all that it does is.
+    fn step_calls(&mut self) -> bool {
+        let first = self.fetch(self.scalar.pc);
+        if self.calls(first.op, first.word) {
+            return true;
+        }
+        if self.pipeline.single || first.has(BRANCH) {
+            return false;
+        }
+        let second = self.fetch(self.scalar.pc.wrapping_add(4));
+        first.pairs_with(&second) && self.calls(second.op, second.word)
+    }
+
+    /// Whether this instruction would call the [`Bus`] if it ran now: MFC0 from the RDP, MTC0 to the RDP, to a DMA's length while
+    /// none runs, or to SP_STATUS with the bits that set or clear the interrupt, and BREAK if it sets the interrupt.
+    #[inline]
+    pub(crate) fn calls(&self, op: Op, word: u32) -> bool {
+        let register = word >> 11 & 15;
+        match op {
+            Op::Mfc0 => register & 8 != 0,
+            Op::Mtc0 => match register {
+                8.. => true,
+                2 | 3 => !self.dma.is_busy(),
+                4 => matches!(self.scalar.r[(word >> 16 & 31) as usize] >> 3 & 3, 1 | 2),
+                _ => false,
+            },
+            Op::Break => self.status.interrupt_on_break,
+            _ => false,
+        }
     }
 
     /// One step: an instruction, or two that run beside each other. Blocks run most steps, so this one is not inlined.

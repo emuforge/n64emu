@@ -103,6 +103,22 @@ fn main() {
         signals = signals.wrapping_add(rsp.next_signal().unwrap_or(0));
     }
     let seconds = started.elapsed().as_secs_f64();
+    // A mark, a run of a piece without calls, and a rewind, a million times each.
+    let times = 1_000_000;
+    let started = Instant::now();
+    for _ in 0..times {
+        rsp.mark();
+    }
+    let mark = started.elapsed().as_secs_f64() * 1e9 / f64::from(times);
+    let started = Instant::now();
+    for _ in 0..times {
+        rsp.mark();
+        let at = rsp.clock + piece;
+        rsp.run_to_call(at, &mut bus);
+        rsp.rewind();
+    }
+    let lead = started.elapsed().as_secs_f64() * 1e9 / f64::from(times);
+    println!("mark_ns {mark:.1} mark_run_rewind_ns {lead:.1}");
     println!(
         "plain {plain} piece {piece} cycles {} seconds {seconds:.3} ns_per_cycle {:.3} check {:x} {signals:x}",
         rsp.clock,

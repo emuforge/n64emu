@@ -25,6 +25,7 @@ use crate::block::Blocks;
 use crate::cache::{Cache, Kind};
 use crate::dma::Direction;
 use crate::dma::Dma;
+use crate::mark::Mark;
 use crate::pipeline::Pipeline;
 use crate::registers::Status;
 use crate::transfer::Memory;
@@ -74,6 +75,7 @@ pub struct Rsp {
     pub(crate) cache: Cache,
     pub(crate) wait: Wait,
     pub(crate) blocks: Blocks,
+    pub(crate) mark: Mark,
 }
 
 impl Default for Rsp {
@@ -90,6 +92,7 @@ impl Default for Rsp {
             cache: Cache::default(),
             wait: Wait::default(),
             blocks: Blocks::default(),
+            mark: Mark::default(),
         }
     }
 }
@@ -118,6 +121,7 @@ impl Rsp {
     pub fn forget_code(&mut self) {
         self.cache.forget();
         self.blocks.forget();
+        self.mark.forget();
         self.wait.forget();
         self.wait.forget_dpc();
         self.look_ahead();
