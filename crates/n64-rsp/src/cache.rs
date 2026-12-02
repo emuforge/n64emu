@@ -1,6 +1,6 @@
-//! What is found ahead from IMEM: what each instruction is, and how long no instruction can
-//! reach anything outside. It is not in a state, and no result depends on it. The second is only
-//! for [`Rsp::run_to_counted`](crate::Rsp::run_to_counted), and is not found otherwise.
+//! What is found ahead from IMEM: what each instruction is, and for each place in the program, how many
+//! instructions come at least before one that does something of a kind. It is not in a state, and no
+//! result depends on it, but the times that the console asks for do.
 
 use crate::decode::{BRANCH, Instruction, Op, decode};
 use crate::transfer::Memory;
@@ -16,6 +16,8 @@ pub(crate) struct Cache {
     decoded: Box<[Instruction; COUNT]>,
     /// For each instruction, how many others come before one that can be seen from outside.
     quiet: Box<[u16; COUNT]>,
+    /// The same, before one that can set the interrupt or write to the RDP's registers.
+    signal: Box<[u16; COUNT]>,
     /// Whether IMEM changed after `quiet` was found.
     stale: bool,
     /// How often `quiet` was found.
@@ -27,6 +29,7 @@ impl Default for Cache {
         Self {
             decoded: Box::new([Instruction::default(); COUNT]),
             quiet: Box::new([0; COUNT]),
+            signal: Box::new([0; COUNT]),
             stale: true,
             found: 0,
         }
@@ -50,6 +53,26 @@ impl core::fmt::Debug for Cache {
 fn word(imem: &Memory, index: usize) -> u32 {
     let at = index % COUNT * 4;
     u32::from_be_bytes([imem[at], imem[at + 1], imem[at + 2], imem[at + 3]])
+}
+
+/// Which instructions a table is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// What can be seen from outside, or see something outside.
+    Seen,
+    /// What can set the interrupt or write to the RDP's registers.
+    Signal,
+}
+
+/// Whether an instruction can set the interrupt or write to the RDP's registers: BREAK, MTC0 to SP_STATUS, and MTC0
+/// to the RDP's registers. **MTC0 to SP_DMA_RD_LEN counts too,** as a DMA into IMEM changes the program.
+fn is_signal(instruction: &Instruction) -> bool {
+    let register = instruction.word >> 11 & 15;
+    match instruction.op {
+        Op::Break => true,
+        Op::Mtc0 => register & 8 != 0 || register == 2 || register == 4,
+        _ => false,
+    }
 }
 
 /// Whether something outside could see this instruction, or it could see something outside: it can halt,
@@ -93,13 +116,17 @@ impl Cache {
         self.found
     }
 
-    /// How many instructions run at least, from this one on, before one that can be seen. [`Cache::look_ahead`]
-    /// has to be up to date. When it is not, it is 0.
+    /// How many instructions run at least, from this one on, before one of this kind. [`Cache::look_ahead`]
+    /// has to be up to date. When it is not, it is 0. `u16::MAX` is never.
     ///
     /// `next` is the address after this one, which is elsewhere in a delay slot.
-    pub(crate) fn quiet(&self, pc: u16, next: u16) -> u16 {
+    pub(crate) fn quiet(&self, kind: Kind, pc: u16, next: u16) -> u16 {
+        let table = match kind {
+            Kind::Seen => &self.quiet,
+            Kind::Signal => &self.signal,
+        };
         let index = usize::from(pc >> 2) % COUNT;
-        let here = self.quiet[index];
+        let here = table[index];
         if self.stale || here == 0 {
             0
         } else if usize::from(next >> 2) % COUNT == (index + 1) % COUNT {
@@ -109,18 +136,17 @@ impl Cache {
             1 + if self.decoded[index].has(BRANCH) {
                 0
             } else {
-                self.quiet[usize::from(next >> 2) % COUNT].min(NEVER - 1)
+                table[usize::from(next >> 2) % COUNT].min(NEVER - 1)
             }
         }
     }
 
-    /// Finds `quiet` for all of IMEM, when that has changed. It is the shortest way to an
-    /// instruction that can be seen, over all ways that the program could take. The ways are:
-    ///
-    /// - to the next instruction, from each one;
-    /// - from the instruction after a branch or a jump to where that goes, as it is in the delay slot;
-    /// - from the one after a jump to an address in a register to anywhere. So it has a 1 at most;
-    /// - a branch or a jump right after another one counts as seen, as the ways are others there.
+    /// Whether the tables are up to date.
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.stale
+    }
+
+    /// Finds both tables for all of IMEM, when that has changed.
     pub(crate) fn look_ahead(&mut self, imem: &Memory) {
         if !self.stale {
             return;
@@ -130,68 +156,80 @@ impl Cache {
         for index in 0..COUNT {
             self.fetch(imem, (index * 4) as u16);
         }
-        // The delay slots that lead to each instruction, as a list for each: the first, and the
-        // next one after each slot.
-        const END: u16 = u16::MAX;
-        let mut first = [END; COUNT];
-        let mut more = [END; COUNT];
-        // What was found, with the smallest first.
-        let mut queue = [0u16; COUNT];
-        let mut end = 0;
-        self.quiet.fill(NEVER);
-        // First those that are seen.
-        for index in 0..COUNT {
-            let instruction = &self.decoded[index];
-            let before = &self.decoded[(index + COUNT - 1) % COUNT];
-            if is_seen(instruction) || instruction.has(BRANCH) && before.has(BRANCH) {
-                self.quiet[index] = 0;
-                queue[end] = index as u16;
-                end += 1;
-            }
+        distances(&self.decoded, is_seen, &mut self.quiet);
+        distances(&self.decoded, is_signal, &mut self.signal);
+    }
+}
+
+/// For each instruction, the shortest way to one that `counts`, over all ways that the program could take. The ways are:
+///
+/// - to the next instruction, from each one;
+/// - from the instruction after a branch or a jump to where that goes, as it is in the delay slot;
+/// - from the one after a jump to an address in a register to anywhere. So it has a 1 at most;
+/// - a branch or a jump right after another one counts, as the ways are others there.
+fn distances(
+    decoded: &[Instruction; COUNT],
+    counts: fn(&Instruction) -> bool,
+    quiet: &mut [u16; COUNT],
+) {
+    // The delay slots that lead to each instruction, as a list for each: the first, and the
+    // next one after each slot.
+    const END: u16 = u16::MAX;
+    let mut first = [END; COUNT];
+    let mut more = [END; COUNT];
+    // What was found, with the smallest first.
+    let mut queue = [0u16; COUNT];
+    let mut end = 0;
+    quiet.fill(NEVER);
+    // First those that count.
+    for index in 0..COUNT {
+        let instruction = &decoded[index];
+        let before = &decoded[(index + COUNT - 1) % COUNT];
+        if counts(instruction) || instruction.has(BRANCH) && before.has(BRANCH) {
+            quiet[index] = 0;
+            queue[end] = index as u16;
+            end += 1;
         }
-        // Then those after jumps to a register, which have a 1. All that the first ones lead to have
-        // that at least, so they can come after these.
-        for index in 0..COUNT {
-            let instruction = &self.decoded[index];
-            let slot = (index + 1) % COUNT;
-            let target = match instruction.op {
-                Op::J | Op::Jal => instruction.word as usize % COUNT,
-                Op::Jr | Op::Jalr => {
-                    if self.quiet[slot] == NEVER {
-                        self.quiet[slot] = 1;
-                        queue[end] = slot as u16;
-                        end += 1;
-                    }
-                    continue;
-                }
-                Op::Break => continue,
-                _ if instruction.has(BRANCH) => {
-                    (slot + (instruction.word & 0xffff) as usize) % COUNT
-                }
-                _ => continue,
-            };
-            more[slot] = first[target];
-            first[target] = slot as u16;
-        }
-        // Then, from each one that was found, those that lead to it.
-        let mut done = 0;
-        while done < end {
-            let index = usize::from(queue[done]);
-            done += 1;
-            let next = self.quiet[index] + 1;
-            let mut reach = |from: usize| {
-                if self.quiet[from] == NEVER {
-                    self.quiet[from] = next;
-                    queue[end] = from as u16;
+    }
+    // Then those after jumps to a register, which have a 1. All that the first ones lead to have
+    // that at least, so they can come after these.
+    for (index, instruction) in decoded.iter().enumerate() {
+        let slot = (index + 1) % COUNT;
+        let target = match instruction.op {
+            Op::J | Op::Jal => instruction.word as usize % COUNT,
+            Op::Jr | Op::Jalr => {
+                if quiet[slot] == NEVER {
+                    quiet[slot] = 1;
+                    queue[end] = slot as u16;
                     end += 1;
                 }
-            };
-            reach((index + COUNT - 1) % COUNT);
-            let mut slot = first[index];
-            while slot != END {
-                reach(usize::from(slot));
-                slot = more[usize::from(slot)];
+                continue;
             }
+            Op::Break => continue,
+            _ if instruction.has(BRANCH) => (slot + (instruction.word & 0xffff) as usize) % COUNT,
+            _ => continue,
+        };
+        more[slot] = first[target];
+        first[target] = slot as u16;
+    }
+    // Then, from each one that was found, those that lead to it.
+    let mut done = 0;
+    while done < end {
+        let index = usize::from(queue[done]);
+        done += 1;
+        let next = quiet[index] + 1;
+        let mut reach = |from: usize| {
+            if quiet[from] == NEVER {
+                quiet[from] = next;
+                queue[end] = from as u16;
+                end += 1;
+            }
+        };
+        reach((index + COUNT - 1) % COUNT);
+        let mut slot = first[index];
+        while slot != END {
+            reach(usize::from(slot));
+            slot = more[usize::from(slot)];
         }
     }
 }

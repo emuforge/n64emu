@@ -46,6 +46,7 @@ impl Rsp {
             }
             self.finish_row(bus);
         }
+        self.look_ahead();
     }
 
     /// One step: an instruction, or two that run beside each other.
