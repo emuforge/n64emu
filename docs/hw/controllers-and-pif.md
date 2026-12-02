@@ -292,7 +292,7 @@ other values can be tried:
 
 **These are gaps too,** as the registers of the processor's COP0 and of the RCP, domain 2's settings, and the PIF's RAM after a reset
 are also not known. They are the console's, but for the RAM, which stays as it is here. The plan is to log, from outside, **what a cartridge's boot code
-reads before it writes it**, and to try values. It is a log of reads and writes, with their addresses, values and times, and not of instructions.
+reads before it writes it**, and to try values. It is a log of reads and writes with their times, addresses and sizes. **It keeps no values,** and no instructions: `n64emu-dev`'s probe has none to give.
 
 ### The region
 
