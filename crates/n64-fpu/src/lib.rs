@@ -24,7 +24,6 @@
 
 mod arithmetic;
 mod convert;
-mod fast;
 mod format;
 
 use format::{Double, Format, Single};
@@ -127,33 +126,18 @@ pub const fn unimplemented<T: Copy>(unused: T) -> Outcome<T> {
 /// ADD.S: `fs + ft`.
 #[must_use]
 pub fn add_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
-    if mode.rounding == Rounding::Nearest
-        && let Some(outcome) = fast::add_s(fs, ft)
-    {
-        return outcome;
-    }
     narrow(arithmetic::add::<Single>(u64::from(fs), u64::from(ft), mode))
 }
 
 /// SUB.S: `fs - ft`.
 #[must_use]
 pub fn sub_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
-    if mode.rounding == Rounding::Nearest
-        && let Some(outcome) = fast::add_s(fs, ft ^ Single::SIGN as u32)
-    {
-        return outcome;
-    }
     narrow(arithmetic::sub::<Single>(u64::from(fs), u64::from(ft), mode))
 }
 
 /// MUL.S: `fs * ft`.
 #[must_use]
 pub fn mul_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
-    if mode.rounding == Rounding::Nearest
-        && let Some(outcome) = fast::mul_s(fs, ft)
-    {
-        return outcome;
-    }
     narrow(arithmetic::mul::<Single>(u64::from(fs), u64::from(ft), mode))
 }
 
@@ -193,33 +177,18 @@ pub fn compare_s(fs: u32, ft: u32, condition: u32) -> Outcome<bool> {
 /// ADD.D: `fs + ft`.
 #[must_use]
 pub fn add_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
-    if mode.rounding == Rounding::Nearest
-        && let Some(outcome) = fast::add_d(fs, ft)
-    {
-        return outcome;
-    }
     arithmetic::add::<Double>(fs, ft, mode)
 }
 
 /// SUB.D: `fs - ft`.
 #[must_use]
 pub fn sub_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
-    if mode.rounding == Rounding::Nearest
-        && let Some(outcome) = fast::add_d(fs, ft ^ Double::SIGN)
-    {
-        return outcome;
-    }
     arithmetic::sub::<Double>(fs, ft, mode)
 }
 
 /// MUL.D: `fs * ft`.
 #[must_use]
 pub fn mul_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
-    if mode.rounding == Rounding::Nearest
-        && let Some(outcome) = fast::mul_d(fs, ft)
-    {
-        return outcome;
-    }
     arithmetic::mul::<Double>(fs, ft, mode)
 }
 
