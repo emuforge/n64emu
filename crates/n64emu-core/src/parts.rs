@@ -231,6 +231,15 @@ pub(crate) trait Rdp: Kept {
     fn pending(&self) -> &[Range<u32>];
     /// What they could write.
     fn pending_writes(&self) -> &[Range<u32>];
+    /// What the commands that the GPU was not given yet could read or write. Before a write there that is not in
+    /// [`Rdp::pending_writes`], [`Rdp::send`] is enough. Without a GPU it is all of [`Rdp::pending`].
+    fn unsent(&self) -> &[Range<u32>] {
+        self.pending()
+    }
+    /// Gives the GPU those commands with the bytes as they are now, and does not wait. Without a GPU it is [`Rdp::finish`].
+    fn send(&mut self) -> Result<(), String> {
+        self.finish()
+    }
     /// The picture of one field, with its filters. It depends on nothing but this, the memory and the state. When it is
     /// interlaced, it has only the field's own rows. It is empty when the VI shows nothing. `rgba` has nothing else in it after.
     fn picture(

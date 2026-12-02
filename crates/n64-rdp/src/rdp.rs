@@ -74,6 +74,8 @@ pub struct Rdp {
     generation: u64,
     pending: Vec<Range<u32>>,
     pending_writes: Vec<Range<u32>>,
+    /// The pages of the batch above, which the GPU was not given yet.
+    unsent: Vec<Range<u32>>,
     /// The pages of `written`, as numbers, for the renderer. It keeps its room.
     written_pages: Vec<usize>,
     /// No part of the state.
@@ -132,6 +134,7 @@ impl Rdp {
             generation: 0,
             pending: Vec::new(),
             pending_writes: Vec::new(),
+            unsent: Vec::new(),
             written_pages: Vec::new(),
             overlaps: Overlaps::default(),
             failed: None,
@@ -224,6 +227,7 @@ impl Rdp {
         if self.batch_pages() {
             self.used.ranges(&self.batch_used, &mut self.pending);
             self.written.ranges(&self.batch_written, &mut self.pending_writes);
+            self.batch_used.ranges(&self.batch_used, &mut self.unsent);
         }
     }
 
@@ -288,16 +292,41 @@ impl Rdp {
         self.written.clear();
         self.pending.clear();
         self.pending_writes.clear();
+        self.unsent.clear();
         // The batch is empty now, and its pages are worked out again.
         self.generation += 1;
         self.batch_key = None;
     }
 
     /// Whole pages of RDRAM that commands since the last [`Rdp::finish`] could read or write. It may be too much, and never too little.
-    /// The console calls `finish` before it writes there, the ninth bits of these bytes too.
+    /// The console calls `finish` before it writes there, the ninth bits of these bytes too. **Where they are not in [`Rdp::pending_writes`],
+    /// [`Rdp::send`] is enough** when the write touches [`Rdp::unsent`], and nothing is needed when it does not.
     #[must_use]
     pub fn pending(&self) -> &[Range<u32>] {
         &self.pending
+    }
+
+    /// The pages that the commands which the GPU was not given yet could read or write: a part of [`Rdp::pending`]. Before the console
+    /// writes where they are, and not where [`Rdp::pending_writes`] is, it calls [`Rdp::send`], which does not wait for the GPU.
+    #[must_use]
+    pub fn unsent(&self) -> &[Range<u32>] {
+        &self.unsent
+    }
+
+    /// Gives the GPU the commands that it does not have yet, with the bytes that they read **as they are now**, and does not wait.
+    /// After that, the console can write where only commands read, and [`Rdp::finish`] gives the same bytes as if it had been called
+    /// before that write: commands that were given to the GPU read a copy that was made here.
+    ///
+    /// # Errors
+    /// Vulkan failed, now or before, or `memory` belongs to another [`Rdp`].
+    pub fn send(&mut self, memory: &mut Rdram) -> Result<(), Error> {
+        self.check(memory)?;
+        if self.unsent.is_empty() {
+            return Ok(());
+        }
+        let result = self.run_batch(memory);
+        self.list_pending();
+        self.keep(result)
     }
 
     /// The part of [`Rdp::pending`] that they could write. The console calls `finish` before it reads there.

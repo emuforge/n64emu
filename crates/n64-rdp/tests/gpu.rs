@@ -1138,3 +1138,82 @@ fn color_and_depth_at_one_address_with_8_bit_pixels_read_memory_as_it_was_before
         }
     }
 }
+
+/// Runs a scene without its own finishes, and before each write does what the rule says: `finish` before a write where [`Rdp::pending`]
+/// is, or, with `send`, `finish` only where [`Rdp::pending_writes`] is and `send` where only [`Rdp::unsent`] is. Gives the checksums and
+/// how many sends there were.
+fn run_with_rule(gpu: &Gpu, scene: &Scene, send: bool) -> ([u64; 3], usize) {
+    let touches = |all: &[std::ops::Range<u32>], at: u32, length: usize| {
+        all.iter().any(|r| r.start < at + length as u32 && at < r.end)
+    };
+    let (mut rdp, mut memory) = Rdp::new(gpu, scene.size).unwrap();
+    let mut sends = 0;
+    for step in &scene.steps {
+        match step {
+            Step::Write(at, bytes) => {
+                let finish = if send { rdp.pending_writes() } else { rdp.pending() };
+                if touches(finish, *at, bytes.len()) {
+                    rdp.finish(&mut memory).unwrap();
+                } else if send && touches(rdp.unsent(), *at, bytes.len()) {
+                    rdp.send(&mut memory).unwrap();
+                    sends += 1;
+                }
+                memory.write(*at..at + bytes.len() as u32).copy_from_slice(bytes);
+            }
+            Step::Commands(words) => rdp.commands(words, &mut memory).unwrap(),
+            Step::Finish | Step::Picture(_) => {}
+        }
+    }
+    let state = rdp.save(&mut memory).unwrap();
+    ([checksum(memory.bytes()), checksum(memory.ninth()), checksum(state.tmem())], sends)
+}
+
+/// The scene with its commands cut into pieces of 16 whole commands, and a write where loads read textures between the pieces.
+fn with_texture_writes(scene: &Scene) -> Scene {
+    let mut steps = Vec::new();
+    let mut place = 0u32;
+    for step in &scene.steps {
+        let Step::Commands(words) = step else {
+            steps.push(step.clone());
+            continue;
+        };
+        let mut rest = &words[..];
+        while !rest.is_empty() {
+            let mut length = 0;
+            for _ in 0..16 {
+                if length < rest.len() {
+                    length += n64_rdp::length(rest[length]);
+                }
+            }
+            let (piece, more) = rest.split_at(length.min(rest.len()));
+            steps.push(Step::Commands(piece.to_vec()));
+            rest = more;
+            place = (place + 0x1234) % 0x1_0000;
+            let bytes = (0..64).map(|i| (place as u8).wrapping_mul(31).wrapping_add(i)).collect();
+            steps.push(Step::Write(lists::TEXTURES + place, bytes));
+        }
+    }
+    Scene { steps, ..scene.clone() }
+}
+
+#[test]
+fn a_write_where_commands_only_read_needs_only_send_and_gives_the_same_as_finishing_first() {
+    let scenes = lists::all(1);
+    for (name, kind, gpu) in gpus() {
+        let mut sends = 0;
+        for scene in &scenes {
+            if scene.name.starts_with("long")
+                || scene.name.starts_with("wild") && !device::random_allowed(kind, &name)
+            {
+                continue;
+            }
+            let scene = with_texture_writes(scene);
+            let (finished, _) = run_with_rule(&gpu, &scene, false);
+            let (sent, more) = run_with_rule(&gpu, &scene, true);
+            assert_eq!(finished, sent, "{} on {name}", scene.name);
+            sends += more;
+        }
+        assert!(sends > 0, "{name}: no scene had a write where commands only read");
+        println!("{name}: {sends} sends");
+    }
+}

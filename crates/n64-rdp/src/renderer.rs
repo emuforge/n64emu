@@ -71,6 +71,8 @@ const DATA: usize = 0x8_0000;
 /// After so many batches, or so many primitives, the GPU gets them. Nothing here depends on time.
 const MOST_BATCHES: usize = 8;
 const MOST_PRIMITIVES: usize = 256;
+/// How many submissions the GPU can be behind before the next one waits for the first.
+const MOST_SUBMITTED: usize = 16;
 
 /// Bytes between the N64's order and the order of 32-bit numbers that the GPU has.
 pub(crate) fn swap_words(from: &[u8], to: &mut [u8]) {
@@ -264,6 +266,7 @@ impl Renderer {
 
     /// A buffer that this process can fill. It has to be recorded before another one is asked for.
     pub(crate) fn host(&mut self, size: usize) -> Result<Arc<Buffer>, Error> {
+        self.reclaim()?;
         if let Some(free) =
             self.host.iter().find(|buffer| buffer.size() >= size && buffer.is_free())
         {
@@ -669,6 +672,22 @@ impl Renderer {
         (self.batches, self.primitives) = (0, 0);
         if let Some(recorder) = self.recorder.take() {
             self.submitted.push(recorder.submit()?);
+        }
+        Ok(())
+    }
+
+    /// Lets go of the submissions that the GPU is done with, from the first on, without waiting. When there are many, it waits for the
+    /// first ones, so that the GPU is never more than [`MOST_SUBMITTED`] submissions behind and their buffers are used again.
+    fn reclaim(&mut self) -> Result<(), Error> {
+        let mut done = 0;
+        for (i, submitted) in self.submitted.iter().enumerate() {
+            if i + MOST_SUBMITTED >= self.submitted.len() && !submitted.is_done()? {
+                break;
+            }
+            done = i + 1;
+        }
+        for submitted in self.submitted.drain(..done) {
+            submitted.wait()?;
         }
         Ok(())
     }

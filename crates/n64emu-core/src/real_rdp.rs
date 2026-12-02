@@ -222,6 +222,16 @@ impl parts::Rdp for RealRdp {
         self.rdp.pending_writes()
     }
 
+    fn unsent(&self) -> &[Range<u32>] {
+        self.rdp.unsent()
+    }
+
+    fn send(&mut self) -> Result<(), String> {
+        self.failed()?;
+        let done = self.rdp.send(&mut self.rdram);
+        self.note(done)
+    }
+
     fn picture(
         &mut self,
         registers: &[u32; 14],

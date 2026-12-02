@@ -695,7 +695,7 @@ fn main() -> ExitCode {
     );
     let rdp = console.rdp_counts();
     println!(
-        "rdp commands {} words {} pending_ranges {} most_pending_ranges {} pictures {} writes {} bytes {} ninth_writes {} rsp_register_reads {}",
+        "rdp commands {} words {} pending_ranges {} most_pending_ranges {} pictures {} writes {} bytes {} ninth_writes {} rsp_register_reads {} sends {}",
         rdp.commands,
         rdp.words,
         rdp.pending_ranges,
@@ -704,7 +704,8 @@ fn main() -> ExitCode {
         rdp.writes,
         rdp.bytes,
         rdp.ninth_writes,
-        rdp.rsp_register_reads
+        rdp.rsp_register_reads,
+        rdp.sends
     );
     let users = ["processor", "rsp_dma", "pi_dma", "si_dma", "sound", "fetch", "picture", "state"];
     for (user, [read, write, all]) in users.iter().zip(rdp.finishes) {
