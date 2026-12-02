@@ -755,16 +755,32 @@ fn a_hot_list_compiles_its_units_at_the_start_and_nothing_is_compiled_in_play() 
     while two.time < end {
         second.run(&mut two, &mut two_host, end);
     }
-    assert_eq!((one, one_host.log), (two, two_host.log));
+    assert_eq!((&one, &one_host.log), (&two, &two_host.log));
     let (a, b) = (first.counts(), second.counts());
-    // As play made them: the same pieces, of the same sources
-    assert_eq!((b.compiled_at_start, b.pieces), (a.compiled_in_play, a.pieces), "{a:?} {b:?}");
-    assert!(b.compiled_at_start >= hot.units.len() as u64);
+    // One whole unit for each source
+    assert_eq!(b.compiled_at_start, hot.units.len() as u64, "{a:?} {b:?}");
     assert_eq!(b.compiled_in_play, 0);
     // Its units ran (not always at the same keys, as the front end's mark of the page it checked last comes in another order)
     assert!(a.entries > 0 && b.entries > 0, "{a:?} {b:?}");
     // Its list has the same units again
     assert_eq!(second.hot_list(), hot);
+    // As pieces, the same pieces as play made, and the same results
+    let mut fourth = jit(false, Check::Off);
+    fourth.set_compile_in_play(false);
+    fourth.set_prepare_as_pieces(true);
+    fourth.prepare(&hot).unwrap();
+    let (toy, host) = start(&mut Numbers(31));
+    let (mut four, mut four_host) = (toy, host);
+    while four.time < end {
+        fourth.run(&mut four, &mut four_host, end);
+    }
+    assert_eq!((&one, &one_host.log), (&four, &four_host.log));
+    let d = fourth.counts();
+    assert_eq!(
+        (d.compiled_at_start, d.pieces, d.compiled_in_play),
+        (a.compiled_in_play, a.pieces, 0),
+        "{a:?} {d:?}"
+    );
     // A list of another front end is refused, and compiles nothing
     let mut third = jit(false, Check::Off);
     assert!(third.prepare(&HotList { front_end: *b"RSP ", ..hot }).is_err());

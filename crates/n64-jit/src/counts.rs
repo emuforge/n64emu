@@ -33,7 +33,7 @@ pub struct Counts {
     /// The host's time that compiling took, in nanoseconds. **It is the host's clock,** only reported.
     pub compile_nanos: u64,
     /// **Units compiled as pieces** beside others of the same source, for a key that none of them had (included in
-    /// [`Counts::compiled_in_play`] or [`Counts::compiled_at_start`]).
+    /// [`Counts::compiled_in_play`]).
     pub pieces: u64,
     /// Units that were found again by their words, instead of being compiled again.
     pub found_again: u64,
