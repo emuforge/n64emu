@@ -17,7 +17,7 @@ publish = false
 
 [workspace.dependencies]
 # How all state is saved.
-forge-state = { git = "https://github.com/emuforge/forge", rev = "53a2b20f7a986516eb80e7b17cf7a6a2776a5ce8" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "5f44f1f37906c436791e582ad9e5f08df612eaa6" }
 n64-cart = { path = "crates/n64-cart" }
 n64-fpu = { path = "crates/n64-fpu" }
 n64-pif = { path = "crates/n64-pif" }
