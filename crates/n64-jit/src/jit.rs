@@ -294,12 +294,17 @@ impl<F: FrontEnd> Jit<F> {
     {
         // A key where a unit was entered again after a recheck, until cycles are spent
         let mut rechecked = None;
+        // The key after an exit, which is where the exit says (the state's key is current after each exit), so that it is not asked again
+        let mut known = None;
         loop {
             let now = F::now(state);
             if now >= limit {
                 return RunEnd::Limit;
             }
-            let key = F::key(state);
+            let key = match known.take() {
+                Some(key) => key,
+                None => F::key(state),
+            };
             let (id, entry) = match self.directory.look(key) {
                 Looked::Unit(id, entry) => (id, entry),
                 Looked::Interpret => {
@@ -323,7 +328,7 @@ impl<F: FrontEnd> Jit<F> {
                     Err(error) => return RunEnd::Failed(error),
                 },
             };
-            let Some(&(_, unit, _)) = self.cache.units.get(id.0 as usize) else {
+            let Some(&unit) = self.cache.codes.get(id.0 as usize) else {
                 // The directory only has units of this cache
                 self.directory.remove(key);
                 continue;
@@ -351,13 +356,14 @@ impl<F: FrontEnd> Jit<F> {
                 }
             }
             match exit.stop {
-                Stop::Leave => {}
+                Stop::Leave => known = Some(exit.next),
                 Stop::Contact => return RunEnd::Contact,
                 Stop::Limit => return self.finish(state, host, limit),
                 Stop::Changed
                     if rechecked != Some(exit.next) && self.recheck(id, exit.next, state) =>
                 {
                     rechecked = Some(exit.next);
+                    known = Some(exit.next);
                 }
                 Stop::Fallback | Stop::Changed => {
                     if exit.stop == Stop::Changed {
