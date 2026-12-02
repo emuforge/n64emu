@@ -59,7 +59,7 @@ impl Hasher for Mix {
         self.write_u64(u64::from(value));
     }
     fn write_u64(&mut self, value: u64) {
-        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7CC1_B727_220A_95);
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517C_C1B7_2722_0A95);
     }
     fn write_usize(&mut self, value: usize) {
         self.write_u64(value as u64);
@@ -105,6 +105,9 @@ pub struct FrontCounts {
 pub const INTERPRETED: [&str; 6] =
     ["no_unit", "at_limit", "delay_slot", "waits", "outside", "after_exit"];
 
+/// Sources that have a block at a key: each by its number, with the lines of the window that the block needs.
+type Known = Vec<(usize, Vec<usize>)>;
+
 /// The front end, for buses of any type ([`OnHost`]).
 #[derive(Default)]
 pub struct Front {
@@ -113,7 +116,7 @@ pub struct Front {
     sources: Vec<Source>,
     /// The number of each of them.
     known: HashMap<Source, usize>,
-    starts: HashMap<u64, Vec<(usize, Vec<usize>)>, BuildHasherDefault<Mix>>,
+    starts: HashMap<u64, Known, BuildHasherDefault<Mix>>,
     /// The keys inside blocks of those units, but for their starts.
     inside: std::collections::HashSet<u64>,
     /// The `until` of the console's run of the processor.
