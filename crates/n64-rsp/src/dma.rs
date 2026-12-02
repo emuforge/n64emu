@@ -159,7 +159,8 @@ impl Rsp {
     }
 
     /// The row ends that [`Dma::due`] is for, and all of it is copied. The next one starts, or the
-    /// next transfer.
+    /// next transfer. Not inlined, as it has a row of 4 KB on the stack, which would make each call of [`Rsp::run_to`] slower.
+    #[inline(never)]
     pub(crate) fn finish_row<B: Bus + ?Sized>(&mut self, bus: &mut B) {
         let at = self.dma.due;
         self.wait.forget();
@@ -194,6 +195,7 @@ impl Rsp {
             for n in (0..bytes).step_by(4) {
                 self.cache.changed(start + n);
             }
+            self.blocks.forget();
         }
         current.address = current.address.wrapping_add(bytes as u16) & 0xfff;
         current.ram_address = current.ram_address.wrapping_add(bytes as u32) % RAM_END;
