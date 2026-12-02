@@ -39,6 +39,9 @@ pub struct Front {
     families: Vec<Family>,
     /// The family of IMEM while [`Rsp::code_epoch`] is this.
     current: Option<(u64, usize)>,
+    /// For developers: calls of [`FrontEnd::source`] and [`FrontEnd::entries`], and the host's nanoseconds in them (the host's clock,
+    /// only reported).
+    time: [(u64, u64); 2],
 }
 
 /// **A microcode:** IMEM's contents that agree on every word that its units were made from ([`plan::Plan::read`]), each compared in
@@ -81,6 +84,7 @@ impl Front {
             stuck: false,
             families: Vec::new(),
             current: None,
+            time: [(0, 0); 2],
         }
     }
 
@@ -114,6 +118,58 @@ impl Front {
                 inside: HashSet::new(),
             });
         }
+    }
+
+    /// **The words of the microcode** ([`Family`]) that IMEM has now, if a node can start at the key (not where the first step is the
+    /// interpreter's), and the key was asked about before (in lockstep at once). The code that can be reached from the key has to be the
+    /// same in the family's words, or IMEM is a new family.
+    fn find_source(&mut self, state: &Rsp, (): &(), key: u64) -> Option<Source> {
+        if key == key::NONE || plan::node(&state.imem, key).is_none() {
+            return None;
+        }
+        let mut family = self.family(state);
+        if self.families[family].inside.contains(&key) && !self.lockstep {
+            return None;
+        }
+        let read = plan::unit(&state.imem, &[key]).read();
+        if !same(&self.families[family].imem, &state.imem, &read) {
+            family = self.found(&state.imem);
+            self.current = Some((state.code_epoch(), family));
+        }
+        let family = &mut self.families[family];
+        for (all, new) in family.read.iter_mut().zip(read) {
+            *all |= new;
+        }
+        let first = family.asked.insert(key);
+        (!first || self.lockstep).then(|| family.source.clone())
+    }
+
+    /// **Every node that can be reached from the wanted key and from all keys of the microcode that were asked about,** as each of them
+    /// is a place where a run can come back to the unit. Their words are all the microcode's (`find_source` made sure of it).
+    fn all_entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
+        let mut keys = vec![wanted];
+        let family = self.families.iter_mut().find(|family| family.source == *source);
+        if let Some(family) = &family {
+            let mut others: Vec<u64> =
+                family.asked.iter().copied().filter(|&key| key != wanted).collect();
+            others.sort_unstable();
+            keys.extend(others);
+        }
+        let plan = plan::unit(&imem_of(source), &keys);
+        if let Some(family) = family {
+            for node in &plan.nodes {
+                for pair in node.steps.windows(2) {
+                    if let Some(key) = key::encode(pair[1].pc, &pair[0].after) {
+                        family.inside.insert(key);
+                    }
+                }
+            }
+            // A node's own start is not inside, also where another node passes it.
+            for node in &plan.nodes {
+                family.inside.remove(&node.key);
+            }
+        }
+        plan.nodes.iter().map(|node| node.key).collect()
     }
 
     /// The family of what IMEM has now.
@@ -299,56 +355,20 @@ impl FrontEnd for Front {
         regions
     }
 
-    /// **The words of the microcode** ([`Family`]) that IMEM has now, if a node can start at the key (not where the first step is the
-    /// interpreter's), and the key was asked about before (in lockstep at once). The code that can be reached from the key has to be the
-    /// same in the family's words, or IMEM is a new family.
-    fn source(&mut self, state: &Rsp, (): &(), key: u64) -> Option<Source> {
-        if key == key::NONE || plan::node(&state.imem, key).is_none() {
-            return None;
-        }
-        let mut family = self.family(state);
-        if self.families[family].inside.contains(&key) && !self.lockstep {
-            return None;
-        }
-        let read = plan::unit(&state.imem, &[key]).read();
-        if !same(&self.families[family].imem, &state.imem, &read) {
-            family = self.found(&state.imem);
-            self.current = Some((state.code_epoch(), family));
-        }
-        let family = &mut self.families[family];
-        for (all, new) in family.read.iter_mut().zip(read) {
-            *all |= new;
-        }
-        let first = family.asked.insert(key);
-        (!first || self.lockstep).then(|| family.source.clone())
+    fn source(&mut self, state: &Rsp, host: &(), key: u64) -> Option<Source> {
+        let started = std::time::Instant::now();
+        let source = self.find_source(state, host, key);
+        self.time[0].0 += 1;
+        self.time[0].1 += started.elapsed().as_nanos() as u64;
+        source
     }
 
-    /// **Every node that can be reached from the wanted key and from all keys of the microcode that were asked about,** as each of them
-    /// is a place where a run can come back to the unit. Their words are all the microcode's ([`FrontEnd::source`] made sure of it).
     fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
-        let mut keys = vec![wanted];
-        let family = self.families.iter_mut().find(|family| family.source == *source);
-        if let Some(family) = &family {
-            let mut others: Vec<u64> =
-                family.asked.iter().copied().filter(|&key| key != wanted).collect();
-            others.sort_unstable();
-            keys.extend(others);
-        }
-        let plan = plan::unit(&imem_of(source), &keys);
-        if let Some(family) = family {
-            for node in &plan.nodes {
-                for pair in node.steps.windows(2) {
-                    if let Some(key) = key::encode(pair[1].pc, &pair[0].after) {
-                        family.inside.insert(key);
-                    }
-                }
-            }
-            // A node's own start is not inside, also where another node passes it.
-            for node in &plan.nodes {
-                family.inside.remove(&node.key);
-            }
-        }
-        plan.nodes.iter().map(|node| node.key).collect()
+        let started = std::time::Instant::now();
+        let entries = self.all_entries(source, wanted);
+        self.time[1].0 += 1;
+        self.time[1].1 += started.elapsed().as_nanos() as u64;
+        entries
     }
 
     fn build(
@@ -595,6 +615,13 @@ impl RspJit {
         asked.sort_unstable_by(|a, b| b.cmp(a));
         let _ =
             writeln!(text, "rsp_jit microcodes {} keys_asked_by_microcode {asked:?}", asked.len());
+        let [(sources, source_nanos), (entries, entries_nanos)] = self.jit.front.time;
+        let _ = writeln!(
+            text,
+            "rsp_jit front_end source_calls {sources} source_ms {:.1} entries_calls {entries} entries_ms {:.1}",
+            source_nanos as f64 / 1e6,
+            entries_nanos as f64 / 1e6
+        );
         if let Some(why) = &self.failed {
             let _ = writeln!(text, "rsp_jit FAILED {why}");
         }
