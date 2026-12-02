@@ -28,9 +28,14 @@ The console's RDRAM is ordinary memory, and the GPU has its own copy. The base c
 memory import). n64emu does not, because the console could then use memory that the GPU is changing, and Rust's rules do not allow that.
 
 - **To the GPU:** before a batch, the pages (1 KiB) that it needs and that the console changed. `write` marks them as changed.
-- **From the GPU:** in `finish`, the pages that batches could write.
-- `pending` has every page that commands since the last `finish` could read or write, and `pending_writes` the part that they could write. The
+- **From the GPU:** in `finish`, **the bytes that batches could write**: the lines of the color image (and of depth, when it is written) from the
+  first line that a primitive has to the last, rounded out to whole 8 bytes. The shader that writes stores only pixels inside of the primitives'
+  spans, so nothing else can change. The rest of such a page stays the console's.
+- `pending` has every page that commands since the last `finish` could read or write, and `pending_writes` the bytes that they could write. The
   console calls `finish` before it reads in the second or writes in it. If it does not, its bytes are old or wrong, in the same way each time.
+- **A page can have both:** the RDP's bytes and, next to them, bytes that the console changed. Then only the console's bytes go to the GPU, and
+  only the RDP's come back. Games keep their own data on the page where an image ends: before this, in 900 frames, Banjo-Kazooie's processor
+  waited 422 times for such a page and Mario Kart 64's RSP 107 times, and none of those reads and writes touched a byte that the RDP could write.
 - **A write where commands only read does not wait for the GPU.** `unsent` has the pages of the commands that the GPU was not given yet. Before
   the console writes there, `send` gives them to the GPU with a copy of the bytes as they are then, and nothing more is needed: the GPU reads the copy.
   Games often write a buffer that the RDP took a texture from a moment earlier. In GoldenEye 007, 900 frames had 4,237 such writes, and each of them
@@ -70,10 +75,10 @@ the divot filter takes out single pixels that stand out, and at last it is scale
   later and the GPU has a whole frame for it. `picture` in between changes nothing there.
 - **Measured on 2026-12-02** (Arc A750, 900 frames each of Super Mario 64, GoldenEye 007, Banjo-Kazooie and Mario Kart 64, all USA, a picture
   after each frame, `n64emu-dev --pictures --rdp-waits`): before, a picture waited twice, for the copy back (425 to 639 times, 0.6 to 1.0 ms
-  each) and for its result (638 to 868 times, about 0.5 ms each). One frame later, 6 to 76 of the pictures still found the GPU busy, for
-  0.001 to 0.013 ms a frame. What is left is the console reading what the RDP wrote: in Banjo-Kazooie 422 reads by the processor (one in
-  most frames), and in Mario Kart 64 107 writes by the RSP's DMA where the RDP writes. Each picture and every frame's hashes are the same
-  as before, both ways. The host's user cycles did not change: the waits were sleeps.
+  each) and for its result (638 to 868 times, about 0.5 ms each). One frame later, 6 to 94 of the pictures still found the GPU busy, for
+  0.001 to 0.015 ms a frame. With the bytes above instead of pages, no `finish` is left in Banjo-Kazooie, GoldenEye 007 and Mario Kart 64,
+  and one in Super Mario 64 (a DMA into a line of an image). Each picture and every frame's hashes are the same as before, both ways.
+  The host's user cycles did not change: the waits were sleeps.
 - **Registers that a game changes from line to line are missing.** A whole picture has the registers that it was given. A game that moves or
   scales single lines this way would show them all alike.
 

@@ -157,6 +157,19 @@ impl Target {
         let start = self.depth & !1;
         start..start + self.width * height * 2
     }
+
+    /// The bytes of color and of depth on the lines from `top` up to `height`, which is all that primitives on those lines write: the
+    /// shader that writes stores only pixels inside of their spans (`depth_blend.comp`), and those are on their lines.
+    pub(crate) fn rows(&self, top: u32, height: u32) -> [Range<u32>; 2] {
+        let top = top.min(height);
+        let cut = |all: Range<u32>, skipped: Range<u32>| {
+            all.start + (skipped.end - skipped.start)..all.end
+        };
+        [
+            cut(self.color_bytes(height), self.color_bytes(top)),
+            cut(self.depth_bytes(height), self.depth_bytes(top)),
+        ]
+    }
 }
 
 /// Every register that commands set: the last command of each kind, or 0 for one that was not given yet (no such command is 0).
@@ -441,6 +454,8 @@ pub(crate) struct Batch {
     pub height: u32,
     /// The same for the last primitive alone.
     last_height: u32,
+    /// The first line that a primitive has, if one has any. Nothing is written above it.
+    pub top: Option<u32>,
     /// See [`Batch::overlaps`].
     alone: bool,
     /// Something can write depth.
@@ -560,6 +575,7 @@ impl Batch {
         if last_line < first_line {
             self.span_offsets.extend([0, 0, u32::MAX, 0]);
         } else {
+            self.top = Some(self.top.map_or(first_line as u32, |top| top.min(first_line as u32)));
             // One line more, as some modes look at the next one: so up to 1,025, as there are up to 1,024 lines.
             let lines = (last_line - first_line + 2).min(SIZE as i32 + 1) as usize;
             self.span_offsets.extend([

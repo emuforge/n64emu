@@ -206,10 +206,14 @@ impl Rsp {
         status.broken &= value & 4 == 0;
         match value >> 3 & 3 {
             1 => {
+                self.accesses.interrupts += 1;
+                self.accesses.call(at);
                 bus.set_interrupt(at, false);
                 self.wait.signal = Some(at);
             }
             2 => {
+                self.accesses.interrupts += 1;
+                self.accesses.call(at);
                 bus.set_interrupt(at, true);
                 self.wait.signal = Some(at);
             }
@@ -228,9 +232,11 @@ impl Rsp {
 
     /// MFC0. Registers 8 to 15 are the RDP's.
     pub(crate) fn read_cop0<B: Bus + ?Sized>(&mut self, at: u64, register: u8, bus: &mut B) -> u32 {
+        self.accesses.reads[usize::from(register & 15)] += 1;
         match register & 15 {
             own @ 0..8 => self.read_register(own),
             rdp => {
+                self.accesses.call(at);
                 self.wait.read_dpc(at, rdp & 7);
                 bus.read_dpc(at, rdp & 7)
             }
@@ -245,9 +251,11 @@ impl Rsp {
         value: u32,
         bus: &mut B,
     ) {
+        self.accesses.writes[usize::from(register & 15)] += 1;
         match register & 15 {
             own @ 0..8 => self.write_register(at, own, value, bus),
             rdp => {
+                self.accesses.call(at);
                 bus.write_dpc(at, rdp & 7, value, &self.dmem);
                 self.wait.signal = Some(at);
             }
@@ -258,7 +266,10 @@ impl Rsp {
     pub(crate) fn halt_by_break<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
         self.status.halted = true;
         self.status.broken = true;
+        self.accesses.breaks += 1;
         if self.status.interrupt_on_break {
+            self.accesses.interrupts += 1;
+            self.accesses.call(at);
             bus.set_interrupt(at, true);
             self.wait.signal = Some(at);
         }

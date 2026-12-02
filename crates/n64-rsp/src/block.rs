@@ -68,6 +68,10 @@ pub(crate) struct Blocks {
     used: usize,
     /// It goes on when IMEM changes. 0 is never valid.
     generation: u32,
+    /// It goes on whenever IMEM may have changed, and never wraps: [`Rsp::code_epoch`].
+    pub(crate) epoch: u64,
+    /// A recompiler's key: [`Rsp::compiled_key`].
+    pub(crate) key: u64,
     /// Each step runs in the plain way, for comparing.
     pub(crate) plain: bool,
     /// Where a block was left before its end, as the time was up: the address, the step in [`Blocks::steps`] that comes next, and
@@ -84,16 +88,19 @@ impl Default for Blocks {
             pipelines: vec![Pipeline::default(); ROOM].into_boxed_slice(),
             used: 0,
             generation: 1,
+            epoch: 0,
+            key: u64::MAX,
             plain: false,
             resume: None,
         }
     }
 }
 
-/// A copy has none of them, as they can always be found again.
+/// A copy has none of them, as they can always be found again. It keeps a recompiler's key ([`Rsp::compiled_key`]), which says where
+/// the program is while compiled code has it.
 impl Clone for Blocks {
     fn clone(&self) -> Self {
-        Self { plain: self.plain, ..Self::default() }
+        Self { plain: self.plain, key: self.key, ..Self::default() }
     }
 }
 
@@ -115,6 +122,7 @@ impl Blocks {
     #[inline]
     pub(crate) fn forget(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
+        self.epoch += 1;
         self.used = 0;
         self.resume = None;
     }
@@ -170,8 +178,8 @@ impl Rsp {
                 self.blocks.steps[n];
             if MODE == QUIET
                 && flags & CALL_STEP != 0
-                && (self.calls(first, first_word)
-                    || flags & PAIRED != 0 && self.calls(second, second_word))
+                && (self.stops_for(first, first_word, bus)
+                    || flags & PAIRED != 0 && self.stops_for(second, second_word, bus))
             {
                 // It stops before this step, as if the time were up just before it.
                 if n > start {

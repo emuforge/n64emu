@@ -334,6 +334,10 @@ pub(crate) trait Rdp: Kept {
     fn waited_nanos(&self) -> u64 {
         0
     }
+    /// **For developers:** the host's time in each part of the RDP's work on the core's thread: name, calls, nanoseconds.
+    fn host_times(&self) -> Vec<(&'static str, u64, u64)> {
+        Vec::new()
+    }
     /// **For developers:** measures the host's time in each wait, or stops. It changes no result.
     fn time_waits(&mut self, _on: bool) {}
     /// The shaders that were used, for a front end to keep. An RDP without shaders has none.

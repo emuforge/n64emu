@@ -237,7 +237,7 @@ pub(crate) fn start_with<D: MadeRdp>(
     });
     let set = Set {
         processor: Cpu::default(),
-        rsp: RealRsp::new(),
+        rsp: new_rsp(),
         rdp,
         cartridge,
         pif,
@@ -937,6 +937,11 @@ impl Pif for n64_pif::Pif {
             }
         )
     }
+}
+
+/// The RSP at power-on. Its recompiler is put in by [`crate::Console::use_rsp_recompiler`] (feature `rsp-jit`), and is off by default.
+fn new_rsp() -> RealRsp {
+    RealRsp::new()
 }
 
 #[cfg(test)]

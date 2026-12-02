@@ -30,6 +30,8 @@ pub(crate) struct Mark {
     vector: Vector,
     /// DMEM's lines as they were at the mark, where `copied` says so.
     dmem: Box<[u8; 4096]>,
+    /// What was counted at the mark.
+    accesses: crate::count::Accesses,
 }
 
 impl Default for Mark {
@@ -44,6 +46,7 @@ impl Default for Mark {
             scalar: Scalar::default(),
             vector: Vector::default(),
             dmem: Box::new([0; 4096]),
+            accesses: crate::count::Accesses::default(),
         }
     }
 }
@@ -83,10 +86,13 @@ impl Rsp {
         mark.pipeline = self.pipeline;
         mark.scalar.clone_from(&self.scalar);
         mark.vector.clone_from(&self.vector);
+        mark.accesses = self.accesses;
     }
 
     /// **Makes the state the same as at the last mark,** as after [`Rsp::run_to`] up to the mark's time, and keeps the mark. It is only
-    /// right if the RSP made no call of the [`Bus`](crate::Bus) and nobody else accessed it since the mark. `false` if there was no mark,
+    /// right if the RSP made no call of the [`Bus`](crate::Bus) since the mark but those that the console let through
+    /// ([`Bus::may_call_ahead`](crate::Bus::may_call_ahead): reads of the RDP's registers and [`Bus::dpc_steady_until`](crate::Bus::dpc_steady_until),
+    /// which change nothing of the RSP that this does not take back), and nobody else accessed it. `false` if there was no mark,
     /// or it was forgotten: by an access, a row of a DMA, a reset or a loaded state. Then nothing changes.
     pub fn rewind(&mut self) -> bool {
         let mark = &mut self.mark;
@@ -99,6 +105,7 @@ impl Rsp {
         self.pipeline = mark.pipeline;
         self.scalar.clone_from(&mark.scalar);
         self.vector.clone_from(&mark.vector);
+        self.accesses = mark.accesses;
         let mut copied = core::mem::take(&mut mark.copied);
         while copied != 0 {
             let line = copied.trailing_zeros() as usize * 64;
@@ -106,7 +113,8 @@ impl Rsp {
             copied &= copied - 1;
         }
         // What was known of loops that wait, and where a block was left, is from a later time.
-        self.wait.forget();
+        // What was known of loops that wait, also the console's answers about the RDP's registers, which may be about later times.
+        self.wait.forget_dpc();
         self.blocks.leave();
         true
     }

@@ -482,6 +482,29 @@ impl Console {
         std::mem::take(&mut self.machine.processor.statuses)
     }
 
+    /// **For developers, with the feature `rsp-jit`:** the RSP's program runs with its recompiler (`n64-rsp-jit`) from now on, between the
+    /// steps that use the rest of the console, which its interpreter still runs. Nothing may differ but the speed. With `lockstep`, each
+    /// block of compiled code is compared with the interpreter, which is much slower; the first difference stops the recompiler and is in
+    /// [`Console::rsp_recompiler_report`]. Off by default.
+    ///
+    /// # Errors
+    /// The recompiler cannot run on this host.
+    #[cfg(feature = "rsp-jit")]
+    pub fn use_rsp_recompiler(&mut self, lockstep: bool) -> Result<(), String> {
+        let check = if lockstep { n64_jit::Check::Lockstep } else { n64_jit::Check::Off };
+        let jit = n64_rsp_jit::RspJit::new(n64_rsp_jit::Options { check, verify: lockstep })
+            .map_err(|why| why.to_string())?;
+        self.machine.bus.rsp.set_recompiler(Some(Box::new(jit)));
+        Ok(())
+    }
+
+    /// **For developers:** what the RSP's recompiler did, and what the RSP's program accessed, as lines that start with `rsp_jit` and
+    /// `rsp_accesses`, if it is used.
+    #[must_use]
+    pub fn rsp_recompiler_report(&self) -> Option<String> {
+        self.machine.bus.rsp.recompiler_report()
+    }
+
     /// **For developers:** counts how often the RSP would stop the processor with each of its bounds, from now on. It makes the console slower,
     /// and changes nothing else.
     pub fn count_rsp(&mut self, on: bool) {
@@ -615,7 +638,14 @@ impl Console {
         crate::parts::Rdp::waits(&self.machine.bus.rcp.memory.rdp)
     }
 
-    /// **For developers:** measures the host's time in each of the RDP's waits for the GPU, or stops. It changes no result.
+    /// **For developers:** the host's time in each part of the RDP's work on the core's thread, while [`Console::time_rdp_waits`] is on:
+    /// name, calls and nanoseconds, each without the parts inside of it.
+    #[must_use]
+    pub fn rdp_host_times(&self) -> Vec<(&'static str, u64, u64)> {
+        crate::parts::Rdp::host_times(&self.machine.bus.rcp.memory.rdp)
+    }
+
+    /// **For developers:** measures the host's time in each of the RDP's waits for the GPU, and in its work, or stops. It changes no result.
     pub fn time_rdp_waits(&mut self, on: bool) {
         crate::parts::Rdp::time_waits(&mut self.machine.bus.rcp.memory.rdp, on);
     }

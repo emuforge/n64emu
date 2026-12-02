@@ -76,6 +76,8 @@ pub struct Rsp {
     pub(crate) wait: Wait,
     pub(crate) blocks: Blocks,
     pub(crate) mark: Mark,
+    pub(crate) recompiler: crate::recompile::Slot,
+    pub(crate) accesses: crate::count::Accesses,
 }
 
 impl Default for Rsp {
@@ -93,6 +95,8 @@ impl Default for Rsp {
             wait: Wait::default(),
             blocks: Blocks::default(),
             mark: Mark::default(),
+            recompiler: crate::recompile::Slot::default(),
+            accesses: crate::count::Accesses::default(),
         }
     }
 }
@@ -110,10 +114,14 @@ impl Rsp {
     ///
     /// **Halting does not stop a DMA,** as in the base.
     pub fn reset(&mut self, at: u64) {
-        let (exact, plain) = (self.wait.exact, self.blocks.plain);
-        *self = Self { clock: at, ..Self::default() };
+        let (exact, plain, epoch) = (self.wait.exact, self.blocks.plain, self.blocks.epoch);
+        let recompiler = core::mem::take(&mut self.recompiler);
+        let accesses = self.accesses;
+        *self = Self { clock: at, recompiler, accesses, ..Self::default() };
         self.wait.exact = exact;
         self.blocks.plain = plain;
+        // IMEM changed, for a recompiler that stays.
+        self.blocks.epoch = epoch + 1;
     }
 
     /// Forgets what it knows of IMEM, which was changed by something else. **Call it too after any field was changed

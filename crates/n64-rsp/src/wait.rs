@@ -65,6 +65,8 @@ pub(crate) struct Wait {
     pub(crate) proven: bool,
     /// Each round runs, for comparing.
     pub(crate) exact: bool,
+    /// A recompiler left the check after a branch back to the interpreter ([`Rsp::defer_arrive`](crate::Rsp::defer_arrive)).
+    pub(crate) deferred: bool,
     /// Rounds that were passed, and their cycles, for developers.
     pub(crate) rounds: u64,
     pub(crate) cycles: u64,
@@ -112,6 +114,11 @@ impl Wait {
         self.dpc_until = 0;
     }
 
+    /// Whether the RDP's registers were read since the last branch back.
+    pub(crate) fn dpc_read_pending(&self) -> bool {
+        self.dpc_read != 0
+    }
+
     /// MFC0 from a register of the RDP, at this time.
     #[inline(always)]
     pub(crate) fn read_dpc(&mut self, at: u64, register: u8) {
@@ -139,8 +146,12 @@ impl Rsp {
             let covered = wait.dpc_mask & read == read && wait.dpc_last < wait.dpc_until;
             steady = 0;
             // Without asking, nothing is promised.
-            if same && MODE != crate::run::QUIET {
+            if same
+                && (MODE != crate::run::QUIET
+                    || bus.may_call_ahead(crate::CallKind::DpcSteady, wait.dpc_last))
+            {
                 let until = bus.dpc_steady_until(wait.dpc_last, read);
+                self.accesses.dpc_asks += 1;
                 (wait.dpc_mask, wait.dpc_until) = (read, until);
                 if covered {
                     steady = until;
