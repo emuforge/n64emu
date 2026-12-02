@@ -297,9 +297,10 @@ pub struct Scratch {
     pub needs: [Needs; 4096],
     /// The words of `needs`.
     pub needed_words: [u32; 4096],
-    /// For each line of the instruction cache, how often its tag or words were written, so that a recompiler can see that a line is not the
-    /// same any more. Loading a state starts each of them from a hash of the line.
-    pub code_writes: [u32; 512],
+    /// For each line of the instruction cache, what a recompiler wrote there after it compared the line's tag and words with those that its
+    /// code was made from ([`Vr4300::set_line_owner`]), or 0. **Any write of the line's tag or words sets it to 0, and so does loading a
+    /// state,** so compiled code that finds its own number here runs on the words that it was made from.
+    pub code_owner: [u64; 512],
 }
 
 impl PartialEq for Scratch {
@@ -338,7 +339,7 @@ impl Default for Scratch {
             // What the word 0 needs.
             needs: [0; 4096],
             needed_words: [0; 4096],
-            code_writes: [0; 512],
+            code_owner: [0; 512],
         }
     }
 }
@@ -1011,18 +1012,8 @@ impl Vr4300 {
     pub(crate) fn rebuild(&mut self) {
         let watch = Watch::new(self.scratch.watch.passes);
         let counts = self.scratch.watch.counts;
-        // A state can be loaded into another processor, whose counts began at 0 too. So each line's count starts from its contents, and a
-        // recompiler that checked a line before sees another count, but with a chance of about 2^-32.
-        let code_writes = std::array::from_fn(|line| {
-            let words = &self.code.words[8 * line..8 * line + 8];
-            let mut hash = u64::from(self.code.tags[line]) ^ 0x9E37_79B9_7F4A_7C15;
-            for &word in words {
-                hash = (hash ^ u64::from(word)).wrapping_mul(0x0100_0000_01B3).rotate_left(29);
-            }
-            (hash ^ hash >> 32) as u32
-        });
-        self.scratch =
-            Scratch { careful: self.scratch.careful, watch, code_writes, ..Scratch::default() };
+        // Every line's owner is 0 again: a recompiler compares the words again before its code runs on them.
+        self.scratch = Scratch { careful: self.scratch.careful, watch, ..Scratch::default() };
         self.scratch.watch.counts = counts;
         self.refresh();
     }

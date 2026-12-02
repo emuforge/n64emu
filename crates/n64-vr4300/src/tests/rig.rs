@@ -206,7 +206,7 @@ impl Rig {
                 self.cpu.code.line_mut(line)[word] = self.bus.word(physical + 4 * word as u32);
             }
             self.cpu.code.tags[line] = physical & !0xFFF | cache::VALID;
-            self.cpu.scratch.code_writes[line] += 1;
+            self.cpu.scratch.code_owner[line] = 0;
         }
     }
 

@@ -1,31 +1,33 @@
-//! **What a recompiler needs of the interpreter.** The recompiler is a crate of its own (`n64-vr4300-jit`), as it needs `unsafe`
-//! code. All that it does is defined here, in safe code, so that the interpreter stays the reference:
+//! **What a recompiler needs of the interpreter.** The recompiler is a crate of its own (`n64-vr4300-jit`, on `n64-jit`), so that this
+//! crate stays free of `unsafe` code. All that it does is defined here, in safe code, so that the interpreter stays the reference:
 //!
 //! - [`Vr4300::run_with`] runs as [`Vr4300::run`] does, but asks [`Blocks::run_block`] first at each boundary between instructions.
-//! - [`Vr4300::block_entry`] says whether a block may start, and where it is.
-//! - [`Vr4300::block_begin`], [`Vr4300::block_step`] and [`Vr4300::block_advance`] are the parts of the interpreter's own step that compiled code
-//!   calls, so that what it does not compile is done by the same code as without it.
-//! - [`layout`] has where the fields are that compiled code reads and writes itself. A block is a sequence of whole steps, so between
-//!   two steps it leaves these fields as the interpreter would.
+//! - [`Vr4300::block_entry`] says whether compiled code may start, and where.
+//! - [`Vr4300::block_step`] and [`Vr4300::block_branched_back`] are the parts of the interpreter's own step that a recompiler uses, so
+//!   that what it does not compile is done by the same code as without it.
+//! - [`layout`] has where the fields are that compiled code reads and writes itself, and [`Vr4300::caches`] where the caches' arrays are.
+//!   Compiled code is a sequence of whole steps, so between two steps it leaves these fields as the interpreter would.
+//! - [`Vr4300::set_line_owner`]: **compiled code is checked by the words that it was made from.** A recompiler that compared a line of the
+//!   instruction cache with those words writes its own number for them to the line; any write of the line, and loading a state, sets it to 0.
 //!
-//! **A block is only run where nothing can stop it:** its fixed cycles end before `limit`, which is when the interpreter would next look at
-//! interrupts, the write buffer and the bus's stop. After each call that may have changed these, it looks at the limit again.
+//! **Compiled code only runs where nothing can stop it:** its fixed cycles end before [`Vr4300::limit`], which is when the interpreter
+//! would next look at interrupts, the write buffer and the bus's stop.
 
-use crate::cache::{DataCache, InstructionCache};
-use crate::processor::{Fault, Flow, Stage, Vr4300};
+use crate::cache::InstructionCache;
+use crate::processor::{Fault, Stage, Vr4300};
 use crate::space::{KSEG0, Mode, SEGMENT};
 use crate::{Bus, cop0::status};
 
 pub use crate::instruction::{Instruction, Needs, general, pair_floats};
 
-/// Something that can run compiled blocks.
+/// Something that can run compiled code.
 pub trait Blocks<B: Bus> {
-    /// Runs a block at the current boundary between instructions, if there is one that may run. Whether it did: if not, the
-    /// interpreter runs one step. A block that did leaves the processor at a boundary, as whole steps would.
+    /// Runs compiled code at the current boundary between instructions, if it has some that may run there. Whether it did: if not, the
+    /// interpreter runs one step. Compiled code that ran leaves the processor at a boundary, as whole steps would.
     fn run_block(&mut self, cpu: &mut Vr4300, bus: &mut B) -> bool;
 }
 
-/// Where a block can start.
+/// Where compiled code can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// The current instruction's address.
@@ -40,11 +42,11 @@ pub struct Entry {
     pub next_word: u32,
     /// The time.
     pub now: u64,
-    /// Until when nothing has to be looked at ([`crate::processor::Scratch::limit`]).
+    /// Until when nothing has to be looked at ([`Vr4300::limit`]).
     pub limit: u64,
 }
 
-/// The byte offsets of fields in [`Vr4300`], for compiled code that reads and writes them itself.
+/// The byte offsets of fields in [`Vr4300`], for compiled code that reads and writes them itself. All are `u64` but where it says otherwise.
 #[derive(Clone, Copy, Debug)]
 #[allow(missing_docs)]
 pub struct Layout {
@@ -54,10 +56,6 @@ pub struct Layout {
     pub lo: usize,
     pub now: usize,
     pub instructions: usize,
-    pub limit: usize,
-    /// `u64`: `SEGMENT` while loads and stores in kseg0 may only look at the data cache, and 0 otherwise.
-    pub direct: usize,
-    pub ahead: usize,
     pub pc: usize,
     pub next: usize,
     /// `u32`.
@@ -71,20 +69,16 @@ pub struct Layout {
     pub waited_fetch: usize,
     pub after_store: usize,
     pub filled_at: usize,
-    /// `[u32; 2048]`, with the first byte of a word in its highest bits.
-    pub data_words: usize,
-    /// `[u32; 512]`.
-    pub data_tags: usize,
-    /// `[u32; 4096]`: the instruction cache's words, line by line.
-    pub code_words: usize,
-    /// `[u32; 512]`: its tags, with the physical address from bit 12 on and [`DATA_VALID`].
-    pub code_tags: usize,
-    /// `[u32; 512]`: how often each line of the instruction cache was written ([`Vr4300::code_writes`]).
-    pub code_writes: usize,
+    /// `SEGMENT` while loads and stores in kseg0 may only look at the data cache, and 0 otherwise.
+    pub direct: usize,
+    /// The same for instruction fetches.
+    pub fetch_direct: usize,
+    /// `[u64; 512]`: [`Vr4300::line_owner`].
+    pub code_owner: usize,
     /// `u32`: how many branches back the search for loops that wait leaves alone before it looks again. While it is not 0, a branch back
     /// that is taken only takes 1 from it, and adds 1 to `branches_back`.
     pub watch_skip: usize,
-    /// `u64`: see `watch_skip`.
+    /// See `watch_skip`.
     pub branches_back: usize,
 }
 
@@ -98,9 +92,6 @@ pub const fn layout() -> Layout {
         lo: offset_of!(Vr4300, registers.lo),
         now: offset_of!(Vr4300, now),
         instructions: offset_of!(Vr4300, instructions),
-        limit: offset_of!(Vr4300, scratch.limit),
-        direct: offset_of!(Vr4300, scratch.direct),
-        ahead: offset_of!(Vr4300, scratch.ahead),
         pc: offset_of!(Vr4300, pipe.pc),
         next: offset_of!(Vr4300, pipe.next),
         word: offset_of!(Vr4300, pipe.word),
@@ -111,17 +102,29 @@ pub const fn layout() -> Layout {
         waited_fetch: offset_of!(Vr4300, pipe.waited_fetch),
         after_store: offset_of!(Vr4300, pipe.after_store),
         filled_at: offset_of!(Vr4300, pipe.filled_at),
-        data_words: offset_of!(Vr4300, data.words),
-        data_tags: offset_of!(Vr4300, data.tags),
-        code_words: offset_of!(Vr4300, code.words),
-        code_tags: offset_of!(Vr4300, code.tags),
-        code_writes: offset_of!(Vr4300, scratch.code_writes),
+        direct: offset_of!(Vr4300, scratch.direct),
+        fetch_direct: offset_of!(Vr4300, scratch.fetch_direct),
+        code_owner: offset_of!(Vr4300, scratch.code_owner),
         watch_skip: offset_of!(Vr4300, scratch.watch.skip),
         branches_back: offset_of!(Vr4300, scratch.watch.counts.branches_back),
     }
 }
 
-/// The data cache's tag bits: a valid line, and one that was written to.
+/// Where the caches' arrays are, for compiled code that reads and writes them itself: the start of each and its size in bytes, which is a
+/// power of two. **Pointers only:** making them is safe, and what uses them has to keep to these sizes.
+#[derive(Clone, Copy, Debug)]
+pub struct Caches {
+    /// The data cache's words, `[u32; 2048]`, with the first byte of a word in its highest bits.
+    pub data_words: (*mut u8, usize),
+    /// Its tags, `[u32; 512]`, with the physical address from bit 12 on, [`DATA_VALID`] and [`DATA_DIRTY`].
+    pub data_tags: (*mut u8, usize),
+    /// The instruction cache's words, `[u32; 4096]`, line by line.
+    pub code_words: (*mut u8, usize),
+    /// Its tags, `[u32; 512]`, with the physical address from bit 12 on and [`DATA_VALID`].
+    pub code_tags: (*mut u8, usize),
+}
+
+/// The caches' tag bits: a valid line, and a data line that was written to.
 pub const DATA_VALID: u32 = crate::cache::VALID;
 /// See [`DATA_VALID`].
 pub const DATA_DIRTY: u32 = crate::cache::DIRTY;
@@ -131,7 +134,7 @@ pub const KSEG0_BASE: u64 = KSEG0;
 pub const KSEG0_SIZE: u64 = SEGMENT;
 
 impl Vr4300 {
-    /// Runs as [`Vr4300::run`] does, and lets `blocks` run a block at each boundary where it has one.
+    /// Runs as [`Vr4300::run`] does, and lets `blocks` run compiled code at each boundary where it has some.
     pub fn run_with<B: Bus, R: Blocks<B>>(&mut self, bus: &mut B, until: u64, blocks: &mut R) {
         self.scratch.limit = 0;
         while self.now < self.scratch.limit || self.attend(bus, until) {
@@ -141,8 +144,8 @@ impl Vr4300 {
         }
     }
 
-    /// Where a block could start now. Only in Kernel mode with kseg0 cached and the shortcuts on, at the start of an instruction in kseg0
-    /// that is not in a delay slot, and with nothing that has to be looked at first.
+    /// Where compiled code could start now. Only in Kernel mode with kseg0 cached and the shortcuts on, at the start of an instruction in
+    /// kseg0 that is not in a delay slot, and with nothing that has to be looked at first.
     #[must_use]
     pub fn block_entry(&self) -> Option<Entry> {
         let pipe = &self.pipe;
@@ -156,7 +159,8 @@ impl Vr4300 {
             && self.scratch.space.mode == Mode::Kernel
             && self.cop0.status & status::ITS == 0
             && !self.scratch.careful
-            && !self.scratch.probing;
+            && !self.scratch.probing
+            && self.now < self.scratch.limit;
         fine.then(|| Entry {
             pc: pipe.pc,
             physical: offset as u32,
@@ -168,6 +172,13 @@ impl Vr4300 {
         })
     }
 
+    /// Until when nothing has to be looked at: interrupts, the timer, the write buffer and the bus's stop. It can be too early, and never too
+    /// late. Compiled code runs only instructions that start before it.
+    #[must_use]
+    pub const fn limit(&self) -> u64 {
+        self.scratch.limit
+    }
+
     /// Whether the instruction cache has the line of a physical address at this virtual address, and its 8 words if it has.
     #[must_use]
     pub fn cached_line(&self, address: u64, physical: u32) -> Option<&[u32; 8]> {
@@ -175,15 +186,28 @@ impl Vr4300 {
         self.code.has(line, physical).then(|| &self.code.words.as_chunks().0[line])
     }
 
-    /// The start of the current instruction's EX, as the interpreter's step begins: the interlock with the instruction before. Whether it can go
-    /// on: if not, time has passed, and the step has ended. **For an instruction that does not use the cycles that it has already had in EX**
-    /// (all but multiplications, divisions and floating point arithmetic): these are forgotten here, as the step would after it.
-    pub fn block_begin(&mut self) -> bool {
-        let goes_on = self.begin();
-        if goes_on {
-            self.scratch.ahead = 0;
+    /// What a recompiler wrote to a line of the instruction cache after it compared its words ([`Vr4300::set_line_owner`]), or 0 if the
+    /// line was written since, or a state was loaded.
+    #[must_use]
+    pub const fn line_owner(&self, line: usize) -> u64 {
+        self.scratch.code_owner[line & 511]
+    }
+
+    /// **A recompiler compared a line with the words of its code,** and found them the same: its code may use the line's words while the
+    /// line has `owner`. Each recompiler has numbers of its own, and never 0.
+    pub const fn set_line_owner(&mut self, line: usize, owner: u64) {
+        self.scratch.code_owner[line & 511] = owner;
+    }
+
+    /// Where the caches' arrays are.
+    pub fn caches(&mut self) -> Caches {
+        let bytes = |words: &mut [u32]| (words.as_mut_ptr().cast::<u8>(), 4 * words.len());
+        Caches {
+            data_words: bytes(&mut self.data.words),
+            data_tags: bytes(&mut self.data.tags),
+            code_words: bytes(&mut self.code.words),
+            code_tags: bytes(&mut self.code.tags),
         }
-        goes_on
     }
 
     /// One whole step of the interpreter, for an instruction that is not compiled.
@@ -191,42 +215,10 @@ impl Vr4300 {
         self.step(bus);
     }
 
-    /// The end of a step that ended as usual: the next instruction becomes the current one, and the one after it is fetched. `after` is where
-    /// the program goes on after the next one, and `branches` says whether the current one was a branch or a jump. A branch back that is
-    /// taken is looked at for a loop that waits.
-    pub fn block_advance<B: Bus>(&mut self, bus: &mut B, after: u64, branches: bool) {
-        self.scratch.ahead = 0;
-        self.advance(bus, Flow { after, branches });
-    }
-
-    /// Whether the processor is at the start of an instruction at `pc`, with nothing that has to be looked at before `cycles` more have
-    /// passed: whether a block can go on there.
-    #[must_use]
-    pub fn can_go_on(&self, pc: u64, cycles: u64) -> bool {
-        self.pipe.pc == pc
-            && self.pipe.stage == Stage::Start
-            && self.pipe.fault == Fault::None
-            && self.now + cycles <= self.scratch.limit
-    }
-
-    /// How often a line of the instruction cache was written, as far as a recompiler needs to know: it changes with each write of its tag
-    /// or words, and when a state is loaded.
-    #[must_use]
-    pub const fn code_writes(&self, line: usize) -> u32 {
-        self.scratch.code_writes[line & 511]
-    }
-
     /// After a compiled branch or jump back that was taken, whose delay slot is now the current instruction: looks for a loop that waits, as
-    /// the interpreter's step does. Whether the block can go on at `expected`.
-    pub fn block_branched_back(&mut self, expected: u64) -> bool {
+    /// the interpreter's step does. That can pass whole rounds of the loop, which adds to the time and the count of instructions.
+    pub fn block_branched_back(&mut self) {
         self.branched_back();
-        self.can_go_on(expected, 1)
-    }
-
-    /// The data cache's line for a virtual address, for tests of compiled code.
-    #[must_use]
-    pub const fn data_line(address: u64) -> usize {
-        DataCache::line(address)
     }
 }
 
