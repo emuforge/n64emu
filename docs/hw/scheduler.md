@@ -24,7 +24,10 @@ The code is in `crates/n64emu-core`: `calls.rs` has the counters, and `machine.r
 **The counters change nothing that comes out.** They are in no state, read only clocks that the parts have, and decide nothing. Off, each
 costs one test of an `Option` at a call. Checked: a test runs three programs with them on and off, with the processor parked and not, and
 compares the state and sound after each frame; and `modern/hashcmp.sh` gave the same hashes as the reference build `23ec1b7` in all 900
-frames of the four games below, both without `--calls` and with it (with `--hashes`, on build `cbfae03`, on 2026-12-02).
+frames of the four games below, both without `--calls` and with it (with `--hashes`, on build `cbfae03`, on 2026-12-02). User cycles
+(`perf stat -e cycles:u`, 900 frames, two rounds alternating with the reference build, mean): Mario 40.47G before and 40.37G with the
+counters off, GoldenEye 32.72G and 32.72G, Banjo 38.76G and 39.13G, Mario Kart 64 26.29G and 26.25G. The two rounds of one build differ
+by up to 1.3%, as other programs ran at the same time, so no cost of the counters can be seen.
 
 `n64emu-dev --calls` prints them at the end of a run: for each part, its calls, calls per frame and mean cycles per call (`calls ...`), and
 how many calls fell in each power of two of cycles (`calls_by_length ...`). Its histogram is an `n64_jit::CallStats`, the type that the
