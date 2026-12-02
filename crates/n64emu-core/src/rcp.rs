@@ -843,9 +843,15 @@ impl<P: Parts> RspBus for Rcp<P> {
 
     fn read_dpc(&mut self, at: u64, register: u8) -> u32 {
         self.rsp_calls(at);
-        self.memory.counts.rsp_register_reads += 1;
         self.run_rdp();
-        self.devices.dpc.read(self.cycle(), register)
+        let value = self.devices.dpc.read(self.cycle(), register);
+        let counts = &mut self.memory.counts;
+        let r = usize::from(register & 7);
+        counts.rsp_register_reads += 1;
+        counts.rsp_register_reads_each[r] += 1;
+        counts.rsp_register_reads_same[r] += u64::from(counts.rsp_register_last[r] == value);
+        counts.rsp_register_last[r] = value;
+        value
     }
 
     fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]) {
@@ -859,5 +865,11 @@ impl<P: Parts> RspBus for Rcp<P> {
     fn set_interrupt(&mut self, at: u64, on: bool) {
         self.rsp_calls(at);
         self.devices.mi.set(Interrupt::Sp, on);
+    }
+
+    fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
+        self.rsp_calls(at);
+        self.run_rdp();
+        self.devices.dpc.steady_until(self.cycle(), registers)
     }
 }

@@ -131,4 +131,12 @@ pub trait Bus {
 
     /// The SP interrupt is set (`true`) or cleared.
     fn set_interrupt(&mut self, at: u64, on: bool);
+
+    /// **Placeholder of side S, until side R's own lands with the same signature and default.** The first time `T` after `at` at which a
+    /// register of the RDP's command interface in `registers` (bit `n` is register `n`) could read otherwise than at `at`, while nothing else
+    /// uses the console: they read the same at each `t` with `at <= t < T`. `u64::MAX` is never. It can be too early, and never too late.
+    fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
+        let _ = registers;
+        at
+    }
 }

@@ -557,6 +557,9 @@ impl<P: Parts> Bus<P> {
                 self.look_at_rsp();
                 let register = (address >> 2 & 7) as u8;
                 self.rcp.write_dpc(cycle, register, word, &dmem);
+                // What the RSP was told of the registers can be wrong now
+                self.rsp.dpc_changed();
+                self.look_at_rsp();
             }
             0x043 => {
                 self.rcp.write_register(address, word);

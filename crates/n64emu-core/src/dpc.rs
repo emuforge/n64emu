@@ -583,6 +583,45 @@ impl Dpc {
         }
     }
 
+    /// **The first time after `now` at which one of these registers could read otherwise than at `now`,** if nothing but the
+    /// interface's own steps happens: bit `n` of `registers` is register `n`. It has been run up to `now`. [`NEVER`] is never.
+    /// **It can be too early, and never too late.** It is for the RSP's loops that wait on the registers (`n64_rsp::Bus::dpc_steady_until`).
+    ///
+    /// - DPC_START and DPC_END only change by writes.
+    /// - DPC_CURRENT only moves at a fetch, and a transfer that waits begins at one too ([`Dpc::begin_pending`]). Without a transfer that
+    ///   has something left, or while frozen, there is none until a write. With room in the buffer, it is at [`Dpc::fetch_time`] or later, as a
+    ///   command that starts never moves a fetch earlier. Without room, it is the next step at the earliest.
+    /// - DPC_STATUS changes at a step ([`Dpc::next`]), when the last command is done, and when a load ends. Nothing else of it moves by itself.
+    /// - **DPC_CLOCK counts each cycle, always,** and the other three counters each cycle while what they count is busy. Then it is the next cycle.
+    ///   Otherwise they only begin to count at a step.
+    pub(crate) fn steady_until(&self, now: u64, registers: u8) -> u64 {
+        let step = self.next.max(now + 1);
+        let mut until = NEVER;
+        let mut each = |register: u8, at: u64| {
+            if registers >> register & 1 != 0 {
+                until = until.min(at);
+            }
+        };
+        let fetch = match (self.fetching() && !self.frozen(), self.fetch_time()) {
+            (false, _) => NEVER,
+            (true, Some(at)) => at.max(step),
+            (true, None) => step,
+        };
+        each(2, fetch);
+        let mut status = step;
+        for end in [self.done, self.loads.until] {
+            if end > now {
+                status = status.min(end);
+            }
+        }
+        each(3, status);
+        each(4, now + 1);
+        each(5, if self.commands.until > now { now + 1 } else { step });
+        each(6, if self.pipe_since.is_some() { now + 1 } else { step });
+        each(7, if self.loads.until > now { now + 1 } else { step });
+        until
+    }
+
     /// The RDP is drawing or loading.
     pub(crate) fn busy(&self, now: u64) -> bool {
         self.done > now

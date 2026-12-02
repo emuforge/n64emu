@@ -414,3 +414,44 @@ pub fn rsp_rounds() -> Vec<u32> {
     boot.extend([&set(T0, 0x8000_1000)[..], &[jr(T0), NOP]].concat());
     boot
 }
+
+/// `andi`, which the RSP has too.
+const fn andi(rt: u32, rs: u32, value: u32) -> u32 {
+    0x3000_0000 | rs << 21 | rt << 16 | (value & 0xFFFF)
+}
+
+/// **The RSP waits for DPC_CURRENT to change, and the processor changes it after about `delay` rounds of its own loop,** by giving the RDP
+/// commands at 100000h (DPC_START, then DPC_END). Then the RSP keeps DPC_CLOCK and DPC_CURRENT at DMEM's F00h and F04h, and breaks. The
+/// processor waits for that, and ends the boot. A core that passes the RSP's loop has to see the write in the middle of it.
+pub fn rsp_waits_for_dpc(delay: u32) -> Vec<u32> {
+    // COP0's registers 10 and 12 are DPC_CURRENT and DPC_CLOCK
+    let rsp = [
+        mfc0(T0, 10),
+        mfc0(T1, 10),
+        beq(T1, T0, -2),
+        NOP,
+        mfc0(T2, 12),
+        sw(T2, 0xF00, ZERO),
+        sw(T1, 0xF04, ZERO),
+        BREAK,
+        NOP,
+    ];
+    let mut p = Program::new();
+    p.add(set_up_memory());
+    p.add(copy(0xA400_1000, &rsp));
+    p.add(store(SP_PC, 0));
+    // It clears halt and broke
+    p.add(store(SP_STATUS, 0x5));
+    p.add([addiu(T3, ZERO, delay as i32)]);
+    p.here("delay");
+    p.add([addiu(T3, T3, -1)]);
+    p.branch(bne(T3, ZERO, 0), "delay");
+    p.add(store(0xA410_0000, 0x10_0000));
+    p.add(store(0xA410_0004, 0x10_0040));
+    p.add(set(T0, SP_STATUS));
+    p.here("halted");
+    p.add([lw(T1, 0, T0), andi(T1, T1, 1)]);
+    p.branch(beq(T1, ZERO, 0), "halted");
+    p.add(end_boot());
+    p.done()
+}

@@ -693,6 +693,10 @@ fn main() -> ExitCode {
         rdp.ninth_writes,
         rdp.rsp_register_reads
     );
+    println!(
+        "rsp_register_reads each {:?} same_as_before {:?}",
+        rdp.rsp_register_reads_each, rdp.rsp_register_reads_same
+    );
     let users = ["processor", "rsp_dma", "pi_dma", "si_dma", "sound", "fetch", "picture", "state"];
     for (user, [read, write, all]) in users.iter().zip(rdp.finishes) {
         if read + write + all > 0 {

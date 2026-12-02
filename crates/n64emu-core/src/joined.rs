@@ -653,6 +653,9 @@ impl<P: Parts> n64_rsp::Bus for Rcp<P> {
     fn set_interrupt(&mut self, at: u64, on: bool) {
         RspBus::set_interrupt(self, at, on);
     }
+    fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
+        RspBus::dpc_steady_until(self, at, registers)
+    }
 }
 
 // The cartridge

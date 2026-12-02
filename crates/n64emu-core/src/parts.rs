@@ -144,6 +144,9 @@ pub(crate) trait Rsp<P: Parts>: Kept {
     fn fits(read: &Self::Read, at: u64) -> bool;
     /// It runs no program.
     fn halted(&self) -> bool;
+    /// **The RDP's registers changed otherwise than [`RspBus::dpc_steady_until`] foresaw,** as the processor wrote one. It has been run up to then,
+    /// and its signal is looked at again after this.
+    fn dpc_changed(&mut self) {}
 }
 
 /// What [`Rsp::run_to_counted`] counted: the RSP's cycles, and how often the processor would have stopped with each of its bounds.
@@ -206,6 +209,9 @@ pub(crate) trait RspBus {
     fn read_dpc(&mut self, at: u64, register: u8) -> u32;
     fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]);
     fn set_interrupt(&mut self, at: u64, on: bool);
+    /// The first time after `at` at which one of these registers of the RDP's command interface could read otherwise, unless something
+    /// else uses the console. It can be too early, and never too late ([`crate::dpc::Dpc::steady_until`]).
+    fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64;
 }
 
 /// The RDP, with the main memory that it shares with the console, and the VI's picture. **It knows no time,** and the
