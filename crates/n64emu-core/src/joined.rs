@@ -8,7 +8,7 @@ use forge_state::{StateIo, Stateful};
 use n64_cart::{Cart, EepromSetup, FlashChip, Rom, SaveKind, open_bus};
 use n64_pif::{
     ClockSetup, Eeprom, MemoryPak, Outside,
-    boot::{self, Begin, ChosenBy, Cic, KeptCic},
+    boot::{self, Begin, ChosenBy, Cic, KeptCic, OwnStart},
 };
 use n64_rsp::Rsp as RealRsp;
 use n64_vr4300::Vr4300;
@@ -21,11 +21,14 @@ use crate::{
     console::Save,
     machine::Set,
     no_rdp::NoRdp,
-    parts::{self, Boot, Cartridge, Parts, Pif, PifEvent, Processor, Rdp, Rsp, RspBus, RspCounts},
+    parts::{
+        self, Boot, Cartridge, OwnBoot, Parts, Pif, PifEvent, Processor, Rdp, Rsp, RspBus,
+        RspCounts,
+    },
     pi::Domain,
     rcp::Rcp,
     real_rdp::{self, RealRdp},
-    settings::{CIC, SAVE},
+    settings::{CIC, OWN_START, SAVE},
     trial,
 };
 
@@ -110,9 +113,40 @@ pub(crate) fn boot(begin: &Begin) -> Boot {
     rsp[0x1000..].copy_from_slice(&begin.imem);
     let boot::PiSettings { latency, pulse, page, release } = begin.pi;
     Boot {
-        start: parts::Start { pc: begin.pc, registers: begin.registers, cop0: begin.cop0 },
+        start: parts::Start { pc: begin.pc, registers: begin.registers, cop0: begin.cop0, wait: 0 },
         rsp,
         domain: Domain { latency, pulse, page, release },
+        own: None,
+    }
+}
+
+/// The state in which the game begins with our own start. What is copied from past the ROM's end is 0.
+pub(crate) fn own_boot(own: &OwnStart, rom: &[u8]) -> Boot {
+    let mut rsp = Box::new([0; 0x2000]);
+    rsp[..0x1000].copy_from_slice(&own.dmem);
+    rsp[0x1000..].copy_from_slice(&own.imem);
+    let boot::PiSettings { latency, pulse, page, release } = own.pi;
+    let mut copy = vec![0; own.copy_length];
+    let from = rom.get(own.copy_from..).unwrap_or(&[]);
+    let length = from.len().min(copy.len());
+    copy[..length].copy_from_slice(&from[..length]);
+    Boot {
+        start: parts::Start {
+            pc: own.entry,
+            registers: own.registers,
+            cop0: own.cop0,
+            wait: own.wait,
+        },
+        rsp,
+        domain: Domain { latency, pulse, page, release },
+        own: Some(Arc::new(OwnBoot {
+            copy,
+            copy_to: own.copy_to,
+            words: own.words.clone(),
+            rdram: own.rdram,
+            mi_repeat: own.mi_repeat,
+            pi_addresses: own.pi_addresses,
+        })),
     }
 }
 
@@ -122,6 +156,10 @@ pub(crate) struct Start<D: Rdp = <Joined as Parts>::Rdp> {
     pub(crate) cic: Cic,
     pub(crate) by: ChosenBy,
     pub(crate) kept: Option<KeptCic>,
+    /// The game's first 64 bytes, for developers.
+    pub(crate) header: [u8; 64],
+    /// It begins with our own start, and not with its own boot code.
+    pub(crate) own: bool,
 }
 
 /// Opens a game, reads what was kept, opens the GPU, finds out which security chip it has, and makes the parts.
@@ -163,7 +201,31 @@ pub(crate) fn start_with<D: MadeRdp>(
     let kept = new.or(before);
 
     let begin = |reset| boot::begin(choice.cic, region.into(), reset, rom.data(), &options.unknown);
-    let (begins, resets) = (begin(false), begin(true));
+    let begins = begin(false);
+    let own = match options.value(OWN_START) {
+        0 => false,
+        2 => true,
+        _ => choice.cic == Cic::C6105,
+    };
+    let start = |reset| {
+        if own {
+            let mut start = boot::own_start(
+                choice.cic,
+                region.into(),
+                reset,
+                rom.data(),
+                size,
+                &options.unknown,
+            );
+            start.wait = options.own_start_wait.unwrap_or(start.wait);
+            for (name, value) in &options.own_start_tries {
+                start.try_value(name, *value);
+            }
+            own_boot(&start, rom.data())
+        } else {
+            boot(&begin(reset))
+        }
+    };
     let has_clock = rom.homebrew().is_some_and(|homebrew| homebrew.clock);
     cartridge.power_on(setup.parallel, FlashChip::default());
     pif.power_on(n64_pif::PowerOn {
@@ -182,10 +244,11 @@ pub(crate) fn start_with<D: MadeRdp>(
         region,
         size,
         fill: options.power_on.ram_fill,
-        boot: boot(&begins),
-        reset: boot(&resets),
+        boot: start(false),
+        reset: start(true),
     };
-    Ok(Start { set, cic: choice.cic, by: choice.by, kept })
+    let header = std::array::from_fn(|n| rom.data().get(n).copied().unwrap_or(0));
+    Ok(Start { set, cic: choice.cic, by: choice.by, kept, header, own })
 }
 
 /// What the setting for saves chooses, if anything.
@@ -217,11 +280,22 @@ pub(crate) struct Cpu {
     pub(crate) watch: Option<Vec<Exception>>,
     /// **For developers:** each change of Status while exceptions are watched: the cycle, the address of the instruction and the new value.
     pub(crate) statuses: Vec<(u64, u64, u64)>,
+    /// **For developers:** it stops as soon as its next instruction is at one of these physical addresses, through KSEG0 or KSEG1, and
+    /// notes it in `arrived`. It is in no state.
+    pub(crate) stop_at: Vec<u32>,
+    pub(crate) arrived: bool,
 }
 
 impl Default for Cpu {
     fn default() -> Self {
-        Self { processor: Vr4300::new(), frozen: false, watch: None, statuses: Vec::new() }
+        Self {
+            processor: Vr4300::new(),
+            frozen: false,
+            watch: None,
+            statuses: Vec::new(),
+            stop_at: Vec::new(),
+            arrived: false,
+        }
     }
 }
 
@@ -256,6 +330,13 @@ fn code_name(code: u8) -> &'static str {
 }
 
 impl Cpu {
+    /// Whether its next instruction is at one of [`Cpu::stop_at`].
+    pub(crate) fn at_stop(&self) -> bool {
+        let pc = self.processor.pc();
+        let direct = (0xFFFF_FFFF_8000_0000..0xFFFF_FFFF_C000_0000).contains(&pc);
+        direct && self.stop_at.contains(&(pc as u32 & 0x1FFF_FFFF))
+    }
+
     /// What the processor's own registers say of an exception that it has just taken.
     fn exception(&self) -> Exception {
         use n64_vr4300::register::{BAD_VADDR, CAUSE, EPC, ERROR_EPC, STATUS};
@@ -303,6 +384,10 @@ impl Cpu {
                 if let Some(watch) = self.watch.as_mut().filter(|watch| watch.len() < 1000) {
                     watch.push(exception);
                 }
+            }
+            if !self.stop_at.is_empty() && self.at_stop() {
+                self.arrived = true;
+                return;
             }
             let progress = self.processor.instructions() != before || self.processor.now() != now;
             if !progress || self.processor.now() >= bus.stop_at() {
@@ -373,13 +458,14 @@ impl<P: Parts> Processor<P> for Cpu {
             self.processor.set_system(status, self.processor.system(status) | 1 << 20);
         }
         self.processor.set_pc(start.pc);
+        self.processor.wait_until(self.processor.now() + start.wait);
     }
 
     fn run(&mut self, bus: &mut Bus<P>) {
         if self.frozen {
             return;
         }
-        if self.watch.is_some() {
+        if self.watch.is_some() || !self.stop_at.is_empty() {
             self.run_watched(bus);
         } else {
             self.processor.run(bus, u64::MAX);

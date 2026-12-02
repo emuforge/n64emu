@@ -151,3 +151,24 @@ impl Stateful for Vr4300 {
         }
     }
 }
+
+impl Vr4300 {
+    /// **For developers:** the parts that the other functions do not show, each as the bytes of its state, so that two processors can be
+    /// compared part by part: the TLB with its micro-TLB, the data cache, the instruction cache, the write buffer, and the link bit. It
+    /// changes nothing.
+    #[must_use]
+    pub fn inner_states(&self) -> [(&'static str, Vec<u8>); 5] {
+        fn bytes(mut part: impl Stateful) -> Vec<u8> {
+            let mut io = StateIo::save();
+            part.state(&mut io);
+            io.into_bytes()
+        }
+        [
+            ("tlb", bytes(self.tlb.clone())),
+            ("data_cache", bytes(self.data.clone())),
+            ("instruction_cache", bytes(self.code.clone())),
+            ("write_buffer", bytes(self.buffer.clone())),
+            ("link_bit", bytes(self.registers.linked)),
+        ]
+    }
+}

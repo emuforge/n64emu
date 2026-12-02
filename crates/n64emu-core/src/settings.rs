@@ -34,6 +34,7 @@ pub(crate) const MEMORY: usize = 1;
 pub(crate) const SAVE: usize = 2;
 pub(crate) const CIC: usize = 3;
 pub(crate) const FIRST_PAK: usize = 4;
+pub(crate) const OWN_START: usize = 8;
 
 /// All settings, in their order. [`Console::set`](crate::Console::set) takes a place in this list.
 pub const SETTINGS: &[Setting] = &[
@@ -88,6 +89,18 @@ pub const SETTINGS: &[Setting] = &[
     Setting { id: "pak2", name: "Controller 2", ..PAK },
     Setting { id: "pak3", name: "Controller 3", ..PAK },
     Setting { id: "pak4", name: "Controller 4", ..PAK },
+    Setting {
+        id: "own_start",
+        name: "Start the game",
+        help: "Games with a 6105 chip cannot run their own boot code here, so n64emu does what it leaves itself",
+        values: &[
+            ("off", "Always with its own boot code"),
+            ("6105", "Our own start for 6105 games"),
+            ("always", "Our own start always (for developers)"),
+        ],
+        default: 1,
+        restart: true,
+    },
 ];
 
 /// A button of the controller.
@@ -141,8 +154,9 @@ mod tests {
             assert!(setting.default < setting.values.len(), "{}", setting.id);
             assert!(SETTINGS[..at].iter().all(|other| other.id != setting.id), "{}", setting.id);
         }
-        let places = [REGION, MEMORY, SAVE, CIC, FIRST_PAK].map(|place| SETTINGS[place].id);
-        assert_eq!(places, ["region", "memory", "save", "cic", "pak1"]);
+        let places =
+            [REGION, MEMORY, SAVE, CIC, FIRST_PAK, OWN_START].map(|place| SETTINGS[place].id);
+        assert_eq!(places, ["region", "memory", "save", "cic", "pak1", "own_start"]);
     }
 
     #[test]

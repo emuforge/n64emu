@@ -463,6 +463,20 @@ impl<P: Parts> Rcp<P> {
         self.look_at(Event::Ai);
     }
 
+    /// **Our own start:** what the game's boot code would have left in the memory and the RCP ([`crate::parts::OwnBoot`]).
+    pub(crate) fn own_start(&mut self, own: &crate::parts::OwnBoot) {
+        let n64_pif::boot::Rdram { delay, mode, ras_interval, ref_row, ri } = own.rdram;
+        let bank = &mut self.devices.bank;
+        bank.chips.set_up_with(delay, mode, ras_interval, ref_row);
+        bank.ri.set(ri);
+        self.devices.mi.set_count(own.mi_repeat);
+        (self.devices.pi.memory, self.devices.pi.bus) = own.pi_addresses;
+        self.write_memory(own.copy_to, &own.copy);
+        for &(address, word) in &own.words {
+            self.write_memory(address, &word.to_be_bytes());
+        }
+    }
+
     pub(crate) fn read_memory(&mut self, address: u32, data: &mut [u8]) {
         self.run_rdp();
         self.memory.read(&mut self.devices.bank, address, data);

@@ -37,6 +37,11 @@ pub(crate) struct Mi {
 state_struct!(Mi { count, repeat, ebus, upper, interrupts, mask, last });
 
 impl Mi {
+    /// Sets how many bytes a repeated write has, minus one, as a write of MI_MODE with its bit 8 does (our own start).
+    pub(crate) fn set_count(&mut self, count: u32) {
+        self.count = (count & 0x7F) as u8;
+    }
+
     pub(crate) fn set(&mut self, interrupt: Interrupt, on: bool) {
         if on {
             self.interrupts |= interrupt as u8;

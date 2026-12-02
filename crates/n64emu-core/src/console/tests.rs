@@ -203,6 +203,7 @@ fn status_at_the_boot_code_s_start_is_the_measured_one_and_after_a_reset_also_ha
         pc: 0xFFFF_FFFF_A400_0040,
         registers: [0; 32],
         cop0: Unknown::default().cop0,
+        wait: 0,
     };
     <crate::joined::Cpu as crate::parts::Processor<crate::joined::Joined>>::start(
         &mut cpu, &start, true,

@@ -233,13 +233,21 @@ impl Chips {
         new
     }
 
-    /// Puts them into the state that the usual steps lead to, for a game that does not do them.
+    /// Puts them into the state that the usual steps lead to, for a test that does not do them.
     #[cfg(test)]
     pub(crate) fn set_up(&mut self) {
+        self.set_up_with(0x2838_1808, 0xC600_0000 | spread(63 - 32), 0, 0);
+    }
+
+    /// Puts them into the state that the usual steps lead to, for a game that does not do them: each chip at its own 2 MiB, in their
+    /// order, and with these registers, as they are written (our own start, [`n64_pif::boot::Rdram`]).
+    pub(crate) fn set_up_with(&mut self, delay: u32, mode: u32, ras_interval: u32, ref_row: u32) {
         for (chip, at) in self.chips.iter_mut().zip(0u32..) {
             chip.write(DEVICE_ID, at << 27);
-            chip.write(DELAY, 0x2838_1808);
-            chip.write(MODE, 0xC600_0000 | spread(63 - 32));
+            chip.write(DELAY, delay);
+            chip.write(MODE, mode);
+            chip.write(RAS_INTERVAL, ras_interval);
+            chip.write(REF_ROW, ref_row);
         }
         self.find_places();
     }
@@ -331,6 +339,14 @@ impl Chips {
         register_name(reached)
     }
 
+    /// **For developers:** each chip's registers as the model keeps them: DeviceId, Delay, Mode, RefRow, RasInterval and
+    /// AddressSelect. They are for comparing two runs, and never shown.
+    pub(crate) fn fields(&self) -> Vec<[u32; 6]> {
+        let fields =
+            |c: &Device| [c.id, c.delay, c.mode, c.ref_row, c.ras_interval, c.address_select];
+        self.chips.iter().map(fields).collect()
+    }
+
     /// What the model has of each chip.
     pub(crate) fn states(&self) -> Vec<ChipState> {
         self.chips.iter().map(Device::state).collect()
@@ -403,6 +419,11 @@ impl Ri {
     pub(crate) fn new() -> Self {
         // Both bits that stop clocks are on, and the latency is at its highest
         Self { mode: 0xC, latency: 0xF, ..Self::default() }
+    }
+
+    /// Sets `RI_MODE`, `RI_CONFIG`, `RI_SELECT`, `RI_REFRESH`, `RI_LATENCY` and `RI_ERROR`, as our own start leaves them.
+    pub(crate) fn set(&mut self, [mode, config, select, refresh, latency, error]: [u32; 6]) {
+        *self = Self { mode, config, select, refresh, latency, error };
     }
 
     pub(crate) fn read(&self, register: u32, channel: &Channel) -> u32 {
