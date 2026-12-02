@@ -6,14 +6,14 @@ use crate::{Flags, Mode, Outcome, Rounding};
 /// The results that CVT.W and its relatives can have.
 pub(crate) const WORD: core::ops::RangeInclusive<i64> = i32::MIN as i64..=i32::MAX as i64;
 
-/// The results that CVT.L and its relatives can have: bits 63 to 53 are all the same.
+/// The results that CVT.L and its relatives can have: less than 2^53 in size, so -2^53 is not one.
 ///
 /// The instructions' pages say that the conversion is left to software "if any of bits 53 to 62 of the
-/// result" is 1. Each negative result would have them. The other direction has the same
-/// sentence about bits 55 to 62, and 7.5.2 and B.3.3 say what that means: "bits 63:55 of the 64-bit
-/// integer must be all zeroes or ones". **That it means the same here is a guess.** It
-/// decides only what -2^53 does.
-pub(crate) const LONG: core::ops::RangeInclusive<i64> = -(1 << 53)..=(1 << 53) - 1;
+/// result" is 1. Each negative result would have them, so they are read as being about the size. **-2^53 was
+/// measured** on one console, the owner's (n64-bench/console/m2-2026-12-01.txt, our program `tools/console/m2.c`):
+/// CVT.L.D of it gives E. Reading them as "bits 63 to 53 all the same", as 7.5.2 explains the same sentence for
+/// the other direction, would have converted it.
+pub(crate) const LONG: core::ops::RangeInclusive<i64> = 1 - (1 << 53)..=(1 << 53) - 1;
 
 /// Converts a floating point number to the other floating point format.
 ///

@@ -73,7 +73,7 @@ stands at the row for invalid operations, but is about underflow.
 ## Conversions
 
 **To whole numbers:** CVT has the control register's rounding mode. ROUND (to the nearest), TRUNC, CEIL and FLOOR have
-their own. A W result has to fit into 32 bits after rounding. An L result has to be from -2^53 to 2^53 - 1. Any other
+their own. A W result has to fit into 32 bits after rounding. An L result has to be from -(2^53 - 1) to 2^53 - 1: -2^53 gives E, which was measured (below). Any other
 result is E, and so is each NaN, infinity and denormal number (8.2.7). The instructions' pages also say that these are invalid
 and give the largest whole number. Table 8-2 shows that as IEEE 754's way, and E as this chip's.
 
@@ -95,21 +95,30 @@ The lowest four bits of the instruction say what is asked (table 17-2):
 
 +0 and -0 are equal. A signalling NaN is V without bit 3 too.
 
-## What is a guess
+## What was measured
 
-The manual says nothing about these, or contradicts itself. Each one needs a measurement on a console.
+**On one console, the owner's** (a US console, NTSC: `n64-bench/console/m2-2026-12-01.txt`, from our program 2,
+`tools/console/m2.c`). Each of these was a guess here before, and only -2^53 was wrong. n64emu gives the same as the console for all of
+them now. The manual says nothing about these, or contradicts itself:
+
+| What | On the console | Why it was a guess |
+|---|---|---|
+| The bits of the NaN that an invalid operation gives | `7FBFFFFF` and `7FF7FFFFFFFFFFFF` (0/0 in S and D, and the square root of -1) | The manual only says that it is quiet, which leaves many values. The guess came from what an agent knew from its training |
+| An infinity converted between S and D | It stays one, and raises nothing | Table 8-2 does not name it in its nine causes. 8.2.7, appendix D and the pages of CVT.S and CVT.D list an infinite operand as E |
+| A signalling NaN converted between S and D | V, and the default NaN | Table 8-2 and 8.2.3. The same list has NaNs as E |
+| A signalling NaN converted to a whole number | E | That list. Table 8-2 has V for each signalling NaN |
+| A quiet NaN in ABS or NEG | E | Table 8-2 and 8.2.7. Their own pages say that a NaN is invalid |
+| A signalling NaN in a comparison without bit 3 (C.EQ.S) | V | 8.2.3, table 8-2 and IEEE 754. The page of C.cond and table 17-2 have only bit 3 |
+| A denormal number divided by zero | E alone | B.1.5 says that E comes alone. No page says what is looked at first |
+| -2^53 converted to L | **E.** The guess was that it is converted, and it is changed | The pages say "any of bits 53 to 62 of the result", which each negative number has. The same sentence about bits 55 to 62 is explained in 7.5.2 as "all zeroes or ones". It means the size |
+| A result that a denormal number could hold exactly, with FS (2^-126 times 0.5) | It is flushed to 0, and raises U and I | 7.2.4 and 8.2.7 speak of any denormal result. No page has this case by itself |
+
+## What is a guess
 
 | What | Here | Why |
 |---|---|---|
-| The bits of the NaN that an invalid operation gives | `7FBFFFFF` and `7FF7FFFFFFFFFFFF` | The manual only says that it is quiet, which leaves many values. **This one comes from what an agent knew from its training,** and no document was used for it. A web search's summary agreed, but the search had the value in its words, so that is no evidence |
-| An infinity converted between S and D | It stays one, and raises nothing | IEEE 754. Table 8-2 does not name it in its nine causes. **8.2.7, appendix D and the pages of CVT.S and CVT.D list an infinite operand as E.** That list is read as one for conversions to whole numbers |
-| A signalling NaN converted between S and D | V | Table 8-2 and 8.2.3. The same list has NaNs as E |
-| A signalling NaN converted to a whole number | E | That list. Table 8-2 has V for each signalling NaN |
-| A quiet NaN in ABS or NEG | E | Table 8-2 and 8.2.7. Their own pages say that a NaN is invalid |
-| A signalling NaN in a comparison without bit 3 | V | 8.2.3, table 8-2 and IEEE 754. The page of C.cond and table 17-2 have only bit 3 |
-| An operand for E together with a reason for V or a division by zero, such as a denormal number divided by zero | E alone | B.1.5 says that E comes alone. No page says what is looked at first |
-| -2^53 converted to L | It is converted | The pages say "any of bits 53 to 62 of the result", which each negative number has. The same sentence about bits 55 to 62 is explained in 7.5.2 as "all zeroes or ones". If it means the size instead, only -2^53 differs |
-| A result that a denormal number could hold exactly, with FS | It is flushed, and raises both | 7.2.4 and 8.2.7 speak of any denormal result. No page has this case by itself |
+| An L operand converted to S or D | It has to be from -2^55 to 2^55 - 1 | 7.5.2 and B.3.3 say "all zeroes or ones" for bits 63 to 55. That -2^53 gives E as a result (above) does not say what -2^55 does as an operand |
+| The other cases of an operand for E together with a reason for V or a division by zero | E alone | Only a denormal number divided by zero was measured |
 
 ## What is not emulated
 

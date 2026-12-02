@@ -467,7 +467,7 @@ mod tests {
         let mut pi = Pi { bus: 0x1000_01FC, ..Pi::default() };
         // 4 bytes, then a new page with 124 bytes. Then no address, as it is the same page.
         let all = blocks(&mut pi, 256);
-        let (latch, half) = (14 + 65, 19 + 4);
+        let (latch, half) = (PI_ADDRESS + 65, 19 + 4);
         assert_eq!(all[0].2, latch * 2 + half * 64);
         assert_eq!(all[1].2, half * 64);
         assert_eq!((pi.latched, pi.offset), (0x1000_0200, 252));
@@ -479,7 +479,7 @@ mod tests {
         pi.domains[0] = USUAL;
         pi.start(Direction::ToMemory, 127);
         pi.begin_block(100);
-        let first = 100 + 79 + 23;
+        let first = 100 + PI_ADDRESS + 65 + 23;
         assert_eq!(pi.read(first - 1, 1, false), 0x1000_0000);
         assert_eq!(pi.read(first, 1, false), 0x1000_0002);
         assert_eq!(pi.read(first + 23, 1, false), 0x1000_0004);

@@ -284,18 +284,16 @@ other values can be tried:
   vector at `1FC00200`. With `A4000FF0`, `A4001FF0` and `A4001FFC`, it goes on, so any value in DMEM or IMEM did for that game. The developer
   program found this on the owner's file, by addresses and counts only.
 
-- **Status (COP0's register 12) is `24400004h` by default: CU1 and FR set, and ERL and BEV as a cold reset leaves them. A guess**
-  (`boot::STATUS`). No source gives it. The evidence is our own measurement program `tools/console/m1.c`, built with libdragon's prebuilt IPL3
-  (release r10), which ran on the owner's console. libdragon's `boot/README.md` says nothing of Status. In n64emu, with `n64emu-dev --exceptions`:
-  - with the processor's own Status after a cold reset (`00400004h`), that IPL3 changes no bit of Status before its first instruction of the
-    FPU, at `A4000608h` (cycle 1160), and takes Coprocessor Unusable there (CE 1). On the console, the program ran, so CU1 was set when it
-    began.
-  - with CU1 alone (`--unknown-cop0 12=0x20400004`), it goes on, and later takes Coprocessor Unusable for COP2 at `7FFFF818h`, where there is no
-    memory. With CU1 and FR, it changes no bit of Status at all, and our program starts and runs. With CU0 too it is the same, as ERL already
-    puts the processor in kernel mode, so CU0 is not set.
-  - **Whether FR is set on the console, or our processor does with FR 0 what the console does not, the program cannot tell.** A program that
-    reads Status at its own start would, as the IPL3 does not change it in n64emu.
-  - Whether the games' own boot code does the same with it is to be checked on a sample of games.
+- **Status (COP0's register 12) is `34000000h` by default: CU0, CU1 and FR set, and all else clear, BEV and ERL too** (`boot::STATUS`).
+  - **Measured at our program's own start** on one console, the owner's, by program 2 (`tools/console/m2.c`,
+    `n64-bench/console/m2-2026-12-01.txt`), after libdragon's IPL3 (release r10). libdragon's `boot/README.md` says nothing of Status.
+  - **That the IPL3 found the same is a guess.** In n64emu, `n64emu-dev --exceptions` shows that this IPL3 changes no bit of Status from
+    its start to our program's, with every value that was tried (`--unknown-cop0 12=VALUE`).
+  - Program 1 (`tools/console/m1.c`) had shown before that CU1 has to be set at the start: with the processor's own Status after a cold
+    reset (`00400004h`), that IPL3 takes Coprocessor Unusable at its first instruction of the FPU (`A4000608h`, cycle 1160), and with CU1
+    but without FR, it later takes it for COP2 at `7FFFF818h`, where there is no memory. With CU1 and FR (`24400004h`, the default for a while)
+    our programs ran, and with `34000000h` they run the same.
+  - What games' own boot code finds is not known: they are checked on a sample of games.
 
   After a reset (the NMI), SR is set too, as the soft reset sets it.
 - s7, which has a version. libdragon's IPL3 uses it, but does not say its value.

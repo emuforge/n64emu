@@ -22,12 +22,13 @@
 //! | `--registers-without-chip zero\|hang` | what a read of an RDRAM chip's register gives that no chip answers. `zero` is the default, from what the pages make likelier |
 //! | `--late-writes own\|next` | where a write goes that an RDRAM chip takes late, as its Delay is still that after a reset: to the register at its address (`own`, the default), or to the next one (`next`) |
 //! | `--chips` | prints the model's state of each RDRAM chip when the boot ends, or at the end: its id (bits 35 to 20 of its addresses, which is its MiB), whether it is on, whether it can be read, and how late it takes writes. No values of registers |
+//! | `--ninth-bits odd-byte\|own-byte` | what a write that is not the RDP's puts in the ninth bits of the bytes that it stores: bit 0 of the second byte of their 16 bits (`odd-byte`, the default), or each byte's own bit 0, for both bytes of the 16 bits that it touches |
 //! | `--odd-register-writes both\|zeros\|before` | what a write to an RDRAM register at 4 in its 8 bytes gives the chip in the MI's normal mode: the word (`both`, the default), zeros, or what the last such write had in that half |
 //! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--isviewer` | IS-Viewer 64 in the cartridge's space (`docs/development.md`): what a program gives it is printed as lines that start with `isviewer `, with `?` for each byte that is not printable ASCII. **It prints what the program wrote: only for our test programs, never for games** |
-//! | `--exceptions` | prints each exception that the processor takes before the boot ends: its cycle, its kind (Cause's ExcCode and its name), the vector, EPC (ErrorEPC for an NMI), BadVAddr for the exceptions of addresses and the TLB, whether it was in a delay slot, Cause's interrupt pins, and Status's IE, EXL, ERL and BEV, Cause's CE and Status's CU bits; and before them each change of Status (up to a thousand): its cycle, the address of the instruction and the new value. The processor runs one instruction at a time then, which is slower and changes nothing else |
+//! | `--exceptions` | prints each exception that the processor takes before the boot ends: its cycle, its kind (Cause's ExcCode and its name), the vector, EPC (ErrorEPC for an NMI), BadVAddr for the exceptions of addresses and the TLB, whether it was in a delay slot, Cause's interrupt pins, and Status's IE, EXL, ERL and BEV, Cause's CE and Status's CU bits; and before them each change of Status (up to a thousand): its cycle, the address of the instruction and the new value. After a line `after_boot`, the same for the rest of the run, up to a thousand of each. The processor runs one instruction at a time then, which is slower and changes nothing else |
 //! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size). Then the same for COP0's registers, each against the processor's own value after a cold reset |
 //!
 //! **It never prints a value that was read or written,** nor anything of IMEM, DMEM, the game's code or data: the core's [`Probe`] does
@@ -81,7 +82,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE\n{}",
         settings.join("\n")
     )
 }
@@ -129,6 +130,13 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--chips" => run.chips = true,
             "--exceptions" => run.exceptions = true,
             "--isviewer" => run.isviewer = true,
+            "--ninth-bits" => {
+                run.options.guesses.ninth_bits = match value(&mut at, argument)?.as_str() {
+                    "odd-byte" => n64emu_core::NinthBits::OddByte,
+                    "own-byte" => n64emu_core::NinthBits::OwnByte,
+                    other => return Err(format!("odd-byte or own-byte, not {other}")),
+                };
+            }
             "--odd-register-writes" => {
                 run.options.guesses.odd_register_writes = match value(&mut at, argument)?.as_str() {
                     "both" => n64emu_core::OddRegisterWrites::Both,
@@ -469,6 +477,8 @@ fn main() -> ExitCode {
             }
             if let Some(exceptions) = console.watch_exceptions(false) {
                 print_exceptions(&exceptions, &console.status_changes());
+                // And those after the boot, at the end
+                console.watch_exceptions(true);
             }
             if run.chips {
                 print_chips(&console);
@@ -500,6 +510,10 @@ fn main() -> ExitCode {
         if run.chips {
             print_chips(&console);
         }
+    }
+    if boot_ended && let Some(exceptions) = console.watch_exceptions(false) {
+        println!("after_boot");
+        print_exceptions(&exceptions, &console.status_changes());
     }
     println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
     for stop in console.stops().iter().filter(|stop| stop.count > 0) {

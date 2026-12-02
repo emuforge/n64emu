@@ -48,18 +48,28 @@ pub(crate) const MI_REGISTER: u32 = 2;
 
 /// The most bytes that one request moves. n64brew's RDRAM Interface page says so.
 pub(crate) const BURST: u32 = 128;
-/// What is between two bursts of one transfer. It was chosen so that n64brew's time for 1 MiB by the RSP's DMA comes out (2.58 ms, on
-/// its MIPS Interface page). The same test compares it.
-pub(crate) const BURST_GAP: u32 = 1;
+/// What is between two bursts of one transfer: nothing. **Fitted to one console, the owner's** (n64-bench/console/m2-2026-12-01.txt, our
+/// program `tools/console/m2.c`): with [`RSP_DMA_START`], the RSP's DMA of 4096 bytes takes 493 Count ticks at the least, where the console
+/// took 492. With 1, as before, it took 517. n64brew's 1 MiB by the RSP's DMA (2.58 ms, on its MIPS Interface page) still comes out within
+/// 3%, and the same test compares it.
+pub(crate) const BURST_GAP: u32 = 0;
+/// From the start of a row of the RSP's DMA to its first request to the memory. **Fitted to one console, the owner's**
+/// (n64-bench/console/m2-2026-12-01.txt): DMAs of 8, 128 and 4096 bytes took 40, 56 and 492 Count ticks at the least there, and 37, 49
+/// and 493 in n64emu. The program sees the end only at its reads of SP_STATUS, which come every 12 ticks or so, and any value from 20 to
+/// 30 gives the same; 25 is the middle. Without it, 8 and 128 bytes took 25 ticks, as they ended before the first read.
+pub(crate) const RSP_DMA_START: u64 = 25;
 /// What an access waits for at the most while the RDP draws: half of a whole burst, as it can come at any time in one.
 /// How often the RDP uses the memory is not known.
 pub(crate) const RDP_WAIT: u64 = 8;
 
 // The parallel bus. The settings of its domains say most of it.
 
-/// How long the PI takes to put an address on the bus. n64brew's Parallel Interface page says that ALE_L is high for at
-/// least 14 cycles. That this is all of it is a guess.
-pub(crate) const PI_ADDRESS: u64 = 14;
+/// How long the PI takes to put an address on the bus, before LAT. n64brew's Parallel Interface page says that ALE_L is high for at
+/// least 14 cycles. **Fitted to one console, the owner's** (n64-bench/console/m2-2026-12-01.txt): DMAs of 128 and 512 bytes from the
+/// cartridge, with the boot's settings (LAT 40h, PWD 12h, PGS 7, RLS 3) and one address each, took 1209 and 4577 Count ticks at the least
+/// there, and 1214 and 4573 in n64emu with 45. With 14 they took 1190 and 4549. The program sees the end only at its reads of PI_STATUS,
+/// so values near 45 give the same. Where the 31 cycles more than ALE_L are spent is not known.
+pub(crate) const PI_ADDRESS: u64 = 45;
 
 // The serial bus. No page that was used says how fast it is. n64brew's PIF-NUS page has a 16 MHz clock from the RCP to the
 // PIF, which would be 4 cycles, but not how many of them a bit takes.
@@ -72,9 +82,11 @@ pub(crate) const SI_HEAD: u64 = 12;
 
 // The sound.
 
-/// **How many video clocks a sample has, besides what DACRATE says.** n64brew's Audio Interface page contradicts itself. **Its rule
-/// is "one more than this number",** which is 1104 clocks for DACRATE 1103, and 44,096 Hz on NTSC. **Its example for that value is 44,136 Hz,**
-/// which is 1103 clocks, and would be 0 here. The rule is taken, as H_TOTAL and the PI's settings count in this way too. A guess.
+/// **How many video clocks a sample has, besides what DACRATE says: one, measured on one console, the owner's**
+/// (n64-bench/console/m2-2026-12-01.txt, our program `tools/console/m2.c`). n64brew's Audio Interface page contradicts itself: its rule
+/// is "one more than this number", which is 1104 clocks for DACRATE 1103, and 44,096 Hz on NTSC, and its example for that value is
+/// 44,136 Hz, which is 1103 clocks. The program played buffers at DACRATE 1103 and 599, and found 1.178 and 1.034 clocks more than
+/// DACRATE from two lengths, without knowing either clock's rate: the rule, and not the example.
 pub(crate) const SAMPLE_MORE: u64 = 1;
 
 // The RDP. Its real time depends on its pipeline and on the memory. These only make the time grow with the work.
@@ -119,6 +131,18 @@ pub(crate) const LATE_WRITES_TAKE_NEXT_REGISTER: bool = false;
 /// the likelier reading: then only reads of such registers need the upper mode, as the MI chooses the half. The other ways, which a developer
 /// can choose, are zeros and what the last such write had there (`Guesses::odd_register_writes`).
 pub(crate) const ODD_REGISTER_WRITES: crate::OddRegisterWrites = crate::OddRegisterWrites::Both;
+
+/// **What a write that is not the RDP's puts in the ninth bits: each byte that it writes gets bit 0 of the second byte of its 16 bits, as
+/// that byte is on the bus.** Measured in part on one console, the owner's (n64-bench/console/m2-2026-12-01.txt, our program
+/// `tools/console/m2.c`, read in the MI's EBus mode): bytes of 7Fh give bits that are set, and bytes of 80h and 00h bits that are clear,
+/// whether they are written with SB, SH, SW, SD, a cache line, the PI's DMA or the RSP's. Bytes of 7Fh written one at a time with SB give
+/// 5 for each word: set for the second and the fourth byte (with the first byte's bit as bit 3, as the core has them). A byte that SB
+/// writes has 0 beside it on the bus (as the byte lanes on VI_ORIGIN showed in the same record), and this rule gives exactly that.
+/// **Guesses:** which bit of the byte it is (any of bits 0 to 6 fits; bit 0 is the one that a 16-bit pixel has for its coverage, which the
+/// two ninth bits extend), and that the bit that is not written stays: the other way ([`crate::NinthBits::OwnByte`]), where both bits of
+/// the 16 bits are written, each from its own byte, fits the record as well. n64brew's MIPS Interface page says that it "appears to
+/// default to the sign extension of each byte", which the record contradicts: bytes of 80h give clear bits.
+pub(crate) const NINTH_BITS: crate::NinthBits = crate::NinthBits::OddByte;
 
 // Limits. They are choices, so that each frame ends, and say nothing about the console.
 

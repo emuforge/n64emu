@@ -664,24 +664,24 @@ fn a_32_bit_integer_is_in_range_after_rounding_or_left_to_software() {
     assert_eq!(cvt_w_s(s(-2_147_483_904.0), zero).flags, E);
 }
 
-/// The pages of the conversions, and 7.5.2 for how to read them. What -2^53 does is a guess.
+/// The pages of the conversions. -2^53 gives E, as on one console, the owner's (n64-bench/console/m2-2026-12-01.txt).
 #[test]
-fn a_64_bit_integer_has_the_same_bits_63_to_53_or_is_left_to_software() {
+fn a_64_bit_integer_is_less_than_2_to_the_53_in_size_or_is_left_to_software() {
     let limit = 1i64 << 53;
     let d = |value: i64| (value as f64).to_bits();
     for rounding in ROUNDINGS {
-        for value in [limit - 1, 1 - limit, -limit, limit / 2, 1, -1] {
+        for value in [limit - 1, 1 - limit, limit / 2, 1, -1] {
             let outcome = cvt_l_d(d(value), rounding);
             assert_eq!(outcome, out(value as u64, NONE), "{value}");
         }
-        for value in [limit, limit + 2, -limit - 2, 1 << 62, i64::MIN] {
+        for value in [limit, -limit, limit + 2, -limit - 2, 1 << 62, i64::MIN] {
             assert_eq!(cvt_l_d(d(value), rounding).flags, E, "{value}");
         }
         assert_eq!(cvt_l_d(MAX_D, rounding).flags, E);
         let s = |value: i64| (value as f32).to_bits();
         let value = limit - (1 << 29);
         assert_eq!(cvt_l_s(s(value), rounding), out(value as u64, NONE));
-        assert_eq!(cvt_l_s(s(-limit), rounding), out(-limit as u64, NONE));
+        assert_eq!(cvt_l_s(s(-limit), rounding).flags, E);
         assert_eq!(cvt_l_s(s(limit), rounding).flags, E);
         assert_eq!(cvt_l_s(MAX_S | MINUS_S, rounding).flags, E);
     }

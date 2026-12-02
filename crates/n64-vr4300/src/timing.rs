@@ -80,10 +80,12 @@ pub const REFILL: u64 = 3;
 /// (table 19-1) and in DC (4.6.9). The two instructions after ERET are lost.
 pub const RETURN: u64 = 2;
 
-/// How many instructions after MTC0 and DMTC0 still see the old value. **A guess.** CP0's registers are written in WB and
-/// read in DC (4.6.9), so the next instruction is too early. Chapter 19 says that MFC0 may not be the next one, and its
-/// table asks for more instructions between some of them, as it has to be right for other processors too.
-pub const CP0_WRITE: u64 = 1;
+/// How many instructions after MTC0 and DMTC0 still see the old value: none. **Measured for Count on one console, the owner's**
+/// (n64-bench/console/m2-2026-12-01.txt, our program `tools/console/m2.c`): MFC0 right after MTC0 to Count read the new value. CP0's
+/// registers are written in WB and read in DC (4.6.9), which is the same cycle for the next instruction, and the write comes first. **That the
+/// other registers are the same is a guess.** Chapter 19 says that MFC0 may not be the next one, as it has to be right for other processors
+/// too.
+pub const CP0_WRITE: u64 = 0;
 
 /// How long CACHE stops the pipeline, besides the time that its accesses need. **A guess:** 4.6.8 only says that the
 /// pipeline waits for an operation on the instruction cache to end, and for one on the data cache that needs the

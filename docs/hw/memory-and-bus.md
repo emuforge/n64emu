@@ -26,8 +26,14 @@ The bus finds the place with one comparison for RDRAM, which most accesses are, 
   the whole word that the processor drove, also for a byte or a halfword. **That word has the stored part at its place in big-endian order,
   and more of the register to the left of it** (NEC's manual, figure 1-4). What is to the right is 0, a guess.
 - **n64brew contradicts itself here.** The Memory map has both `S0 << 8` and `S0 << 16` for a byte at offset 1. The MIPS Interface page's
-  examples of repeated writes have `<< 8` for that byte, and `<< 16` for a halfword at offset 2, where the manual's order has no shift. n64emu
-  follows the manual. **This is on the list for the owner's console.**
+  examples of repeated writes have `<< 8` for that byte, and `<< 16` for a halfword at offset 2, where the manual's order has no shift.
+  **Measured on one console, the owner's, for VI_ORIGIN** (a 24-bit register: `n64-bench/console/m2-2026-12-01.txt`, from our program
+  `tools/console/m2.c`, group 3): after `00C3C3C3`, SB of `5A` at offsets 0 to 3 left `00000000`, `005A0000`, `00005A00` and `0000005A`, and
+  SH of `5AA5` at 0 and 2 left `00A50000` and `00005AA5` (its bits 31 to 24 cannot be written). LB and LH of `00A1B2C3` gave the byte or the
+  halfword at its place, with its sign. **This is the manual's order, with 0 to the right,** and n64emu gives the same 14 figures. The
+  MIPS Interface page's shifts are wrong for this register. **That every other register of the RCP takes them the same way is a guess:** they
+  are all on the same bus to the processor, and n64emu has the one rule for all. What is to the left of a byte was 0 in the program's
+  registers, so "more of the register to the left" is still the manual's word only.
 - A 64-bit store gives a device its high word, and a 64-bit read of a device never gets an answer (Memory map). A store of part of a word
   (`SWL` and others) gives a device the whole word that holds its bytes, which is a guess.
 - **The parallel bus has its own fault** (Memory map): it ignores only the lowest bit of the address, so a halfword at `10000002` is the one at `10000004`.
@@ -98,7 +104,7 @@ were not made by us, and we do not know with which console, and with what else w
 |---|---|---|
 | 64-bit writes without the cache: 25.7 ms | within 3% | 6 cycles from SysAD to a write's request, 3 after it |
 | Repeated writes of 128 bytes: 3.80 ms | within 3% | the same |
-| The RSP's DMA: 2.58 ms | within 3% | 1 cycle between two bursts of 128 bytes |
+| The RSP's DMA: 2.58 ms | within 3% | 25 cycles before each row of a DMA, and none between two bursts of 128 bytes, both fitted to our own measurement (below) |
 
 A test (`the_memory_takes_as_long_as_n64brew_measured`) checks all three. No read is in them. **How long the RSP's DMA really takes is on the
 list for the owner's console.**
@@ -119,7 +125,10 @@ Before, both kinds were 4 ticks short, the same for 16 bytes as for 4, so what w
 **The fit: 7 cycles of the RCP from the data to SysAD, in place of 2** (`READ_ANSWER`). It still has 4 from SysAD to the request
 (`READ_REQUEST`). The record gives only their sum: 9 and 2 give the same least times, so how the 11 cycles are split is a guess. With one cycle
 less (6 in all more) or more (8), fewer of the six figures come out. **One figure is not explained:** the miss at phase 1 is 18 in n64emu and 19
-on the console. No whole number of cycles in these guesses gives all six, and no mechanism for it is assumed here. The hits, which do not use the
+on the console. No whole number of cycles in these guesses gives all six, and no mechanism for it is assumed here. Since the PI's time was
+fitted to program 2 (`PI_ADDRESS`, in [the PI's page](pi-si-ai.md)), n64emu gives 19 there too, and all nine least figures are the console's.
+**That explains nothing either:** the boot is shorter or longer, so the program runs at other times than the refresh and the VI's reads, and
+with `PI_ADDRESS` at 14 it is 18 again. In n64emu, the least of 64 trials still depends on that. The hits, which do not use the
 memory, were right before and are now. PRId (`0B10h`) and FCR0 (`0A00h`) are also this console's, and the processor's crate has them.
 
 **The spread** (the most of the 64 trials, up to 55 ticks on the console) is not fitted. n64emu gives one of the same size with the fit: the
@@ -143,15 +152,31 @@ bit that sets it and one that clears it, and both together do nothing. MI_VERSIO
 
 Its modes change what the processor's accesses to RDRAM do (MIPS Interface):
 
-- **Repeat:** the next write is repeated, as many bytes as the mode says, and then the mode ends. The RI loses a carry from bit 2 to bit 3, so a
+- **Repeat:** the next write is repeated, as many bytes as the mode says, and then the mode ends. **Only a write that sets the mode (bit 8)
+  changes how many bytes:** our program 2 read `0F` in MI_MODE after writing only `400` and `200` to it, which is what the boot code had left
+  (`n64-bench/console/m2-2026-12-01.txt`), and n64emu reads the same. The page's table has every write change it. The RI loses a carry from bit 2 to bit 3, so a
   write that begins in the middle of 8 bytes can end early, or write nothing. A word is repeated twice in 8 bytes, a line gives its last 8. Reads
   are as usual, as the page only says that they can hang.
 - **EBus:** the ninth bits. A read gives the 4 ninth bits of its word in its lowest 4 bits, and 0 in the others. A write writes the bytes and the
   ninth bits of the bytes that it stores. Both are guesses: the page only says that the 4 bits are mapped there.
 - **Upper:** a word always goes through the upper half of the 8 bytes. It matters for the chips' registers. For memory, a read takes the word at
   the multiple of 8 (a guess).
-- **A normal write leaves the ninth bits as they are.** The MI page says that they appear to be each byte's sign. That is not settled, so this
-  is a guess, and on the list for the console.
+- **Any other write, and each DMA, writes the ninth bits of the bytes that it stores** (`NINTH_BITS` in `timing.rs`). **Measured in part on one
+  console, the owner's** (`n64-bench/console/m2-2026-12-01.txt`, group 4, read in EBus mode):
+
+  | Written | Each word's ninth bits |
+  |---|---|
+  | `7F` in every byte, with SH, SW, SD, a cache line, the PI's DMA or the RSP's DMA | `F` |
+  | `80` in every byte, in all of these ways, and with SB | `0` |
+  | `00` in a word, and then `80` in one byte with SB | `0` |
+  | `7F` in every byte, one byte at a time with SB | `5`: the second and the fourth byte's (the first byte's is bit 3, as n64emu has them) |
+
+  n64emu now gives the same in all 74 figures. **The rule:** each byte that is written gets bit 0 of the second byte of its 16 bits, as that
+  byte is on the bus, where a byte that SB does not write is 0 (as on VI_ORIGIN above). **Guesses:** that it is bit 0 (any of bits 0 to 6 fits
+  the record; bit 0 is the one that a 16-bit pixel has for its coverage, which the two ninth bits extend), and that the other byte's bit stays
+  when SB writes one. Another rule fits the record as well: both bits of the 16 bits are written, each from its own byte (`NinthBits::OwnByte`,
+  `n64emu-dev --ninth-bits own-byte`). **The MIPS Interface page's "sign extension of each byte" is wrong:** bytes of `80` give clear bits.
+  The RDP's own writes are `n64-rdp`'s.
 
 ## How long a register takes
 

@@ -150,7 +150,7 @@ fn a_state_gives_back_all_the_saves_that_it_replaced() {
 #[test]
 fn exceptions_are_noted_with_what_the_processor_s_registers_say_and_watching_changes_nothing() {
     use crate::programs::{T0, T1, lw, set};
-    // A load of a word from an address that is not a multiple of 4: AdEL, with BEV still on after the reset
+    // A load of a word from an address that is not a multiple of 4: AdEL, with BEV off, as Status is at the start
     let program = [&set(T0, 0xA400_0F01)[..], &[lw(T1, 0, T0)], &end_boot()].concat();
     let game = file(&program);
     let mut watched = Console::new(&game, &options()).unwrap();
@@ -167,8 +167,8 @@ fn exceptions_are_noted_with_what_the_processor_s_registers_say_and_watching_cha
     // The load is the third instruction, at 40h of DMEM
     assert_eq!(first.epc, 0xFFFF_FFFF_A400_0048);
     assert_eq!(first.bad_vaddr, Some(0xFFFF_FFFF_A400_0F01));
-    assert_eq!(first.vector, 0xFFFF_FFFF_BFC0_0380);
-    assert!(first.bev && first.exl && !first.delay_slot);
+    assert_eq!(first.vector, 0xFFFF_FFFF_8000_0180);
+    assert!(!first.bev && first.exl && !first.delay_slot);
 }
 
 #[test]
@@ -195,9 +195,9 @@ fn two_runs_with_the_same_options_are_the_same_also_with_a_clock() {
 }
 
 #[test]
-fn status_at_the_boot_code_s_start_has_cu1_and_fr_and_after_a_reset_also_sr() {
+fn status_at_the_boot_code_s_start_is_the_measured_one_and_after_a_reset_also_has_sr() {
     let console = Console::new(&file(&end_boot()), &options()).unwrap();
-    assert_eq!(console.machine.processor.processor.system(12), 0x2440_0004);
+    assert_eq!(console.machine.processor.processor.system(12), 0x3400_0000);
     let mut cpu = crate::joined::Cpu::default();
     let start = crate::parts::Start {
         pc: 0xFFFF_FFFF_A400_0040,
@@ -207,7 +207,7 @@ fn status_at_the_boot_code_s_start_has_cu1_and_fr_and_after_a_reset_also_sr() {
     <crate::joined::Cpu as crate::parts::Processor<crate::joined::Joined>>::start(
         &mut cpu, &start, true,
     );
-    assert_eq!(cpu.processor.system(12), 0x2450_0004);
+    assert_eq!(cpu.processor.system(12), 0x3410_0000);
 }
 
 #[test]

@@ -54,12 +54,14 @@ pub(crate) struct Memory<R> {
     quiet: bool,
     /// Why the RDP cannot go on. Then the memory is not what it would have left.
     error: Option<String>,
+    /// What other writes put in the ninth bits ([`crate::timing::NINTH_BITS`]). It is an option, and in no state.
+    pub(crate) ninth_bits: crate::NinthBits,
 }
 
 impl<R: Rdp> Memory<R> {
     pub(crate) fn new(rdp: R, size: u32) -> Self {
         let started = Vec::with_capacity(KEPT + 32);
-        Self { rdp, size, started, quiet: true, error: None }
+        Self { rdp, size, started, quiet: true, error: None, ninth_bits: crate::timing::NINTH_BITS }
     }
 
     pub(crate) fn size(&self) -> u32 {
@@ -184,17 +186,51 @@ impl<R: Rdp> Memory<R> {
         });
     }
 
-    /// Writes. The ninth bits stay as they are, which is a guess. Where no chip answers, it is lost.
+    /// Writes, and the ninth bits as [`crate::timing::NINTH_BITS`] says. Where no chip answers, it is lost.
     pub(crate) fn write(&mut self, bank: &mut Bank, address: u32, data: &[u8]) {
         self.pieces(bank, address, data.len(), |memory, found, part| {
             if let Some((range, _)) = found {
                 memory.prepare(&range, true);
+                let first = range.start;
                 let bytes = memory.rdp.write(range);
                 if bytes.len() == part.len() {
-                    bytes.copy_from_slice(&data[part]);
+                    bytes.copy_from_slice(&data[part.clone()]);
+                    memory.write_ninth(first, &data[part]);
                 }
             }
         });
+    }
+
+    /// The ninth bits of the bytes that were just written from `first` on (in the RDP's memory). Pieces begin and end at a chip's
+    /// boundary or at the write's own ends, so a byte's neighbour in its 16 bits that is not in `piece` was not on the bus: it is 0 there.
+    fn write_ninth(&mut self, first: u32, piece: &[u8]) {
+        let end = first + piece.len() as u32;
+        let words = first & !3..end.div_ceil(4) * 4;
+        self.prepare(&words, true);
+        let lane = |place: u32| piece.get(place.wrapping_sub(first) as usize).copied();
+        for word in words.step_by(4) {
+            let (mut bits, mut mask) = (0, 0);
+            for byte in 0..4 {
+                let (place, shift) = (word + byte, 3 - byte);
+                let (written, bit) = match self.ninth_bits {
+                    crate::NinthBits::OddByte => (lane(place).is_some(), lane(place | 1)),
+                    crate::NinthBits::OwnByte => {
+                        (lane(place).is_some() || lane(place ^ 1).is_some(), lane(place))
+                    }
+                };
+                if written {
+                    mask |= 1 << shift;
+                    bits |= (bit.unwrap_or(0) & 1) << shift;
+                }
+            }
+            // Only a change is written, so that the RDP's memory of them is not marked for nothing
+            if mask != 0 {
+                let old = self.rdp.ninth(word);
+                if old & mask != bits {
+                    self.rdp.set_ninth(word, (old & !mask | bits) & 0xF);
+                }
+            }
+        }
     }
 
     /// The ninth bits of the 4 bytes at a multiple of 4.
