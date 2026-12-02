@@ -24,11 +24,15 @@
 //! | `--register-lines answer\|hang` | whether a read of a cache line in the range of RDRAM's registers is answered. `answer` is the default |
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
-//! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size) |
+//! | `--exceptions` | prints each exception that the processor takes before the boot ends: its cycle, its kind (Cause's ExcCode and its name), the vector, EPC (ErrorEPC for an NMI), BadVAddr for the exceptions of addresses and the TLB, whether it was in a delay slot, Cause's interrupt pins, and Status's IE, EXL, ERL and BEV. The processor runs one instruction at a time then, which is slower and changes nothing else |
+//! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size). Then the same for COP0's registers, each against the processor's own value after a cold reset |
 //!
 //! **It never prints a value that was read or written,** nor anything of IMEM, DMEM, the game's code or data: the core's [`Probe`] does
 //! not keep values, and this program prints only counts, times, addresses, sizes and hashes. Hashes are 64-bit FNV-1a, which cannot be
 //! turned back into what they were made from in any useful way.
+//!
+//! Before the boot ends, it also notes the processor's accesses, and prints `imem reads N writes M first_reads … first_writes …`: how many
+//! different addresses of IMEM were read and written, and the first 16 of each. Only addresses.
 //!
 //! The last line is `result` with why it ended: `frames`, `seconds`, `error` and what it was, or `game` or `save` when it could not start.
 
@@ -60,6 +64,7 @@ struct Run {
     each_rsp_step: bool,
     accesses_memory: bool,
     chips: bool,
+    exceptions: bool,
 }
 
 fn usage() -> String {
@@ -72,7 +77,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --chips\n  --unknown-register N=VALUE\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --chips  --exceptions\n  --unknown-register N=VALUE\n{}",
         settings.join("\n")
     )
 }
@@ -98,6 +103,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         each_rsp_step: false,
         accesses_memory: false,
         chips: false,
+        exceptions: false,
     };
     let mut at = 0;
     let value = |at: &mut usize, name: &str| {
@@ -115,6 +121,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--each-rsp-step" => run.each_rsp_step = true,
             "--accesses-memory" => run.accesses_memory = true,
             "--chips" => run.chips = true,
+            "--exceptions" => run.exceptions = true,
             "--odd-register-writes" => {
                 run.options.guesses.odd_register_writes = match value(&mut at, argument)?.as_str() {
                     "both" => n64emu_core::OddRegisterWrites::Both,
@@ -240,31 +247,113 @@ fn boot_trace(game: &[u8], options: &Options, frames: u64) -> Option<Probe> {
 }
 
 /// For each register that no source gives, the first access that differs with another value.
+/// COP0's registers that a program can write, with their names (NEC's manual, chapter 5).
+const COP0: [(usize, &str); 21] = [
+    (0, "Index"),
+    (1, "Random"),
+    (2, "EntryLo0"),
+    (3, "EntryLo1"),
+    (4, "Context"),
+    (5, "PageMask"),
+    (6, "Wired"),
+    (8, "BadVAddr"),
+    (9, "Count"),
+    (10, "EntryHi"),
+    (11, "Compare"),
+    (12, "Status"),
+    (13, "Cause"),
+    (14, "EPC"),
+    (16, "Config"),
+    (17, "LLAddr"),
+    (18, "WatchLo"),
+    (19, "WatchHi"),
+    (20, "XContext"),
+    (28, "TagLo"),
+    (30, "ErrorEPC"),
+];
+
+/// Prints the first access that two runs do not have in common.
+fn compare(what: &str, one: &Probe, other: &Probe) {
+    let first = one.accesses.iter().zip(&other.accesses).position(|(a, b)| a != b);
+    match first {
+        Some(at) => {
+            let access = one.accesses[at];
+            println!(
+                "{what} first_difference_at_access {at} cycle {} address {:#010x} bytes {} write {}",
+                access.at, access.address, access.bytes, access.write
+            );
+        }
+        None if one.hash == other.hash => println!("{what} no_difference"),
+        None => println!("{what} difference_after {} accesses", one.accesses.len()),
+    }
+}
+
+/// For each register that no source gives, the first access that differs with another value: the processor's general registers, and then
+/// COP0's, which are otherwise as the processor has them after a cold reset.
 fn registers(game: &[u8], run: &Run) {
-    let begin = |value: u64, register: usize| {
+    let frames = run.frames.min(300);
+    let general = |value: u64, register: usize| {
         let mut options = run.options.clone();
         options.unknown.registers[register] = value;
-        boot_trace(game, &options, run.frames.min(300))
+        boot_trace(game, &options, frames)
     };
     for register in 1..32 {
-        let (Some(one), Some(other)) = (begin(0, register), begin(0x5555_5555_AAAA_AAAA, register))
+        let (Some(one), Some(other)) =
+            (general(0, register), general(0x5555_5555_AAAA_AAAA, register))
         else {
             return;
         };
-        let first = one.accesses.iter().zip(&other.accesses).position(|(a, b)| a != b);
-        match first {
-            Some(at) => {
-                let access = one.accesses[at];
-                println!(
-                    "register {register} first_difference_at_access {at} cycle {} address {:#010x} bytes {} write {}",
-                    access.at, access.address, access.bytes, access.write
-                );
-            }
-            None if one.hash == other.hash => println!("register {register} no_difference"),
-            None => {
-                println!("register {register} difference_after {} accesses", one.accesses.len())
-            }
+        compare(&format!("register {register}"), &one, &other);
+    }
+    let system = |value: Option<u64>, register: usize| {
+        let mut options = run.options.clone();
+        options.unknown.cop0[register] = value;
+        boot_trace(game, &options, frames)
+    };
+    for (register, name) in COP0 {
+        // The processor's own value against 0, and against another one
+        let Some(own) = system(None, register) else { return };
+        for value in [0, 0x5555_5555_AAAA_AAAA] {
+            let Some(other) = system(Some(value), register) else { return };
+            compare(&format!("cop0 {register} {name} value {value:#x}"), &own, &other);
         }
+    }
+}
+
+/// How many different addresses of IMEM were read and written, and the first of them. Only addresses.
+fn imem(probe: &Probe) {
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for access in probe.accesses.iter().filter(|access| access.address & 0xFFFF_F000 == 0x0400_1000)
+    {
+        let list = if access.write { &mut writes } else { &mut reads };
+        if !list.contains(&access.address) {
+            list.push(access.address);
+        }
+    }
+    let first = |list: &[u32]| {
+        let shown: Vec<String> =
+            list.iter().take(16).map(|address| format!("{address:#010x}")).collect();
+        shown.join(",")
+    };
+    println!(
+        "imem reads {} writes {} first_reads {} first_writes {}",
+        reads.len(),
+        writes.len(),
+        first(&reads),
+        first(&writes)
+    );
+}
+
+/// The exceptions that the processor took: only what its own registers say.
+fn print_exceptions(exceptions: &[n64emu_core::Exception]) {
+    for e in exceptions {
+        let code = e.code.map_or("none".into(), |code| code.to_string());
+        let bad = e.bad_vaddr.map_or("none".into(), |address| format!("{address:#018x}"));
+        println!(
+            "exception cycle {} name {} code {code} vector {:#018x} epc {:#018x} badvaddr {bad} delay_slot {} pins {:#04x} ie {} exl {} erl {} bev {}",
+            e.cycle, e.name, e.vector, e.epc, e.delay_slot, e.pins, e.ie, e.exl, e.erl, e.bev
+        );
     }
 }
 
@@ -302,9 +391,11 @@ fn main() -> ExitCode {
     };
     console.count_rsp(run.rsp_counts);
     console.stop_for_each_rsp_step(run.each_rsp_step);
-    if run.accesses > 0 {
-        let memory = run.accesses_memory;
-        console.probe(Some(Probe { room: run.accesses, memory, ..Probe::default() }));
+    // Until the boot ends, for the list of accesses and IMEM's
+    let memory = run.accesses_memory;
+    console.probe(Some(Probe { room: run.accesses.max(1 << 20), memory, ..Probe::default() }));
+    if run.exceptions {
+        console.watch_exceptions(true);
     }
     let limit = Duration::from_secs(run.seconds);
     let began = Instant::now();
@@ -325,7 +416,11 @@ fn main() -> ExitCode {
             boot_ended = true;
             println!("boot_ended frame {frames} cycle {}", console.cycle());
             if let Some(probe) = console.probe(None) {
-                print_accesses(&probe);
+                print_accesses(&probe, run.accesses);
+                imem(&probe);
+            }
+            if let Some(exceptions) = console.watch_exceptions(false) {
+                print_exceptions(&exceptions);
             }
             if run.chips {
                 print_chips(&console);
@@ -342,7 +437,11 @@ fn main() -> ExitCode {
     if !boot_ended {
         println!("boot_ended never");
         if let Some(probe) = console.probe(None) {
-            print_accesses(&probe);
+            print_accesses(&probe, run.accesses);
+            imem(&probe);
+        }
+        if let Some(exceptions) = console.watch_exceptions(false) {
+            print_exceptions(&exceptions);
         }
         if run.chips {
             print_chips(&console);
@@ -377,8 +476,8 @@ fn print_chips(console: &Console) {
 }
 
 /// The accesses to devices and the PIF before the boot ended: never their values.
-fn print_accesses(probe: &Probe) {
-    for access in &probe.accesses {
+fn print_accesses(probe: &Probe, count: usize) {
+    for access in probe.accesses.iter().take(count) {
         let kind = if access.write { "write" } else { "read" };
         let chip = match access.chip {
             Chip::NotRdram => String::new(),

@@ -50,7 +50,7 @@ pub use bus::{Access, Chip, Probe, Stops};
 pub use console::{
     ChosenBy, Cic, Console, Graphics, Guesses, Loaded, OddRegisterWrites, Options, StartError,
 };
-pub use joined::Unknown;
+pub use joined::{Exception, Unknown};
 pub use parts::RspCounts;
 pub use rdram::ChipState;
 pub use settings::{BUTTONS, Button, SETTINGS, STICK, Setting};
