@@ -14,6 +14,8 @@
 //! | `--seconds S` | and at most so many seconds of the computer's time (60) |
 //! | `--region R`, `--memory M`, `--save S`, `--cic C` | the settings of the same names, by the ids of their values |
 //! | `--unknown-cop0 N=VALUE` | a value for COP0's register N at the start of the boot code, in place of the processor's own after a cold reset. For the same search |
+//! | `--unknown-imem OFFSET=WORD`, `--unknown-dmem OFFSET=WORD` | a word of our own choice for IMEM at the start of the boot code, or for DMEM below 40h, in place of 0. `OFFSET` is from the start of that memory, and a multiple of 4. It is for finding out whether a boot code's path depends on what is there, and never a setting for players. It puts in values, and prints none |
+//! | `--memory-hash START+LENGTH` | at the end, prints the hash of that part of RDRAM (`memory_hash start … bytes … hash …`), for comparing it with the hash of something else, such as a part of the ROM that a DMA should have copied. Only the hash |
 //! | `--unknown-register N=VALUE` | a value for a processor register at the start of the boot code that no source gives. It is for the search of what it has to be, and never a setting for players |
 //! | `--gpu NAME` | the Vulkan device of the RDP, by its name or a part of it that only one device has. Without it, a device of the CPU type (llvmpipe) |
 //! | `--hashes` | prints the hashes of the memory, the sound, the state and the picture, with the picture's size, after each frame |
@@ -36,7 +38,9 @@
 //! turned back into what they were made from in any useful way.
 //!
 //! Before the boot ends, it also notes the processor's accesses, and prints `imem reads N writes M first_reads … first_writes …`: how many
-//! different addresses of IMEM were read and written, and the first 16 of each. Only addresses.
+//! different addresses of IMEM were read and written, and the first 16 of each. Only addresses. Then `unknown_memory_reads N first …`: the
+//! words of IMEM and of DMEM below 40h, whose contents at the start are not known, that were read before anything wrote them. On the console,
+//! IMEM has the maker's own boot program (IPL2) then, which n64emu does not have.
 //!
 //! The last line is `result` with why it ended: `frames`, `seconds`, `error` and what it was, or `game`, `save` or `graphics` when it could not start.
 
@@ -70,6 +74,7 @@ struct Run {
     chips: bool,
     exceptions: bool,
     isviewer: bool,
+    memory_hashes: Vec<(usize, usize)>,
 }
 
 fn usage() -> String {
@@ -82,7 +87,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -110,6 +115,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         chips: false,
         exceptions: false,
         isviewer: false,
+        memory_hashes: Vec::new(),
     };
     let mut at = 0;
     let value = |at: &mut usize, name: &str| {
@@ -176,6 +182,28 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
                 let register = number(register)? as usize;
                 let slot = run.options.unknown.cop0.get_mut(register);
                 *slot.ok_or("COP0 has 32 registers")? = Some(number(value)?);
+            }
+            "--memory-hash" => {
+                let given = value(&mut at, argument)?;
+                let (start, length) = given.split_once('+').ok_or("START+LENGTH")?;
+                run.memory_hashes.push((number(start)? as usize, number(length)? as usize));
+            }
+            "--unknown-imem" | "--unknown-dmem" => {
+                let given = value(&mut at, argument)?;
+                let (offset, value) = given.split_once('=').ok_or("OFFSET=VALUE")?;
+                let offset = number(offset)? as usize;
+                let word = u32::try_from(number(value)?).map_err(|_| "a word has 32 bits")?;
+                let memory: &mut [u8] = if argument == "--unknown-imem" {
+                    &mut run.options.unknown.imem
+                } else {
+                    &mut run.options.unknown.dmem
+                };
+                let place = memory
+                    .get_mut(offset..offset.saturating_add(4))
+                    .filter(|_| offset.is_multiple_of(4));
+                place
+                    .ok_or("a word's offset in the memory, a multiple of 4")?
+                    .copy_from_slice(&word.to_be_bytes());
             }
             "--unknown-register" => {
                 let given = value(&mut at, argument)?;
@@ -369,6 +397,28 @@ fn imem(probe: &Probe) {
         first(&reads),
         first(&writes)
     );
+    let unwritten = unwritten_reads(&probe.accesses);
+    println!("unknown_memory_reads {} first {}", unwritten.len(), first(&unwritten));
+}
+
+/// The bytes of the RSP's memories whose start is not known ([`n64emu_core::Unknown`]'s `dmem` and `imem`: DMEM below 40h, and all of
+/// IMEM) that were read before anything wrote them, as the addresses of their words, in the order of the first read. Only addresses.
+fn unwritten_reads(accesses: &[n64emu_core::Access]) -> Vec<u32> {
+    let unknown =
+        |byte: u32| (0x0400_0000..0x0400_0040).contains(&byte) || byte & 0xFFFF_F000 == 0x0400_1000;
+    let mut written = std::collections::HashSet::new();
+    let mut words = Vec::new();
+    for access in accesses {
+        for byte in (access.address..).take(usize::from(access.bytes)).filter(|&byte| unknown(byte))
+        {
+            if access.write {
+                written.insert(byte);
+            } else if !written.contains(&byte) && !words.contains(&(byte & !3)) {
+                words.push(byte & !3);
+            }
+        }
+    }
+    words
 }
 
 /// IS-Viewer's text, by whole lines. What is left of a line waits for the rest.
@@ -515,6 +565,11 @@ fn main() -> ExitCode {
         println!("after_boot");
         print_exceptions(&exceptions, &console.status_changes());
     }
+    for &(start, length) in &run.memory_hashes {
+        let memory = console.memory();
+        let part = memory.get(start..start.saturating_add(length).min(memory.len())).unwrap_or(&[]);
+        println!("memory_hash start {start:#x} bytes {} hash {:016x}", part.len(), hash(part));
+    }
     println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
     for stop in console.stops().iter().filter(|stop| stop.count > 0) {
         let apart = stop.cycles / stop.count;
@@ -565,5 +620,69 @@ fn print_accesses(probe: &Probe, count: usize) {
             "access cycle {} address {:#010x} bytes {} {kind}{chip}{register}{modes}",
             access.at, access.address, access.bytes
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arguments(text: &str) -> Vec<String> {
+        text.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn words_for_the_unknown_memories_go_where_their_offsets_say_in_big_endian_order() {
+        let run = parse(&arguments(
+            "--unknown-imem 0=0x12345678 --unknown-imem 0xFFC=1 --unknown-dmem 0x3C=0xFFFFFFFF game",
+        ))
+        .unwrap();
+        let unknown = &run.options.unknown;
+        assert_eq!(unknown.imem[..4], [0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(unknown.imem[0xFFC..], [0, 0, 0, 1]);
+        assert_eq!(unknown.dmem[0x3C..], [0xFF; 4]);
+        assert!(unknown.imem[4..0xFFC].iter().all(|&byte| byte == 0));
+        for wrong in [
+            "--unknown-imem 2=1",
+            "--unknown-imem 0x1000=1",
+            "--unknown-dmem 0x40=1",
+            "--unknown-imem 0=0x100000000",
+        ] {
+            assert!(parse(&arguments(&format!("{wrong} game"))).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn memory_hashes_are_asked_for_by_start_and_length() {
+        let run =
+            parse(&arguments("--memory-hash 0x300000+0x100000 --memory-hash 0+64 game")).unwrap();
+        assert_eq!(run.memory_hashes, [(0x30_0000, 0x10_0000), (0, 64)]);
+        assert!(parse(&arguments("--memory-hash 0x300000 game")).is_err());
+    }
+
+    #[test]
+    fn only_reads_of_unknown_words_before_any_write_to_them_are_listed() {
+        let access = |address, bytes, write| n64emu_core::Access {
+            at: 0,
+            address,
+            bytes,
+            write,
+            hash: 0,
+            chip: Chip::NotRdram,
+            register: None,
+            modes: 0,
+        };
+        let accesses = [
+            access(0x0400_0040, 4, false), // the boot code itself: known
+            access(0x0400_1004, 4, true),
+            access(0x0400_1004, 4, false), // written first
+            access(0x0400_1000, 4, false),
+            access(0x0400_1000, 4, false), // listed once
+            access(0x0400_1006, 2, true),
+            access(0x0400_1004, 8, false), // 1008 to 100B were not written
+            access(0x0400_003C, 1, false),
+            access(0x0400_2000, 4, false), // neither memory
+        ];
+        assert_eq!(unwritten_reads(&accesses), [0x0400_1000, 0x0400_1008, 0x0400_003C]);
     }
 }

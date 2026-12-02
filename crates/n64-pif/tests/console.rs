@@ -159,6 +159,10 @@ fn the_boot_code_begins_where_it_was_copied_to_with_the_flags_and_the_seed() {
                 let begin = begin(cic, region, reset, &rom, &Unknown::default());
                 assert_eq!(begin.pc, 0xFFFF_FFFF_A400_0040);
                 assert_eq!(
+                    begin.registers[11], begin.pc,
+                    "t3 is a guess: the boot code's own address"
+                );
+                assert_eq!(
                     (&begin.dmem[..0x40], &begin.dmem[0x40..]),
                     (&[0; 64][..], &rom[0x40..0x1000])
                 );
@@ -171,8 +175,12 @@ fn the_boot_code_begins_where_it_was_copied_to_with_the_flags_and_the_seed() {
                     _ => Known::No,
                 };
                 assert!((0..32).all(|n| begin.known[n] == known(n)));
-                // What is not known is 0 by default, but for the stack pointer, which is a guess of its own
-                let default = |n| if n == 29 { n64_pif::boot::STACK } else { 0 };
+                // What is not known is 0 by default, but for t3 and the stack pointer, which are guesses of their own
+                let default = |n| match n {
+                    11 => n64_pif::boot::T3,
+                    29 => n64_pif::boot::STACK,
+                    _ => 0,
+                };
                 assert!((0..32).all(|n| (19..23).contains(&n) || begin.registers[n] == default(n)));
             }
         }
