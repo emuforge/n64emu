@@ -1,41 +1,49 @@
 //! Runs batches on the GPU, and copies RDRAM there and back.
 //!
 //! # What keeps every index inside of its buffer
-//! Commands come from games, and can hold anything. "Test" means that a test checks the limit, and "read" that somebody went through the shader and
-//! found it, which can miss something. **The list is not complete:** what was not gone through is at its end. Robust buffer access is on where a
-//! device has it, as a second safety net. It is not what these limits rest on.
+//! Commands come from games, and can hold anything. "Read" means that somebody went through the shader or the code and found the limit, which can
+//! miss something. "Fuzz" means random and broken commands of every kind on a CPU device (`broken_commands_...` in `tests/gpu.rs`), which only
+//! finds what changes a result: each run fills the buffers of each batch with other values first, one has no robust buffer access, and the order of
+//! work changes. "Test" is a test of that limit itself. Robust buffer access is on where a device has it, as a second safety net. It is not what these
+//! limits rest on.
 //!
 //! | What is indexed | What limits it | Known from | At the limit |
 //! |---|---|---|---|
-//! | RDRAM, when drawing | each index is cut to RDRAM's size, in units of 1, 2 or 4 bytes | read | it goes on at the start |
-//! | the ninth bits, when drawing | they come from that index, after it was cut | read | the same |
-//! | RDRAM, in a load | each address is cut to RDRAM's size, and no texel before the first one is read | read | it goes on at the start: **a guess** |
-//! | TMEM, in a load | each invocation has its own word | read | |
-//! | TMEM after each load | a batch has up to 1,024 loads, and one command up to 512 | test, for random commands | a new batch |
-//! | squares of the picture | a color image has up to 1,024 pixels in a row, and the scissor box ends by line 1,024 | test, for random commands | |
+//! | RDRAM, when drawing | each index is cut to RDRAM's size, in units of 1, 2 or 4 bytes | read, fuzz | it goes on at the start |
+//! | the ninth bits, when drawing | they come from that index, after it was cut, and are half as many | read, fuzz | the same |
+//! | RDRAM, in a load | each address is cut to RDRAM's size, and no texel before the first one is read | read, fuzz (also at the end of RDRAM) | it goes on at the start: **a guess** |
+//! | TMEM, in a load | each of 2,048 invocations has its own 16-bit word, and reads only that one | read | |
+//! | TMEM after each load | instance `i + 1` is TMEM after load `i`. A draw comes after at most 254 loads, and one command alone can be up to 512, of 1,023 | read; test of random commands | a new batch |
+//! | squares of the picture | a color image has up to 1,024 pixels in a row, and the scissor box ends by line 1,024 | test of random commands | |
 //! | room for what is drawn in squares | the estimate of `batch.rs`, and a limit in the shader | test, against a copy of the shader's rule; the shader's limit itself, with less room | [`crate::Error`], and no result |
 //! | the list of work of one state | it has one entry for each square above, and as much room | read | |
-//! | spans | up to 1,024 lines for each primitive, and 32,768 lines in a batch. One mode looks at the line after the last one, so there is room for more | test, for random commands; the shader's use of them: read | a new batch |
-//! | primitives, and their shared states and tiles | up to 256 primitives, 64 states and 256 tiles in a batch. The binning shader skips what is past the last primitive | test, for random commands; the shader: read | a new batch |
-//! | TMEM, for a texel | masks of 4 KiB or 2 KiB, or the half with palettes | read for 4-bit texels, color indexes, palettes, YUV and the copy mode | it goes on at the start |
-//! | the blender's divider | a divisor up to 15, and a dividend of 11 bits | read | |
+//! | spans | up to 1,025 lines for each primitive: one mode looks at the line after the last one, and it is worked out too. 32,768 lines in a batch, and 17 jobs of 64 more | test of random commands, and one on all 1,024 lines with poison; the shader's use: read | a new batch |
+//! | primitives, and their shared states and tiles | up to 256 primitives, 64 states, 64 states for blending and 256 tiles in a batch. The binning shader skips what is past the last primitive | test of random commands, fuzz at each limit; the shader: read | a new batch |
+//! | TMEM, for a texel | for each format and size: a mask of 4 KiB or 2 KiB (1 KiB of 16-bit words with palettes and 32 bits). A palette's entry is at most 0x3FF more than 0x400 | read, all of them | it goes on at the start |
+//! | the blender's divider | a divisor from 1 to 15, and a dividend of 11 bits | read | |
 //! | the tables for dither and perspective | their indexes have as many bits as the tables need | read | |
-//! | the VI's images | a check before each read and write, and RDRAM as above | read. The sizes: test, for random registers. **The VI has not run on a GPU** | 0 |
+//! | the VI's images | a check before each read and write, and RDRAM as above | read; fuzz with random registers | 0 |
 //! | the VI's lines and gamma table | 288 rows, and 14 bits of color with 256 more | read | |
 //!
-//! Other things that are not defined:
-//! - **Values that nothing set:** `tests/shaders.rs` looks for them, and says what it does not see.
-//! - **Division:** the only one that is not by a constant is in a load, and its divisor is never 0 (read).
-//! - **Shifts:** in range in what the table says was read. Those of the depth test and the combiner were not gone through.
-//! - **Loops:** they go over the bits of a number, or over the lines that one load can write to (read).
+//! Other things that are not defined, and why they do not happen here. All of it is read, in every shader:
+//! - **Values that nothing set:** `tests/shaders.rs` looks for them in the sources and in what was compiled. In buffers, fuzz with poison finds them.
+//! - **Division:** the only one in a shader that is not by a constant is in a load, and its divisor is at least 1. Those of `batch.rs` have divisors that
+//!   are not 0 on their path.
+//! - **Shifts:** none is by 32 or more, or by less than 0. Masks of tiles are cut to 10, their shifts are 4 bits, and the shader uses `32 - shift` only
+//!   from 11 on. Sizes of texels give shifts from 0 to 3. `findMSB` and `findLSB` give -1 for 0: they are only used on numbers that are not 0, or
+//!   where -1 is made 0 or cut to a shift of 14. The delta of depth in memory is a shift of at most 15, or of at most 28 when it comes from the coverage of a 16-bit color at the
+//!   same address (at most 0xE0).
+//! - **Conversions:** there is no floating point in a shader, nor where `batch.rs` makes what they get (`tests/shaders.rs` checks the compiled ones).
+//!   Integers become narrower by cutting their high bits, which is defined. With and without 8 and 16-bit arithmetic the same bits are kept where it was
+//!   read (texture filtering, the combiner, shade), and fuzz compares both.
+//! - **Loops:** they go over the bits of a number, over at most 512 candidate lines of a load, or over at most 4 lines.
 //! - **Order:** a full barrier is between two passes where the second one uses what the first one wrote. Those without one between them write to different
-//!   buffers. Memory of a workgroup is set before a barrier and then used (read).
-//! - **Two invocations that use the same byte:** when color and depth images overlap at different addresses, each primitive is a batch of its own. It
-//!   reads a copy of what was there before it, writes its color, and after a barrier its depth. Two pixels never have the same byte of color, or
-//!   of depth, as an image has at most as many bytes as RDRAM (read). [`crate::Rdp::overlaps`] counts these primitives.
-//!
-//! **Not gone through:** 8-bit and 16-bit texels of the other formats and 32-bit ones, the combiner, the rest of the depth test, conversions between numbers of different
-//! sizes, and all shaders with random commands on a device.
+//!   buffers. Memory of a workgroup is set before a barrier and then used. No shader uses subgroups (checked in `tests/shaders.rs`), so nothing depends on
+//!   their size. Atomic counters choose where a square's work goes, and no result depends on which place it gets.
+//! - **Two invocations that use the same byte:** each pixel has its own bytes of color and of depth, as an image has at most as many bytes as RDRAM. When
+//!   color and depth images overlap at different addresses, each primitive is a batch of its own. It reads a copy of what was there before it, writes its
+//!   color, and after a barrier its depth. When they start at the same address and a color pixel is not 2 bytes, the depth of a pixel is the color of others:
+//!   then the batch reads a copy of what was there before it, and writes only color. [`crate::Rdp::overlaps`] counts both.
 
 use std::collections::BTreeMap;
 use std::ops::Range;

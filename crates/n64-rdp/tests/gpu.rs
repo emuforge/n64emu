@@ -1,5 +1,6 @@
 //! What the RDP draws, on a real Vulkan device. [`device`] says which devices these tests may use.
 
+mod broken;
 mod device;
 mod lists;
 
@@ -384,207 +385,415 @@ fn how_long_a_typical_frame_takes() {
     }
 }
 
-/// Random, broken and extreme commands. Few different modes, as each one is a shader to compile.
-fn broken(seed: u64) -> (u32, Vec<Vec<u64>>) {
-    let mut r = lists::Random(seed);
-    let size = if r.bit() == 0 { 0x40_0000 } else { 0x80_0000 };
-    let modes: Vec<u64> = (0..3).map(|_| 0x2F << 56 | r.next() & 0x00FF_FFFF_FFFF_FFFF).collect();
-    let combines: Vec<u64> =
-        (0..2).map(|_| 0x3C << 56 | r.next() & 0x00FF_FFFF_FFFF_FFFF).collect();
-    // Tiles are in shaders' states too, by their format and size.
-    let formats: Vec<u64> = (0..2).map(|_| r.below(32) << 51).collect();
-    let mut groups = Vec::new();
-    for _ in 0..3 {
-        let mut words = Vec::new();
-        for _ in 0..100 {
-            let mut word = r.next();
-            let command = match r.below(24) {
-                0 => {
-                    words.push(modes[r.below(3) as usize]);
-                    continue;
-                }
-                1 => {
-                    words.push(combines[r.below(2) as usize]);
-                    continue;
-                }
-                2..=8 => 0x08 + r.below(8),
-                9 | 10 => [0x24, 0x25, 0x36][r.below(3) as usize],
-                11..=13 => [0x30, 0x33, 0x34][r.below(3) as usize],
-                14 | 15 => {
-                    words.push(
-                        0x35 << 56
-                            | formats[r.below(2) as usize]
-                            | r.next() & 0x0003_FFFF_FFFF_FFFF,
-                    );
-                    continue;
-                }
-                16 => 0x32,
-                17 => 0x2D,
-                18 => 0x3F,
-                19 => 0x3E,
-                20 => 0x3D,
-                // Registers that no shader is compiled for, and what is no command.
-                21 => [0x2A, 0x2B, 0x2C, 0x2E, 0x37, 0x38, 0x39, 0x3A, 0x3B][r.below(9) as usize],
-                22 => 0x29,
-                _ => [0x00, 0x05, 0x10, 0x23, 0x26, 0x27, 0x28, 0x31][r.below(8) as usize],
-            };
-            if matches!(command, 0x3D..=0x3F) && r.bit() == 0 {
-                // At the end of RDRAM, past it, and at the end of what an address can say.
-                let edge = [u64::from(size), 0x100_0000, 2 * u64::from(size)][r.below(3) as usize];
-                word = word & !0xFF_FFFF | edge.wrapping_sub(r.below(64)) & 0xFF_FFFF;
-            }
-            if r.below(4) == 0 {
-                // All zeros or ones in some of its parts.
-                let part = 0xFFFF << (r.below(4) * 16);
-                word = if r.bit() == 0 { word & !part } else { word | part };
-            }
-            let first = word & 0x00FF_FFFF_FFFF_FFFF | command << 56 | (r.below(4)) << 62;
-            words.push(first);
-            for _ in 1..n64_rdp::length(first) {
-                let word = r.next();
-                words.push(match r.below(6) {
-                    0 => 0,
-                    1 => u64::MAX,
-                    2 => 0x8000_0000_7FFF_FFFF,
-                    3 => word & 0x00FF_FFFF_000F_FFFF,
-                    _ => word,
-                });
-            }
-        }
-        // At times, the last command is not whole.
-        if r.bit() == 0 {
-            words.extend([0x0F << 56 | r.next() >> 8, r.next()]);
-        }
-        groups.push(words);
-    }
-    (size, groups)
+/// How one run of a seed differs from the plain one.
+#[derive(Clone, Copy, Debug, Default)]
+struct Way {
+    copy_all: bool,
+    poison: Option<u32>,
+    /// After so many lists, the state goes through a stream into a new RDP, which goes on with the rest.
+    move_after: Option<usize>,
+    /// Whether that RDP takes the state before the console writes its bytes.
+    state_first: bool,
 }
 
-/// Runs the commands, and checks after each `finish` that nothing else changed.
-fn run_broken(name: &str, gpu: &Gpu, seed: u64, copy_all: bool) -> [u64; 3] {
-    let (size, groups) = broken(seed);
-    let (mut rdp, mut memory) = Rdp::new(gpu, size).unwrap();
-    rdp.copy_all(copy_all);
-    let mut r = lists::Random(!seed);
-    let bytes = r.bytes(size as usize);
-    memory.write(0..size).copy_from_slice(&bytes);
-    let ninth = r.bytes(size as usize / 8);
-    memory.write_ninth(0..size / 8).copy_from_slice(&ninth);
-    for words in &groups {
-        let before = (memory.bytes().to_vec(), memory.ninth().to_vec());
-        rdp.commands(words, &mut memory).unwrap_or_else(|e| panic!("seed {seed} on {name}: {e}"));
-        let writes = rdp.pending_writes().to_vec();
-        let inside = |list: &[std::ops::Range<u32>], at: u32| list.iter().any(|w| w.contains(&at));
-        for write in &writes {
-            assert!(
-                write.end <= size
-                    && inside(rdp.pending(), write.start)
-                    && inside(rdp.pending(), write.end - 1),
-                "seed {seed}"
-            );
+/// The commands of a seed that are kept, for making a failure smaller: `N64_RDP_KEEP`, as numbers of commands over all of its lists, such as `3-17,20`.
+/// Without it, all are kept.
+fn kept() -> Option<Vec<std::ops::RangeInclusive<usize>>> {
+    let text = std::env::var("N64_RDP_KEEP").ok()?;
+    let range = |part: &str| {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        first.trim().parse().unwrap()..=last.trim().parse().unwrap()
+    };
+    Some(text.split(',').filter(|part| !part.trim().is_empty()).map(range).collect())
+}
+
+/// The commands of one list that are kept, and the number of the first command of the next list.
+fn keep(
+    words: &[u64],
+    first: usize,
+    kept: Option<&[std::ops::RangeInclusive<usize>]>,
+) -> (Vec<u64>, usize) {
+    let (mut out, mut number, mut rest) = (Vec::new(), first, words);
+    while let Some(word) = rest.first() {
+        // What is left at the end, if it is no whole command, stays with the last one.
+        let length = n64_rdp::length(*word).min(rest.len());
+        if kept.is_none_or(|kept| kept.iter().any(|range| range.contains(&number))) {
+            out.extend(&rest[..length]);
         }
-        rdp.finish(&mut memory).unwrap_or_else(|e| panic!("seed {seed} on {name}: {e}"));
-        for page in (0..size).step_by(n64_rdp::PAGE as usize).filter(|page| !inside(&writes, *page))
-        {
-            let (at, length) = (page as usize, n64_rdp::PAGE as usize);
-            assert!(
-                memory.bytes()[at..at + length] == before.0[at..at + length],
-                "seed {seed} on {name}: page {page:#x} changed"
-            );
-            let (at, length) = (at / 8, length / 8);
-            assert!(
-                memory.ninth()[at..at + length] == before.1[at..at + length],
-                "seed {seed} on {name}: ninth bits of {page:#x}"
-            );
+        rest = &rest[length..];
+        number += 1;
+    }
+    (out, number)
+}
+
+/// Says what failed, and whether the device was lost.
+fn failed(what: &str, error: &n64_rdp::Error) -> ! {
+    let lost = if error.device_lost { "DEVICE LOST: " } else { "" };
+    panic!("{lost}{what}: {error}")
+}
+
+/// Runs a seed's acts in one way. Gives a checksum of RDRAM with its ninth bits after each list, those of each picture, and at the end those of RDRAM,
+/// the ninth bits and TMEM. After each `finish` it checks that no page outside of `pending_writes` changed.
+fn run_seed(
+    name: &str,
+    gpu: &Gpu,
+    number: u64,
+    seed: &broken::Seed,
+    way: Way,
+) -> (Vec<u64>, n64_rdp::Overlaps, usize) {
+    let what = format!("seed {number} on {name}, {way:?}");
+    let new = || {
+        let (mut rdp, memory) = Rdp::new(gpu, seed.size).unwrap_or_else(|e| failed(&what, &e));
+        rdp.copy_all(way.copy_all);
+        rdp.poison(way.poison);
+        (rdp, memory)
+    };
+    let (mut rdp, mut memory) = new();
+    let kept = kept();
+    let (mut sums, mut rgba, mut lists, mut commands, mut drawn) =
+        (Vec::new(), Vec::new(), 0, 0, 0);
+    let inside = |list: &[std::ops::Range<u32>], at: u32| list.iter().any(|w| w.contains(&at));
+    for act in &seed.acts {
+        match act {
+            broken::Act::Write(at, bytes) => {
+                memory.write(*at..at + bytes.len() as u32).copy_from_slice(bytes);
+            }
+            broken::Act::WriteNinth(at, bytes) => {
+                memory.write_ninth(*at..at + bytes.len() as u32).copy_from_slice(bytes);
+            }
+            broken::Act::Commands(words) => {
+                let (words, next) = keep(words, commands, kept.as_deref());
+                commands = next;
+                let before = (memory.bytes().to_vec(), memory.ninth().to_vec());
+                rdp.commands(&words, &mut memory).unwrap_or_else(|e| failed(&what, &e));
+                let writes = rdp.pending_writes().to_vec();
+                for write in &writes {
+                    assert!(
+                        write.end <= seed.size
+                            && inside(rdp.pending(), write.start)
+                            && inside(rdp.pending(), write.end - 1),
+                        "{what}: a write that is not pending"
+                    );
+                }
+                rdp.finish(&mut memory).unwrap_or_else(|e| failed(&what, &e));
+                for page in (0..seed.size)
+                    .step_by(n64_rdp::PAGE as usize)
+                    .filter(|page| !inside(&writes, *page))
+                {
+                    let (at, length) = (page as usize, n64_rdp::PAGE as usize);
+                    assert!(
+                        memory.bytes()[at..at + length] == before.0[at..at + length],
+                        "{what}: page {page:#x} changed"
+                    );
+                    let (at, length) = (at / 8, length / 8);
+                    assert!(
+                        memory.ninth()[at..at + length] == before.1[at..at + length],
+                        "{what}: ninth bits of {page:#x} changed"
+                    );
+                }
+                drawn += before.0.iter().zip(memory.bytes()).filter(|(a, b)| a != b).count();
+                sums.push(checksum(memory.bytes()) ^ checksum(memory.ninth()).rotate_left(1));
+                lists += 1;
+                if way.move_after == Some(lists) {
+                    let state = rdp.save(&mut memory).unwrap_or_else(|e| failed(&what, &e));
+                    let mut io = StateIo::save();
+                    state.clone().state(&mut io);
+                    let mut read = RdpState::default();
+                    let mut io = StateIo::load(io.into_bytes());
+                    read.state(&mut io);
+                    assert_eq!(io.failed(), None, "{what}");
+                    let (mut second, mut copy) = new();
+                    if way.state_first {
+                        second.load(&read, &mut copy).unwrap_or_else(|e| failed(&what, &e));
+                    }
+                    copy.write(0..seed.size).copy_from_slice(memory.bytes());
+                    if !way.state_first {
+                        second.load(&read, &mut copy).unwrap_or_else(|e| failed(&what, &e));
+                    }
+                    assert!(
+                        copy.ninth() == memory.ninth(),
+                        "{what}: the state has other ninth bits"
+                    );
+                    (rdp, memory) = (second, copy);
+                }
+            }
+            broken::Act::Picture(registers) => {
+                let field = sums.len() as u64;
+                let picture = rdp
+                    .picture(&n64_rdp::ViRegisters(*registers), field, &mut memory, &mut rgba)
+                    .unwrap_or_else(|e| failed(&what, &e));
+                assert_eq!(
+                    rgba.len(),
+                    picture.width as usize * picture.height as usize * 4,
+                    "{what}"
+                );
+                let field = picture.field.map_or(0, |f| f as u64 + 1);
+                sums.push(checksum(&rgba) ^ u64::from(picture.height) << 40 ^ field << 56);
+            }
+            broken::Act::Reset => rdp.reset(&mut memory).unwrap_or_else(|e| failed(&what, &e)),
         }
     }
-    let state = rdp.save(&mut memory).unwrap_or_else(|e| panic!("seed {seed} on {name}: {e}"));
-    let overlaps = rdp.overlaps();
-    println!("seed {seed}: {size:#x} bytes, {overlaps:?}");
-    [checksum(memory.bytes()), checksum(memory.ninth()), checksum(state.tmem())]
+    let state = rdp.save(&mut memory).unwrap_or_else(|e| failed(&what, &e));
+    sums.extend([checksum(memory.bytes()), checksum(memory.ninth()), checksum(state.tmem())]);
+    if kept.is_some() {
+        println!(
+            "seed {number}: {commands} commands, {} kept",
+            commands_kept(seed, kept.as_deref())
+        );
+    }
+    (sums, rdp.overlaps(), drawn)
+}
+
+fn commands_kept(seed: &broken::Seed, kept: Option<&[std::ops::RangeInclusive<usize>]>) -> usize {
+    let mut first = 0;
+    let mut count = 0;
+    for act in &seed.acts {
+        if let broken::Act::Commands(words) = act {
+            let (words, next) = keep(words, first, kept);
+            let (_, whole) = keep(&words, 0, None);
+            count += whole;
+            first = next;
+        }
+    }
+    count
 }
 
 /// `N64_RDP_SEED=5 cargo test --release -p n64-rdp --test gpu broken -- --ignored --nocapture`: one seed for each process, so that a crash is one seed's.
-/// **It only ever runs on a CPU device.**
+/// It runs on a CPU device, or on a real one whose exact name is in [`device::RANDOM`] too.
+///
+/// Three runs: a plain one; one that copies all of RDRAM, fills the buffers of each batch with ones first, and on a CPU device has no robust buffer
+/// access and calculates with 32-bit numbers only; and one that fills them with another pattern and goes on in a new RDP from a saved state after half
+/// of its lists. All three give the same. It prints a checksum of the plain run's results, which [`many_seeds_each_in_a_process_of_its_own`] compares
+/// with that of another process. With `N64_RDP_ONLY_PLAIN`, only the plain run is made.
 #[test]
 #[ignore = "it needs N64_RDP_SEED, and a process for each seed"]
 fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
-    let seed = std::env::var("N64_RDP_SEED")
+    let number: u64 = std::env::var("N64_RDP_SEED")
         .expect("N64_RDP_SEED is not set")
         .parse()
         .expect("N64_RDP_SEED is a number");
+    let only_plain = std::env::var("N64_RDP_ONLY_PLAIN").is_ok();
+    let seed = broken::seed(number);
+    let lists = seed.acts.iter().filter(|a| matches!(a, broken::Act::Commands(_))).count();
+    let pictures = seed.acts.iter().filter(|a| matches!(a, broken::Act::Picture(_))).count();
     let mut ran = 0;
     for (name, kind, gpu) in gpus() {
         if !device::random_allowed(kind, &name) {
-            println!("not run on {name}: random commands are for a CPU device only");
+            println!(
+                "not run on {name}: random commands are for a CPU device, or one that {} names",
+                device::RANDOM
+            );
             continue;
         }
-        let first = run_broken(&name, &gpu, seed, false);
-        assert_eq!(
-            first,
-            run_broken(&name, &gpu, seed, false),
-            "seed {seed} on {name}: two runs differ"
+        let (plain, overlaps, drawn) = run_seed(&name, &gpu, number, &seed, Way::default());
+        println!(
+            "sums of seed {number}: {:016x}",
+            checksum(&plain.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
         );
-        assert_eq!(
-            first,
-            run_broken(&name, &gpu, seed, true),
-            "seed {seed} on {name}: a page was forgotten"
+        // Without robust buffer access, a read outside of a buffer gives what is there, and a write changes it. Only on a CPU device, and there
+        // the shaders also calculate with 32-bit numbers only.
+        let unguarded = if kind == device::Kind::Cpu && !only_plain {
+            let found =
+                n64_rdp::Device::all().unwrap().into_iter().find(|d| d.name() == name).unwrap();
+            found.open_for_tests(false, false).unwrap_or_else(|e| failed(&name, &e))
+        } else {
+            gpu.clone()
+        };
+        let ways = [
+            (&unguarded, Way { copy_all: true, poison: Some(u32::MAX), ..Way::default() }),
+            (
+                &gpu,
+                Way {
+                    poison: Some(0x5A5A_A5A5),
+                    move_after: Some(lists.div_ceil(2)),
+                    state_first: number % 2 == 1,
+                    ..Way::default()
+                },
+            ),
+        ];
+        for (gpu, way) in ways.into_iter().filter(|_| !only_plain) {
+            let (sums, _, _) = run_seed(&name, gpu, number, &seed, way);
+            if let Some(i) =
+                (0..plain.len().max(sums.len())).find(|i| plain.get(*i) != sums.get(*i))
+            {
+                panic!(
+                    "seed {number} on {name}: {way:?} differs from the plain run in its checksum {i} of {}",
+                    plain.len()
+                );
+            }
+        }
+        println!(
+            "seed {number} on {name}: {} {:#x}, {lists} lists, {pictures} pictures, {} commands, {drawn} bytes drawn, {overlaps:?}",
+            seed.kind,
+            seed.size,
+            commands_kept(&seed, None)
         );
         ran += 1;
     }
     assert!(ran > 0, "there was no device that this may run on");
-    println!("seed {seed} passed");
+    println!("seed {number} passed");
 }
 
-/// `N64_RDP_SEED=39 N64_RDP_UNTIL=120 ...`: runs a seed's commands up to one of them, 12 times, and prints which bytes differ, with how often color and
-/// depth overlapped. It is for making a failure smaller, and only ever runs on a CPU device.
+/// Runs many seeds of [`broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time`], each in a process of its own with a time limit:
+/// `N64_RDP_SEEDS=0-999 N64_RDP_PROCESSES=6 N64_RDP_SECONDS=300 N64_RDP_FAILURES=folder cargo test --release -p n64-rdp --test gpu many_seeds -- --ignored --nocapture`.
+/// `N64_RDP_SEEDS` can also be a file with a seed on each line, which run in that order. `N64_RDP_PASSED` is a file for the line of each seed that passed.
+///
+/// A crash, a time limit, a Vulkan error and a failed check are each a failure. Nothing is tried again. Each failure's output goes into its own file.
+/// On a CPU device, each seed runs again in a second process with llvmpipe's work on one thread (`LP_NUM_THREADS=1`), so in another order, and its plain
+/// run has to give the same checksums. **On a real GPU** (one that [`device::RANDOM`] names), one process runs at a time, and the first failure ends it.
 #[test]
-#[ignore = "it is for looking at one seed"]
-fn look_at_one_seed() {
-    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    let seed = number("N64_RDP_SEED").expect("N64_RDP_SEED is not set");
-    let (size, groups) = broken(seed);
-    let words: Vec<u64> = groups.concat();
-    let mut commands = Vec::new();
-    let mut rest = &words[..];
-    while let Some((command, left)) =
-        rest.first().and_then(|first| rest.split_at_checked(n64_rdp::length(*first)))
-    {
-        commands.push(command);
-        rest = left;
-    }
-    let until = number("N64_RDP_UNTIL").unwrap_or(commands.len() as u64) as usize;
-    let list: Vec<u64> = commands[..until.min(commands.len())].concat();
-    for (name, kind, gpu) in gpus() {
-        if !device::random_allowed(kind, &name) {
-            continue;
+#[ignore = "it runs a process for each seed, and needs N64_RDP_SEEDS"]
+fn many_seeds_each_in_a_process_of_its_own() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let number = |name: &str, default: u64| {
+        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    };
+    let seeds = std::env::var("N64_RDP_SEEDS").expect("N64_RDP_SEEDS is not set, such as 0-999");
+    let order: Vec<u64> = match seeds.split_once('-') {
+        Some((first, last)) if !seeds.contains('/') => {
+            (first.parse().unwrap()..=last.parse().unwrap()).collect()
         }
-        let mut results: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut overlaps = None;
-        for _ in 0..12 {
-            let (mut rdp, mut memory) = Rdp::new(&gpu, size).unwrap();
-            let mut r = lists::Random(!seed);
-            let bytes = r.bytes(size as usize);
-            memory.write(0..size).copy_from_slice(&bytes);
-            rdp.commands(&list, &mut memory).unwrap();
-            rdp.finish(&mut memory).unwrap();
-            overlaps = Some(rdp.overlaps());
-            results.push((memory.bytes().to_vec(), memory.ninth().to_vec()));
+        _ => std::fs::read_to_string(&seeds)
+            .unwrap()
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect(),
+    };
+    let on_gpu = std::env::var(device::RANDOM).is_ok();
+    let processes = if on_gpu { 1 } else { number("N64_RDP_PROCESSES", 4) as usize };
+    let limit = Duration::from_secs(number("N64_RDP_SECONDS", 300));
+    let folder = std::env::var("N64_RDP_FAILURES").ok();
+    // Each seed, and on a CPU device each seed again on one thread.
+    let jobs: Vec<(u64, bool)> = order
+        .iter()
+        .flat_map(|seed| {
+            [(*seed, false), (*seed, true)].into_iter().take(if on_gpu { 1 } else { 2 })
+        })
+        .collect();
+    let began = Instant::now();
+    let (mut running, mut next) = (Vec::new(), 0);
+    let mut done = std::collections::BTreeMap::<u64, Vec<Result<(String, String), String>>>::new();
+    let (mut failed, mut passed, mut apart, mut slowest) = (Vec::new(), 0u64, 0u64, Duration::ZERO);
+    let (mut kinds, mut passed_lines) =
+        (std::collections::BTreeMap::<String, u64>::new(), String::new());
+    while next < jobs.len() || !running.is_empty() {
+        let stop = on_gpu && !failed.is_empty();
+        while !stop && running.len() < processes && next < jobs.len() {
+            let (seed, one_thread) = jobs[next];
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time",
+                    "--nocapture",
+                ])
+                .env("N64_RDP_SEED", seed.to_string())
+                .env_remove("N64_RDP_KEEP")
+                .env_remove("N64_RDP_ONLY_PLAIN")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if one_thread {
+                command.env("LP_NUM_THREADS", "1").env("N64_RDP_ONLY_PLAIN", "1");
+            }
+            running.push((seed, one_thread, Instant::now(), command.spawn().unwrap()));
+            next += 1;
         }
-        let differ: Vec<usize> = (0..size as usize)
-            .filter(|at| results.iter().any(|result| result.0[*at] != results[0].0[*at]))
-            .collect();
-        let ninth = (0..size as usize / 8)
-            .filter(|at| results.iter().any(|result| result.1[*at] != results[0].1[*at]))
-            .count();
-        println!(
-            "LOOK {name}: {until} of {} commands, {overlaps:?}: {} bytes and {ninth} ninth bytes differ; from {:x?} to {:x?}",
-            commands.len(),
-            differ.len(),
-            differ.first(),
-            differ.last()
-        );
+        if stop && running.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let mut i = 0;
+        while i < running.len() {
+            let late = running[i].2.elapsed() > limit;
+            if late {
+                let _ = running[i].3.kill();
+            }
+            if !late && running[i].3.try_wait().unwrap().is_none() {
+                i += 1;
+                continue;
+            }
+            let (seed, one_thread, start, child) = running.swap_remove(i);
+            let out = child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr);
+            slowest = slowest.max(start.elapsed());
+            let sums = text.lines().find(|l| l.starts_with("sums of seed")).map(str::to_string);
+            let result = match sums {
+                Some(sums)
+                    if !late
+                        && out.status.success()
+                        && text.contains(&format!("seed {seed} passed")) =>
+                {
+                    let line = text
+                        .lines()
+                        .find(|l| l.starts_with("seed ") && l.contains(" lists, "))
+                        .unwrap_or("")
+                        .to_string();
+                    Ok((sums, format!("{line}; {:.1} s", start.elapsed().as_secs_f64())))
+                }
+                _ => {
+                    let why =
+                        if late { "time limit".to_string() } else { format!("{}", out.status) };
+                    let file = format!("{seed}{}.txt", if one_thread { "-one-thread" } else { "" });
+                    if let Some(folder) = &folder {
+                        std::fs::write(format!("{folder}/{file}"), format!("{why}\n{text}"))
+                            .unwrap();
+                    }
+                    let line = text
+                        .lines()
+                        .find(|l| l.contains("panicked") || l.contains("DEVICE LOST"))
+                        .unwrap_or("");
+                    Err(format!("{why}{}: {line}", if one_thread { " on one thread" } else { "" }))
+                }
+            };
+            let results = done.entry(seed).or_default();
+            results.push(result);
+            if results.len() < if on_gpu { 1 } else { 2 } {
+                continue;
+            }
+            let results = done.remove(&seed).unwrap();
+            let errors: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+            let sums: Vec<&String> =
+                results.iter().filter_map(|r| r.as_ref().ok().map(|(s, _)| s)).collect();
+            if !errors.is_empty() || sums.windows(2).any(|w| w[0] != w[1]) {
+                let why = if errors.is_empty() {
+                    format!("another order of work gave other results: {sums:?}")
+                } else {
+                    format!("{errors:?}")
+                };
+                println!("FAILED: seed {seed}: {why}");
+                failed.push(seed);
+                continue;
+            }
+            passed += 1;
+            let line = results
+                .iter()
+                .filter_map(|r| r.as_ref().ok())
+                .map(|(_, line)| line.clone())
+                .max_by_key(|l| l.contains("Overlaps"))
+                .unwrap();
+            apart += u64::from(line.contains("different_address: 0"));
+            if let Some(kind) = line.split(": ").nth(1).and_then(|l| l.split(' ').next()) {
+                *kinds.entry(kind.to_string()).or_default() += 1;
+            }
+            passed_lines += &format!("{line}\n");
+        }
     }
+    if let Ok(file) = std::env::var("N64_RDP_PASSED") {
+        std::fs::write(file, passed_lines).unwrap();
+    }
+    failed.sort_unstable();
+    println!(
+        "seeds {seeds}: {passed} passed, {} failed {:?}; {:.0?} in all, the slowest process {:.1?}; {apart} of the passed ones had no color and depth that \
+         overlap at different addresses; kinds {kinds:?}",
+        failed.len(),
+        &failed[..failed.len().min(30)],
+        began.elapsed(),
+        slowest
+    );
+    assert!(failed.is_empty(), "{} seeds failed", failed.len());
 }
 
 /// `N64_RDP_PICTURES=file`: the checksums of each scene's pictures, after those of its memory. **Only on a CPU device for now:** the VI's registers in

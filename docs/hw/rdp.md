@@ -72,6 +72,10 @@ the divot filter takes out single pixels that stand out, and at last it is scale
 there before it, and all of its color is written before its depth. **That order is a guess,** and such drawing is slow. `Rdp::overlaps` counts these primitives.
 In the base, the result depends on the order in which the GPU runs. The tests with broken commands found that this was so here too, before it was changed.
 
+**When they start at the same address and a color pixel has 8 or 32 bits,** the depth of a pixel is in the color of other pixels, which the same batch draws. In the base,
+the result depends on the order in which the GPU runs here too (a test showed it in n64emu before it was changed). Now each pixel reads memory as it was before its batch,
+which is what the base gives where it does not depend on that order. With 16-bit pixels, a pixel's color and depth are the same bytes, and the base has a rule for that.
+
 Where the base has no defined result, n64emu has one. **Each of these is a guess** until it is measured on a console:
 
 | When | What happens |
@@ -82,6 +86,8 @@ Where the base has no defined result, n64emu has one. **Each of these is a guess
 | a load would read before its first texel | nothing is written there |
 | the VI's filter reads past the right edge of its image | it reads 0 |
 | copy mode with a 32-bit image (a setting that the base leaves unset) | the setting is the one that the pass for depth and blending has |
+| color and depth at the same address, with 8 or 32-bit color | depth is read from memory as it was before the batch |
+| the mode that looks at the next line, on the last line of a primitive with all 1,024 lines | that line is worked out as for any other primitive |
 
 In the base, these could give different bytes on two drivers. In three of the test lists they did, and after the first row of this table was defined,
 two drivers agreed there. For one of the three, it was not checked that this is the only cause.

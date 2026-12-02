@@ -119,6 +119,16 @@ impl Device {
     /// As [`Device::open`].
     #[doc(hidden)]
     pub fn open_with(&self, robust: bool) -> Result<Gpu, Error> {
+        self.open_for_tests(robust, true)
+    }
+
+    /// For tests: the same, and with `small_types` false, the shaders calculate with 32-bit numbers only, as on a device without
+    /// `shaderInt8` and `shaderInt16`. Both have to give the same.
+    ///
+    /// # Errors
+    /// As [`Device::open`].
+    #[doc(hidden)]
+    pub fn open_for_tests(&self, robust: bool, small_types: bool) -> Result<Gpu, Error> {
         let instance = &self.instance.instance;
         // SAFETY: all of these only ask about this instance's own device. The structures that are linked live until each call is over.
         let (version, extensions, families) = unsafe {
@@ -155,7 +165,7 @@ impl Device {
         {
             return Err(misuse("the device cannot use 8-bit and 16-bit values in storage buffers"));
         }
-        let small_types = int16 && can_small.shader_int8 == vk::TRUE;
+        let small_types = small_types && int16 && can_small.shader_int8 == vk::TRUE;
         let family = families
             .iter()
             .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
