@@ -166,23 +166,35 @@ impl Instruction {
             0x10 => Kind::Coprocessor(0, self.system()),
             0x11 => Kind::Coprocessor(1, self.float()),
             0x31 | 0x35 | 0x39 | 0x3D => Kind::Coprocessor(1, Existence::Always),
-            // There is no CP2 (1.4.5). That its instructions do not exist when its bit in Status is set is a guess.
-            0x12 | 0x32 | 0x36 | 0x3A | 0x3E => Kind::Coprocessor(2, Existence::Never),
+            // There is no CP2, but its codes are named (figure 16-1), and only CP3's are reserved (1.4.5). So they need CU2.
+            0x12 => Kind::Coprocessor(2, self.unit_two()),
+            0x32 | 0x36 | 0x3A | 0x3E => Kind::Coprocessor(2, Existence::Always),
             _ if NO_OPCODE >> opcode & 1 != 0 => Kind::Reserved,
             _ if WIDE_OPCODE >> opcode & 1 != 0 => Kind::Wide,
             _ => Kind::Plain,
         }
     }
 
-    /// Whether an instruction of CP0 exists (figure 16-1). Functions marked with a phi do nothing, and
-    /// function 16, with a xi, does not exist. CFC0 and CTC0 are "not valid" (16.6). **That they are
-    /// reserved is a guess.**
+    /// Whether an instruction of CP0 exists (figure 16-1, COPz rs, COPz rt and CP0 Function). Functions marked with a phi do nothing, and
+    /// function 16, with a xi, does not exist. CFC0 and CTC0 are named in the table of COPz, and their pages only say that they are "not
+    /// valid for CP0" (16.6), with no exception. **That they exist and do nothing is a guess.**
     const fn system(self) -> Existence {
         match self.rs() {
-            0 | 4 => Existence::Always,
+            0 | 2 | 4 | 6 => Existence::Always,
             1 | 5 => Existence::Wide,
             8 if self.rt() < 4 => Existence::Always,
             16..=31 if self.function() != 0x10 => Existence::Always,
+            _ => Existence::Never,
+        }
+    }
+
+    /// Whether an instruction of CP2 exists, by the table of COPz (figure 16-1): codes with a gamma do not. Every function of CO does,
+    /// as it is the coprocessor's own (COPz in 16.6).
+    const fn unit_two(self) -> Existence {
+        match self.rs() {
+            0 | 2 | 4 | 6 | 16..=31 => Existence::Always,
+            1 | 5 => Existence::Wide,
+            8 if self.rt() < 4 => Existence::Always,
             _ => Existence::Never,
         }
     }

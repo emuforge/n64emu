@@ -213,10 +213,15 @@ impl Vr4300 {
                 self.need_64()?;
                 self.store(bus, self.address(rs, i.signed()), Size::Double, rt)?;
             }
-            // Those of CP2, which does not exist. Its bit in Status is looked at first.
+            // Those of CP2, which does not exist: when CU2 is set, **they do nothing, as a guess.** BC2 sees a condition that is false,
+            // also a guess. The manual names them (figure 16-1), and only says that CP3's are reserved (1.4.5).
             0x12 | 0x32 | 0x36 | 0x3A | 0x3E => {
-                self.need_unit(2)?;
-                return raise(Exception::Reserved);
+                if let Some(exception) = self.raises_early() {
+                    return raise(exception);
+                }
+                if i.opcode() == 0x12 && i.rs() == 8 {
+                    return self.branch_on(flow, i, false);
+                }
             }
             _ => return raise(Exception::Reserved),
         }
@@ -498,6 +503,8 @@ impl Vr4300 {
             1 => self.set_loaded(i.rt(), self.system(i.rd())),
             4 => self.write_system_later(i.rd(), alu::word(rt)),
             5 => self.write_system_later(i.rd(), rt),
+            // CFC0 and CTC0 do nothing ([`Instruction::kind`]). Codes with a gamma were refused above.
+            2 | 6 => {}
             _ => return self.tlb_instruction(i),
         }
         Ok(())
