@@ -111,6 +111,8 @@ pub(crate) struct Game {
     weaver: Weaver,
     sound: Vec<i16>,
     pub(crate) frame: u64,
+    /// The frame whose picture the last [`App::draw`] started, which the next one shows.
+    picture_frame: u64,
     /// The reset button is let go after the next frame.
     let_go: bool,
     /// Where the game's hot code is kept, and the bytes that were read from there.
@@ -212,6 +214,7 @@ impl Game {
             weaver: Weaver::default(),
             sound: Vec::new(),
             frame: 0,
+            picture_frame: 0,
             let_go: false,
             hot: None,
             unanswered: 0,
@@ -337,9 +340,12 @@ impl App for Game {
         true
     }
 
+    /// **The picture is one frame late** ([`Console::previous_picture`](n64emu_core::Console::previous_picture)): the GPU had a whole frame
+    /// for it, so the console does not wait for it (`n64-bench/modern/PLAN.md`, part 5). It is the same picture that the frame before gave.
     fn draw(&mut self, rgba: &mut Vec<u8>) -> Result<(u32, u32), String> {
-        let picture = self.console.picture(&mut self.field)?;
-        let (woven, size) = self.weaver.weave(picture, self.frame, &self.field);
+        let picture = self.console.previous_picture(&mut self.field)?;
+        let of_frame = std::mem::replace(&mut self.picture_frame, self.frame);
+        let (woven, size) = self.weaver.weave(picture, of_frame, &self.field);
         rgba.clear();
         rgba.extend_from_slice(woven);
         Ok(size)
