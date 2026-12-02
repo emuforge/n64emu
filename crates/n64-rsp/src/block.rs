@@ -12,6 +12,7 @@
 
 use crate::decode::{BRANCH, Instruction, Op, UNSEEN};
 use crate::pipeline::{Pipeline, Step};
+use crate::run::{QUIET, SIGNAL};
 use crate::{Bus, Rsp};
 
 /// The most steps in a block. A longer run of instructions goes on in the next block.
@@ -42,6 +43,8 @@ const PAIRED: u8 = 4;
 const BRANCH_STEP: u8 = 8;
 /// One of them can halt the RSP or start a DMA: BREAK or MTC0.
 const SEEN_STEP: u8 = 16;
+/// One of them can call the [`Bus`]: MFC0 or MTC0 with the RDP's registers, any other MTC0, or BREAK.
+const CALL_STEP: u8 = 32;
 
 /// Where a block is, and what it is for.
 #[derive(Clone, Copy, Debug, Default)]
@@ -139,7 +142,11 @@ impl Rsp {
     /// end. The program is not in a delay slot, or goes on in a block that it left there, and its address is a multiple of 4. At least
     /// the first step runs.
     #[inline(never)]
-    pub(crate) fn run_block<const SIGNAL: bool, B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
+    pub(crate) fn run_block<const MODE: u8, B: Bus + ?Sized>(
+        &mut self,
+        at: u64,
+        bus: &mut B,
+    ) -> bool {
         let (start, end) = match self.blocks.resume.take() {
             Some((pc, next, end)) if pc == self.scalar.pc => (next, end),
             _ => {
@@ -161,6 +168,18 @@ impl Rsp {
         loop {
             let Planned { first, second, flags, cycles, first_word, second_word } =
                 self.blocks.steps[n];
+            if MODE == QUIET
+                && flags & CALL_STEP != 0
+                && (self.calls(first, first_word)
+                    || flags & PAIRED != 0 && self.calls(second, second_word))
+            {
+                // It stops before this step, as if the time were up just before it.
+                if n > start {
+                    self.pipeline = self.blocks.pipelines[n - 1];
+                }
+                self.blocks.resume = Some((self.scalar.pc, n, end));
+                return true;
+            }
             let now = self.clock;
             let mut target = self.execute_word(first, first_word, now, bus);
             if flags & PAIRED != 0 {
@@ -183,18 +202,18 @@ impl Rsp {
                 if !delayed {
                     self.pipeline = self.blocks.pipelines[n - 1];
                 }
-                self.arrive(limit, bus);
+                self.arrive::<MODE, B>(limit, bus);
             }
             if flags & SEEN_STEP != 0 {
                 if self.status.halted {
                     if !delayed {
                         self.pipeline = self.blocks.pipelines[n - 1];
                     }
-                    return;
+                    return false;
                 }
                 limit = at.saturating_add(1).min(self.dma.due);
                 // It stops right after a signal: as if the time were up.
-                if SIGNAL && self.wait.signal.is_some() {
+                if MODE == SIGNAL && self.wait.signal.is_some() {
                     limit = 0;
                 }
             }
@@ -205,7 +224,7 @@ impl Rsp {
                 if n < end {
                     self.blocks.resume = Some((self.scalar.pc, n, end));
                 }
-                return;
+                return false;
             }
         }
     }
@@ -239,6 +258,9 @@ impl Rsp {
             let flags = first.flags | second.flags;
             let cycles = pipeline.finish(&step);
             let seen = |instruction: &Instruction| matches!(instruction.op, Op::Break | Op::Mtc0);
+            let call = |instruction: &Instruction| {
+                seen(instruction) || instruction.op == Op::Mfc0 && instruction.word >> 11 & 8 != 0
+            };
             self.blocks.steps[start + length] = Planned {
                 first: first.op,
                 second: second.op,
@@ -246,7 +268,8 @@ impl Rsp {
                     + u8::from(paired && second.has(UNSEEN))
                     + if paired { PAIRED } else { 0 }
                     + if flags & BRANCH != 0 { BRANCH_STEP } else { 0 }
-                    + if seen(&first) || paired && seen(&second) { SEEN_STEP } else { 0 },
+                    + if seen(&first) || paired && seen(&second) { SEEN_STEP } else { 0 }
+                    + if call(&first) || paired && call(&second) { CALL_STEP } else { 0 },
                 cycles: cycles as u8,
                 first_word: first.word,
                 second_word: second.word,

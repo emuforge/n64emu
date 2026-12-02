@@ -121,10 +121,10 @@ impl Wait {
 }
 
 impl Rsp {
-    /// After a step with a jump or branch back that was taken. Passes the whole rounds that end at `limit` or before, when the
+    /// After a step with a jump or branch back that was taken. Without `ASK`, it does not ask the console about the RDP's registers. Passes the whole rounds that end at `limit` or before, when the
     /// last one was the same as the one before. No step may start at `limit`.
     #[inline(never)]
-    pub(crate) fn arrive<B: Bus + ?Sized>(&mut self, limit: u64, bus: &mut B) {
+    pub(crate) fn arrive<const MODE: u8, B: Bus + ?Sized>(&mut self, limit: u64, bus: &mut B) {
         let wait = &mut self.wait;
         let scalar = &self.scalar;
         let same = wait.known
@@ -138,7 +138,8 @@ impl Rsp {
             // The last answer covers all of this round's reads, which all came after the time that it was asked for.
             let covered = wait.dpc_mask & read == read && wait.dpc_last < wait.dpc_until;
             steady = 0;
-            if same {
+            // Without asking, nothing is promised.
+            if same && MODE != crate::run::QUIET {
                 let until = bus.dpc_steady_until(wait.dpc_last, read);
                 (wait.dpc_mask, wait.dpc_until) = (read, until);
                 if covered {

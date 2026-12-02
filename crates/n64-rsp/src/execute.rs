@@ -84,9 +84,12 @@ impl Rsp {
         let pc = u32::from(self.scalar.pc);
         let relative = || pc.wrapping_add(4).wrapping_add((immediate << 2).cast_unsigned());
         let link = (pc + 8) & 0xfff;
-        let r = &mut self.scalar.r;
-        let (s, t_) = (r[rs], r[rt]);
+        let (s, t_) = (self.scalar.r[rs], self.scalar.r[rt]);
         let address = s.wrapping_add(immediate.cast_unsigned());
+        if matches!(op, Op::Sb | Op::Sh | Op::Sw) {
+            self.will_store(address);
+        }
+        let r = &mut self.scalar.r;
         let dmem = &mut *self.dmem;
         let mut target = None;
 
@@ -187,6 +190,17 @@ impl Rsp {
         // Seven bits with their sign.
         let offset = (word << 25).cast_signed() >> 25;
         let s = self.scalar.r[(word >> 21 & 31) as usize];
+        if op as u8 >= Op::Sbv as u8 {
+            // The offset counts in units of the size, as below.
+            let shift = match op {
+                Op::Sbv => 0,
+                Op::Ssv => 1,
+                Op::Slv => 2,
+                Op::Sdv | Op::Spv | Op::Suv => 3,
+                _ => 4,
+            };
+            self.will_store(s.wrapping_add((offset << shift).cast_unsigned()));
+        }
         let (vector, dmem) = (&mut self.vector, &mut *self.dmem);
 
         // The offset counts in units of its size.

@@ -87,6 +87,7 @@ pub mod decode;
 mod divide;
 mod dma;
 mod execute;
+mod mark;
 pub mod pipeline;
 mod registers;
 mod rsp;
