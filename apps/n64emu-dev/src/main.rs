@@ -48,6 +48,7 @@
 //! | `--screenshot FRAME:PATH` | writes the picture after that frame to a PNG file, for a person to look at. It is the only thing that shows the game's own output |
 //! | `--scale 1\|2\|4` | draws everything a second time at that scale, as the RDP's extra beside the exact picture (`docs/hw/rdp.md`). Nothing exact changes |
 //! | `--screenshot-scaled FRAME:PATH` | writes the picture at that scale after that frame to a PNG file, for a person to look at |
+//! | `--pace HZ` | runs no more than that many frames a second, as an app does, by sleeping after a frame that was early (for measuring the GPU at the app's rate) |
 //! | `--pictures` | makes the picture after each frame, as the app does (`--hashes` makes it too) |
 //! | `--pictures-late` | makes the pictures of `--pictures` and `--hashes` one frame later, without waiting for the GPU (`Console::previous_picture`). `--hashes` prints each frame's line when its picture is there, so the lines are the same |
 //! | `--rdp-waits` | counts, for each frame, how often the emulator waited for the GPU and why, with the host's time, and prints `rdp_wait` lines at the end |
@@ -116,6 +117,7 @@ struct Run {
     hot: Option<String>,
     scale: u32,
     gpu_times: bool,
+    pace: u64,
     pictures: bool,
     pictures_late: bool,
     rdp_waits: bool,
@@ -133,7 +135,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --jit  --jit-lockstep  --rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --jit  --jit-lockstep  --rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -177,6 +179,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         hot: None,
         scale: 1,
         gpu_times: false,
+        pace: 0,
         pictures: false,
         pictures_late: false,
         rdp_waits: false,
@@ -200,6 +203,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--scaled-pictures" => run.scaled_pictures = true,
             "--gpu-times" => run.gpu_times = true,
             "--pictures" => run.pictures = true,
+            "--pace" => run.pace = number(&value(&mut at, argument)?)?,
             "--pictures-late" => run.pictures_late = true,
             "--rdp-waits" => run.rdp_waits = true,
             "--screenshot-scaled" => {
@@ -782,6 +786,12 @@ fn main() -> ExitCode {
         }
         if run.rdp_waits {
             waits.frame(&console);
+        }
+        if run.pace > 0 {
+            let due = Duration::from_secs_f64(frames as f64 / run.pace as f64);
+            if let Some(early) = due.checked_sub(began.elapsed()) {
+                std::thread::sleep(early);
+            }
         }
     }
     if let Some(line) = late.take() {
