@@ -128,8 +128,9 @@ impl Wait {
 }
 
 impl Rsp {
-    /// After a step with a jump or branch back that was taken. Without `ASK`, it does not ask the console about the RDP's registers. Passes the whole rounds that end at `limit` or before, when the
-    /// last one was the same as the one before. No step may start at `limit`.
+    /// After a step with a jump or branch back that was taken: passes the whole rounds that end at `limit` or before, when the last one
+    /// was the same as the one before. No step may start at `limit`. As [`Rsp::run_to_call`] runs (`QUIET`), it asks the console about
+    /// the RDP's registers only if the console lets that through ([`Bus::may_call_ahead`](crate::Bus::may_call_ahead)).
     #[inline(never)]
     pub(crate) fn arrive<const MODE: u8, B: Bus + ?Sized>(&mut self, limit: u64, bus: &mut B) {
         let wait = &mut self.wait;

@@ -1,6 +1,6 @@
 //! **The RSP's front end on `n64-jit`** ([`Front`]), and what runs it in the RSP ([`RspJit`], the [`Recompiler`] that `n64-rsp` asks).
 //!
-//! # The design (`n64-bench/modern/PLAN.md`, part 4)
+//! # The design
 //! - **One unit per microcode,** grown by pieces: its [`Source`] is the words of its family of IMEM's contents ([`Family`]), compared in
 //!   full when IMEM may have changed ([`Rsp::code_epoch`]). A microcode that comes back finds its unit again.
 //! - **Entered by key** ([`crate::key`]: the program counter and the whole pipeline). A unit has entries only where a run started or

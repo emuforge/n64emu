@@ -17,7 +17,8 @@
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //
 // What emuforge changed is under MPL-2.0 (COPYING): it is in Rust, without what is only for ares's
-// scheduler, debugger and recompiler. `next_event` is our own.
+// scheduler, debugger and recompiler. `next_event`, `next_signal`, `forget_code` and the fields
+// for what is found ahead are our own.
 
 //! All that the RSP has.
 
@@ -158,15 +159,14 @@ impl Rsp {
     /// DMA, after a reset and after a state was loaded. It takes a few microseconds.
     #[must_use]
     pub fn next_signal(&self) -> Option<u64> {
-        self.signal_bound::<false>().0
+        self.signal_bound::<false>()
     }
 
-    /// [`Rsp::next_signal`], and which kind of bound it is: 0 for BREAK or SP_STATUS, 1 for the RDP's registers, 2 for the start of a DMA,
-    /// 3 for the end of a DMA's row or a loop that waits, 4 where two of the first three are the same (mostly after a jump to an address in a
-    /// register, which could go anywhere), and 5 before IMEM was looked at.
-    pub(crate) fn signal_bound<const COUNTED: bool>(&self) -> (Option<u64>, usize) {
+    /// [`Rsp::next_signal`]. With `COUNTED` (for [`Rsp::run_to_counted`]), the program's bound is found from the tables each time,
+    /// and not from the cycles that were found ahead for the straight way.
+    pub(crate) fn signal_bound<const COUNTED: bool>(&self) -> Option<u64> {
         if self.status.halted {
-            return (None, 3);
+            return None;
         }
         let into_imem =
             |direction, transfer: &crate::Transfer| direction == Direction::Read && transfer.imem;
@@ -175,33 +175,23 @@ impl Rsp {
         .then_some(self.dma.due);
         let straight = usize::from(self.scalar.next_pc >> 2) % 1024
             == (usize::from(self.scalar.pc >> 2) + 1) % 1024;
-        let (program, kind) = if let Some(until) = self.waits_until() {
-            (until, 3)
+        let program = if let Some(until) = self.waits_until() {
+            until
         } else if !self.cache.is_ready() {
             // While nothing is known, it is the next step.
-            (Some(self.clock), 5)
+            Some(self.clock)
         } else if !COUNTED && straight {
             let cycles = self.cache.signal_cycles(self.scalar.pc, &self.scalar.r);
-            ((cycles != u32::MAX).then(|| self.clock.saturating_add(u64::from(cycles))), 0)
+            (cycles != u32::MAX).then(|| self.clock.saturating_add(u64::from(cycles)))
         } else {
             let times = self.signal_times();
             let time = times[0].min(times[1]).min(times[2]);
-            let mut kind = if time == times[0] {
-                0
-            } else if time == times[1] {
-                1
-            } else {
-                2
-            };
-            if COUNTED && times.iter().filter(|&&other| other == time).count() > 1 {
-                kind = 4;
-            }
-            ((time != u64::MAX).then_some(time), kind)
+            (time != u64::MAX).then_some(time)
         };
         match (dma, program) {
-            (Some(dma), Some(program)) if dma < program => (Some(dma), 3),
-            (Some(dma), None) => (Some(dma), 3),
-            (_, program) => (program, kind),
+            (Some(dma), Some(program)) if dma < program => Some(dma),
+            (Some(dma), None) => Some(dma),
+            (_, program) => program,
         }
     }
 
@@ -223,14 +213,6 @@ impl Rsp {
             }
         };
         [after(quiet[0], 0), after(quiet[1], cache.dpc_slack), after(quiet[2], cache.dma_slack)]
-    }
-
-    /// For developers: how often each kind of instruction was the bound of [`Rsp::next_signal`] at the stops that
-    /// [`Rsp::run_to_counted`] counted, as `signal_bound` numbers them: BREAK or MTC0 to SP_STATUS, MTC0 to the RDP's registers, MTC0 to
-    /// SP_DMA_RD_LEN, the end of a DMA's row or a loop that waits, a tie of the first three, and IMEM not looked at yet. It is no part of the state.
-    #[must_use]
-    pub fn signal_bounds(&self) -> [u64; 6] {
-        self.cache.bounds
     }
 
     /// **`next_event` is never later than the first call to any function of [`Bus`](crate::Bus).** This is so as long as only

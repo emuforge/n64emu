@@ -1,3 +1,23 @@
+// What each calculation of the vector unit does here is that of the RSP of ares
+// (https://github.com/ares-emulator/ares), commit 1875ec6ec4942e162b1ac84ed482dc8d960ed69f:
+// ares/n64/rsp/interpreter-vpu.cpp, as n64-rsp ports it, written again as Cranelift's IR.
+//
+// Copyright (c) 2004-2025 ares team, Near et al
+//
+// Permission to use, copy, modify, and/or distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//
+// What emuforge changed is under MPL-2.0 (COPYING): how the code is made, kept and run is our own.
+
 //! **The vector unit's common calculations as `i16x8` SIMD,** with the same results as `n64-rsp`'s `vector` (the interpreter's, which
 //! is the reference): its multiplications with the 48-bit accumulators, additions with the carry, logic, merges, comparisons and VSAR.
 //! The others call the interpreter ([`crate::calls::EXECUTE`]). The lockstep tests compare each with the interpreter.

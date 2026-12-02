@@ -234,6 +234,7 @@ impl Rsp {
 
     /// The lines of DMEM that a store at this address can write, one bit for each 64 bytes, as [`Rsp::store_follows`] counts them.
     #[must_use]
+    #[inline(always)]
     pub const fn store_lines(address: u32) -> u64 {
         let start = (address & 0xff0) as usize;
         1u64 << (start >> 6) | 1u64 << (((start + 39) & 0xfff) >> 6)

@@ -1,3 +1,24 @@
+// What each scalar instruction, load, store and branch does here is that of the RSP of ares
+// (https://github.com/ares-emulator/ares), commit 1875ec6ec4942e162b1ac84ed482dc8d960ed69f:
+// ares/n64/rsp/interpreter.cpp, interpreter-ipu.cpp and interpreter-scc.cpp, as n64-rsp ports it,
+// written again as Cranelift's IR.
+//
+// Copyright (c) 2004-2025 ares team, Near et al
+//
+// Permission to use, copy, modify, and/or distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//
+// What emuforge changed is under MPL-2.0 (COPYING): how the code is made, kept and run is our own.
+
 //! **How a unit's function is made** from its [plan](crate::plan), with `n64-jit`'s [`Emit`]. What each instruction does is the
 //! interpreter's (`n64-rsp`'s `execute`, `vector` and `transfer`), written again as Cranelift's IR; what is not written here calls the
 //! interpreter for that one instruction ([`calls::EXECUTE`]).
