@@ -629,6 +629,15 @@ impl<P: Parts> Rcp<P> {
         }
     }
 
+    /// The data of a port's Controller Pak, if one is plugged in, and a number that changes with it.
+    pub(crate) fn pif_pak(&self, port: usize) -> Option<&[u8]> {
+        self.pif.pak(port)
+    }
+
+    pub(crate) fn pif_pak_changes(&self, port: usize) -> u64 {
+        self.pif.pak_changes(port)
+    }
+
     /// What was counted on both buses.
     pub(crate) fn counters(&self) -> Vec<Counter> {
         [self.cartridge.counters(), self.pif.counters()].concat()

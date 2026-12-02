@@ -5,7 +5,7 @@ use std::{marker::PhantomData, ops::Range};
 use forge_state::{StateIo, Stateful, state_enum};
 
 use crate::{
-    Counter, LocalTime, Pad, Pak, Parity, Picture, Region,
+    Counter, Pad, Pak, Parity, Picture, Region,
     bus::{Bus, Size},
     machine::{Machine, Set},
     parts::{Boot, Cartridge, Kept, Parts, Pif, PifEvent, Processor, Rdp, Rsp, RspBus, Start},
@@ -357,6 +357,10 @@ impl<P: Parts> Rsp<P> for Copier {
     fn fits(read: &Self, at: u64) -> bool {
         read.now == at && read.until.is_none_or(|until| until > at)
     }
+
+    fn halted(&self) -> bool {
+        self.until.is_none()
+    }
 }
 
 // The RDP
@@ -559,11 +563,6 @@ impl Cartridge for Rom {
     fn battery(&self) -> Vec<u8> {
         self.bytes[0xFF00..].to_vec()
     }
-    fn load_battery(&mut self, data: &[u8]) -> Result<(), String> {
-        let place = self.bytes.get_mut(0xFF00..).filter(|place| place.len() == data.len());
-        place.ok_or("its size is wrong")?.copy_from_slice(data);
-        Ok(())
-    }
     fn battery_changes(&self) -> u64 {
         self.changes
     }
@@ -594,8 +593,9 @@ pub(super) struct Controllers {
     pub plugged: [bool; 4],
     pub freeze_at: Option<u64>,
     pub keeps: Vec<u8>,
+    paks: [Option<Vec<u8>>; 4],
 }
-section!(Controllers b"PIF " { memory, reset, reset_at, last, plugged, freeze_at, keeps });
+section!(Controllers b"PIF " { memory, reset, reset_at, last, plugged, freeze_at, keeps, paks });
 
 impl Default for Controllers {
     fn default() -> Self {
@@ -607,6 +607,7 @@ impl Default for Controllers {
             plugged: [false; 4],
             freeze_at: None,
             keeps: vec![1, 2, 3],
+            paks: [const { None }; 4],
         }
     }
 }
@@ -665,19 +666,24 @@ impl Pif for Controllers {
     fn warns_of_reset(&self) -> bool {
         self.reset == Reset::Warned
     }
-    fn plug(&mut self, port: usize, plugged: bool, _: Pak) {
+    fn plug(&mut self, port: usize, plugged: bool) {
         self.plugged[port] = plugged;
+    }
+    fn insert(&mut self, port: usize, pak: Pak) -> Result<Option<Vec<u8>>, String> {
+        let data = if let Pak::Memory(data) = pak { Some(data) } else { None };
+        Ok(std::mem::replace(&mut self.paks[port], data))
+    }
+    fn pak(&self, port: usize) -> Option<&[u8]> {
+        self.paks[port].as_deref()
+    }
+    fn pak_changes(&self, _: usize) -> u64 {
+        0
     }
     fn rumbles(&self, port: usize) -> bool {
         self.plugged[port]
     }
-    fn battery(&self, time: LocalTime) -> Vec<u8> {
-        [&self.keeps[..], &time.0.to_le_bytes()].concat()
-    }
-    fn load_battery(&mut self, data: &[u8]) -> Result<(), String> {
-        let keeps = data.len().checked_sub(8).ok_or("it has no time")?;
-        self.keeps = data[..keeps].to_vec();
-        Ok(())
+    fn battery(&self, _: u64) -> Vec<u8> {
+        self.keeps.clone()
     }
     fn battery_changes(&self) -> u64 {
         0

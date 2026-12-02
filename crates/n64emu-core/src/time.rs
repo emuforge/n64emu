@@ -134,7 +134,6 @@ impl Events {
     }
 
     /// When this one is.
-    #[cfg(test)]
     pub(crate) fn time(&self, event: Event) -> u64 {
         self.times[event as usize]
     }

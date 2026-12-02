@@ -1,11 +1,17 @@
 //! The console as a front end sees it.
 
+use forge_state::StateIo;
+
 use crate::{
-    Counter, LocalTime, Pad, Pak, Picture, PowerOn, Region, SETTINGS, Stops, joined,
-    machine::Machine, settings::FIRST_PAK,
+    Counter, Pad, Pak, Picture, PowerOn, Region, SETTINGS, Stops, Unknown,
+    joined::{self, Joined},
+    machine::{Batteries, Machine},
+    settings::{FIRST_PAK, MEMORY, REGION},
 };
 
-/// Which GPU the RDP uses. It is opened when the console is made.
+pub use n64_pif::boot::{ChosenBy, Cic, KeptCic};
+
+/// Which GPU the RDP uses. It is opened when the console is made. **Nothing uses it yet,** as the RDP is not joined.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Graphics {
     /// The name of a Vulkan device, or a part of it. Without one, the RDP's crate chooses.
@@ -19,8 +25,16 @@ pub struct Options {
     pub settings: Vec<usize>,
     /// What else has to be the same for two runs to be the same.
     pub power_on: PowerOn,
+    /// The game's id, as the front end has it. With it, the security chip that was found out is kept in the save.
+    pub game: String,
+    /// What [`Console::battery`] gave, if there is a save.
+    pub battery: Option<Vec<u8>>,
+    /// What [`Console::pak`] gave for each port, if there is something. It is also kept while another pak is plugged in.
+    pub paks: [Option<Vec<u8>>; 4],
     /// Which GPU it uses. It changes nothing that comes out.
     pub graphics: Graphics,
+    /// **For developers, and never a setting for players:** what the console has when the game's boot code begins, where no source says it.
+    pub unknown: Unknown,
 }
 
 impl Default for Options {
@@ -28,7 +42,11 @@ impl Default for Options {
         Self {
             settings: SETTINGS.iter().map(|setting| setting.default).collect(),
             power_on: PowerOn::default(),
+            game: String::new(),
+            battery: None,
+            paks: [const { None }; 4],
             graphics: Graphics::default(),
+            unknown: Unknown::default(),
         }
     }
 }
@@ -43,43 +61,113 @@ impl Options {
 
     /// Which console it is, or `None` when the game says it.
     pub(crate) fn region(&self) -> Option<Region> {
-        [None, Some(Region::Ntsc), Some(Region::Pal), Some(Region::Mpal)][self.value(0)]
+        [None, Some(Region::Ntsc), Some(Region::Pal), Some(Region::Mpal)][self.value(REGION)]
     }
 
     /// How many bytes of memory it has.
     pub(crate) fn memory(&self) -> u32 {
-        [8 << 20, 4 << 20][self.value(1)]
+        [8 << 20, 4 << 20][self.value(MEMORY)]
     }
 }
 
-/// What [`Console::load_state`] did to what batteries keep.
+/// Why a console cannot be made, in words for the player.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[must_use = "the save from before the state can be in it, and is nowhere else"]
-pub struct Loaded {
-    /// **What [`Console::battery`] gave before the state was loaded, when the state changed it.** The front end
-    /// keeps a copy of this before it writes the new one over the old one.
-    pub battery_before: Option<Vec<u8>>,
+pub enum StartError {
+    /// The file is not a game.
+    Game(String),
+    /// **What batteries kept cannot be read.** It can be damaged, or from a newer build. The front end keeps that file as it is. It may
+    /// start the game without it only if it does not write over it.
+    Save(String),
 }
 
-/// A Nintendo 64 with a game in it.
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Game(why) | Self::Save(why)) = self;
+        f.write_str(why)
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// What [`Console::load_state`] replaced. **It is not anywhere else.** The front end keeps copies of all that is here before it writes
+/// what the console has now over the old saves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use = "the saves from before the state can be in it, and are nowhere else"]
+pub struct Loaded {
+    /// What [`Console::battery`] gave before, if the state changed it.
+    pub battery_before: Option<Vec<u8>>,
+    /// The Controller Pak that was in each port before, if the state changed it or took it out.
+    pub paks_before: [Option<Vec<u8>>; 4],
+}
+
+/// What is kept for a cartridge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Save {
+    pub(crate) cartridge: Vec<u8>,
+    pub(crate) joybus: Vec<u8>,
+    /// The security chip that a trial found.
+    pub(crate) cic: Option<KeptCic>,
+}
+
+impl Save {
+    fn section(&mut self, io: &mut StateIo) {
+        let Self { cartridge, joybus, cic } = self;
+        io.section(*b"SAVE", 1, |io, _| {
+            io.blob(cartridge);
+            io.blob(joybus);
+            io.io(cic);
+        });
+    }
+
+    pub(crate) fn read(kept: &[u8]) -> Result<Self, String> {
+        if forge_state::check(kept)? != [*b"SAVE"] {
+            return Err("this is not a save of n64emu".into());
+        }
+        let mut save = Self::default();
+        let mut io = StateIo::load(kept.to_vec());
+        save.section(&mut io);
+        io.failed().map_or(Ok(save), |why| Err(why.into()))
+    }
+
+    fn write(mut self) -> Vec<u8> {
+        let mut io = StateIo::save();
+        self.section(&mut io);
+        io.into_bytes()
+    }
+}
+
+/// A Nintendo 64 with a game in it. **There is no picture yet,** as the RDP is not joined.
 pub struct Console {
-    machine: Machine<joined::Joined>,
-    /// The player's time when it was turned on.
-    time: LocalTime,
+    machine: Machine<Joined>,
+    cic: (Cic, ChosenBy),
+    kept_cic: Option<KeptCic>,
+    /// The Controller Paks that are not plugged in.
+    paks: [Option<Vec<u8>>; 4],
 }
 
 impl Console {
     /// Turns a console on with a game, whose file can have any of the usual orders of its bytes. The first controller is
-    /// plugged in.
+    /// plugged in. **The first start of a game can take some seconds,** while it is found out which security chip it has.
     ///
     /// # Errors
-    /// Why it cannot be started, in words for the player.
-    #[allow(unreachable_code)] // until all parts are there: `joined::Missing` has no value
-    pub fn new(game: &[u8], options: &Options) -> Result<Self, String> {
-        let set = joined::set(game, options)?;
-        let mut new = Self { machine: Machine::new(set), time: options.power_on.time };
+    /// Why it cannot be started. When it is [`StartError::Save`], the saves have to be left as they are.
+    pub fn new(game: &[u8], options: &Options) -> Result<Self, StartError> {
+        let joined::Start { set, cic, by, kept } = joined::start(game, options)?;
+        let mut new = Self {
+            machine: Machine::new(set),
+            cic: (cic, by),
+            kept_cic: kept,
+            paks: options.paks.clone(),
+        };
+        new.plug(0, true);
+        // All paks are looked at first, so that a bad one is not found after something has run
+        for (port, data) in options.paks.iter().enumerate() {
+            let data = data.clone().unwrap_or_default();
+            new.machine.insert(port, Pak::Memory(data)).map_err(StartError::Save)?;
+            new.machine.insert(port, Pak::None).map_err(StartError::Save)?;
+        }
         for port in 0..4 {
-            new.plug(port, port == 0, pak(options.value(FIRST_PAK + port)));
+            new.set_pak(port, options.value(FIRST_PAK + port)).map_err(StartError::Save)?;
         }
         Ok(new)
     }
@@ -126,14 +214,20 @@ impl Console {
         self.machine.bus.region()
     }
 
+    /// The security chip, and who chose it. **When nobody did, no candidate started the game,** and the player should be told.
+    #[must_use]
+    pub fn cic(&self) -> (Cic, ChosenBy) {
+        self.cic
+    }
+
     /// Presses the reset button, or lets it go. The game is warned first, and it starts again after the button was let go.
     pub fn press_reset(&mut self, pressed: bool) {
         self.machine.press_reset(pressed);
     }
 
-    /// Plugs a controller into a port (0 to 3) with a pak, or takes it out.
-    pub fn plug(&mut self, port: usize, plugged: bool, pak: Pak) {
-        self.machine.plug(port, plugged, pak);
+    /// Plugs a controller into a port (0 to 3), or takes it out. Its pak stays with the port.
+    pub fn plug(&mut self, port: usize, plugged: bool) {
+        self.machine.plug(port, plugged);
     }
 
     /// Whether the controller in this port rumbles now.
@@ -143,35 +237,60 @@ impl Console {
     }
 
     /// Changes one of [`SETTINGS`], by its place in the list, while the game runs. It says whether it did: those that
-    /// need a restart only count in [`Options`], and so do values that the setting does not have. A pak also plugs in its controller.
+    /// need a restart only count in [`Options`], and a value that the setting does not have does nothing. A Controller Pak that is taken out
+    /// keeps its data, and [`Console::pak`] still gives it.
     pub fn set(&mut self, setting: usize, value: usize) -> bool {
         let Some(of) = SETTINGS.get(setting) else { return false };
-        let changes = !of.restart && value < of.values.len();
-        if changes && (FIRST_PAK..FIRST_PAK + 4).contains(&setting) {
-            self.plug(setting - FIRST_PAK, true, pak(value));
+        let port = setting.wrapping_sub(FIRST_PAK);
+        !of.restart && value < of.values.len() && port < 4 && self.set_pak(port, value).is_ok()
+    }
+
+    /// Changes the pak of a port to a setting's value. Its own again changes nothing.
+    fn set_pak(&mut self, port: usize, value: usize) -> Result<(), String> {
+        let has = self.machine.bus.rcp.pif_pak(port);
+        if value == 1 && has.is_some() {
+            return Ok(());
         }
-        changes
+        let pak = match value {
+            1 => Pak::Memory(self.paks[port].clone().unwrap_or_default()),
+            2 => Pak::Rumble,
+            _ => Pak::None,
+        };
+        if let Some(data) = self.machine.insert(port, pak)? {
+            self.paks[port] = Some(data);
+        }
+        Ok(())
     }
 
-    /// What has to be kept when the console is off: the cartridge's save, its clock, and Controller Paks. `time` is the player's
-    /// time now, which a clock needs when it is turned on again.
+    /// What has to be kept for the game when the console is off: the cartridge's save, its clock, and the security chip that
+    /// was found out.
     #[must_use]
-    pub fn battery(&self, time: LocalTime) -> Vec<u8> {
-        self.machine.battery(time)
+    pub fn battery(&self) -> Vec<u8> {
+        self.save(self.machine.batteries())
     }
 
-    /// A number that changes when [`Console::battery`] has changed, but for the clock's time.
+    fn save(&self, batteries: Batteries) -> Vec<u8> {
+        let Batteries { cartridge, joybus, .. } = batteries;
+        Save { cartridge, joybus, cic: self.kept_cic.clone() }.write()
+    }
+
+    /// A number that changes when [`Console::battery`] has changed, but for the clock's time. Loading a state changes it too.
     #[must_use]
     pub fn battery_changes(&self) -> u64 {
         self.machine.battery_changes()
     }
 
-    /// Puts back what [`Console::battery`] gave. **It comes right after [`Console::new`],** and nowhere else.
-    ///
-    /// # Errors
-    /// Why it cannot be used. Then nothing changed.
-    pub fn load_battery(&mut self, kept: &[u8]) -> Result<(), String> {
-        self.machine.load_battery(kept)
+    /// The data of a port's Controller Pak, if it ever had one. **It is the player's and not the game's,** so it is
+    /// kept apart from [`Console::battery`].
+    #[must_use]
+    pub fn pak(&self, port: usize) -> Option<&[u8]> {
+        self.machine.bus.rcp.pif_pak(port).or(self.paks.get(port)?.as_deref())
+    }
+
+    /// A number that changes while [`Console::pak`] is changed by a game or a state. The front end looks again after [`Console::set`] too.
+    #[must_use]
+    pub fn pak_changes(&self, port: usize) -> u64 {
+        self.machine.bus.rcp.pif_pak_changes(port)
     }
 
     /// Its whole state. The same console, game and settings can go on from it, on any machine and GPU.
@@ -186,9 +305,22 @@ impl Console {
     /// and [`Loaded`] has what there was before.
     ///
     /// # Errors
-    /// Why it cannot be used. Then nothing changed, unless the GPU failed: then the console does not run any more.
+    /// Why it cannot be used. Then nothing changed, unless the GPU failed: then the console does not run any more, and
+    /// what batteries keep is that of the state.
     pub fn load_state(&mut self, state: &[u8]) -> Result<Loaded, String> {
-        self.machine.load_state_with_battery(state, self.time)
+        let before = self.machine.batteries();
+        self.machine.load_state(state)?;
+        let now = self.machine.batteries();
+        let same = (&before.cartridge, &before.joybus) == (&now.cartridge, &now.joybus);
+        let mut loaded = Loaded::default();
+        for (port, (old, new)) in before.paks.iter().zip(&now.paks).enumerate() {
+            if old != new {
+                loaded.paks_before[port].clone_from(old);
+            }
+        }
+        // A clock has moved on, so it is always another one with a clock
+        loaded.battery_before = (!same).then(|| self.save(before));
+        Ok(loaded)
     }
 
     /// The main memory, for tools.
@@ -202,16 +334,17 @@ impl Console {
         self.machine.stops()
     }
 
-    /// How often the cartridge and the PIF were used in ways whose meaning is not clear.
+    /// How often the cartridge and the PIF were used in ways whose meaning is not clear, and what the RCP did.
     #[must_use]
     pub fn counters(&self) -> Vec<Counter> {
         self.machine.counters()
     }
-}
 
-/// The pak that a setting's value is.
-fn pak(value: usize) -> Pak {
-    [Pak::None, Pak::Memory, Pak::Rumble].get(value).copied().unwrap_or_default()
+    /// The game ended its boot, so it runs.
+    #[must_use]
+    pub fn boot_ended(&self) -> bool {
+        self.machine.bus.rcp.pif.boot_ended()
+    }
 }
 
 /// What is shown when there is no picture.
@@ -224,31 +357,4 @@ pub(crate) fn black(region: Region, rgba: &mut Vec<u8>) -> Picture {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_value_that_a_setting_does_not_have_is_its_default() {
-        let mut options = Options::default();
-        assert_eq!((options.region(), options.memory()), (None, 8 << 20));
-        options.settings = vec![2, 1];
-        assert_eq!((options.region(), options.memory()), (Some(Region::Pal), 4 << 20));
-        options.settings = vec![9, 9];
-        assert_eq!((options.region(), options.memory()), (None, 8 << 20));
-        assert_eq!(options.value(99), 0);
-    }
-
-    #[test]
-    fn no_picture_is_black_in_the_size_of_the_region_each_time() {
-        let mut rgba = vec![9; 5];
-        assert_eq!(black(Region::Pal, &mut rgba).height, 288);
-        assert_eq!(black(Region::Ntsc, &mut rgba).height, 240);
-        assert_eq!(rgba.len(), 640 * 240 * 4);
-        assert!(rgba.chunks(4).all(|dot| dot == [0, 0, 0, 0xFF]));
-    }
-
-    #[test]
-    fn a_console_cannot_be_made_until_all_parts_are_there() {
-        assert!(Console::new(&[], &Options::default()).is_err());
-    }
-}
+mod tests;

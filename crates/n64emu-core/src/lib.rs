@@ -7,16 +7,16 @@
 //! give the same output on every machine.
 //!
 //! **What a front end does:**
-//! 1. [`Console::new`] with a game's file and [`Options`], and [`Console::load_battery`] with what was kept.
+//! 1. [`Console::new`] with a game's file and [`Options`], which have what was kept. **A save that cannot be read is an error of its
+//!    own, [`StartError::Save`]. Nobody writes over that file.**
 //! 2. [`Console::run_frame`] with what is held, for each frame. Then [`Console::picture`] and [`Console::sound`], if they are
 //!    wanted. **Neither changes the console,** so a frame that nobody looks at leaves the same state.
 //! 3. [`Weaver`], to put the fields of interlaced pictures together.
-//! 4. [`Console::battery`], when [`Console::battery_changes`] is another number than before, and at the end.
+//! 4. [`Console::battery`] and [`Console::pak`], when their numbers of changes are others than before, and at the end. Before that,
+//!    [`Loaded`] has what a state replaced.
 //!
 //! `docs/architecture.md` says how it is put together.
 #![forbid(unsafe_code)]
-// Until the processor is joined, only tests call what it uses (`joined.rs`).
-#![cfg_attr(not(test), allow(dead_code))]
 
 mod ai;
 mod bus;
@@ -26,6 +26,7 @@ mod joined;
 mod machine;
 mod memory;
 mod mi;
+mod no_rdp;
 mod parts;
 mod pi;
 mod rcp;
@@ -36,6 +37,7 @@ mod si;
 mod tests;
 mod time;
 mod timing;
+mod trial;
 mod vi;
 mod weaver;
 
@@ -43,7 +45,8 @@ use forge_state::state_enum;
 
 pub use ai::SOUND_RATE;
 pub use bus::Stops;
-pub use console::{Console, Graphics, Loaded, Options};
+pub use console::{ChosenBy, Cic, Console, Graphics, Loaded, Options, StartError};
+pub use joined::Unknown;
 pub use settings::{BUTTONS, Button, SETTINGS, STICK, Setting};
 pub use weaver::Weaver;
 
@@ -55,12 +58,12 @@ pub struct PowerOn {
     pub ram_fill: u8,
     /// What the console's random numbers, if it has any, start from.
     pub seed: u64,
-    /// The player's time when the console is turned on, for a cartridge with a clock. It goes on with the console's
-    /// own time.
-    pub time: LocalTime,
+    /// The player's time when the console is turned on, for a cartridge with a clock. From then on, the clock goes on with the
+    /// console's own time. Without it, it goes on from where it was when the save was made. **The core never asks the computer for it.**
+    pub time: Option<LocalTime>,
 }
 
-/// The player's date and time of day: seconds since the start of 1970, **in local time.** The core never asks the computer for it.
+/// The player's date and time of day: seconds since the start of 1970, **in local time.**
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LocalTime(pub i64);
 
@@ -89,13 +92,13 @@ pub struct Pad {
 }
 
 /// What is plugged into a controller.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Pak {
     /// Nothing.
     #[default]
     None,
-    /// A Controller Pak, which keeps saves.
-    Memory,
+    /// A Controller Pak with this data, which keeps saves. It has 32 KB, and what is missing is 0.
+    Memory(Vec<u8>),
     /// A Rumble Pak.
     Rumble,
 }

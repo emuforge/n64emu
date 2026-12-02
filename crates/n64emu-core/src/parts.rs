@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use forge_state::{StateIo, Stateful};
 
-use crate::{Counter, LocalTime, Pad, Pak, Picture, bus::Bus, pi::Domain, rcp::Rcp};
+use crate::{Counter, Pad, Pak, Picture, bus::Bus, pi::Domain, rcp::Rcp};
 
 /// Which parts a console is made of.
 pub(crate) trait Parts: Sized {
@@ -96,6 +96,8 @@ pub(crate) trait Rsp<P: Parts>: Kept {
     fn dmem(&mut self, at: u64, bus: &mut Rcp<P>) -> [u8; 4096];
     /// Whether a state that was read can be from this time.
     fn fits(read: &Self::Read, at: u64) -> bool;
+    /// It runs no program.
+    fn halted(&self) -> bool;
 }
 
 /// What the RSP is connected to.
@@ -153,8 +155,6 @@ pub(crate) trait Cartridge: Kept {
     fn write(&mut self, at: u64, latched: u32, offset: u32, data: &[u8]);
     /// What its battery keeps.
     fn battery(&self) -> Vec<u8>;
-    /// Takes that back, and is turned on again. It comes before anything runs. When it fails, nothing changed.
-    fn load_battery(&mut self, data: &[u8]) -> Result<(), String>;
     /// A number that changes with what the battery keeps.
     fn battery_changes(&self) -> u64;
     /// How often it was used in ways that have more than one meaning, with what each one is. It is not in states.
@@ -187,14 +187,22 @@ pub(crate) trait Pif: Kept {
     fn event(&mut self, at: u64) -> Option<PifEvent>;
     /// The interrupt pin for a reset.
     fn warns_of_reset(&self) -> bool;
-    /// Plugs a controller in or takes it out, and changes its pak. The same again changes nothing.
-    fn plug(&mut self, port: usize, plugged: bool, pak: Pak);
+    /// Plugs a controller in or takes it out. Its pak stays with the port. The same again changes nothing.
+    fn plug(&mut self, port: usize, plugged: bool);
+    /// Puts another pak into this port's controller. It gives back the data of the Controller Pak that was there.
+    ///
+    /// # Errors
+    /// The new one's data is not right. Then nothing changed.
+    fn insert(&mut self, port: usize, pak: Pak) -> Result<Option<Vec<u8>>, String>;
+    /// The data of the Controller Pak in this port, if it has one.
+    fn pak(&self, port: usize) -> Option<&[u8]>;
+    /// A number that changes with it.
+    fn pak_changes(&self, port: usize) -> u64;
     /// The motor of this port's pak runs.
     fn rumbles(&self, port: usize) -> bool;
-    /// What the cartridge keeps on the joybus, and the paks. For the clock, this is the player's time now.
-    fn battery(&self, time: LocalTime) -> Vec<u8>;
-    /// Takes that back, and is turned on again, as for the cartridge.
-    fn load_battery(&mut self, data: &[u8]) -> Result<(), String>;
+    /// What the cartridge keeps on the joybus. **Paks are kept apart,** as they are not the cartridge's. A clock is kept as it
+    /// is at this time.
+    fn battery(&self, at: u64) -> Vec<u8>;
     fn battery_changes(&self) -> u64;
     fn counters(&self) -> Vec<Counter>;
 }

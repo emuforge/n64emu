@@ -6,7 +6,7 @@ use super::stand_ins::{
     Controllers, Copier, Do, Early, Late, Numbers, Script, With, boot, machine, simple,
 };
 use crate::{
-    LocalTime, Pad, Pak, Parity, Region, SOUND_RATE,
+    Pad, Pak, Parity, Region, SOUND_RATE,
     bus::Size,
     machine::{Machine, Set},
     parts::{Kept, Parts, Rdp},
@@ -400,9 +400,10 @@ fn what_is_held_is_seen_when_the_game_asks_and_controllers_can_be_plugged_in() {
     let mut console = simple(Script::new(todo));
     console.run_frame([Pad { buttons: 0xABC, x: 0, y: 0 }; 4], true).unwrap();
     assert_eq!(console.memory()[0x2000..0x2002], [0x0A, 0xBC]);
-    console.plug(2, true, Pak::Rumble);
+    console.plug(2, true);
     // There is no fifth one
-    console.plug(4, true, Pak::Rumble);
+    console.plug(4, true);
+    assert!(console.insert(4, Pak::Rumble).is_err());
     assert_eq!(
         [0, 1, 2, 3, 4].map(|port| console.rumbles(port)),
         [false, false, true, false, false]
@@ -410,52 +411,18 @@ fn what_is_held_is_seen_when_the_game_asks_and_controllers_can_be_plugged_in() {
 }
 
 #[test]
-fn what_batteries_keep_comes_back_only_before_the_game_runs_and_all_or_nothing() {
-    let time = LocalTime(5);
-    let mut console = simple(Script::default());
-    console.bus.rcp.cartridge.bytes[0xFF00..].fill(0x55);
-    console.bus.rcp.pif.keeps = vec![9, 9];
-    let kept = console.battery(time);
-
-    let mut other = simple(Script::default());
-    let before = other.battery(time);
-    assert_ne!(before, kept);
-    for end in 0..kept.len() {
-        assert!(other.load_battery(&kept[..end]).is_err());
-    }
-    // The cartridge takes its part, and the PIF does not
-    let mut io = StateIo::save();
-    io.section(*b"BATT", 1, |io, _| {
-        io.blob(&mut vec![0; 0x100]);
-        io.blob(&mut vec![0; 7]);
-    });
-    assert!(other.load_battery(&io.into_bytes()).is_err());
-    assert_eq!(other.battery(time), before);
-    other.load_battery(&kept).unwrap();
-    assert_eq!(other.battery(time), kept);
-    other.run_frame(NO_PADS, true).unwrap();
-    assert!(other.load_battery(&kept).is_err());
-}
-
-#[test]
-fn a_state_that_changes_the_battery_gives_back_what_it_kept_before() {
-    let time = LocalTime(5);
+fn what_batteries_keep_is_given_for_each_part_and_a_state_brings_it_back() {
     let mut console = simple(Script::default());
     let state = console.save_state().unwrap();
-    // The same battery is no change, and neither is a later time
-    assert_eq!(
-        console.load_state_with_battery(&state, LocalTime(900)).unwrap().battery_before,
-        None
-    );
+    let before = console.batteries();
+    assert_eq!((before.cartridge.len(), &before.joybus[..3]), (0x100, &[1, 2, 3][..]));
     console.bus.rcp.cartridge.bytes[0xFF00] ^= 1;
-    let before = console.battery(time);
-    let loaded = console.load_state_with_battery(&state, time).unwrap();
-    assert_eq!(loaded.battery_before, Some(before.clone()));
-    assert_ne!(console.battery(time), before);
-    // A state that is refused changes nothing
-    console.bus.rcp.cartridge.bytes[0xFF00] ^= 1;
-    assert!(console.load_state_with_battery(&state[1..], time).is_err());
-    assert_eq!(console.battery(time), before);
+    console.bus.rcp.pif.keeps = vec![9];
+    console.insert(1, Pak::Memory(vec![7])).unwrap();
+    assert_ne!(console.batteries(), before);
+    assert_eq!(console.batteries().paks[1], Some(vec![7]));
+    console.load_state(&state).unwrap();
+    assert_eq!(console.batteries(), before);
 }
 
 #[test]

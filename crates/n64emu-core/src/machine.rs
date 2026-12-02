@@ -3,7 +3,7 @@
 use forge_state::{StateIo, Stateful};
 
 use crate::{
-    Counter, Loaded, LocalTime, Pad, Pak, Picture, Region, Stops,
+    Counter, Pad, Pak, Picture, Region, Stops,
     bus::Bus,
     parts::{Boot, Cartridge, Kept, Parts, Pif, PifEvent, Processor, Rdp, Rsp},
     rcp::{Devices, Rcp},
@@ -24,6 +24,16 @@ pub(crate) struct Set<P: Parts> {
     /// How it starts, and how it starts again after a reset.
     pub(crate) boot: Boot,
     pub(crate) reset: Boot,
+}
+
+/// All that batteries keep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Batteries {
+    pub(crate) cartridge: Vec<u8>,
+    /// What the cartridge has on the joybus.
+    pub(crate) joybus: Vec<u8>,
+    /// The Controller Pak of each port.
+    pub(crate) paks: [Option<Vec<u8>>; 4],
 }
 
 pub(crate) struct Machine<P: Parts> {
@@ -151,11 +161,18 @@ impl<P: Parts> Machine<P> {
         self.bus.rcp.look_at(crate::time::Event::Pif);
     }
 
-    pub(crate) fn plug(&mut self, port: usize, plugged: bool, pak: Pak) {
+    pub(crate) fn plug(&mut self, port: usize, plugged: bool) {
         if port < 4 {
-            self.bus.rcp.pif.plug(port, plugged, pak);
+            self.bus.rcp.pif.plug(port, plugged);
             self.bus.rcp.look_at(crate::time::Event::Pif);
         }
+    }
+
+    pub(crate) fn insert(&mut self, port: usize, pak: Pak) -> Result<Option<Vec<u8>>, String> {
+        if port >= 4 {
+            return Err("there is no such port".into());
+        }
+        self.bus.rcp.pif.insert(port, pak)
     }
 
     pub(crate) fn rumbles(&self, port: usize) -> bool {
@@ -164,46 +181,18 @@ impl<P: Parts> Machine<P> {
 
     // What batteries keep
 
-    pub(crate) fn battery(&self, time: LocalTime) -> Vec<u8> {
-        let (cartridge, pif) = (&self.bus.rcp.cartridge, &self.bus.rcp.pif);
-        let (mut cartridge, mut pif) = (cartridge.battery(), pif.battery(time));
-        let mut io = StateIo::save();
-        io.section(*b"BATT", 1, |io, _| {
-            io.blob(&mut cartridge);
-            io.blob(&mut pif);
-        });
-        io.into_bytes()
+    pub(crate) fn batteries(&self) -> Batteries {
+        let Rcp { cartridge, pif, .. } = &self.bus.rcp;
+        Batteries {
+            cartridge: cartridge.battery(),
+            joybus: pif.battery(self.bus.rcp.cycle()),
+            paks: [0, 1, 2, 3].map(|port| pif.pak(port).map(<[u8]>::to_vec)),
+        }
     }
 
     pub(crate) fn battery_changes(&self) -> u64 {
-        let (cartridge, pif) = (&self.bus.rcp.cartridge, &self.bus.rcp.pif);
+        let Rcp { cartridge, pif, .. } = &self.bus.rcp;
         cartridge.battery_changes().wrapping_add(pif.battery_changes())
-    }
-
-    /// Takes back what a battery kept. It is for a console that has not run.
-    pub(crate) fn load_battery(&mut self, kept: &[u8]) -> Result<(), String> {
-        if self.bus.rcp.devices.now > 0 {
-            return Err("the game is running already".into());
-        }
-        let (mut cartridge, mut pif) = (Vec::new(), Vec::new());
-        let mut io = StateIo::load(kept.to_vec());
-        io.section(*b"BATT", 1, |io, _| {
-            io.blob(&mut cartridge);
-            io.blob(&mut pif);
-        });
-        if let Some(why) = io.failed() {
-            return Err(why.into());
-        }
-        let rcp = &mut self.bus.rcp;
-        let before = rcp.cartridge.battery();
-        rcp.cartridge.load_battery(&cartridge)?;
-        if let Err(why) = rcp.pif.load_battery(&pif) {
-            // It was taken before, so it is taken again
-            rcp.cartridge.load_battery(&before)?;
-            return Err(why);
-        }
-        rcp.look_at(crate::time::Event::Pif);
-        Ok(())
     }
 
     // States
@@ -284,19 +273,6 @@ impl<P: Parts> Machine<P> {
         rcp.memory.replaced(replaced);
         self.bus.loaded();
         self.check()
-    }
-
-    /// The same, and says what batteries kept before, if that changed. The time is the same for both, so that a clock
-    /// that only went on is no change.
-    pub(crate) fn load_state_with_battery(
-        &mut self,
-        state: &[u8],
-        time: LocalTime,
-    ) -> Result<Loaded, String> {
-        let before = self.battery(time);
-        self.load_state(state)?;
-        let changed = self.battery(time) != before;
-        Ok(Loaded { battery_before: changed.then_some(before) })
     }
 
     // For tools

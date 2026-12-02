@@ -28,8 +28,12 @@ const PAK: Setting = Setting {
     restart: false,
 };
 
-/// Where the settings of the four controllers' paks begin.
-pub(crate) const FIRST_PAK: usize = 2;
+/// Where some settings are, and where those of the four controllers' paks begin.
+pub(crate) const REGION: usize = 0;
+pub(crate) const MEMORY: usize = 1;
+pub(crate) const SAVE: usize = 2;
+pub(crate) const CIC: usize = 3;
+pub(crate) const FIRST_PAK: usize = 4;
 
 /// All settings, in their order. [`Console::set`](crate::Console::set) takes a place in this list.
 pub const SETTINGS: &[Setting] = &[
@@ -46,6 +50,37 @@ pub const SETTINGS: &[Setting] = &[
         name: "Memory",
         help: "With the Expansion Pak, the console has 8 MB",
         values: &[("8mb", "8 MB (Expansion Pak)"), ("4mb", "4 MB")],
+        default: 0,
+        restart: true,
+    },
+    Setting {
+        id: "save",
+        name: "Cartridge saves to",
+        help: "What the cartridge has. If a game cannot save or says that something is missing, choose what it needs",
+        values: &[
+            ("auto", "As the game shows"),
+            ("none", "Nothing"),
+            ("eeprom4k", "EEPROM, 4 Kbit"),
+            ("eeprom16k", "EEPROM, 16 Kbit"),
+            ("sram", "SRAM"),
+            ("flash", "FlashRAM"),
+        ],
+        default: 0,
+        restart: true,
+    },
+    Setting {
+        id: "cic",
+        name: "Security chip",
+        help: "Which chip the cartridge has. If it is found out, the first start can take longer",
+        values: &[
+            ("auto", "Find it out"),
+            ("6102", "6102 or 7101"),
+            ("6103", "6103 or 7103"),
+            ("6105", "6105 or 7105"),
+            ("6106", "6106 or 7106"),
+            ("6101", "6101"),
+            ("7102", "7102"),
+        ],
         default: 0,
         restart: true,
     },
@@ -106,7 +141,8 @@ mod tests {
             assert!(setting.default < setting.values.len(), "{}", setting.id);
             assert!(SETTINGS[..at].iter().all(|other| other.id != setting.id), "{}", setting.id);
         }
-        assert_eq!(SETTINGS[FIRST_PAK].id, "pak1");
+        let places = [REGION, MEMORY, SAVE, CIC, FIRST_PAK].map(|place| SETTINGS[place].id);
+        assert_eq!(places, ["region", "memory", "save", "cic", "pak1"]);
     }
 
     #[test]
