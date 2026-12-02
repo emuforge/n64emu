@@ -294,8 +294,10 @@ pub(super) struct Copier {
     place: u32,
     left: u32,
     buffer: Vec<u8>,
+    /// What it read of the RDP's registers.
+    seen: u64,
 }
-section!(Copier b"SP  " { now, until, reads, place, left, buffer });
+section!(Copier b"SP  " { now, until, reads, place, left, buffer, seen });
 
 impl Copier {
     fn row<P: Parts>(&mut self, at: u64, bus: &mut Rcp<P>) {
@@ -309,6 +311,10 @@ impl<P: Parts> Rsp<P> for Copier {
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
         assert!(at >= self.now, "time went back");
         while let Some(end) = self.until.filter(|&end| end <= at) {
+            // The RDP's registers move on with time: its clock, and where the commands are
+            for register in [2, 3, 4, 5] {
+                self.seen = self.seen.rotate_left(7) ^ u64::from(bus.read_dpc(end, register));
+            }
             if self.reads {
                 self.buffer.resize(256, 0);
                 bus.dma_read(end, self.place, &mut self.buffer);
@@ -323,6 +329,11 @@ impl<P: Parts> Rsp<P> for Copier {
             } else {
                 self.until = None;
                 bus.set_interrupt(end, true);
+                // Commands from DMEM, at the same time: a signal too
+                let dmem = <Self as Rsp<P>>::dmem(self, end, bus);
+                bus.write_dpc(end, 3, 2, &dmem);
+                bus.write_dpc(end, 0, self.place & 0xF80, &dmem);
+                bus.write_dpc(end, 1, (self.place & 0xF80) + 0x40, &dmem);
             }
         }
         self.now = at;
@@ -356,8 +367,13 @@ impl<P: Parts> Rsp<P> for Copier {
         }
     }
 
+    /// Commands that take some time each, with a full sync among them.
     fn dmem(&mut self, _: u64, _: &mut Rcp<P>) -> [u8; 4096] {
-        std::array::from_fn(|i| if i % 8 == 0 { 0xC0 } else { i as u8 })
+        std::array::from_fn(|i| match i % 64 {
+            56 => 0x29,
+            n if n % 8 == 0 => 0x36,
+            n => n as u8,
+        })
     }
 
     fn fits(read: &Self, at: u64) -> bool {

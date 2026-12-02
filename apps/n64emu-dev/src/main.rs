@@ -14,6 +14,8 @@
 //! | `--unknown-register N=VALUE` | a value for a processor register at the start of the boot code that no source gives. It is for the search of what it has to be, and never a setting for players |
 //! | `--hashes` | prints the hashes of the memory, the sound and the state after each frame |
 //! | `--accesses N` | prints the first N accesses of the processor to devices and the PIF before the game ends its boot: the time, the address, the size, and whether it is a write |
+//! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
+//! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--registers` | for each register that no source gives, runs the boot with two values, and prints the first access that is not the same (time, address and size) |
 //!
 //! **It never prints a value that was read or written,** nor anything of IMEM, DMEM, the game's code or data: the core's [`Probe`] does
@@ -44,6 +46,8 @@ struct Run {
     hashes: bool,
     accesses: usize,
     registers: bool,
+    rsp_counts: bool,
+    each_rsp_step: bool,
 }
 
 fn usage() -> String {
@@ -56,7 +60,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds\n  --frames N  --seconds S  --hashes  --accesses N  --registers\n  --unknown-register N=VALUE\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds\n  --frames N  --seconds S  --hashes  --accesses N  --registers  --rsp-counts  --each-rsp-step\n  --unknown-register N=VALUE\n{}",
         settings.join("\n")
     )
 }
@@ -78,9 +82,11 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         hashes: false,
         accesses: 0,
         registers: false,
+        rsp_counts: false,
+        each_rsp_step: false,
     };
     let mut at = 0;
-    let mut value = |at: &mut usize, name: &str| {
+    let value = |at: &mut usize, name: &str| {
         *at += 1;
         arguments.get(*at).cloned().ok_or(format!("{name} needs a value"))
     };
@@ -91,6 +97,8 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--seconds" => run.seconds = number(&value(&mut at, argument)?)?,
             "--hashes" => run.hashes = true,
             "--registers" => run.registers = true,
+            "--rsp-counts" => run.rsp_counts = true,
+            "--each-rsp-step" => run.each_rsp_step = true,
             "--accesses" => run.accesses = number(&value(&mut at, argument)?)? as usize,
             "--unknown-register" => {
                 let given = value(&mut at, argument)?;
@@ -134,7 +142,8 @@ fn read_game(name: &str) -> Result<Vec<u8>, String> {
 
 /// 64-bit FNV-1a.
 fn hash(data: &[u8]) -> u64 {
-    data.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3))
+    data.iter()
+        .fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3))
 }
 
 fn sound_hash(sound: &[i16]) -> u64 {
@@ -186,7 +195,8 @@ fn registers(game: &[u8], run: &Run) {
         boot_trace(game, &options, run.frames.min(300))
     };
     for register in 1..32 {
-        let (Some(one), Some(other)) = (begin(0, register), begin(0x5555_5555_AAAA_AAAA, register)) else {
+        let (Some(one), Some(other)) = (begin(0, register), begin(0x5555_5555_AAAA_AAAA, register))
+        else {
             return;
         };
         let first = one.accesses.iter().zip(&other.accesses).position(|(a, b)| a != b);
@@ -199,12 +209,24 @@ fn registers(game: &[u8], run: &Run) {
                 );
             }
             None if one.hash == other.hash => println!("register {register} no_difference"),
-            None => println!("register {register} difference_after {} accesses", one.accesses.len()),
+            None => {
+                println!("register {register} difference_after {} accesses", one.accesses.len())
+            }
         }
     }
 }
 
 fn main() -> ExitCode {
+    // Output that nobody reads any more ends the program, as `head` does, and not with a panic
+    std::panic::set_hook(Box::new(|info| {
+        let broken = info
+            .payload()
+            .downcast_ref::<String>()
+            .is_some_and(|text| text.contains("Broken pipe"));
+        if !broken {
+            eprintln!("{info}");
+        }
+    }));
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let run = match parse(&arguments) {
         Ok(run) => run,
@@ -226,6 +248,8 @@ fn main() -> ExitCode {
     let Some(mut console) = start(&game, &run.options, false) else {
         return ExitCode::from(1);
     };
+    console.count_rsp(run.rsp_counts);
+    console.stop_for_each_rsp_step(run.each_rsp_step);
     if run.accesses > 0 {
         console.probe(Some(Probe { room: run.accesses, ..Probe::default() }));
     }
@@ -270,6 +294,12 @@ fn main() -> ExitCode {
         let apart = stop.cycles / stop.count;
         println!("stops {} count {} cycles_apart {apart}", stop.name.replace(' ', "_"), stop.count);
     }
+    if let Some(counts) = console.rsp_counts() {
+        let n64emu_core::RspCounts { cycles, near_stops, far_stops, signal_stops, found } = counts;
+        println!(
+            "rsp cycles {cycles} near_stops {near_stops} far_stops {far_stops} signal_stops {signal_stops} found {found}"
+        );
+    }
     for counter in console.counters() {
         println!("counter {} {}", counter.name, counter.count);
     }
@@ -281,6 +311,9 @@ fn main() -> ExitCode {
 fn print_accesses(probe: &Probe) {
     for access in &probe.accesses {
         let kind = if access.write { "write" } else { "read" };
-        println!("access cycle {} address {:#010x} bytes {} {kind}", access.at, access.address, access.bytes);
+        println!(
+            "access cycle {} address {:#010x} bytes {} {kind}",
+            access.at, access.address, access.bytes
+        );
     }
 }

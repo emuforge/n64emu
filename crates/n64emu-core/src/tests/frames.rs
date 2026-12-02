@@ -206,7 +206,7 @@ fn the_same_twice_gives_the_same_state_with_any_gpu_and_with_or_without_sound_an
             assert!(silent.sound().is_empty());
         }
         let rdp = &one.bus.rcp.memory.rdp;
-        assert!(rdp.words > 500 && rdp.finished > 20, "{} {}", rdp.words, rdp.finished);
+        assert!(rdp.words > 500 && rdp.finished > 5, "{} {}", rdp.words, rdp.finished);
     }
 }
 

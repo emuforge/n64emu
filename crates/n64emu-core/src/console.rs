@@ -6,6 +6,7 @@ use crate::{
     Counter, Pad, Pak, Picture, PowerOn, Probe, Region, SETTINGS, Stops, Unknown,
     joined::{self, Joined},
     machine::{Batteries, Machine},
+    parts::RspCounts,
     settings::{FIRST_PAK, MEMORY, REGION},
 };
 
@@ -340,6 +341,25 @@ impl Console {
         self.machine.counters()
     }
 
+    /// **For developers:** counts how often the RSP would stop the processor with each of its bounds, from now on. It makes the console slower,
+    /// and changes nothing else.
+    pub fn count_rsp(&mut self, on: bool) {
+        self.machine.bus.rsp_counts = on.then(RspCounts::default);
+    }
+
+    /// **For developers:** the processor stops at each of the RSP's steps and DMA rows, and not only where it could signal. Nothing may differ but
+    /// the speed. It is so that both can be compared.
+    pub fn stop_for_each_rsp_step(&mut self, on: bool) {
+        self.machine.bus.exact_rsp = on;
+        self.machine.bus.look_at_rsp();
+    }
+
+    /// What was counted, while it is on.
+    #[must_use]
+    pub fn rsp_counts(&self) -> Option<RspCounts> {
+        self.machine.bus.rsp_counts
+    }
+
     /// **For developers:** notes the processor's accesses from now on, or stops that and gives what was noted. It never has values.
     pub fn probe(&mut self, probe: Option<Probe>) -> Option<Probe> {
         std::mem::replace(&mut self.machine.bus.probe, probe.map(Box::new)).map(|probe| *probe)
@@ -369,7 +389,7 @@ pub(crate) fn black(region: Region, rgba: &mut Vec<u8>) -> Picture {
     let (width, height) = (640, if region == Region::Pal { 288 } else { 240 });
     rgba.clear();
     rgba.resize(width as usize * height as usize * 4, 0);
-    rgba.chunks_exact_mut(4).for_each(|dot| dot[3] = 0xFF);
+    rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|dot| dot[3] = 0xFF);
     Picture { width, height, field: None }
 }
 

@@ -91,8 +91,8 @@ pub fn end_boot() -> Vec<u32> {
 pub fn file(program: &[u32]) -> Vec<u8> {
     let mut file = vec![0; 1 << 20];
     file[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
-    for (bytes, word) in file[0x40..].chunks_exact_mut(4).zip(program) {
-        bytes.copy_from_slice(&word.to_be_bytes());
+    for (bytes, word) in file[0x40..].as_chunks_mut::<4>().0.iter_mut().zip(program) {
+        *bytes = word.to_be_bytes();
     }
     assert!(program.len() * 4 <= 0xFC0);
     file
@@ -122,7 +122,7 @@ pub fn set_up_memory() -> Vec<u32> {
     for chip in 0..2 {
         // The first one that is off answers at the place where all of them are, and goes to its own. Then it is turned on.
         words.extend(store(0xA3F0_8004, chip << 27));
-        let place = 0xA3F0_0000 + (chip * 2 << 10);
+        let place = 0xA3F0_0000 + ((chip * 2) << 10);
         // Its current is set automatically, at 32 of 63
         words.extend(store(place + 0x0C, 0xC640_C0C0));
     }

@@ -20,7 +20,7 @@ use crate::{
     console::Save,
     machine::Set,
     no_rdp::NoRdp,
-    parts::{self, Boot, Cartridge, Parts, Pif, PifEvent, Processor, Rdp, Rsp, RspBus},
+    parts::{self, Boot, Cartridge, Parts, Pif, PifEvent, Processor, Rdp, Rsp, RspBus, RspCounts},
     pi::Domain,
     rcp::Rcp,
     settings::{CIC, SAVE},
@@ -272,9 +272,18 @@ impl<P: Parts> Rsp<P> for RealRsp {
     fn next_event(&self) -> Option<u64> {
         Self::next_event(self)
     }
-    /// **It is [`Rsp::next_event`] until the RSP's crate has its own,** which can only be later.
     fn next_signal(&self) -> Option<u64> {
-        Self::next_event(self)
+        Self::next_signal(self)
+    }
+    fn run_to_counted(&mut self, at: u64, bus: &mut Rcp<P>, counts: &mut RspCounts) {
+        let mut theirs = n64_rsp::Counts::default();
+        Self::run_to_counted(self, at, bus, &mut theirs);
+        let n64_rsp::Counts { cycles, near_stops, far_stops, signal_stops, found } = theirs;
+        counts.cycles += cycles;
+        counts.near_stops += near_stops;
+        counts.far_stops += far_stops;
+        counts.signal_stops += signal_stops;
+        counts.found += found;
     }
     fn read(&mut self, at: u64, address: u32, bus: &mut Rcp<P>) -> u32 {
         Self::read(self, at, address, bus)

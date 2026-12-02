@@ -276,7 +276,8 @@ fn the_memory_takes_as_long_as_n64brew_measured() {
     console.bus.write(0, 0x0470_0010, Size::Word, 0x63634);
     console.bus.write(0, 0x0440_001C, Size::Word, 3093);
     console.step();
-    let mut fill = |count: u64, mut access: Box<dyn FnMut(&mut Console, u64, u32) -> u32>| {
+    type Access = Box<dyn FnMut(&mut Console, u64, u32) -> u32>;
+    let mut fill = |count: u64, mut access: Access| {
         let mut at = console.bus.rcp.devices.now.div_ceil(PROCESSOR);
         let start = at;
         for n in 0..count {

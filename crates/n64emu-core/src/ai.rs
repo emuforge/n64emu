@@ -44,7 +44,7 @@ impl Sound {
                 let place = (self.next.saturating_sub(from) << 16) / (to - from).max(1);
                 for side in 0..2 {
                     let [a, b] = [self.last[0][side], self.last[1][side]].map(i64::from);
-                    out.push((a + ((b - a) * place as i64 >> 16)) as i16);
+                    out.push((a + (((b - a) * place as i64) >> 16)) as i16);
                 }
                 self.next += STEP;
             }
@@ -265,8 +265,8 @@ mod tests {
 
     /// What the memory has: the place of each 16 bits.
     fn memory(address: u32, data: &mut [u8; 8]) {
-        for (i, half) in (0u32..).zip(data.chunks_exact_mut(2)) {
-            half.copy_from_slice(&((address / 2 + i) as u16).to_be_bytes());
+        for (i, half) in (0u32..).zip(data.as_chunks_mut::<2>().0) {
+            *half = ((address / 2 + i) as u16).to_be_bytes();
         }
     }
 

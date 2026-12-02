@@ -85,6 +85,11 @@ pub(crate) trait Processor<P: Parts>: Kept {
 pub(crate) trait Rsp<P: Parts>: Kept {
     /// Runs up to this time and at it.
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>);
+    /// The same, and counts how often the processor would stop with each of its bounds. It is for developers.
+    fn run_to_counted(&mut self, at: u64, bus: &mut Rcp<P>, counts: &mut RspCounts) {
+        let _ = counts;
+        self.run_to(at, bus);
+    }
     /// The first time at which [`Rsp::run_to`] can use anything of the bus, or what can be seen of it changes by itself. It can be
     /// too early, and never too late. `None` is never. It is after the last call, and every call here can change it.
     fn next_event(&self) -> Option<u64>;
@@ -101,6 +106,21 @@ pub(crate) trait Rsp<P: Parts>: Kept {
     fn fits(read: &Self::Read, at: u64) -> bool;
     /// It runs no program.
     fn halted(&self) -> bool;
+}
+
+/// What [`Rsp::run_to_counted`] counted: the RSP's cycles, and how often the processor would have stopped with each of its bounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RspCounts {
+    /// The cycles that the RSP's program took.
+    pub cycles: u64,
+    /// Stops at each step or DMA row (`next_event`).
+    pub near_stops: u64,
+    /// Stops with its bound that looks further, which is not used.
+    pub far_stops: u64,
+    /// Stops at its signals (`next_signal`), which the console uses.
+    pub signal_stops: u64,
+    /// How often what it found ahead had to be found again.
+    pub found: u64,
 }
 
 /// What the RSP is connected to.

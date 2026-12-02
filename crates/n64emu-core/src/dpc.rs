@@ -497,7 +497,7 @@ impl Dpc {
             5 => self.commands.read(now),
             6 => {
                 let running = self.pipe_since.map_or(0, |since| now - since);
-                (self.pipe + running & 0xFF_FFFF) as u32
+                ((self.pipe + running) & 0xFF_FFFF) as u32
             }
             _ => self.loads.read(now),
         }

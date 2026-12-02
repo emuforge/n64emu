@@ -5,7 +5,7 @@
 use crate::{
     Region,
     memory::Bank,
-    parts::{Parts, Pif, Rsp, RspBus},
+    parts::{Parts, Pif, Rsp, RspBus, RspCounts},
     rcp::Rcp,
     time::{Event, NEVER, PROCESSOR, RCP, of_rcp, to_processor},
     timing::{
@@ -91,9 +91,11 @@ const NAMES: [&str; 8] =
 pub struct Access {
     /// The processor's cycle.
     pub at: u64,
+    /// The physical address.
     pub address: u32,
     /// How many bytes, or 16 and 32 for lines.
     pub bytes: u8,
+    /// It was a write.
     pub write: bool,
     /// The [`Probe::hash`] after it, which also has the value. **The value itself is not kept.**
     pub hash: u64,
@@ -138,6 +140,8 @@ pub(crate) struct Bus<P: Parts> {
     stops: [Stops; NAMES.len()],
     last_stop: u64,
     pub(crate) probe: Option<Box<Probe>>,
+    /// **For developers:** what [`Rsp::run_to_counted`] counts, when this is there.
+    pub(crate) rsp_counts: Option<RspCounts>,
     /// **For tests:** the processor stops at each of the RSP's events, and not only at its signals. Nothing may differ but the speed.
     pub(crate) exact_rsp: bool,
 }
@@ -150,7 +154,8 @@ fn fold(words: &[u32]) -> u64 {
 impl<P: Parts> Bus<P> {
     pub(crate) fn new(rsp: P::Rsp, rcp: Rcp<P>) -> Self {
         let stops = NAMES.map(|name| Stops { name, ..Stops::default() });
-        let mut new = Self { rsp, rcp, stops, last_stop: 0, probe: None, exact_rsp: false };
+        let mut new =
+            Self { rsp, rcp, stops, last_stop: 0, probe: None, rsp_counts: None, exact_rsp: false };
         new.look_at_rsp();
         new
     }
@@ -180,7 +185,10 @@ impl<P: Parts> Bus<P> {
     /// **The RSP runs up to a time, and at it.** While it does, [`Rcp::now`](crate::rcp::Devices::now) is the time of each of its calls,
     /// so that what else runs late sees them in their order. It never runs past the time.
     fn run_rsp_to(&mut self, time: u64) {
-        self.rsp.run_to(time / RCP, &mut self.rcp);
+        match &mut self.rsp_counts {
+            None => self.rsp.run_to(time / RCP, &mut self.rcp),
+            Some(counts) => self.rsp.run_to_counted(time / RCP, &mut self.rcp, counts),
+        }
         let now = &mut self.rcp.devices.now;
         *now = time.max(*now);
         self.look_at_rsp();
