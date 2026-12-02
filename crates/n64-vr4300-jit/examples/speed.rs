@@ -159,7 +159,9 @@ fn main() {
             if std::env::var("N64_JIT").is_ok_and(|value| value == "0") {
                 cpu.run(&mut bus, end);
             } else {
-                n64_vr4300_jit::Jit::new(false).run(&mut cpu, &mut bus, end);
+                n64_vr4300_jit::Jit::new(n64_jit::Check::Off)
+                    .expect("a host that Cranelift supports")
+                    .run(&mut cpu, &mut bus, end);
             }
             let time = start.elapsed().as_secs_f64();
             instructions = cpu.instructions() - before;

@@ -325,7 +325,12 @@ impl Unit {
         }
         for &start in &order {
             let scan = plan.scan(start, &starts);
-            plan.blocks.push(Block { start, length: scan.length, end: scan.end, lines: Vec::new() });
+            plan.blocks.push(Block {
+                start,
+                length: scan.length,
+                end: scan.end,
+                lines: Vec::new(),
+            });
         }
         // Where each ends, now that the blocks are known.
         let resolved: Vec<End> = plan.blocks.iter().map(|block| plan.resolve(block)).collect();
@@ -382,9 +387,13 @@ impl Unit {
             if at >= WINDOW_WORDS || !self.can_run(at) {
                 // An instruction that is not compiled: the interpreter runs it, and the program goes on after it, but for a branch.
                 if at < WINDOW_WORDS && self.word(at) != NOT_CACHED {
-                    if Instruction(self.word(at)).opcode() & 0x3C == 0x10 && Instruction(self.word(at)).rs() == 8 {
+                    if Instruction(self.word(at)).opcode() & 0x3C == 0x10
+                        && Instruction(self.word(at)).rs() == 8
+                    {
                         // A branch on a coprocessor's condition: the interpreter runs it and its slot; both of its ends start code.
-                        if let Some(target) = static_target(self.word(at), self.address(at)).and_then(|t| self.index(t)) {
+                        if let Some(target) = static_target(self.word(at), self.address(at))
+                            .and_then(|t| self.index(t))
+                        {
                             next.push(target);
                         }
                         next.push(at + 2);

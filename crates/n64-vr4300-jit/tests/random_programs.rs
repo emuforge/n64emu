@@ -1,14 +1,15 @@
 //! The recompiler with the interpreter's random programs and random console: however a run is cut, with blocks or without, and with
 //! each block compared with the interpreter (lockstep), all calls to the bus and the whole state are the same as the interpreter's.
 
-use n64_vr4300::testkit::programs::{How, LENGTH, Seen, drive, drive_with, start, start_with};
-use n64_vr4300::testkit::rig::Random;
 use n64_jit::Check;
 use n64_vr4300::testkit::programs::Console;
+use n64_vr4300::testkit::programs::{How, LENGTH, Seen, drive, drive_with, start, start_with};
+use n64_vr4300::testkit::rig::Random;
 use n64_vr4300_jit::Jit;
 
 fn jit(lockstep: bool) -> Jit<Console> {
-    Jit::new(if lockstep { Check::Lockstep } else { Check::Off }).expect("a host that Cranelift supports")
+    Jit::new(if lockstep { Check::Lockstep } else { Check::Off })
+        .expect("a host that Cranelift supports")
 }
 
 #[test]

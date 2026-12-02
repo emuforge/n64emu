@@ -26,7 +26,9 @@ use std::collections::HashMap;
 use n64_jit::ir::types::{I8, I32, I64};
 use n64_jit::ir::{Block as Ir, FunctionBuilder, InstBuilder, IntCC, Value, Variable};
 use n64_jit::{Emit, Error, RegionId, Stop};
-use n64_vr4300::recompile::{DATA_DIRTY, DATA_VALID, Instruction, KSEG0_BASE, Layout, Needs, general, layout};
+use n64_vr4300::recompile::{
+    DATA_DIRTY, DATA_VALID, Instruction, KSEG0_BASE, Layout, Needs, general, layout,
+};
 
 use crate::plan::{End, Op, Target, Unit, classify, key, uses_data};
 
@@ -62,7 +64,8 @@ pub enum Reason {
 
 impl Reason {
     /// All of them, by their numbers less 1.
-    pub const ALL: [Self; 5] = [Self::NotCompiled, Self::SlowPath, Self::Words, Self::Slot, Self::NoBlock];
+    pub const ALL: [Self; 5] =
+        [Self::NotCompiled, Self::SlowPath, Self::Words, Self::Slot, Self::NoBlock];
 
     /// The reason of a note ([`Vr4300::take_exit_note`](n64_vr4300::Vr4300::take_exit_note)), if it has one.
     #[must_use]
@@ -203,12 +206,9 @@ pub fn unit(
     let heads: Vec<Ir> = plan.blocks.iter().map(|_| emit.builder().create_block()).collect();
     let starts = emit.entries().to_vec();
     for (&start, &(_, block)) in starts.iter().zip(entries) {
-        emit.builder().switch_to_block(start);
-        match block {
-            Some(block) => {
-                emit.builder().ins().jump(heads[block], &[]);
-            }
-            None => {}
+        if let Some(block) = block {
+            emit.builder().switch_to_block(start);
+            emit.builder().ins().jump(heads[block], &[]);
         }
     }
     let exit = emit.builder().create_block();
@@ -238,8 +238,8 @@ pub fn unit(
             c.emit.exit_at(Stop::Fallback, key);
         }
     }
-    for block in 0..plan.blocks.len() {
-        c.block(block, &owners[block]);
+    for (block, owners) in owners.iter().enumerate().take(plan.blocks.len()) {
+        c.block(block, owners);
     }
     Ok(())
 }
@@ -384,8 +384,19 @@ impl<'a> Compiler<'_, 'a> {
         let count = self.var(self.instructions);
         let delayed = self.b().ins().iconst(I8, i64::from(pipe.delayed));
         let key = self.key_of(pipe.pc, Some(reason));
-        let args =
-            [pipe.pc, pipe.next, pipe.word, pipe.next_word, delayed, now, count, needed, waited, fetch, key];
+        let args = [
+            pipe.pc,
+            pipe.next,
+            pipe.word,
+            pipe.next_word,
+            delayed,
+            now,
+            count,
+            needed,
+            waited,
+            fetch,
+            key,
+        ];
         let args: Vec<_> = args.iter().map(|&value| value.into()).collect();
         let exit = self.exit;
         self.b().ins().jump(exit, &args);
@@ -582,7 +593,9 @@ impl<'a> Compiler<'_, 'a> {
         }
         let Some(at) = branch_at else {
             // It falls through.
-            let End::Fall(target) = block.end else { unreachable!("a block without a branch falls through") };
+            let End::Fall(target) = block.end else {
+                unreachable!("a block without a branch falls through")
+            };
             let after = s + block.length;
             let pipe = self.pipe_at(after);
             self.store_end(pipe, needed, waited);
@@ -744,7 +757,11 @@ impl<'a> Compiler<'_, 'a> {
             0x01 => {
                 let rs = self.get(i.rs());
                 let rt = i.rt();
-                let cc = if rt & 1 == 0 { IntCC::SignedLessThan } else { IntCC::SignedGreaterThanOrEqual };
+                let cc = if rt & 1 == 0 {
+                    IntCC::SignedLessThan
+                } else {
+                    IntCC::SignedGreaterThanOrEqual
+                };
                 let condition = self.b().ins().icmp_imm(cc, rs, 0);
                 likely = rt & 2 != 0;
                 if rt & 0x10 != 0 {
@@ -801,7 +818,8 @@ impl<'a> Compiler<'_, 'a> {
             return;
         }
         let l = self.layout;
-        let back = self.b().ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, branch.after, pc.cast_signed());
+        let back =
+            self.b().ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, branch.after, pc.cast_signed());
         let (look, skips, call, done) = (
             self.b().create_block(),
             self.b().create_block(),
@@ -839,7 +857,9 @@ impl<'a> Compiler<'_, 'a> {
     fn instruction(&mut self, word: u32, pipe: Pipe, store_wait: Wait) {
         match classify(word) {
             Op::Alu => self.alu(Instruction(word), pipe),
-            Op::Load(bytes, signed) => self.load_data(Instruction(word), bytes, signed, pipe, store_wait),
+            Op::Load(bytes, signed) => {
+                self.load_data(Instruction(word), bytes, signed, pipe, store_wait)
+            }
             Op::Store(bytes) => self.store_data(Instruction(word), bytes, pipe, store_wait),
             Op::Branch | Op::Interpret => unreachable!("not in a block's body"),
         }
@@ -947,7 +967,11 @@ impl<'a> Compiler<'_, 'a> {
                 }
                 0x2A | 0x2B => {
                     let (x, y) = (self.get(rs), self.get(rt));
-                    let cc = if function == 0x2A { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
+                    let cc = if function == 0x2A {
+                        IntCC::SignedLessThan
+                    } else {
+                        IntCC::UnsignedLessThan
+                    };
                     let less = self.b().ins().icmp(cc, x, y);
                     let result = self.b().ins().uextend(I64, less);
                     self.set(rd, result);
@@ -996,7 +1020,8 @@ impl<'a> Compiler<'_, 'a> {
             }
             opcode @ (0x0A | 0x0B) => {
                 let x = self.get(rs);
-                let cc = if opcode == 0x0A { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
+                let cc =
+                    if opcode == 0x0A { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
                 let less = self.b().ins().icmp_imm(cc, x, immediate.cast_signed());
                 let result = self.b().ins().uextend(I64, less);
                 self.set(rt, result);
@@ -1022,7 +1047,13 @@ impl<'a> Compiler<'_, 'a> {
     /// The checks of the interpreter's quick way for a load or a store (`Vr4300::hits` and `settle`): kseg0 with the shortcuts on, aligned,
     /// the line is in the data cache, and its rest is not on its way. If not, it exits. Then the wait after a store to the cache. Gives the
     /// address, and the place of its tag in the tags' region.
-    fn quick_access(&mut self, i: Instruction, bytes: u8, pipe: Pipe, store_wait: Wait) -> (Value, Value) {
+    fn quick_access(
+        &mut self,
+        i: Instruction,
+        bytes: u8,
+        pipe: Pipe,
+        store_wait: Wait,
+    ) -> (Value, Value) {
         let l = self.layout;
         let base = self.get(i.rs());
         let sum = self.b().ins().iadd_imm(base, i.signed().cast_signed());

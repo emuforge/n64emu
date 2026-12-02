@@ -1438,12 +1438,8 @@ dependencies = [
 name = "n64-vr4300-jit"
 version = "0.1.0"
 dependencies = [
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-native",
- "forge-state",
+ "n64-jit",
  "n64-vr4300",
- "region",
 ]
 
 [[package]]

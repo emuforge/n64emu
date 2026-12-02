@@ -164,7 +164,7 @@ impl Vr4300 {
             && !self.scratch.careful
             && !self.scratch.probing
             && self.now < self.scratch.limit;
-        fine.then(|| Entry {
+        fine.then_some(Entry {
             pc: pipe.pc,
             physical: offset as u32,
             wide: self.scratch.space.wide,

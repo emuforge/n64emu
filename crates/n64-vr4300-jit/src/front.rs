@@ -23,7 +23,9 @@ use n64_jit::{Call, Calls, Emit, Error, FrontEnd, REGIONS, RawRegion, Source};
 use n64_vr4300::{Bus, NO_ANSWER, Size, Vr4300};
 
 use crate::build::{self, CALL_BRANCHED_BACK, Reason};
-use crate::plan::{Kind, NOT_CACHED, Op, Unit, WINDOW, WINDOW_WORDS, classify, from_key, key, kseg0};
+use crate::plan::{
+    Kind, NOT_CACHED, Op, Unit, WINDOW, WINDOW_WORDS, classify, from_key, key, kseg0,
+};
 
 /// The key of a place where compiled code may not start.
 pub const NOWHERE: u64 = u64::MAX;
@@ -200,7 +202,9 @@ impl<B: Bus> FrontEnd for Front<B> {
         let source = match known {
             Some(source) => source.clone(),
             // Inside a block of a unit, after it left for the interpreter in its middle: the interpreter goes on to the next block.
-            None if self.inside.contains(&wanted) && !self.starts.contains_key(&wanted) => return None,
+            None if self.inside.contains(&wanted) && !self.starts.contains_key(&wanted) => {
+                return None;
+            }
             None => {
                 let root = (physical - window) as usize / 4;
                 let plan = Unit::new(window, window_words(state, window), &[root])?;
@@ -250,18 +254,26 @@ impl<B: Bus> FrontEnd for Front<B> {
         keys
     }
 
-    fn build(&mut self, source: &Source, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Error> {
+    fn build(
+        &mut self,
+        source: &Source,
+        entries: &[u64],
+        emit: &mut Emit<'_>,
+    ) -> Result<(), Error> {
         let (window, wide) = window_of(source);
         let index = |entry: u64| {
             let (physical, entry_wide) = from_key(entry);
             let offset = physical.wrapping_sub(window);
-            (entry_wide == wide && offset < WINDOW && offset & 3 == 0).then_some(offset as usize / 4)
+            (entry_wide == wide && offset < WINDOW && offset & 3 == 0)
+                .then_some(offset as usize / 4)
         };
         let roots: Vec<usize> = entries.iter().filter_map(|&entry| index(entry)).collect();
         let Some(plan) = Unit::new(window, source.words.to_vec(), &roots) else {
             // No block at any entry: each leaves for the interpreter.
-            let empty = Unit { window, words: Vec::new(), blocks: Vec::new(), by_start: HashMap::new() };
-            let entries: Vec<(u64, Option<usize>)> = entries.iter().map(|&entry| (entry, None)).collect();
+            let empty =
+                Unit { window, words: Vec::new(), blocks: Vec::new(), by_start: HashMap::new() };
+            let entries: Vec<(u64, Option<usize>)> =
+                entries.iter().map(|&entry| (entry, None)).collect();
             return build::unit(emit, &empty, wide, &[], &entries);
         };
         let owners: Vec<Vec<(usize, u64)>> = plan
@@ -332,7 +344,13 @@ impl<B: Bus> FrontEnd for Front<B> {
 
     /// The interpreter from `before`, step by step until it has run as many instructions as compiled code did, with a bus that only has
     /// the stop and the pins: compiled code never uses the bus, so the interpreter may not either.
-    fn compare(&mut self, before: &Vr4300, after: &Vr4300, host: &mut B, _: u64) -> Result<(), String> {
+    fn compare(
+        &mut self,
+        before: &Vr4300,
+        after: &Vr4300,
+        host: &mut B,
+        _: u64,
+    ) -> Result<(), String> {
         let mut reference = before.clone();
         let mut probe = Probe { stop: host.stop_at(), pins: host.interrupts(), used: None };
         let mut steps = 0;

@@ -6,8 +6,8 @@ use forge_state::{StateIo, Stateful};
 use super::asm::*;
 use super::programs::*;
 use super::rig::*;
-use crate::processor::{Stage, Vr4300};
-use crate::{AFTER_ANSWER, BEHIND, Bus, NO_ANSWER, Size, register};
+use crate::processor::Vr4300;
+use crate::{Bus, Size, register};
 
 #[test]
 fn a_run_is_the_same_however_it_is_cut() {

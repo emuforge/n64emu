@@ -855,7 +855,9 @@ fn print_jit(counts: &n64emu_core::RecompilerCounts, frames: u64) {
         .iter()
         .enumerate()
         .filter(|&(_, &count)| count > 0)
-        .map(|(bucket, count)| format!("{}:{count}", if bucket == 0 { 0 } else { 1u64 << (bucket - 1) }))
+        .map(|(bucket, count)| {
+            format!("{}:{count}", if bucket == 0 { 0 } else { 1u64 << (bucket - 1) })
+        })
         .collect();
     println!("counter jit_runs_by_length {}", buckets.join(" "));
     let named = |names: &[&str], counts: &[u64]| -> String {
@@ -866,8 +868,10 @@ fn print_jit(counts: &n64emu_core::RecompilerCounts, frames: u64) {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let reasons: Vec<&str> = n64emu_core::RecompilerReason::ALL.iter().map(|reason| reason.name()).collect();
-    let kinds: Vec<&str> = n64emu_core::RecompilerKind::ALL.iter().map(|kind| kind.name()).collect();
+    let reasons: Vec<&str> =
+        n64emu_core::RecompilerReason::ALL.iter().map(|reason| reason.name()).collect();
+    let kinds: Vec<&str> =
+        n64emu_core::RecompilerKind::ALL.iter().map(|kind| kind.name()).collect();
     println!("counter jit_reasons {}", named(&reasons, &front.reasons));
     println!("counter jit_not_compiled {}", named(&kinds, &front.kinds));
     println!("counter jit_slow_path {}", named(&["alu", "load", "store", "branch"], &front.slow));
