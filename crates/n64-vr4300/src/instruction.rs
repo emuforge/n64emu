@@ -27,6 +27,16 @@ pub const fn floating(register: usize, fr: bool) -> Needs {
     1 << (32 + (register & if fr { 31 } else { 30 }))
 }
 
+/// The floating point registers with odd numbers, as [`Needs`].
+const ODD_FLOATS: Needs = 0xAAAA_AAAA << 32;
+
+/// What [`Instruction::needs`] gives with FR = 0, from what it gives with FR = 1: an odd register is the even one before it.
+#[inline]
+#[must_use]
+pub const fn pair_floats(needs: Needs) -> Needs {
+    needs & !ODD_FLOATS | (needs & ODD_FLOATS) >> 1
+}
+
 /// Opcodes that do not exist (figure 16-1, with `*`). Opcode 19 is COP3, which is one too (1.4.5).
 const NO_OPCODE: u64 = bits(&[0x13, 0x1C, 0x1D, 0x1E, 0x1F, 0x33, 0x3B]);
 /// Opcodes of 64-bit instructions (figure 16-1, with an epsilon).

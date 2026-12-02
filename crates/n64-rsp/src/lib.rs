@@ -80,12 +80,14 @@
 //! fields of [`Rsp`] are public for that and for tests. **The console only uses its functions.**
 #![forbid(unsafe_code)]
 
+mod block;
 mod cache;
 mod count;
 pub mod decode;
 mod divide;
 mod dma;
 mod execute;
+mod mark;
 pub mod pipeline;
 mod registers;
 mod rsp;
@@ -126,9 +128,37 @@ pub trait Bus {
     /// Reads a register of the RDP's command interface (0 to 7, which are COP0's registers 8 to 15).
     fn read_dpc(&mut self, at: u64, register: u8) -> u32;
 
+    /// **Until when the RDP's registers in `registers` (bit n is register n, 0 to 7) read the same as at `at`,** as far as the
+    /// console knows now: the RDP's own progress, but no access that the processor makes later. It is exclusive: they read the
+    /// same at every time from `at` up to the result, not at it. `u64::MAX` is no change that is foreseen. It may be too early,
+    /// and never too late. **The default is `at`, which promises nothing,** so the RSP then runs each round of such a loop.
+    ///
+    /// The RSP calls it once for each round of a loop that waits and only reads these registers, at the round's end, with `at` the
+    /// time of the round's last [`Bus::read_dpc`]. So `at` is never earlier than any call before it. When something changes these
+    /// registers earlier than this said (the processor writes one, the RDP is reset), the console calls [`Rsp::dpc_changed`].
+    /// Our own, for passing loops that wait for the RDP.
+    fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
+        let _ = registers;
+        at
+    }
+
     /// Writes one. **It can start the RDP on commands that are in RDRAM or in DMEM,** so the RSP gives its DMEM too.
     fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]);
 
     /// The SP interrupt is set (`true`) or cleared.
     fn set_interrupt(&mut self, at: u64, on: bool);
+
+    /// **How much later than a write to the RDP's registers the console needs to know of it,** in RCP cycles: [`Rsp::next_signal`] is
+    /// that much later for such writes. The console makes sure that nothing that it does can see such a write earlier. The default, 0,
+    /// is always right. It is asked in each [`Rsp::run_to`], and only changes the time that `next_signal` gives.
+    fn dpc_write_slack(&self) -> u64 {
+        0
+    }
+
+    /// **How much later than the start of a DMA by the RSP the console needs to know of it,** in RCP cycles: no row ends earlier, as
+    /// [`Bus::dma_time`] is never shorter. As a DMA into IMEM changes the program, [`Rsp::next_signal`] is that much later for such
+    /// starts. The default, 0, is always right. It is asked in each [`Rsp::run_to`], and only changes the time that `next_signal` gives.
+    fn dma_start_slack(&self) -> u64 {
+        0
+    }
 }

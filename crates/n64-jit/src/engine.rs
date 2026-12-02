@@ -1,0 +1,257 @@
+//! **The engine:** one Cranelift setup and one code heap. It compiles a unit's function from what a front end emits, and enters it.
+
+use std::fmt;
+
+use cranelift_codegen::Context;
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::{AbiParam, Signature, types};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::FunctionBuilderContext;
+
+use crate::FrontEnd;
+use crate::calls::Calls;
+use crate::emit::Emit;
+use crate::frame::{Exit, RawFrame, Stop};
+use crate::heap::Heap;
+
+/// How the engine compiles. **Developers' settings, never a player's:** they change the speed of compiling and of compiled code, and
+/// never what comes out. Read from the command line of `n64emu-dev`, never from the environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// Cranelift's optimisations (`opt_level` "speed"). Off is `none`.
+    pub optimise: bool,
+    /// Cranelift checks each function's IR before compiling it. Slow; on in tests.
+    pub verify: bool,
+    /// The size of the code heap, in bytes. It is reserved once and never grows.
+    pub heap_bytes: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { optimise: true, verify: cfg!(test), heap_bytes: 256 << 20 }
+    }
+}
+
+/// Why something could not be compiled or run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Cranelift does not support the host, or not these settings.
+    Host(String),
+    /// The system gave no memory that can be written and run.
+    NoMemory,
+    /// The code heap is full.
+    Full,
+    /// The front end's IR was refused: by Cranelift (with `verify`), or by [`Emit`]'s checks, such as an offset outside the state or a
+    /// region that the front end does not have.
+    Ir(String),
+    /// A fault of the front end's that it reports, such as a unit that cannot be made at a key.
+    FrontEnd(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Host(why) => write!(f, "Cranelift cannot compile for this host: {why}"),
+            Self::NoMemory => f.write_str("no memory that can be written and run"),
+            Self::Full => f.write_str("the recompiler's code heap is full"),
+            Self::Ir(why) => write!(f, "a unit's IR was refused: {why}"),
+            Self::FrontEnd(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A compiled function, which runs from any of its entries. **It stays good as long as the [`Engine`] that made it,** whose heap is never
+/// given back; [`Engine::enter`] checks that it is its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unit {
+    pub(crate) code: *const u8,
+    pub(crate) entries: u32,
+    pub(crate) bytes: u32,
+    pub(crate) engine: u64,
+}
+
+impl Unit {
+    /// How many entries it has.
+    #[must_use]
+    pub const fn entries(&self) -> u32 {
+        self.entries
+    }
+
+    /// How many bytes of machine code it has.
+    #[must_use]
+    pub const fn bytes(&self) -> u32 {
+        self.bytes
+    }
+}
+
+/// The type of a unit's function.
+type Code = unsafe extern "C" fn(*mut RawFrame, u32) -> u32;
+
+/// One Cranelift setup and one code heap.
+pub struct Engine {
+    isa: OwnedTargetIsa,
+    call_conv: CallConv,
+    context: Context,
+    function_context: FunctionBuilderContext,
+    heap: Heap,
+    /// A number of its own, so that a unit of another engine is never entered.
+    id: u64,
+    settings: Settings,
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine")
+            .field("settings", &self.settings)
+            .field("code_bytes", &self.heap.used())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Engine {
+    /// An engine with an empty heap.
+    ///
+    /// # Errors
+    /// The host is not one that Cranelift supports, or the system gives no memory that can be run.
+    pub fn new(settings: Settings) -> Result<Self, Error> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if !cfg!(target_endian = "little") {
+            return Err(Error::Host("the recompiler needs a little-endian host".into()));
+        }
+        let mut flags = settings::builder();
+        let set = |flags: &mut settings::Builder, name: &str, value: &str| {
+            flags.set(name, value).map_err(|why| Error::Host(format!("{name}: {why}")))
+        };
+        set(&mut flags, "opt_level", if settings.optimise { "speed" } else { "none" })?;
+        set(&mut flags, "use_colocated_libcalls", "false")?;
+        set(&mut flags, "is_pic", "false")?;
+        set(&mut flags, "enable_verifier", if settings.verify { "true" } else { "false" })?;
+        let isa = cranelift_native::builder()
+            .map_err(|why| Error::Host(why.to_string()))?
+            .finish(settings::Flags::new(flags))
+            .map_err(|why| Error::Host(why.to_string()))?;
+        let call_conv = isa.default_call_conv();
+        Ok(Self {
+            isa,
+            call_conv,
+            context: Context::new(),
+            function_context: FunctionBuilderContext::new(),
+            heap: Heap::new(settings.heap_bytes).ok_or(Error::NoMemory)?,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            settings,
+        })
+    }
+
+    /// Its settings.
+    #[must_use]
+    pub const fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    /// How many bytes of the heap are used.
+    #[must_use]
+    pub fn code_bytes(&self) -> usize {
+        self.heap.used()
+    }
+
+    /// The signature of every unit's function: the frame and the entry, and a [`Stop`].
+    pub(crate) fn unit_signature(&self) -> Signature {
+        let pointer = self.isa.pointer_type();
+        let mut signature = Signature::new(self.call_conv);
+        signature.params.push(AbiParam::new(pointer));
+        signature.params.push(AbiParam::new(types::I32));
+        signature.returns.push(AbiParam::new(types::I32));
+        signature
+    }
+
+    /// The signature of a call's trampoline: the frame, the slot, two arguments, and a result.
+    pub(crate) fn call_signature(&self) -> Signature {
+        let pointer = self.isa.pointer_type();
+        let mut signature = Signature::new(self.call_conv);
+        signature.params.extend([AbiParam::new(pointer), AbiParam::new(pointer)]);
+        signature.params.extend([AbiParam::new(types::I64), AbiParam::new(types::I64)]);
+        signature.returns.push(AbiParam::new(types::I64));
+        signature
+    }
+
+    /// **Compiles a unit** of `entries` entries for front end `F`: `build` emits its function, starting in the blocks that
+    /// [`Emit::entries`] gives. An entry number of `entries` or more returns [`Stop::Fallback`] at key 0 by itself.
+    ///
+    /// # Errors
+    /// What [`Error`] says: the IR was refused, or the heap is full.
+    pub fn compile<F: FrontEnd>(
+        &mut self,
+        entries: u32,
+        lockstep: bool,
+        build: impl FnOnce(&mut Emit<'_>) -> Result<(), Error>,
+    ) -> Result<Unit, Error> {
+        let signature = self.unit_signature();
+        let call_signature = self.call_signature();
+        self.context.clear();
+        self.context.func.signature = signature;
+        let mut emit = Emit::new(
+            &mut self.context.func,
+            &mut self.function_context,
+            self.isa.pointer_type(),
+            call_signature,
+            size_of::<F::State>(),
+            F::REGIONS,
+            entries,
+            lockstep,
+        );
+        build(&mut emit)?;
+        emit.finish()?;
+        let compiled = self
+            .context
+            .compile(&*self.isa, &mut ControlPlane::default())
+            .map_err(|why| Error::Ir(format!("{:?}", why.inner)))?;
+        let code = self.heap.add(compiled.code_buffer()).ok_or(Error::Full)?;
+        let bytes = u32::try_from(compiled.code_buffer().len()).unwrap_or(u32::MAX);
+        Ok(Unit { code, entries, bytes, engine: self.id })
+    }
+
+    /// **Enters a unit** at one of its entries, with `left` guest cycles before the limit, and returns when it stops. It is one call of a
+    /// unit's function: [`Jit::run`](crate::Jit::run) is the dispatcher that goes from unit to unit.
+    ///
+    /// # Panics
+    /// If `unit` is another engine's, or the unit returned a number that is no [`Stop`] (a fault in its code).
+    pub fn enter<F: FrontEnd>(
+        &self,
+        unit: Unit,
+        entry: u32,
+        state: &mut F::State,
+        host: &mut F::Host,
+        calls: &Calls<F>,
+        left: i64,
+    ) -> Exit {
+        assert_eq!(unit.engine, self.id, "a unit of another engine");
+        let regions = F::regions(state, host);
+        let mut frame = RawFrame {
+            state: std::ptr::from_mut(state).cast(),
+            host: std::ptr::from_mut(host).cast(),
+            calls: calls.slots.as_ptr(),
+            left,
+            budget: left,
+            next: 0,
+            moved: 0,
+            contact: 0,
+            regions,
+        };
+        // SAFETY: `unit.code` is the start of a function that `compile` copied into this engine's heap, which is never given back while the
+        // engine lives (checked above), and which has the signature `Code`. The frame lives on this stack for the whole call; its state and
+        // host come from the `&mut` given here, which are not used until the call returns (only the trampolines of `calls` make references
+        // from them, while compiled code waits). Compiled code reaches memory only through the frame, by `Emit`'s checked offsets and masked
+        // regions; that is the contract of `Emit`, which the crate's docs state.
+        let stop = unsafe {
+            let code: Code = std::mem::transmute::<*const u8, Code>(unit.code);
+            code(&raw mut frame, entry)
+        };
+        let stop = Stop::from_u32(stop).expect("a unit returned no stop");
+        let cycles = u64::try_from(left - frame.left - frame.moved).unwrap_or(0);
+        Exit { stop, next: frame.next, cycles }
+    }
+}

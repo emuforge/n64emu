@@ -159,6 +159,44 @@ pub(crate) struct Rcp<P: Parts> {
     pub(crate) activity: Activity,
     /// **For developers:** IS-Viewer 64, while this is there. It is in no state.
     pub(crate) isviewer: Option<IsViewer>,
+    /// **For developers:** a hash of the RSP's calls, the processor's accesses and the events, while this is there. It is in no state.
+    pub(crate) trace: Option<Box<Trace>>,
+}
+
+/// **For developers: what the console did, as a hash,** to find where two runs that should be the same part. Times are the RCP's cycles.
+/// Inside `window`, each thing is also kept as a line, with a hash of its value and never the value.
+#[derive(Clone, Debug, Default)]
+pub struct Trace {
+    /// The hash of all so far, and how many.
+    pub hash: u64,
+    pub count: u64,
+    /// The RCP's cycles from which and before which lines are kept.
+    pub window: (u64, u64),
+    pub lines: Vec<String>,
+}
+
+impl Trace {
+    pub(crate) fn note(&mut self, cycle: u64, what: &str, place: u64, value: u64) {
+        // How often the RSP asks this depends on how its runs are cut, so it is only kept as a line
+        if what == "steady" {
+            if (self.window.0..self.window.1).contains(&cycle) && self.lines.len() < 1_000_000 {
+                self.lines.push(format!("{cycle} {what} {place:x} {value} -"));
+            }
+            return;
+        }
+        // Each thing's own hash is added, so that the order of things at the same time, which is the order of calls, does not count
+        let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+        let kind = u64::from(what.as_bytes()[0]) << 8 | u64::from(what.as_bytes()[what.len() - 1]);
+        for part in [cycle, kind, place, value] {
+            hash = (hash ^ part).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        self.hash = self.hash.wrapping_add(hash ^ hash >> 29);
+        self.count += 1;
+        if (self.window.0..self.window.1).contains(&cycle) && self.lines.len() < 1_000_000 {
+            let value = (value ^ 0xCBF2_9CE4_8422_2325).wrapping_mul(0x0000_0100_0000_01B3);
+            self.lines.push(format!("{cycle} {what} {place:x} {value:016x} {hash:016x}"));
+        }
+    }
 }
 
 /// **For developers, and only for test programs:** IS-Viewer 64 in the cartridge's space, as `docs/development.md` proposes it (from
@@ -303,6 +341,7 @@ impl<P: Parts> Rcp<P> {
             frame_ended: false,
             activity: Activity::default(),
             isviewer: None,
+            trace: None,
         };
         new.begin_frame(0);
         new.find_events();
@@ -815,6 +854,12 @@ impl<P: Parts> Rcp<P> {
 impl<P: Parts> Rcp<P> {
     /// The RSP runs late. **When it calls, it is its time,** so that what else runs late sees its calls in their order. Its times never go
     /// back, and are never past the time up to which it runs.
+    fn traced(&mut self, at: u64, what: &str, place: u64, value: u64) {
+        if let Some(trace) = &mut self.trace {
+            trace.note(at, what, place, value);
+        }
+    }
+
     fn rsp_calls(&mut self, at: u64) {
         let now = &mut self.devices.now;
         *now = of_rcp(at).max(*now);
@@ -828,28 +873,47 @@ impl<P: Parts> RspBus for Rcp<P> {
         self.activity.rsp_rows += 1;
         let start = at + crate::timing::RSP_DMA_START;
         let until = self.devices.bank.channel.long(start, address & 0xFF_FFFF, bytes as u32, write);
-        u32::try_from(until - at).unwrap_or(u32::MAX)
+        let time = u32::try_from(until - at).unwrap_or(u32::MAX);
+        self.traced(
+            at,
+            "dma_time",
+            u64::from(address) << 16 | bytes as u64,
+            u64::from(time) << 1 | u64::from(write),
+        );
+        time
     }
 
     fn dma_read(&mut self, at: u64, address: u32, data: &mut [u8]) {
         self.rsp_calls(at);
         self.dma_from_memory(User::RspDma, address, data);
+        let sum = data.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte));
+        self.traced(at, "dma_read", u64::from(address), sum);
     }
 
     fn dma_write(&mut self, at: u64, address: u32, data: &[u8]) {
         self.rsp_calls(at);
+        let sum = data.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte));
+        self.traced(at, "dma_write", u64::from(address), sum);
         self.dma_to_memory(User::RspDma, address, data);
     }
 
     fn read_dpc(&mut self, at: u64, register: u8) -> u32 {
         self.rsp_calls(at);
-        self.memory.counts.rsp_register_reads += 1;
         self.run_rdp();
-        self.devices.dpc.read(self.cycle(), register)
+        let value = self.devices.dpc.read(self.cycle(), register);
+        let counts = &mut self.memory.counts;
+        let r = usize::from(register & 7);
+        counts.rsp_register_reads += 1;
+        counts.rsp_register_reads_each[r] += 1;
+        counts.rsp_register_reads_same[r] += u64::from(counts.rsp_register_last[r] == value);
+        counts.rsp_register_last[r] = value;
+        self.traced(at, "read_dpc", u64::from(register), u64::from(value));
+        value
     }
 
     fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]) {
         self.rsp_calls(at);
+        self.traced(at, "write_dpc", u64::from(register), u64::from(value));
         self.run_rdp();
         let cycle = self.cycle();
         self.devices.dpc.write::<Commands<P::Rdp>>(cycle, register, value, dmem);
@@ -858,6 +922,15 @@ impl<P: Parts> RspBus for Rcp<P> {
 
     fn set_interrupt(&mut self, at: u64, on: bool) {
         self.rsp_calls(at);
+        self.traced(at, "set_interrupt", 0, u64::from(on));
         self.devices.mi.set(Interrupt::Sp, on);
+    }
+
+    fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
+        self.rsp_calls(at);
+        self.run_rdp();
+        let until = self.devices.dpc.steady_until(self.cycle(), registers);
+        self.traced(at, "steady", u64::from(registers), until);
+        until
     }
 }

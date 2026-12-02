@@ -67,9 +67,11 @@ impl<P: Parts> Machine<P> {
     /// The game's boot code begins. **The RCP is not reset** (n64brew's PIF-NUS page says so for a reset): only the
     /// RSP's memories and the PI's settings are as the boot before it left them.
     fn start(&mut self, boot: &Boot, nmi: bool) {
-        let Bus { rsp, rcp, .. } = &mut self.bus;
+        self.bus.behind();
+        let Bus { rsp, rcp, rsp_ran, .. } = &mut self.bus;
         let cycle = rcp.cycle();
         rsp.run_to(cycle, rcp);
+        *rsp_ran = (*rsp_ran).max(cycle);
         for (bytes, at) in boot.rsp.as_chunks::<4>().0.iter().zip((0x0400_0000..).step_by(4)) {
             rsp.write(cycle, at, u32::from_be_bytes(*bytes), rcp);
         }
@@ -104,7 +106,10 @@ impl<P: Parts> Machine<P> {
     /// the processor's own time, which can be later: it can still have writes to do before that.
     pub(crate) fn step(&mut self) {
         self.processor.run(&mut self.bus);
-        if let Some(until) = self.processor.waits_until() {
+        // A wait holds only for the pins that the processor saw. They can have changed after it returned, as at an event that came at its
+        // stop, and it may have returned again without running, at a stop that is not later. Then it is not parked, and sees them next.
+        let seen = self.processor.sees_pins(self.bus.interrupts());
+        if let Some(until) = self.processor.waits_until().filter(|_| seen) {
             self.bus.note_wait();
             if self.bus.parks {
                 return self.parked(until);
@@ -126,8 +131,16 @@ impl<P: Parts> Machine<P> {
                 break;
             }
             let pins = self.bus.interrupts();
-            self.bus.advance(next);
-            last = Some((pins, next));
+            // Up to the next other event, or the processor's own time, and not at them: there, the processor has to be there too
+            let other = self.bus.rcp.events.after_rsp();
+            let at = if other <= next || self.bus.counts_rsp() {
+                self.bus.advance(next);
+                next
+            } else {
+                let bound = (other - 1).min((until - 1) * PROCESSOR);
+                self.bus.run_rsp_to_signal(bound)
+            };
+            last = Some((pins, at));
             let rcp = &self.bus.rcp;
             if self.bus.interrupts() != pins || !rcp.for_processor.is_empty() || rcp.frame_ended {
                 break;

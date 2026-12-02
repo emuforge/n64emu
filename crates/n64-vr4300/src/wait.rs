@@ -206,6 +206,13 @@ impl Vr4300 {
         waits.then(|| self.cop0.timer_at.min(self.buffer.due()))
     }
 
+    /// **The interrupt pins as it last saw them,** as [`crate::Bus::interrupts`] gives them. [`Vr4300::waits_until`] holds only while the
+    /// bus's pins are these: when they changed while it was not running, it has not seen it yet, and has to be run.
+    #[must_use]
+    pub const fn pins(&self) -> u8 {
+        (self.cop0.pins >> 10) as u8
+    }
+
     /// **For developers:** whether waits are passed. Without, they are only counted. Nothing but the speed may differ.
     pub fn pass_waits(&mut self, passes: bool) {
         self.scratch.watch.passes = passes;

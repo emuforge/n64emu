@@ -456,6 +456,40 @@ impl Console {
         self.machine.bus.look_at_rsp();
     }
 
+    /// **For developers, and inexact:** the RSP stops the processor no earlier than `cycles` RCP cycles after the last stop or access,
+    /// whatever its signals say, so that both run in pieces at least that long. Games run otherwise then. 0, the default, is off. It is for
+    /// measuring how much longer pieces could give.
+    pub fn set_quantum(&mut self, cycles: u64) {
+        self.machine.bus.quantum = cycles;
+        self.machine.bus.look_at_rsp();
+    }
+
+    /// **For developers:** starts a trace of the RSP's calls, the processor's accesses and the events (as hashes), with lines kept for
+    /// the RCP's cycles in `window`.
+    pub fn trace(&mut self, window: (u64, u64)) {
+        self.machine.bus.rcp.trace =
+            Some(Box::new(crate::rcp::Trace { window, ..Default::default() }));
+    }
+
+    /// The trace so far, and its lines, which are taken.
+    pub fn take_trace(&mut self) -> Option<(u64, u64, Vec<String>)> {
+        let trace = self.machine.bus.rcp.trace.as_mut()?;
+        Some((trace.hash, trace.count, std::mem::take(&mut trace.lines)))
+    }
+
+    /// **For developers:** whether the RSP may lead the processor up to its next call of the bus (the default), and how often it led and had
+    /// to be undone. Nothing may differ but the speed.
+    pub fn lead_rsp(&mut self, on: bool) {
+        self.machine.bus.leads = on;
+        self.machine.bus.behind();
+    }
+
+    /// **For developers:** how often the RSP led, and how often that was undone.
+    #[must_use]
+    pub fn lead_counts(&self) -> [u64; 2] {
+        self.machine.bus.lead_counts
+    }
+
     /// **For developers:** whether the processor's loops that wait are passed (the default), or each of their steps is run. Nothing may differ
     /// but the speed. It is so that both can be compared.
     pub fn pass_waits(&mut self, passes: bool) {

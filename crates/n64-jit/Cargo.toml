@@ -1,0 +1,21 @@
+[package]
+name = "n64-jit"
+description = "One recompiler framework for the N64's processor and RSP, on Cranelift: the code heap, the exit protocol, the code cache by contents, the list of hot code per game, and the counters. Off by default; the interpreters are the reference."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Cranelift (Apache-2.0 WITH LLVM-exception, checked on 2026-12-02). Approved for experiments; shipping it is the owner's decision.
+cranelift-codegen = "0.128.4"
+cranelift-frontend = "0.128.4"
+cranelift-native = "0.128.4"
+# Memory for compiled code that can be run (MIT).
+region = "3.0.2"

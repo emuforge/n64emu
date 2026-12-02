@@ -15,6 +15,13 @@ use crate::{
 
 /// Nothing answers a read, so the processor waits until the console is turned off.
 pub(crate) const NO_ANSWER: u32 = u32::MAX;
+/// How many of its cycles the RSP leads at the most, before it is looked at again.
+const LEAD: u64 = 1 << 14;
+/// A lead shorter than this many cycles makes the next [`SKIPPED_LEADS`] chances to lead be left out.
+const SHORT_LEAD: u64 = 16;
+const SKIPPED_LEADS: u32 = 64;
+/// After so many short leads in a row.
+const SHORT_IN_A_ROW: u32 = 4;
 /// Where the memory ends, and its registers begin.
 const MEMORY_END: u32 = 0x03F0_0000;
 
@@ -85,6 +92,8 @@ pub struct Stops {
     pub waiting: u64,
     /// How many of these did not need it to run at all, as it waited.
     pub parked: u64,
+    /// How many did not make it return, as they were only the RSP's ([`Bus::pass_stop`]).
+    pub went_on: u64,
 }
 
 const NAMES: [&str; 8] =
@@ -182,10 +191,32 @@ pub(crate) struct Bus<P: Parts> {
     pub(crate) exact_rsp: bool,
     /// The processor is not run for the RSP's stops while it waits ([`crate::machine::Machine`]'s `parked`). Nothing may differ but the speed.
     pub(crate) parks: bool,
+    /// **The processor does not return for a stop that is only the RSP's** ([`Bus::pass_stop`]). Nothing may differ but the speed.
+    pub(crate) passes_stops: bool,
     /// **For developers:** what is counted of the RSP's loops, while it is there.
     pub(crate) rsp_spins: Option<Box<RspSpins>>,
     /// For the trials: whether the processor reads a word of IMEM that nothing wrote before. It is in no state.
     pub(crate) imem_watch: Option<ImemWatch>,
+    /// **The RSP has been run up to this cycle at least,** and its event was looked at since: running it there again does nothing
+    /// (`n64_rsp`'s `run_to`). It is never more than the RSP's own time, and 0 after a state was loaded.
+    pub(crate) rsp_ran: u64,
+    /// **The RSP leads** ([`Bus::lead`]): what it was before, at this cycle, as it has made no call of the bus since.
+    lead: Option<u64>,
+    /// The RSP may lead. Nothing may differ but the speed.
+    pub(crate) leads: bool,
+    /// **For developers:** how often it led, and how often that had to be undone.
+    pub(crate) lead_counts: [u64; 2],
+    /// How far it leads at the most now: a quarter after it was undone, and twice as far after it was not, up to [`LEAD`]. A processor that
+    /// waits for the RSP's memory would otherwise make it run far ahead again and again.
+    lead_window: u64,
+    /// **For developers, and inexact:** the RSP stops the processor no earlier than this many RCP cycles after now, whatever its signals
+    /// say, and does not lead. 0 is off.
+    pub(crate) quantum: u64,
+    /// After a lead that was short, as in a loop that waits for the RDP (which the RSP passes only when it does not lead), so many
+    /// chances to lead are left out.
+    lead_skip: u32,
+    /// How many leads in a row were short.
+    short_leads: u32,
 }
 
 /// **Whether the processor reads a word of IMEM before anything wrote it,** for the trials ([`crate::trial`]). On the console, IMEM then has the
@@ -238,8 +269,17 @@ impl<P: Parts> Bus<P> {
             guesses: crate::Guesses::default(),
             exact_rsp: false,
             parks: true,
+            passes_stops: true,
             rsp_spins: None,
             imem_watch: None,
+            rsp_ran: 0,
+            lead: None,
+            leads: true,
+            lead_counts: [0; 2],
+            lead_window: LEAD,
+            quantum: 0,
+            lead_skip: 0,
+            short_leads: 0,
         };
         new.look_at_rsp();
         new
@@ -257,7 +297,15 @@ impl<P: Parts> Bus<P> {
     /// interrupt or write to the RDP's registers: what others can see without an access. **Everything else that it does runs late:** it is
     /// run up to each access of the processor, each event and each state first ([`Bus::run_rsp_to`]).
     fn rsp_time(&self) -> u64 {
-        let next = if self.exact_rsp { self.rsp.next_event() } else { self.rsp.next_signal() };
+        let next = if self.exact_rsp || self.lead.is_some() {
+            self.rsp.next_event()
+        } else {
+            self.rsp.next_signal()
+        };
+        if self.quantum > 0 && !self.exact_rsp {
+            let least = self.rcp.devices.now / RCP + self.quantum;
+            return next.map_or(NEVER, |next| of_rcp(next.max(least)));
+        }
         next.map_or(NEVER, of_rcp)
     }
 
@@ -275,6 +323,16 @@ impl<P: Parts> Bus<P> {
     /// **The RSP runs up to a time, and at it.** While it does, [`Rcp::now`](crate::rcp::Devices::now) is the time of each of its calls,
     /// so that what else runs late sees them in their order. It never runs past the time.
     fn run_rsp_to(&mut self, time: u64) {
+        let now = &mut self.rcp.devices.now;
+        if time / RCP <= self.rsp_ran && self.rsp_spins.is_none() {
+            *now = time.max(*now);
+            return;
+        }
+        self.rsp_ran = time / RCP;
+        // It can call the bus now, which ends what it can undo
+        if self.lead.take().is_some() {
+            self.lead_window = (self.lead_window * 2).min(LEAD);
+        }
         match &mut self.rsp_counts {
             None => self.rsp.run_to(time / RCP, &mut self.rcp),
             Some(counts) => self.rsp.run_to_counted(time / RCP, &mut self.rcp, counts),
@@ -287,6 +345,87 @@ impl<P: Parts> Bus<P> {
         let now = &mut self.rcp.devices.now;
         *now = time.max(*now);
         self.look_at_rsp();
+    }
+
+    /// **The RSP leads: it runs ahead of the time, up to just before its next call of the bus** ([`Rsp::run_to_call`]). Until then it
+    /// uses nothing outside and nothing that runs late sees it, so the processor and the events can go on up to that call, where the
+    /// RSP's event is ([`Rsp::next_event`]). **Only what could see or change the RSP itself needs it at an earlier time:** the processor's
+    /// accesses to its registers and memories, writes of the RDP's registers (as the RSP could have read them before), a reset, and a
+    /// state. Then it goes back to what it was before, and runs up to that time ([`Bus::behind`]).
+    fn lead(&mut self) {
+        if self.lead.is_some()
+            || !self.leads
+            || self.quantum > 0
+            || self.counts_rsp()
+            || self.rsp.next_event().is_none()
+        {
+            return;
+        }
+        if self.lead_skip > 0 {
+            self.lead_skip -= 1;
+            return;
+        }
+        let from = self.rsp_ran;
+        if !self.rsp.mark() {
+            return;
+        }
+        let reached = self.rsp.run_to_call(from + self.lead_window, &mut self.rcp);
+        if reached < from + SHORT_LEAD {
+            self.short_leads += 1;
+            if self.short_leads >= SHORT_IN_A_ROW {
+                self.lead_skip = SKIPPED_LEADS;
+                self.short_leads = 0;
+            }
+        } else {
+            self.short_leads = 0;
+        }
+        if reached > from {
+            self.lead = Some(from);
+            self.rsp_ran = reached;
+            self.lead_counts[0] += 1;
+        }
+        self.look_at_rsp();
+    }
+
+    /// **The RSP is brought back to now, if it leads,** and is no longer ahead. It makes no call of the bus on its way.
+    pub(crate) fn behind(&mut self) {
+        let Some(from) = self.lead.take() else { return };
+        let cycle = self.rcp.cycle();
+        if self.rsp_ran > cycle {
+            self.lead_counts[1] += 1;
+            self.lead_window = (self.lead_window / 4).max(1);
+            let rewound = self.rsp.rewind();
+            debug_assert!(rewound, "the RSP lost its mark while it led");
+            self.rsp.run_to(cycle.max(from), &mut self.rcp);
+            self.rsp_ran = cycle.max(from);
+        }
+        self.look_at_rsp();
+    }
+
+    /// **While the processor is parked, the RSP runs up to `bound` at the most, and stops at the first cycle at which it could have
+    /// signalled** ([`Rsp::run_to_signal`]). Nothing else may be due up to `bound`, which is not before the RSP's next stop. It gives the
+    /// time reached, the start of the RSP's cycle: for a signal, the stop that [`Bus::advance`] would have made there. Only the processor is
+    /// left behind then.
+    pub(crate) fn run_rsp_to_signal(&mut self, bound: u64) -> u64 {
+        self.lead = None;
+        // At the start of a cycle, so that a signal in the last one is at the time given too
+        let cycle = self.rsp.run_to_signal(bound / RCP, &mut self.rcp);
+        let time = of_rcp(cycle);
+        let stops = &mut self.stops[Event::Rsp as usize];
+        stops.count += 1;
+        stops.cycles += time.saturating_sub(self.last_stop) / PROCESSOR;
+        self.last_stop = time;
+        self.rsp_ran = self.rsp_ran.max(cycle);
+        let now = &mut self.rcp.devices.now;
+        *now = time.max(*now);
+        self.look_at_rsp();
+        time
+    }
+
+    /// Whether the RSP's runs have to stop at each of its stops, also while the processor is parked: they are counted for developers, or a
+    /// test stops at each of its events.
+    pub(crate) fn counts_rsp(&self) -> bool {
+        self.rsp_counts.is_some() || self.rsp_spins.is_some() || self.exact_rsp
     }
 
     /// The RSP comes up to now.
@@ -308,10 +447,26 @@ impl<P: Parts> Bus<P> {
             // what is still due at this time happens.
             if self.rcp.events.next() == at && self.rcp.events.first() != Event::Rsp {
                 let event = self.rcp.events.first();
+                if let Some(trace) = &mut self.rcp.trace {
+                    trace.note(at / RCP, "event", event as u64, at);
+                }
                 self.rcp.happen(event);
             }
         }
         self.run_rsp_to(time);
+        self.lead();
+    }
+
+    /// **For developers:** notes an access of the processor in the trace, with what it gave and how long it took.
+    fn traced(&mut self, at: u64, what: &str, address: u32, value: u64, cycles: u32) {
+        if let Some(trace) = &mut self.rcp.trace {
+            trace.note(
+                at * PROCESSOR / RCP,
+                what,
+                u64::from(address) << 32 | at,
+                value ^ u64::from(cycles) << 40,
+            );
+        }
     }
 
     /// What a probe notes of an access besides its time, address and size, as the model has it before the access.
@@ -329,8 +484,30 @@ impl<P: Parts> Bus<P> {
 
     /// Brings everything up to now that is left behind. It changes nothing that follows.
     pub(crate) fn catch_up(&mut self) {
+        self.behind();
         self.run_rsp();
         self.rcp.catch_up();
+    }
+
+    /// **The processor reached its stop, and goes on without returning if it is only the RSP's.** That is what
+    /// [`crate::machine::Machine`]'s `step` would do: nothing else is due at that time, so it only brings the RSP up to it, and no
+    /// event of the PIF or end of a frame can come of it. A processor that waits returns, so that it can be parked.
+    pub(crate) fn pass_stop(&mut self, waiting: bool) -> bool {
+        let events = &self.rcp.events;
+        let next = events.next();
+        if !self.passes_stops
+            || waiting && self.parks
+            || events.first() != Event::Rsp
+            || events.after_rsp() <= next
+        {
+            return false;
+        }
+        if waiting {
+            self.note_wait();
+        }
+        self.stops[Event::Rsp as usize].went_on += 1;
+        self.advance(next);
+        true
     }
 
     /// The processor has to stop at this cycle.
@@ -347,11 +524,15 @@ impl<P: Parts> Bus<P> {
     ///
     /// **Nothing is ever due here.** The processor only uses the bus at cycles before [`Bus::stop_at`], and such a
     /// cycle begins before the next event.
-    fn arrive(&mut self, at: u64) -> u64 {
+    fn arrive(&mut self, at: u64, address: u32) -> u64 {
         let time = at * PROCESSOR;
         debug_assert!(time < self.rcp.events.next(), "an access at or after the stop");
         debug_assert!(time >= self.rcp.devices.now, "an access before the last event or access");
         self.run_rsp_to(time);
+        // An access to the RSP or the RDP's registers would only undo it
+        if !matches!(address >> 20, 0x040 | 0x041) {
+            self.lead();
+        }
         self.rcp.devices.now.div_ceil(RCP)
     }
 
@@ -513,6 +694,7 @@ impl<P: Parts> Bus<P> {
                 if let Some(watch) = &mut self.imem_watch {
                     watch.read(address);
                 }
+                self.behind();
                 self.run_rsp();
                 let cycle = self.rcp.cycle();
                 let word = self.rsp.read(cycle, address, &mut self.rcp);
@@ -542,6 +724,7 @@ impl<P: Parts> Bus<P> {
                 if let Some(watch) = &mut self.imem_watch {
                     watch.write(address);
                 }
+                self.behind();
                 self.run_rsp();
                 let cycle = self.rcp.cycle();
                 let halted = self.rsp.halted();
@@ -550,13 +733,20 @@ impl<P: Parts> Bus<P> {
                 self.look_at_rsp();
             }
             0x041 => {
-                // Commands can be in DMEM, as the RSP left it until now
+                // Commands can be in DMEM, as the RSP left it until now. It is only read where the write takes it.
+                self.behind();
                 self.run_rsp();
                 let cycle = self.rcp.cycle();
-                let dmem = self.rsp.dmem(cycle, &mut self.rcp);
-                self.look_at_rsp();
                 let register = (address >> 2 & 7) as u8;
+                let mut dmem = [0; 4096];
+                if self.rcp.devices.dpc.takes_dmem(register, word) {
+                    dmem = self.rsp.dmem(cycle, &mut self.rcp);
+                    self.look_at_rsp();
+                }
                 self.rcp.write_dpc(cycle, register, word, &dmem);
+                // What the RSP was told of the registers can be wrong now
+                self.rsp.dpc_changed();
+                self.look_at_rsp();
             }
             0x043 => {
                 self.rcp.write_register(address, word);
@@ -575,6 +765,7 @@ impl<P: Parts> Bus<P> {
     /// Reads, and gives the value in the low bits and how many cycles pass until all of it was on SysAD, or [`NO_ANSWER`].
     pub(crate) fn read(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
         let (value, cycles) = self.read_inner(at, address, size);
+        self.traced(at, "read", address, value, cycles);
         if self.probe.is_some() {
             let seen = self.seen(address, false);
             if let Some(probe) = &mut self.probe {
@@ -588,7 +779,7 @@ impl<P: Parts> Bus<P> {
     }
 
     fn read_inner(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
-        let start = self.arrive(at);
+        let start = self.arrive(at, address);
         if address < 0x0400_0000 {
             let value = if address < MEMORY_END {
                 self.read_memory(address, size)
@@ -613,13 +804,14 @@ impl<P: Parts> Bus<P> {
 
     /// Writes, and gives how many cycles pass until the next access can begin. `value` is the whole register.
     pub(crate) fn write(&mut self, at: u64, address: u32, size: Size, value: u64) -> u32 {
+        self.traced(at, "write", address, value, 0);
         if self.probe.is_some() {
             let seen = self.seen(address, true);
             if let Some(probe) = &mut self.probe {
                 probe.note(at, address, size.bytes() as u8, true, value, seen);
             }
         }
-        let start = self.arrive(at);
+        let start = self.arrive(at, address);
         if address >= 0x0400_0000 {
             return self.write_device(address, size.drive(address, value));
         }
@@ -643,6 +835,7 @@ impl<P: Parts> Bus<P> {
     /// one word. **Guess:** a device gets all 32 bits of that word, also those outside of the mask, as it does for
     /// other stores. No page has this case. A repeated write repeats the word.
     pub(crate) fn write_masked(&mut self, at: u64, address: u32, value: u64, mask: u8) -> u32 {
+        self.traced(at, "write_masked", address, value & u64::from(mask), 0);
         if self.probe.is_some() {
             let seen = self.seen(address, true);
             if let Some(probe) = &mut self.probe {
@@ -656,7 +849,7 @@ impl<P: Parts> Bus<P> {
                 );
             }
         }
-        let start = self.arrive(at);
+        let start = self.arrive(at, address);
         let second = mask & 0xF0 == 0;
         let word = if second { value as u32 } else { (value >> 32) as u32 };
         let place = address & !7 | if second { 4 } else { 0 };
@@ -684,6 +877,7 @@ impl<P: Parts> Bus<P> {
     /// Only the memory answers this, and its registers by the guess in [`crate::Guesses`].
     pub(crate) fn read_line(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
         let cycles = self.read_line_inner(at, address, line);
+        self.traced(at, "read_line", address, fold(line), cycles);
         if self.probe.is_some() {
             let seen = self.seen(address, false);
             if let Some(probe) = &mut self.probe {
@@ -697,7 +891,7 @@ impl<P: Parts> Bus<P> {
     }
 
     fn read_line_inner(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
-        let start = self.arrive(at);
+        let start = self.arrive(at, address);
         if (MEMORY_END..0x0400_0000).contains(&address) && !self.guesses.register_lines_hang {
             line.fill(0);
             let Some(word) = self.read_chip(address, Size::Word) else { return NO_ANSWER };
@@ -721,13 +915,14 @@ impl<P: Parts> Bus<P> {
 
     /// Writes back a line of the data cache. **Outside of the memory, it is lost,** as other writes that nothing answers.
     pub(crate) fn write_line(&mut self, at: u64, address: u32, line: &[u32; 4]) -> u32 {
+        self.traced(at, "write_line", address, fold(line), 0);
         if self.probe.is_some() {
             let seen = self.seen(address, true);
             if let Some(probe) = &mut self.probe {
                 probe.note(at, address, 16, true, fold(line), seen);
             }
         }
-        let start = self.arrive(at);
+        let start = self.arrive(at, address);
         if address >= MEMORY_END {
             return REGISTER;
         }
@@ -751,7 +946,10 @@ impl<P: Parts> Bus<P> {
     /// What a state has of the bus's counters: nothing. They start again after it was loaded.
     pub(crate) fn loaded(&mut self) {
         self.last_stop = self.rcp.devices.now;
+        self.rsp_ran = 0;
+        self.lead = None;
         self.rcp.find_events();
+        self.rsp.dpc_changed();
         self.look_at_rsp();
     }
 }

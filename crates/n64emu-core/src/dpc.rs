@@ -27,6 +27,14 @@ const XBUS: u32 = 1;
 const FREEZE: u32 = 2;
 const FLUSH: u32 = 4;
 
+/// **A write of a register never brings a full sync nearer than this many cycles after it,** unless it was already nearer. What a write
+/// starts begins in the next cycle at the earliest, and a full sync is done [`SYNC_FULL`] cycles after its word ([`COMMAND_WORD`]).
+/// So the RSP's writes of the registers can be seen this late at the earliest, by anything that does not access the console: a full sync's
+/// interrupt is all that they bring about by themselves. A test checks it from random states.
+// Only its test uses it: the slack that it was for is off, as Mario Kart 64 differed with it (not found why)
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const SYNC_AFTER_WRITE: u64 = 1 + COMMAND_WORD + SYNC_FULL;
+
 /// What [`Dpc::run_to`] needs of the console.
 pub(crate) trait Fetch {
     /// How many words a command has that starts with this one.
@@ -470,6 +478,16 @@ impl Dpc {
         }
     }
 
+    /// Whether a write of this register takes anything from DMEM: DPC_END while XBUS is set, and DPC_STATUS when it sets XBUS
+    /// ([`Dpc::write`]). Otherwise `dmem` is not looked at.
+    pub(crate) fn takes_dmem(&self, register: u8, value: u32) -> bool {
+        match register & 7 {
+            1 => self.modes & XBUS != 0,
+            3 => value & 3 == 2 && self.modes & XBUS == 0,
+            _ => false,
+        }
+    }
+
     /// Reads a register. It has been run up to now.
     pub(crate) fn read(&self, now: u64, register: u8) -> u32 {
         match register & 7 {
@@ -581,6 +599,45 @@ impl Dpc {
         if value & 1 << 9 != 0 {
             self.clock_from = now;
         }
+    }
+
+    /// **The first time after `now` at which one of these registers could read otherwise than at `now`,** if nothing but the
+    /// interface's own steps happens: bit `n` of `registers` is register `n`. It has been run up to `now`. [`NEVER`] is never.
+    /// **It can be too early, and never too late.** It is for the RSP's loops that wait on the registers (`n64_rsp::Bus::dpc_steady_until`).
+    ///
+    /// - DPC_START and DPC_END only change by writes.
+    /// - DPC_CURRENT only moves at a fetch, and a transfer that waits begins at one too ([`Dpc::begin_pending`]). Without a transfer that
+    ///   has something left, or while frozen, there is none until a write. With room in the buffer, it is at [`Dpc::fetch_time`] or later, as a
+    ///   command that starts never moves a fetch earlier. Without room, it is the next step at the earliest.
+    /// - DPC_STATUS changes at a step ([`Dpc::next`]), when the last command is done, and when a load ends. Nothing else of it moves by itself.
+    /// - **DPC_CLOCK counts each cycle, always,** and the other three counters each cycle while what they count is busy. Then it is the next cycle.
+    ///   Otherwise they only begin to count at a step.
+    pub(crate) fn steady_until(&self, now: u64, registers: u8) -> u64 {
+        let step = self.next.max(now + 1);
+        let mut until = NEVER;
+        let mut each = |register: u8, at: u64| {
+            if registers >> register & 1 != 0 {
+                until = until.min(at);
+            }
+        };
+        let fetch = match (self.fetching() && !self.frozen(), self.fetch_time()) {
+            (false, _) => NEVER,
+            (true, Some(at)) => at.max(step),
+            (true, None) => step,
+        };
+        each(2, fetch);
+        let mut status = step;
+        for end in [self.done, self.loads.until] {
+            if end > now {
+                status = status.min(end);
+            }
+        }
+        each(3, status);
+        each(4, now + 1);
+        each(5, if self.commands.until > now { now + 1 } else { step });
+        each(6, if self.pipe_since.is_some() { now + 1 } else { step });
+        each(7, if self.loads.until > now { now + 1 } else { step });
+        until
     }
 
     /// The RDP is drawing or loading.

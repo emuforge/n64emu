@@ -93,6 +93,8 @@ impl Stateful for Rsp {
                 imem,
                 cache: _,
                 wait: _,
+                blocks: _,
+                mark: _,
             } = self;
             clock.state(io);
             status.state(io);

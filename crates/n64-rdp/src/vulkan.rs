@@ -344,7 +344,8 @@ impl Gpu {
         }
         let alignment = limits.min_storage_buffer_offset_alignment.max(16);
         // SAFETY: the physical device is this instance's.
-        let families = unsafe { instance.get_physical_device_queue_family_properties(parts.physical) };
+        let families =
+            unsafe { instance.get_physical_device_queue_family_properties(parts.physical) };
         let valid = families.get(parts.family as usize).map_or(0, |f| f.timestamp_valid_bits);
         let timestamp_period = (valid > 0 && limits.timestamp_period > 0.0)
             .then_some(f64::from(limits.timestamp_period));

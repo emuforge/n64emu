@@ -91,6 +91,8 @@ impl Rsp {
     pub fn read<B: Bus + ?Sized>(&mut self, at: u64, address: u32, bus: &mut B) -> u32 {
         self.run_to(at, bus);
         self.wait.forget();
+        self.blocks.leave();
+        self.mark.forget();
         let index = (address & 0xffc) as usize;
         match address >> 18 & 3 {
             0 => {
@@ -119,6 +121,8 @@ impl Rsp {
     pub fn write<B: Bus + ?Sized>(&mut self, at: u64, address: u32, value: u32, bus: &mut B) {
         self.run_to(at, bus);
         self.wait.forget();
+        self.blocks.leave();
+        self.mark.forget();
         let index = (address & 0xffc) as usize;
         match address >> 18 & 3 {
             0 => {
@@ -127,6 +131,7 @@ impl Rsp {
                 memory[index..index + 4].copy_from_slice(&value.to_be_bytes());
                 if imem {
                     self.cache.changed(index);
+                    self.blocks.forget();
                 }
             }
             1 => {
@@ -200,8 +205,14 @@ impl Rsp {
         change(&mut status.halted, value, 0);
         status.broken &= value & 4 == 0;
         match value >> 3 & 3 {
-            1 => bus.set_interrupt(at, false),
-            2 => bus.set_interrupt(at, true),
+            1 => {
+                bus.set_interrupt(at, false);
+                self.wait.signal = Some(at);
+            }
+            2 => {
+                bus.set_interrupt(at, true);
+                self.wait.signal = Some(at);
+            }
             _ => {}
         }
         change(&mut status.single_step, value, 5);
@@ -219,7 +230,10 @@ impl Rsp {
     pub(crate) fn read_cop0<B: Bus + ?Sized>(&mut self, at: u64, register: u8, bus: &mut B) -> u32 {
         match register & 15 {
             own @ 0..8 => self.read_register(own),
-            rdp => bus.read_dpc(at, rdp & 7),
+            rdp => {
+                self.wait.read_dpc(at, rdp & 7);
+                bus.read_dpc(at, rdp & 7)
+            }
         }
     }
 
@@ -233,7 +247,10 @@ impl Rsp {
     ) {
         match register & 15 {
             own @ 0..8 => self.write_register(at, own, value, bus),
-            rdp => bus.write_dpc(at, rdp & 7, value, &self.dmem),
+            rdp => {
+                bus.write_dpc(at, rdp & 7, value, &self.dmem);
+                self.wait.signal = Some(at);
+            }
         }
     }
 
@@ -243,6 +260,7 @@ impl Rsp {
         self.status.broken = true;
         if self.status.interrupt_on_break {
             bus.set_interrupt(at, true);
+            self.wait.signal = Some(at);
         }
     }
 }
