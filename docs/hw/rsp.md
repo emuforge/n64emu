@@ -141,6 +141,23 @@ start and end. Banjo-Kazooie reads DPC_CURRENT and DPC_STATUS 10,700 times each,
 runs a median of 16 to 32 cycles in Super Mario 64 and 8 to 16 in Banjo-Kazooie. **So runs end at the console, not in compiled code:** calls that end
 sooner (reads of the RDP's registers, the ends of DMA rows) are the scheduler's to make cheaper (`Bus::may_call_ahead` lets a lead read the RDP's registers).
 
+**Hot code** (`n64emu-dev --hot FILE`, `Console::use_hot_code`): the RSP's list has each microcode's words and all keys that it was asked about,
+and is compiled before the first frame; a second run compiles nothing during play. User cycles, 900 frames (`perf stat -e cycles:u`, build `16f5ae8`,
+2026-12-02, other agents busy on the machine):
+
+| | interpreter | first run | second run |
+|---|---|---|---|
+| Super Mario 64 (USA) | 39.6G | 86.6G (43 units in play, 11.2 s compiling) | 52.6G (7 units at start, 2.1 s) |
+| Banjo-Kazooie (USA) | 39.4G | 67.8G (35 units in play, 5.6 s) | 49.9G (6 units at start, 1.0 s) |
+
+**Where a second run's time goes** (`perf record`, shares of all user cycles, Super Mario 64 / Banjo-Kazooie): compiling at start 17% / 8%, and planning
+again each key of the list at start (2.0 s / 0.9 s) and each key that is looked up again after a change of microcode (169,000 lookups, 2.8 µs each)
+about 18% / 13%; compiled code itself 5% / 4%; the interpreter's own functions for instructions that units call (mostly the vector unit's loads and
+stores) 6.5% / 3.5%, more than compiled code; the dispatcher about 1.4% / 3.5% (26 ns / 15 ns per run) with finding the key 3% / 3% (about 20 ns each);
+`n64-rsp`'s steps with the console 5% / 11%. The processor, the RDP and the core take what they take with the interpreter. Without what is done at
+start, Super Mario 64's frames take about 34G (with the lookups) against the interpreter's 39.6G, and Banjo-Kazooie's about 41G against 39.4G: estimates
+from the shares, not measurements.
+
 ## How it was checked
 
 - **It was compared with ares's own RSP,** compiled by itself at the same commit, with nothing else of ares: one step at a
