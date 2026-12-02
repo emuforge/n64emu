@@ -617,3 +617,86 @@ fn each_picture_is_the_same_twice() {
         }
     }
 }
+
+/// A front end that makes its own instance and device, gives them to the RDP, and closes them after it. Only on a CPU device, whose name it checks itself.
+#[test]
+fn a_front_end_s_own_device_draws_the_same_and_stays_the_front_end_s() {
+    use ash::vk;
+    if device::own_shader_cache(std::env::var("MESA_SHADER_CACHE_DIR").ok().as_deref()).is_err()
+        || gpus().is_empty()
+    {
+        return;
+    }
+    // SAFETY: this loads the system's Vulkan loader, as the crate does, and keeps it until the end of the test.
+    let entry = unsafe { ash::Entry::load() }.unwrap();
+    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
+    // SAFETY: the structure lives until the call is over.
+    let instance = unsafe {
+        entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+    }
+    .unwrap();
+    // SAFETY: the instance is valid, and so is each of its physical devices.
+    let physical = unsafe { instance.enumerate_physical_devices() }.unwrap().into_iter().find(
+        |physical| unsafe {
+            instance.get_physical_device_properties(*physical).device_type
+                == vk::PhysicalDeviceType::CPU
+        },
+    );
+    let Some(physical) = physical else {
+        println!("no CPU device, so the front end's own device was not tested");
+        // SAFETY: nothing was made from it.
+        unsafe { instance.destroy_instance(None) };
+        return;
+    };
+    // SAFETY: as above.
+    let family = unsafe { instance.get_physical_device_queue_family_properties(physical) }
+        .iter()
+        .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+        .unwrap() as u32;
+    let priorities = [1.0];
+    let queues = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(family)
+        .queue_priorities(&priorities)];
+    let names = [ash::khr::_8bit_storage::NAME.as_ptr()];
+    let mut storage16 =
+        vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
+    let mut storage8 =
+        vk::PhysicalDevice8BitStorageFeatures::default().storage_buffer8_bit_access(true);
+    let info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queues)
+        .enabled_extension_names(&names)
+        .push_next(&mut storage16)
+        .push_next(&mut storage8);
+    // SAFETY: llvmpipe has this extension and these features, and the structures live until the call is over.
+    let device = unsafe { instance.create_device(physical, &info, None) }.unwrap();
+    // SAFETY: one queue of this family was made.
+    let queue = unsafe { device.get_device_queue(family, 0) };
+    let queue_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let handles = n64_rdp::FrontEnd {
+        instance: instance.clone(),
+        physical,
+        device: device.clone(),
+        queue,
+        family,
+        small_types: false,
+        queue_lock: queue_lock.clone(),
+    };
+    {
+        // SAFETY: the handles are valid and belong together, the extension and the features were turned on, nobody else uses the queue, and
+        // they are closed only after the block, when the Gpu and the Rdp are gone.
+        let gpu = unsafe { Gpu::from_front_end(handles) }.unwrap();
+        let (mut rdp, mut memory) = Rdp::new(&gpu, 0x40_0000).unwrap();
+        rdp.commands(&filled(0x2000, 0x1234_5678), &mut memory).unwrap();
+        // The front end holds the queue's lock now and then, as it would to present a picture.
+        drop(queue_lock.lock().unwrap());
+        rdp.finish(&mut memory).unwrap();
+        assert_eq!(memory.bytes()[0x2000..0x2004], [0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(memory.bytes()[0x2000 + 32 * 32 * 2 - 2..0x2000 + 32 * 32 * 2], [0x56, 0x78]);
+    }
+    // SAFETY: nothing of the RDP is left, and the crate does not close a front end's device.
+    unsafe {
+        device.device_wait_idle().unwrap();
+        device.destroy_device(None);
+        instance.destroy_instance(None);
+    }
+}
