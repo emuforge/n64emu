@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=n64emu
+Comment=Nintendo 64 emulator
+Exec=n64emu %f
+Icon=n64emu
+Terminal=false
+Categories=Game;Emulator;
