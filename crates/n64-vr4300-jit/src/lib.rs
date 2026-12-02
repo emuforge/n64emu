@@ -17,8 +17,6 @@ pub mod build;
 pub mod front;
 pub mod plan;
 
-use std::any::Any;
-
 use n64_jit::{Check, HotList, RunEnd, Settings};
 use n64_vr4300::recompile::Blocks;
 use n64_vr4300::{Bus, Vr4300};
@@ -48,22 +46,23 @@ pub struct Counts {
 /// ([`Front`]'s step).
 pub const RUN_ENDS: [&str; 2] = ["limit", "stop"];
 
-/// **The recompiler of one processor,** for a bus of type `B`. It is no state: a copy of a console gets a new one.
-pub struct Jit<B: Bus> {
-    jit: Option<n64_jit::Jit<Front<B>>>,
+/// **The recompiler of one processor,** for buses of any type: its units serve all of them. It is no state: a copy of a console gets a
+/// new one.
+pub struct Jit {
+    jit: Option<n64_jit::Jit<Front>>,
     console_runs: u64,
     run_ends: [u64; RUN_ENDS.len()],
     failed: bool,
     failed_hot: bool,
 }
 
-impl<B: Bus> std::fmt::Debug for Jit<B> {
+impl std::fmt::Debug for Jit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Jit").field("counts", &self.counts()).finish_non_exhaustive()
     }
 }
 
-impl<B: Bus> Jit<B> {
+impl Jit {
     /// A recompiler without units. With [`Check::Lockstep`], each block is compared with the interpreter, and a difference ends the
     /// process with what differs: it is slow, and for finding faults.
     ///
@@ -85,7 +84,7 @@ impl<B: Bus> Jit<B> {
     ///
     /// # Panics
     /// In lockstep, when compiled code did not do what the interpreter does.
-    pub fn run(&mut self, cpu: &mut Vr4300, bus: &mut B, until: u64) {
+    pub fn run<B: Bus>(&mut self, cpu: &mut Vr4300, bus: &mut B, until: u64) {
         self.console_runs += 1;
         let mut runner = Runner {
             jit: &mut self.jit,
@@ -129,14 +128,14 @@ impl<B: Bus> Jit<B> {
 }
 
 /// What [`Vr4300::run_with`] asks at each boundary.
-struct Runner<'a, B: Bus> {
-    jit: &'a mut Option<n64_jit::Jit<Front<B>>>,
+struct Runner<'a> {
+    jit: &'a mut Option<n64_jit::Jit<Front>>,
     failed: &'a mut bool,
     run_ends: &'a mut [u64; RUN_ENDS.len()],
     until: u64,
 }
 
-impl<B: Bus> Blocks<B> for Runner<'_, B> {
+impl<B: Bus> Blocks<B> for Runner<'_> {
     fn run_block(&mut self, cpu: &mut Vr4300, bus: &mut B) -> bool {
         let Some(jit) = self.jit.as_mut() else { return false };
         if cpu.now() >= cpu.limit() {
@@ -157,32 +156,5 @@ impl<B: Bus> Blocks<B> for Runner<'_, B> {
                 true
             }
         }
-    }
-}
-
-/// **A recompiler for any bus,** for a console that keeps one without naming its bus's type.
-pub trait AnyJit: Any {
-    /// What it did.
-    fn counts(&self) -> Counts;
-    /// [`Jit::prepare`].
-    fn prepare(&mut self, hot: &HotList);
-    /// [`Jit::hot_list`].
-    fn hot_list(&self) -> Option<HotList>;
-    /// Itself, to find its type again.
-    fn as_any(&mut self) -> &mut dyn Any;
-}
-
-impl<B: Bus + 'static> AnyJit for Jit<B> {
-    fn counts(&self) -> Counts {
-        Self::counts(self)
-    }
-    fn prepare(&mut self, hot: &HotList) {
-        Self::prepare(self, hot);
-    }
-    fn hot_list(&self) -> Option<HotList> {
-        Self::hot_list(self)
-    }
-    fn as_any(&mut self) -> &mut dyn Any {
-        self
     }
 }

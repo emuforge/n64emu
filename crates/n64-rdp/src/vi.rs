@@ -59,6 +59,9 @@ struct Frame {
     line: [i32; 8],
     /// Where something is shown: the first pixel and row, and how many.
     area: [i32; 4],
+    /// What the picture has: the same without the pixels at the sides that a line does not show (`line`'s limits), and without rows below
+    /// the field's last one.
+    shown: [i32; 4],
     /// The last column and row of the image in memory that are needed.
     last: [i32; 2],
     y_add: i32,
@@ -66,7 +69,8 @@ struct Frame {
 }
 
 impl Frame {
-    /// `None` if nothing is shown: the VI is off, it has no image, or the image has no area.
+    /// `None` if nothing is shown: the VI is off, it has no image, or the image has no area, also when its lines show no pixel or all of
+    /// its rows are below the field's last.
     fn new(ViRegisters(r): &ViRegisters) -> Option<Frame> {
         let part = |register: usize, first: u32, count: u32| {
             ((r[register] >> first) & ((1 << count) - 1)) as i32
@@ -103,6 +107,11 @@ impl Frame {
             return None;
         }
         let limits = [left + if cut_left { 0 } else { 8 }, right - if cut_right { 0 } else { 7 }];
+        // A field has 240 rows on NTSC: what the registers put below is outside of the scan.
+        let shown_rows = rows.min(if pal { 288 } else { 240 } - top);
+        if limits[1] <= limits[0] || shown_rows <= 0 {
+            return None;
+        }
 
         let mode = r[0] >> 8 & 3;
         let mut status = r[0] & (3 | GAMMA_DITHER | GAMMA | DIVOT | DITHER_FILTER);
@@ -121,6 +130,7 @@ impl Frame {
             pal,
             line: [left, limits[0], limits[1], x_start, x_add, y_start, y_add, 0],
             area: [left, top, columns, rows],
+            shown: [limits[0], top, limits[1] - limits[0], shown_rows],
             last: [(x_start + columns * x_add) >> 10, (y_start + rows * y_add) >> 10],
             y_add,
             field,
@@ -269,22 +279,23 @@ impl Vi {
     }
 
     /// Starts a picture on the GPU, and does not wait for it: [`Vi::take`] gives it. The GPU's copy of RDRAM has to have everything that came
-    /// before it, so all commands are given to the GPU first. What the console changed is copied to the GPU here, from `memory`.
+    /// before it, so all commands are given to the GPU first. What the console changed is copied to the GPU here, from `memory`, but not
+    /// over `written`, the bytes that commands which the GPU has could write.
     /// With `scaled`, it is made from the upscaled copy of RDRAM, at its scale, if there is one: every size and place is that many
     /// times larger, and the fetch bug is not emulated, as in the base at a larger scale. **Without it, nothing here changes.**
     pub(crate) fn start(
         &mut self,
         renderer: &mut Renderer,
-        registers: &ViRegisters,
-        field: u64,
+        (registers, field): (&ViRegisters, u64),
         memory: &mut Rdram,
         scaled: bool,
         slot: Slot,
+        written: &[std::ops::Range<u32>],
     ) -> Result<(), Error> {
         let slot = slot as usize;
         self.started[slot] = None;
         let Some(frame) = Frame::new(registers) else {
-            self.started[slot] = Some((Picture { width: 0, height: 0, field: None }, 0));
+            self.started[slot] = Some((Picture::default(), 0));
             return Ok(());
         };
         let up = if scaled { renderer.upscaled.clone() } else { None };
@@ -299,7 +310,9 @@ impl Vi {
             frame.sizes()
         };
         let pixels = |[x, y]: [i32; 2]| x as usize * y as usize;
-        let last = pixels([WIDTH * factor, height * factor]);
+        // Only what is shown is made.
+        let shown = frame.shown.map(|v| v << log2);
+        let last = pixels([shown[2], shown[3]]);
         let raw = self.image(renderer, 0, pixels(raw_size))?;
         let aa = self.image(renderer, 1, pixels(aa_size) * layers)?;
         let divot = self.image(renderer, 2, pixels(divot_size) * layers)?;
@@ -325,7 +338,7 @@ impl Vi {
 
         let needed: Vec<_> = wrapped(&frame.reads(renderer.size()), renderer.size()).collect();
         let needed = pages(&needed, renderer.size());
-        let upload = renderer.changed(memory, &needed, &needed);
+        let upload = renderer.changed(memory, &needed, &needed, written);
         let mut recorder = renderer.recorder()?;
         recorder.mark("between");
         if let Some(value) = renderer.poison {
@@ -396,9 +409,9 @@ impl Vi {
         };
 
         let stage = scale;
-        let [left, top, columns, rows] = frame.area;
+        let top = frame.area[1];
         // No cropping, the first row, the step, the number for the noise, and no interlacing: only this field's rows are made. Then one number that
-        // only fills up, the two images, and the area.
+        // only fills up, the two images, and what is shown, which is the result's size.
         // At a larger scale, the rows of the lines are found by a shift.
         let mut push = numbers(&[0, 0, top << log2, frame.y_add]);
         push.extend((field as u32).to_le_bytes());
@@ -410,12 +423,12 @@ impl Vi {
             0,
             source_size[0],
             source_size[1],
-            WIDTH * factor,
-            height * factor,
-            left << log2,
-            top << log2,
-            columns << log2,
-            rows << log2,
+            shown[2],
+            shown[3],
+            shown[0],
+            shown[1],
+            shown[2],
+            shown[3],
         ]));
         let sets = [
             all(source),
@@ -423,7 +436,7 @@ impl Vi {
             Part(&lines, start..start + table.len()),
             all(&result),
         ];
-        recorder.run(&stage, &[&sets], &push, groups([WIDTH * factor, height * factor], 8))?;
+        recorder.run(&stage, &[&sets], &push, groups([shown[2], shown[3]], 8))?;
         recorder.barrier();
         recorder.mark("vi_scale");
 
@@ -437,9 +450,11 @@ impl Vi {
         renderer.give_back(recorder);
         renderer.submit()?;
         let picture = Picture {
-            width: (WIDTH * factor) as u32,
-            height: (height * factor) as u32,
+            width: shown[2] as u32,
+            height: shown[3] as u32,
             field: frame.field,
+            whole: [(WIDTH * factor) as u32, (height * factor) as u32],
+            at: [shown[0] as u32, shown[1] as u32],
         };
         self.started[slot] = Some((picture, last * 4));
         Ok(())
@@ -487,6 +502,12 @@ mod tests {
             for [x, y] in frame.sizes() {
                 assert!(x > 0 && y > 0 && x < 4096 && y < 2048, "{frame:?}");
             }
+            let [first, _, shown, _] = frame.shown;
+            assert!(
+                first >= frame.area[0]
+                    && shown > 0
+                    && first + shown <= frame.area[0] + frame.area[2]
+            );
             let [left, top, columns, rows] = frame.area;
             assert!(
                 left >= 0

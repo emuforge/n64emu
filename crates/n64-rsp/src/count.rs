@@ -78,3 +78,102 @@ impl Rsp {
         counts.found += self.cache.times_found() - before;
     }
 }
+
+/// **For developers: what the RSP's program accessed, and how far apart its calls of the [`Bus`] are,** since the RSP was made
+/// ([`Rsp::accesses`]). It is no part of the state and changes nothing; a [`Rsp::rewind`] takes back what was counted after the mark, so
+/// each access is counted once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Accesses {
+    /// MFC0 by COP0's register: 0 to 7 are the RSP's own (SP_DMA_SPADDR, SP_DMA_RAMADDR, SP_DMA_RDLEN, SP_DMA_WRLEN, SP_STATUS,
+    /// SP_DMA_FULL, SP_DMA_BUSY, SP_SEMAPHORE), and 8 to 15 the RDP's command registers (DPC_START, DPC_END, DPC_CURRENT, DPC_STATUS,
+    /// DPC_CLOCK, DPC_BUFBUSY, DPC_PIPEBUSY, DPC_TMEM). Only 8 to 15 call the [`Bus`].
+    pub reads: [u64; 16],
+    /// MTC0 by register, in the same order. 2 and 3 start a DMA (a call of [`Bus::dma_time`]) when none runs, 4 can set or clear the
+    /// interrupt, and 8 to 15 call [`Bus::write_dpc`].
+    pub writes: [u64; 16],
+    /// BREAK.
+    pub breaks: u64,
+    /// Calls of [`Bus::set_interrupt`].
+    pub interrupts: u64,
+    /// Rows of a DMA that started ([`Bus::dma_time`]), by the program or by the processor.
+    pub rows_started: u64,
+    /// Rows of a DMA that ended ([`Bus::dma_read`] or [`Bus::dma_write`]).
+    pub rows_ended: u64,
+    /// Calls of [`Bus::dpc_steady_until`], which only ask.
+    pub dpc_asks: u64,
+    /// Calls of the [`Bus`] that the console has to see (all but [`Bus::dpc_steady_until`]).
+    pub calls: u64,
+    /// The RSP's cycles from one such call to the next, in all.
+    pub between: u64,
+    /// How many of those spaces fell in each power of two of cycles: `[0]` for 0, `[n]` for `2^(n-1)` to `2^n - 1`, and the last for more.
+    pub by_length: [u64; 24],
+    /// The time of the last call.
+    last: Option<u64>,
+}
+
+impl Accesses {
+    /// A call of the [`Bus`] at this time.
+    #[inline]
+    pub(crate) fn call(&mut self, at: u64) {
+        self.calls += 1;
+        if let Some(last) = self.last {
+            let space = at.saturating_sub(last);
+            self.between += space;
+            let bucket = (u64::BITS - space.leading_zeros()) as usize;
+            self.by_length[bucket.min(self.by_length.len() - 1)] += 1;
+        }
+        self.last = Some(at);
+    }
+
+    /// Text of a few lines that start with `rsp_accesses`.
+    #[must_use]
+    pub fn report(&self) -> String {
+        let list = |counts: &[u64; 16]| {
+            counts
+                .iter()
+                .enumerate()
+                .filter(|&(_, &n)| n > 0)
+                .map(|(register, n)| format!("{register}:{n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let lengths = self
+            .by_length
+            .iter()
+            .enumerate()
+            .filter(|&(_, &n)| n > 0)
+            .map(|(bucket, n)| {
+                format!("{}:{n}", if bucket == 0 { 0 } else { 1u64 << (bucket - 1) })
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "rsp_accesses mfc0 [{}] mtc0 [{}] breaks {} interrupts {} rows_started {} rows_ended {} dpc_asks {}\n\
+             rsp_accesses bus_calls {} mean_cycles_between {:.1} between_by_length [{lengths}]\n",
+            list(&self.reads),
+            list(&self.writes),
+            self.breaks,
+            self.interrupts,
+            self.rows_started,
+            self.rows_ended,
+            self.dpc_asks,
+            self.calls,
+            if self.calls > 1 { self.between as f64 / (self.calls - 1) as f64 } else { 0.0 },
+        )
+    }
+}
+
+/// It says nothing about the state.
+impl PartialEq for Accesses {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Rsp {
+    /// For developers: what the program accessed ([`Accesses`]).
+    #[must_use]
+    pub fn accesses(&self) -> Accesses {
+        self.accesses
+    }
+}

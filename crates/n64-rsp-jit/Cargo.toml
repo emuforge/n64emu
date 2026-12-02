@@ -1,0 +1,18 @@
+[package]
+name = "n64-rsp-jit"
+description = "The RSP's front end on n64-jit, the recompiler framework: one unit of machine code per microcode. Off by default; the interpreter in n64-rsp is the reference."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+n64-rsp.workspace = true
+# Cranelift comes through n64-jit (`n64_jit::ir`): this crate has no dependency of its own on it.
+n64-jit.workspace = true

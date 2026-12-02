@@ -15,9 +15,16 @@
 //! - **The limit:** a run ends when the state's time is at the limit or past it. A call into Rust can bring the limit earlier
 //!   ([`Call::stop_within`](crate::Call::stop_within)), and that holds for the rest of the run. A unit that stopped with [`Stop::Limit`]
 //!   before the limit (its next block would have passed it: [`Emit::begin_block`]) leaves the rest to the interpreter, step by step. After
-//!   each step of the interpreter, [`FrontEnd::after_step`] can bring the limit earlier or end the run.
+//!   each step of the interpreter, [`OnHost::after_step`] can bring the limit earlier or end the run.
+//! - **A unit grows by pieces:** at a key that no unit of its source has an entry for, a new unit is made beside the others
+//!   ([`FrontEnd::entries_beside`], [`FrontEnd::build_beside`]), so that only new code is compiled; going from one piece to another is a
+//!   [`Stop::Leave`] inside the run. The hot list keeps one unit for each source, with the keys of all of its pieces.
+//! - **After each exit,** [`FrontEnd::place`] can write the key where the run goes on, so that compiled code need not.
+//! - **A unit that found its words changed** ([`Stop::Changed`]) is entered again at once when the front end finds them the same
+//!   ([`FrontEnd::recheck`]); otherwise its key is dropped and found again by its words. When a unit is made or found, the directory
+//!   learns all of its entries.
 //! - **Lockstep** ([`Check::Lockstep`]): units are made so that each block leaves, the state is copied before each entry, and
-//!   [`FrontEnd::compare`] is called after each exit with that copy. A difference ends the run with [`RunEnd::Differs`].
+//!   [`OnHost::compare`] is called after each exit with that copy. A difference ends the run with [`RunEnd::Differs`].
 //! - **Nothing on the hot path allocates or hashes:** a key that the direct table has costs one multiplication and one comparison, and the
 //!   interpreter's steps at keys without a unit count down a number in that table. Only a key that is new, or asked about again, reaches
 //!   the map, the front end's source, the cache and the compiler.
@@ -25,23 +32,25 @@
 use std::collections::HashMap;
 
 use crate::cache::{CodeCache, Directory, Looked, Source, UnitId};
-use crate::calls::Calls;
+use crate::calls::CallFn;
 use crate::counts::Counts;
 use crate::emit::Emit;
 use crate::engine::{Engine, Error, Settings};
-use crate::frame::{REGIONS, RawRegion, Stop};
+use crate::frame::{REGIONS, RawRegion, Slot, Stop};
 use crate::hot::HotList;
 
-/// **One processor that is recompiled:** the VR4300's front end (side S) or the RSP's (side R). See the crate's docs.
+/// **One processor that is recompiled:** the VR4300's front end (side S) or the RSP's (side R). See the crate's docs. What does not depend on
+/// the host is here; what does is in [`OnHost`], once for each type of host that the front end runs on, so that one [`Jit`] and its units
+/// serve all of them.
 pub trait FrontEnd: Sized {
     /// The guest state that compiled code reads and writes by offsets: the interpreter's own processor type, so that the interpreter and
-    /// compiled code share it. **Its key and time are always current when a unit leaves,** so that [`FrontEnd::key`] is where the unit's
-    /// exit says. It is copied before each entry in lockstep ([`Check::Lockstep`]).
+    /// compiled code share it. **Its key is current after each exit,** where the exit says: compiled code writes it, or
+    /// [`FrontEnd::place`] does. It is copied before each entry in lockstep ([`Check::Lockstep`]).
     type State: Clone;
-    /// The rest of the console, which calls into Rust use: the bus.
-    type Host;
     /// How many regions it uses (at most 4).
     const REGIONS: usize;
+    /// **How many calls into Rust its units make:** [`Emit::call`] refuses a number that is not below it, and [`OnHost::call`] gives each.
+    const CALL_COUNT: usize;
     /// Its name in a [`HotList`].
     const NAME: [u8; 4];
 
@@ -55,18 +64,30 @@ pub trait FrontEnd: Sized {
     /// Adds cycles that compiled code spent to the state's time ([`Exit::cycles`](crate::Exit::cycles)).
     fn spend(state: &mut Self::State, cycles: u64);
 
-    /// The memories that compiled code reaches, made from the state and the host. It is called at each entry and after each call into Rust,
-    /// so pointers are always made from the latest references. Unused places are [`RawRegion::none`].
-    fn regions(state: &mut Self::State, host: &mut Self::Host) -> [RawRegion; REGIONS];
+    /// **Makes the state's key `next`, after a unit left there** ([`Exit::next`](crate::Exit::next)), before anything else looks at the
+    /// state, so that compiled code does not have to write it at each block's end. The default does nothing: compiled code writes it.
+    fn place(state: &mut Self::State, next: u64) {
+        let _ = (state, next);
+    }
 
     /// **What a unit at `key` would be made of now,** if one can be made: the words that the console has there (IMEM, or the instruction
-    /// cache's lines). `None` keeps that key in the interpreter.
-    fn source(&mut self, state: &Self::State, host: &Self::Host, key: u64) -> Option<Source>;
+    /// cache's lines). `None` keeps that key in the interpreter. It may mark in the state what it checked (as the processor's front end
+    /// gives the lines that it compared a number of its own).
+    fn source(&mut self, state: &mut Self::State, key: u64) -> Option<Source>;
 
     /// The keys where a unit made from `source` can be entered, in the order of its entries, **with `wanted` among them.** The unit's
     /// function is made with as many entries. A unit can be made with the keys of several calls together (for several wanted keys, as the
-    /// hot list has them), and [`FrontEnd::build`] has to make each of them.
+    /// hot list has them), and [`FrontEnd::build`] has to make each of them. **The directory learns all of them** when the unit is made or
+    /// found again, so each entry has to check its words, as the crate's docs say.
     fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64>;
+
+    /// **The entries of a piece of a unit:** asked in place of [`FrontEnd::entries`] when units of the same `source` have entries at the
+    /// keys `known` already (never empty), and a new one is made for `wanted` beside them (a unit grows by pieces, so that only the new code is compiled).
+    /// The default ignores `known`.
+    fn entries_beside(&mut self, source: &Source, wanted: u64, known: &[u64]) -> Vec<u64> {
+        let _ = known;
+        self.entries(source, wanted)
+    }
 
     /// **Emits a unit's function** for `source`, with an entry at each key of `entries`. It uses only [`Emit`]'s helpers to reach memory.
     ///
@@ -75,17 +96,60 @@ pub trait FrontEnd: Sized {
     fn build(&mut self, source: &Source, entries: &[u64], emit: &mut Emit<'_>)
     -> Result<(), Error>;
 
-    /// **One step of the interpreter,** at the state's key, for a fallback or a key without a unit. Its cycles are in the state's time.
-    fn interpret(&mut self, state: &mut Self::State, host: &mut Self::Host);
+    /// **Emits a piece of a unit,** in place of [`FrontEnd::build`], beside the units of the same `source` that have entries at the keys
+    /// `known` (never empty): code that goes on at such
+    /// a key can leave for it ([`Stop::Leave`]), and the dispatcher goes there without returning, so that it need not be compiled again.
+    /// The default is [`FrontEnd::build`].
+    ///
+    /// # Errors
+    /// As [`FrontEnd::build`].
+    fn build_beside(
+        &mut self,
+        source: &Source,
+        entries: &[u64],
+        known: &[u64],
+        emit: &mut Emit<'_>,
+    ) -> Result<(), Error> {
+        let _ = known;
+        self.build(source, entries, emit)
+    }
 
-    /// The calls into Rust that its units make, by their numbers.
-    fn calls(&self) -> &Calls<Self>;
+    /// **A unit found its words changed at `key`** ([`Stop::Changed`]): this compares them with its `source` again, and says whether the
+    /// unit can be entered there now (as when a line was filled again with the same words, and only the front end's mark of it was lost).
+    /// `true`: the unit is entered at `key` at once, without the directory or the cache, if it has an entry there; only once in a row at the
+    /// same key without cycles in between. `false`, the default: the key is dropped and found again by its words, after a step of the
+    /// interpreter.
+    fn recheck(&mut self, state: &mut Self::State, key: u64, source: &Source) -> bool {
+        let _ = (state, key, source);
+        false
+    }
+
+    /// **A unit left with a note** ([`Exit::note`](crate::Exit::note), not 0), for the front end's counters. The default does nothing.
+    fn noted(&mut self, stop: Stop, note: u32) {
+        let _ = (stop, note);
+    }
+}
+
+/// **A front end on a host of type `H`:** the rest of the console, which the interpreter and the calls into Rust use (the bus, or a bus
+/// that holds the pins while the processor waits). A front end can run on several types of host with one [`Jit`]: the units' code is the
+/// same, and only the table of calls is made for each.
+pub trait OnHost<H: ?Sized>: FrontEnd {
+    /// **The call into Rust of this number** in [`Emit::call`], below [`FrontEnd::CALL_COUNT`]: the same calls by the same numbers on every
+    /// host. It is asked when a run's table of calls is made or looked for, so it should only pick a function.
+    fn call(number: usize) -> CallFn<Self, H>;
+
+    /// The memories that compiled code reaches, made from the state and the host. It is called at each entry and after each call into Rust,
+    /// so pointers are always made from the latest references. Unused places are [`RawRegion::none`].
+    fn regions(state: &mut Self::State, host: &mut H) -> [RawRegion; REGIONS];
+
+    /// **One step of the interpreter,** at the state's key, for a fallback or a key without a unit. Its cycles are in the state's time.
+    fn interpret(&mut self, state: &mut Self::State, host: &mut H);
 
     /// **After each step of the interpreter in a run:** the limit from now on, which the step can have brought earlier (it used the host,
     /// and something that the scheduler has to see now happens sooner), or `None` when the scheduler has to look now ([`RunEnd::Contact`]).
     /// It is for the interpreter what [`Call::stop_within`](crate::Call::stop_within) and [`Call::stop_now`](crate::Call::stop_now) are for
     /// compiled code. The default keeps the limit. It is called after every step, so it should be cheap.
-    fn after_step(&mut self, state: &Self::State, host: &Self::Host, limit: u64) -> Option<u64> {
+    fn after_step(&mut self, state: &Self::State, host: &H, limit: u64) -> Option<u64> {
         let _ = (state, host);
         Some(limit)
     }
@@ -99,7 +163,7 @@ pub trait FrontEnd: Sized {
         &mut self,
         before: &Self::State,
         after: &Self::State,
-        host: &mut Self::Host,
+        host: &mut H,
         cycles: u64,
     ) -> Result<(), String> {
         let _ = (before, after, host, cycles);
@@ -114,7 +178,7 @@ pub enum Check {
     #[default]
     Off,
     /// **Every block is compared with the interpreter,** which is slow: units are made to leave after each block ([`Emit::lockstep`]), and
-    /// [`FrontEnd::compare`] is called after each.
+    /// [`OnHost::compare`] is called after each.
     Lockstep,
 }
 
@@ -146,6 +210,8 @@ pub struct Jit<F: FrontEnd> {
     compile_in_play: bool,
     /// For each unit, by its number: the keys of its entries that were entered, or that a hot list had, for [`Jit::hot_list`].
     hot: Vec<Vec<u64>>,
+    /// The tables of calls that were made for the hosts that it ran on ([`OnHost::call`]).
+    tables: Vec<Box<[Slot]>>,
 }
 
 impl<F: FrontEnd> std::fmt::Debug for Jit<F> {
@@ -172,6 +238,7 @@ impl<F: FrontEnd> Jit<F> {
             check,
             compile_in_play: true,
             hot: Vec::new(),
+            tables: Vec::new(),
         })
     }
 
@@ -180,19 +247,44 @@ impl<F: FrontEnd> Jit<F> {
         self.compile_in_play = on;
     }
 
-    /// **Runs the state up to `limit`** (the guest's time, in its own cycles), or until a call into Rust asks the scheduler to look. It
-    /// goes from unit to unit without returning, and uses the interpreter where there is none. **The result is the same as the
-    /// interpreter's for the same limit,** in every state and every call to the host. The module's docs say how it goes.
-    pub fn run(&mut self, state: &mut F::State, host: &mut F::Host, limit: u64) -> RunEnd {
+    /// **Runs the state up to `limit`** (the guest's time, in its own cycles) on a host of type `H`, or until a call into Rust asks the
+    /// scheduler to look. It goes from unit to unit without returning, and uses the interpreter where there is none. **The result is the
+    /// same as the interpreter's for the same limit,** in every state and every call to the host. The module's docs say how it goes.
+    pub fn run<H: ?Sized>(&mut self, state: &mut F::State, host: &mut H, limit: u64) -> RunEnd
+    where
+        F: OnHost<H>,
+    {
         self.counts.runs += 1;
         let began = F::now(state);
-        let end = self.dispatch(state, host, limit);
+        // The table of calls for this host: one that was made before, or a new one. It is taken out while it runs.
+        let at = match self.tables.iter().position(|table| crate::calls::are_slots::<F, H>(table)) {
+            Some(at) => at,
+            None => {
+                self.tables.push(crate::calls::slots::<F, H>());
+                self.tables.len() - 1
+            }
+        };
+        let slots = std::mem::take(&mut self.tables[at]);
+        let end = self.dispatch(state, host, &slots, limit);
+        self.tables[at] = slots;
         self.counts.run_cycles.add(F::now(state).saturating_sub(began));
         end
     }
 
     /// The loop of [`Jit::run`].
-    fn dispatch(&mut self, state: &mut F::State, host: &mut F::Host, mut limit: u64) -> RunEnd {
+    #[allow(clippy::too_many_lines)]
+    fn dispatch<H: ?Sized>(
+        &mut self,
+        state: &mut F::State,
+        host: &mut H,
+        slots: &[Slot],
+        mut limit: u64,
+    ) -> RunEnd
+    where
+        F: OnHost<H>,
+    {
+        // A key where a unit was entered again after a recheck, until cycles are spent
+        let mut rechecked = None;
         loop {
             let now = F::now(state);
             if now >= limit {
@@ -209,7 +301,7 @@ impl<F: FrontEnd> Jit<F> {
                     }
                     continue;
                 }
-                Looked::Unknown => match self.resolve(key, state, host) {
+                Looked::Unknown => match self.resolve(key, state) {
                     Ok(Some(found)) => found,
                     Ok(None) => {
                         self.counts.not_compiled += 1;
@@ -231,11 +323,18 @@ impl<F: FrontEnd> Jit<F> {
             let before = (self.check == Check::Lockstep).then(|| state.clone());
             let left = i64::try_from(limit - now).unwrap_or(i64::MAX);
             let (exit, moved) =
-                self.engine.enter_moved(unit, entry, state, host, self.front.calls(), left);
+                self.engine.enter_with::<F, H>(unit, entry, state, host, slots, left);
+            F::place(state, exit.next);
             F::spend(state, exit.cycles);
             self.counts.compiled_cycles += exit.cycles;
             self.counts.stops[exit.stop as usize] += 1;
+            if exit.note != 0 {
+                self.front.noted(exit.stop, exit.note);
+            }
             limit = limit.saturating_sub(moved);
+            if exit.cycles > 0 {
+                rechecked = None;
+            }
             if let Some(before) = before {
                 self.counts.compared += 1;
                 if let Err(why) = self.front.compare(&before, state, host, exit.cycles) {
@@ -246,6 +345,11 @@ impl<F: FrontEnd> Jit<F> {
                 Stop::Leave => {}
                 Stop::Contact => return RunEnd::Contact,
                 Stop::Limit => return self.finish(state, host, limit),
+                Stop::Changed
+                    if rechecked != Some(exit.next) && self.recheck(id, exit.next, state) =>
+                {
+                    rechecked = Some(exit.next);
+                }
                 Stop::Fallback | Stop::Changed => {
                     if exit.stop == Stop::Changed {
                         // Not entered there again until its words are found again; this step goes on at once
@@ -263,9 +367,25 @@ impl<F: FrontEnd> Jit<F> {
         }
     }
 
-    /// **One step of the interpreter,** counted, and the limit after it ([`FrontEnd::after_step`]).
+    /// **After a [`Stop::Changed`] at `key` of unit `id`:** whether the front end found its words again ([`FrontEnd::recheck`]) and the
+    /// unit has an entry there; then the key enters it.
+    fn recheck(&mut self, id: UnitId, key: u64, state: &mut F::State) -> bool {
+        let Some((source, _, keys)) = self.cache.units.get(id.0 as usize) else { return false };
+        let Some(entry) = keys.iter().position(|&other| other == key) else { return false };
+        if !self.front.recheck(state, key, source) {
+            return false;
+        }
+        self.counts.rechecked += 1;
+        self.directory.set(key, id, u32::try_from(entry).unwrap_or(u32::MAX));
+        true
+    }
+
+    /// **One step of the interpreter,** counted, and the limit after it ([`OnHost::after_step`]).
     #[inline]
-    fn step(&mut self, state: &mut F::State, host: &mut F::Host, limit: u64) -> Option<u64> {
+    fn step<H: ?Sized>(&mut self, state: &mut F::State, host: &mut H, limit: u64) -> Option<u64>
+    where
+        F: OnHost<H>,
+    {
         let before = F::now(state);
         self.front.interpret(state, host);
         self.counts.interpreted_cycles += F::now(state).saturating_sub(before);
@@ -273,7 +393,10 @@ impl<F: FrontEnd> Jit<F> {
     }
 
     /// After a unit stopped with [`Stop::Limit`]: the interpreter runs the rest up to the limit, if the unit stopped before it.
-    fn finish(&mut self, state: &mut F::State, host: &mut F::Host, mut limit: u64) -> RunEnd {
+    fn finish<H: ?Sized>(&mut self, state: &mut F::State, host: &mut H, mut limit: u64) -> RunEnd
+    where
+        F: OnHost<H>,
+    {
         while F::now(state) < limit {
             self.counts.limit_steps += 1;
             match self.step(state, host, limit) {
@@ -286,40 +409,59 @@ impl<F: FrontEnd> Jit<F> {
 
     /// **What enters at a key that the directory does not know,** or that it asks about again: the unit of its source, found by its words or
     /// compiled. `None`: the interpreter runs it, and the directory says so.
-    fn resolve(
-        &mut self,
-        key: u64,
-        state: &F::State,
-        host: &F::Host,
-    ) -> Result<Option<(UnitId, u32)>, Error> {
-        let Some(source) = self.front.source(state, host, key) else {
+    fn resolve(&mut self, key: u64, state: &mut F::State) -> Result<Option<(UnitId, u32)>, Error> {
+        let Some(source) = self.front.source(state, key) else {
             self.directory.interpret(key);
             return Ok(None);
         };
-        let mut keys = Vec::new();
-        if let Some(id) = self.cache.find(&source) {
+        // A unit of these words with an entry here, or the keys of those that have other entries: a new piece goes beside them
+        let mut known = Vec::new();
+        for id in self.cache.all(&source).collect::<Vec<_>>() {
             let unit_keys = &self.cache.units[id.0 as usize].2;
             if let Some(entry) = unit_keys.iter().position(|&other| other == key) {
                 self.counts.found_again += 1;
+                self.learn(id);
                 return Ok(Some(self.enters(key, id, entry)));
             }
-            // A unit of the same words without this entry: a new one has its entries and this one's
-            keys.clone_from(unit_keys);
+            merge(&mut known, unit_keys.iter().copied());
         }
         if !self.compile_in_play {
             self.directory.interpret(key);
             return Ok(None);
         }
-        merge(&mut keys, self.front.entries(&source, key));
+        let mut keys = Vec::new();
+        let entries = if known.is_empty() {
+            self.front.entries(&source, key)
+        } else {
+            self.front.entries_beside(&source, key, &known)
+        };
+        merge(&mut keys, entries);
         let Some(entry) = keys.iter().position(|&other| other == key) else {
             self.directory.interpret(key);
             return Err(Error::FrontEnd(format!("the entries for key {key:#x} do not have it")));
         };
-        match self.compile(source, keys, false) {
-            Ok(id) => Ok(Some(self.enters(key, id, entry))),
+        if !known.is_empty() {
+            self.counts.pieces += 1;
+        }
+        match self.compile(source, keys, &known, false) {
+            Ok(id) => {
+                self.learn(id);
+                Ok(Some(self.enters(key, id, entry)))
+            }
             Err(error) => {
                 self.directory.interpret(key);
                 Err(error)
+            }
+        }
+    }
+
+    /// **The directory learns the unit's entries** at the keys that it does not know, or that the interpreter runs: they are entered there
+    /// without asking the front end for their sources, as each entry checks its words.
+    fn learn(&mut self, id: UnitId) {
+        let Some((_, _, keys)) = self.cache.units.get(id.0 as usize) else { return };
+        for (entry, &key) in keys.iter().enumerate() {
+            if self.directory.find(key).is_none() {
+                self.directory.set(key, id, u32::try_from(entry).unwrap_or(u32::MAX));
             }
         }
     }
@@ -337,14 +479,24 @@ impl<F: FrontEnd> Jit<F> {
     }
 
     /// **Compiles a unit** with these entries, and keeps it by its source.
-    fn compile(&mut self, source: Source, keys: Vec<u64>, at_start: bool) -> Result<UnitId, Error> {
+    fn compile(
+        &mut self,
+        source: Source,
+        keys: Vec<u64>,
+        known: &[u64],
+        at_start: bool,
+    ) -> Result<UnitId, Error> {
         // The host's clock, only for the counters (see the crate's docs)
         let began = std::time::Instant::now();
         let entries =
             u32::try_from(keys.len()).map_err(|_| Error::FrontEnd("too many entries".into()))?;
         let front = &mut self.front;
         let unit = self.engine.compile::<F>(entries, self.check == Check::Lockstep, |emit| {
-            front.build(&source, &keys, emit)
+            if known.is_empty() {
+                front.build(&source, &keys, emit)
+            } else {
+                front.build_beside(&source, &keys, known, emit)
+            }
         })?;
         self.counts.compile_nanos += u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if at_start {
@@ -382,7 +534,7 @@ impl<F: FrontEnd> Jit<F> {
                 {
                     id
                 }
-                _ => self.compile(source.clone(), entries, true)?,
+                _ => self.compile(source.clone(), entries, &[], true)?,
             };
             let hot_keys = &mut self.hot[id.0 as usize];
             for &key in keys {

@@ -56,7 +56,9 @@ fn one_filled_rectangle_is_in_memory_after_finish_and_nothing_else_changed() {
         // From pixel 4 up to and with 11, on lines 2 up to and with 5.
         list.fill_rectangle(4 * 4, 2 * 4, 11 * 4, 5 * 4).sync_full();
         rdp.commands(&list.words, &mut memory).unwrap();
-        assert_eq!(rdp.pending_writes(), [0x2000..0x2400], "{name}");
+        // Lines 2 to 5, of 64 bytes each: the bytes, and not the page.
+        assert_eq!(rdp.pending_writes(), [0x2080..0x2180], "{name}");
+        assert!(rdp.pending().contains(&(0x2000..0x2400)), "{name}: {:x?}", rdp.pending());
         assert_eq!(memory.bytes(), before, "{name}: nothing is seen before finish");
         rdp.finish(&mut memory).unwrap();
         assert!(rdp.pending().is_empty() && rdp.pending_writes().is_empty());
@@ -120,6 +122,15 @@ fn run_at_scale(
                     .picture(&n64_rdp::ViRegisters(*registers), field, &mut memory, &mut rgba)
                     .unwrap();
                 assert_eq!(rgba.len(), picture.width as usize * picture.height as usize * 4);
+                // Only what the VI shows, inside of the whole picture, and every dot has alpha 255.
+                let [x, y] = picture.at;
+                assert!(
+                    x + picture.width <= picture.whole[0] && y + picture.height <= picture.whole[1]
+                );
+                assert!(
+                    rgba.as_chunks::<4>().0.iter().all(|dot| dot[3] == 255),
+                    "a dot is not opaque"
+                );
                 sums.push(checksum(&rgba));
                 if scale > 1 {
                     let registers = n64_rdp::ViRegisters(*registers);
@@ -544,19 +555,24 @@ fn run_seed(
                 }
                 rdp.finish(&mut memory).unwrap_or_else(|e| failed(&what, &e));
                 let clock = std::time::Instant::now();
-                for page in (0..seed.size)
-                    .step_by(n64_rdp::PAGE as usize)
-                    .filter(|page| !inside(&writes, *page))
-                {
-                    let (at, length) = (page as usize, n64_rdp::PAGE as usize);
+                // Nothing outside of what `pending_writes` named changed: with `copy_all`, whole pages come back, so a byte that commands
+                // wrote outside of it shows here.
+                let mut outside = Vec::new();
+                let mut at = 0;
+                for write in &writes {
+                    outside.push(at..write.start);
+                    at = write.end;
+                }
+                outside.push(at..seed.size);
+                for part in outside.into_iter().filter(|part| !part.is_empty()) {
+                    let (at, end) = (part.start as usize, part.end as usize);
                     assert!(
-                        memory.bytes()[at..at + length] == before.0[at..at + length],
-                        "{what}: page {page:#x} changed"
+                        memory.bytes()[at..end] == before.0[at..end],
+                        "{what}: bytes in {part:#x?} changed"
                     );
-                    let (at, length) = (at / 8, length / 8);
                     assert!(
-                        memory.ninth()[at..at + length] == before.1[at..at + length],
-                        "{what}: ninth bits of {page:#x} changed"
+                        memory.ninth()[at / 8..end / 8] == before.1[at / 8..end / 8],
+                        "{what}: ninth bits in {part:#x?} changed"
                     );
                 }
                 drawn += before.0.iter().zip(memory.bytes()).filter(|(a, b)| a != b).count();
@@ -1339,5 +1355,74 @@ fn a_picture_needs_no_finish_and_one_taken_later_is_the_one_that_was_started() {
         }
         assert!(pending > 0, "{name}: no picture was made while commands were pending");
         println!("{name}: {pending} pictures while commands were pending");
+    }
+}
+
+/// Two fills into images on one page, with the console's writes next to the first image on that page in between, by one of three rules:
+/// `finish` before each write (0), only where [`Rdp::pending_writes`] is (1), or the same with all of RDRAM copied there and back (2). Gives
+/// RDRAM and its ninth bits at the end, and how many writes needed no `finish`.
+fn next_to_an_image(gpu: &Gpu, rule: u32) -> (Vec<u8>, Vec<u8>, usize) {
+    let (mut rdp, mut memory) = Rdp::new(gpu, 0x40_0000).unwrap();
+    rdp.copy_all(rule == 2);
+    for (i, byte) in memory.write(0..0x1_0000).iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(7);
+    }
+    let fill = |address: u32, width: u64, top: u64, lines: u64, value: u32| {
+        let mut list = List::default();
+        list.color_image(0, 2, width, address).scissor(0, 0, width * 4, lines * 4, 0, 0);
+        list.modes(&Modes { cycle: 3, ..Modes::default() }).fill_color(value);
+        list.fill_rectangle(0, top * 4, (width - 1) * 4, (lines - 1) * 4).sync_full();
+        list.words
+    };
+    let mut alone = 0;
+    let mut write =
+        |rdp: &mut Rdp, memory: &mut n64_rdp::Rdram, at: u32, length: u32, ninth: bool| {
+            let range = at..at + length;
+            let touches =
+                rdp.pending_writes().iter().any(|w| w.start < range.end && range.start < w.end);
+            if rule == 0 || touches {
+                rdp.finish(memory).unwrap();
+            } else {
+                alone += 1;
+            }
+            for (i, byte) in memory.write(range.clone()).iter_mut().enumerate() {
+                *byte = 0xC0 ^ i as u8;
+            }
+            if ninth {
+                memory.write_ninth(at / 8..(at + length) / 8).fill(0xA5);
+            }
+        };
+    // 32 by 6 at 2000, so up to 2180, and 16 by 2 at 2300, both on the page from 2000 to 23FF. Then lines 4 to 7 of an image at 3000:
+    // above them is the console's.
+    rdp.commands(&fill(0x2000, 32, 0, 6, 0x1111_2222), &mut memory).unwrap();
+    write(&mut rdp, &mut memory, 0x2200, 0x40, true);
+    write(&mut rdp, &mut memory, 0x2180, 0x8, false);
+    rdp.commands(&fill(0x2300, 16, 0, 2, 0x3333_4444), &mut memory).unwrap();
+    write(&mut rdp, &mut memory, 0x2240, 0x40, true);
+    write(&mut rdp, &mut memory, 0x2340, 0x10, false);
+    rdp.commands(&fill(0x3000, 32, 4, 8, 0x5555_6666), &mut memory).unwrap();
+    write(&mut rdp, &mut memory, 0x3000, 0x100, true);
+    rdp.finish(&mut memory).unwrap();
+    (memory.bytes().to_vec(), memory.ninth().to_vec(), alone)
+}
+
+#[test]
+fn the_console_writes_next_to_an_image_on_its_page_without_finish_and_both_stay() {
+    for (name, _, gpu) in gpus() {
+        let (bytes, ninth, alone) = next_to_an_image(&gpu, 0);
+        assert_eq!(alone, 0);
+        for rule in [1, 2] {
+            let (other_bytes, other_ninth, alone) = next_to_an_image(&gpu, rule);
+            assert_eq!(alone, 5, "{name}, rule {rule}: a write next to an image waited");
+            assert!(other_bytes == bytes, "{name}, rule {rule}: other bytes");
+            assert!(other_ninth == ninth, "{name}, rule {rule}: other ninth bits");
+        }
+        // Both fills are there, and so are the console's writes
+        assert_eq!(bytes[0x2000..0x2004], [0x11, 0x11, 0x22, 0x22], "{name}");
+        assert_eq!(bytes[0x2300..0x2304], [0x33, 0x33, 0x44, 0x44], "{name}");
+        assert_eq!(bytes[0x2200..0x2202], [0xC0, 0xC1], "{name}");
+        assert_eq!(bytes[0x2180], 0xC0, "{name}");
+        assert_eq!(bytes[0x3000..0x3002], [0xC0, 0xC1], "{name}");
+        assert_eq!(bytes[0x3000 + 4 * 64..][..4], [0x55, 0x55, 0x66, 0x66], "{name}");
     }
 }

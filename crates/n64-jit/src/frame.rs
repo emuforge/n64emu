@@ -18,7 +18,7 @@ pub enum Stop {
     /// **The rest of the console has to be seen:** a call into Rust changed something that the scheduler has to act on, such as an
     /// interrupt or a stop that moved before now. `next` is where to go on. [`Jit::run`](crate::Jit::run) returns.
     Contact = 2,
-    /// The instruction at `next` is not compiled: the interpreter does one step ([`FrontEnd::interpret`](crate::FrontEnd::interpret)),
+    /// The instruction at `next` is not compiled: the interpreter does one step ([`OnHost::interpret`](crate::OnHost::interpret)),
     /// and the run goes on. Each one is counted ([`Counts::fallbacks`](crate::Counts::fallbacks)); they should be rare.
     Fallback = 3,
     /// The words that the unit was made from are not those at `next` any more (code that changed itself, a DMA or a cache fill with other
@@ -41,26 +41,33 @@ impl Stop {
     }
 }
 
-/// What a unit's function did: why it stopped, where to go on, and how many guest cycles it spent.
+/// What a unit's function did: why it stopped, where to go on, how many guest cycles it spent, and the front end's note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exit {
     /// Why.
     pub stop: Stop,
     /// The key of where the run goes on ([`FrontEnd::key`](crate::FrontEnd::key) has its form).
     pub next: u64,
-    /// The guest's cycles that it spent, which the front end adds to the state's time.
+    /// The guest's cycles that it spent, which the front end adds to the state's time: those of the blocks that ended, and what was
+    /// spent in the middle of one ([`Emit::spend`](crate::Emit::spend), [`Call::spend`](crate::Call::spend)).
     pub cycles: u64,
+    /// **What the unit noted for the front end's counters** ([`Emit::note`](crate::Emit::note)), such as why it left: 0 when it noted
+    /// nothing. The dispatcher gives it to [`FrontEnd::noted`](crate::FrontEnd::noted). It means nothing to this crate.
+    pub note: u32,
 }
 
 /// One of the console's memories, as compiled code sees it: where it starts, and the mask for an index into it, so that **no index
 /// reaches outside it.** Its size is a power of two: `mask + 1` bytes.
+///
+/// **Only this crate's constructors make one** ([`RawRegion::of`] and the like, from a slice that is borrowed for as long as the unit runs),
+/// so that a front end cannot give compiled code memory that it does not own: its fields are private.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct RawRegion {
     /// Where its first byte is.
-    pub base: *mut u8,
+    pub(crate) base: *mut u8,
     /// Its size less one. An access of `n` bytes at `index` uses `index & (mask & !(n - 1))`, so it is aligned and inside.
-    pub mask: u64,
+    pub(crate) mask: u64,
 }
 
 impl RawRegion {
@@ -71,10 +78,31 @@ impl RawRegion {
         Self { base: std::ptr::null_mut(), mask: 0 }
     }
 
-    /// A region of this slice, whose length has to be a power of two. `None` when it is not.
+    /// A region of these bytes, whose length has to be a power of two. `None` when it is not.
     pub fn of(memory: &mut [u8]) -> Option<Self> {
         let size = memory.len();
         size.is_power_of_two().then(|| Self { base: memory.as_mut_ptr(), mask: size as u64 - 1 })
+    }
+
+    /// **A region of these words,** as bytes in the host's order (little-endian): word `n` is at byte `4 * n`. The number of words has to
+    /// be a power of two. For memories that are kept as words, such as the processor's caches.
+    pub fn of_words(memory: &mut [u32]) -> Option<Self> {
+        let size = memory.len().checked_mul(4)?;
+        size.is_power_of_two()
+            .then(|| Self { base: memory.as_mut_ptr().cast(), mask: size as u64 - 1 })
+    }
+
+    /// The same for doublewords: doubleword `n` is at byte `8 * n`.
+    pub fn of_doublewords(memory: &mut [u64]) -> Option<Self> {
+        let size = memory.len().checked_mul(8)?;
+        size.is_power_of_two()
+            .then(|| Self { base: memory.as_mut_ptr().cast(), mask: size as u64 - 1 })
+    }
+
+    /// Its size in bytes, 0 for [`RawRegion::none`].
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        if self.base.is_null() { 0 } else { self.mask + 1 }
     }
 }
 
@@ -87,7 +115,7 @@ pub const REGIONS: usize = 4;
 pub struct RawFrame {
     /// The guest state, of the front end's type.
     pub(crate) state: *mut u8,
-    /// The rest of the console, of the front end's type.
+    /// The rest of the console: a pointer to a `&mut H` of the host's type `H`, which can be unsized.
     pub(crate) host: *mut u8,
     /// The table of calls into Rust: one [`Slot`] for each.
     pub(crate) calls: *const Slot,
@@ -103,13 +131,15 @@ pub struct RawFrame {
     pub(crate) moved: i64,
     /// Not 0 when a call into Rust asked the run to stop after it ([`Call::stop_now`](crate::Call::stop_now)).
     pub(crate) contact: u32,
+    /// The unit's note ([`Exit::note`]), 0 at the entry.
+    pub(crate) note: u32,
     /// The memories, made again after each call into Rust, as such a call may have moved them.
     pub(crate) regions: [RawRegion; REGIONS],
 }
 
 /// One entry of the table of calls: the function that compiled code calls, and the safe Rust function that it calls in turn.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Slot {
     /// `extern "C" fn(frame: *mut RawFrame, slot: *const Slot, a: u64, b: u64) -> u64`, made for the front end's types.
     pub(crate) trampoline: *const u8,
@@ -127,6 +157,7 @@ pub(crate) mod offset {
     pub(crate) const LEFT: i32 = offset_of!(RawFrame, left) as i32;
     pub(crate) const NEXT: i32 = offset_of!(RawFrame, next) as i32;
     pub(crate) const CONTACT: i32 = offset_of!(RawFrame, contact) as i32;
+    pub(crate) const NOTE: i32 = offset_of!(RawFrame, note) as i32;
     pub(crate) const REGIONS: i32 = offset_of!(RawFrame, regions) as i32;
     pub(crate) const REGION_SIZE: i32 = size_of::<RawRegion>() as i32;
     pub(crate) const REGION_BASE: i32 = offset_of!(RawRegion, base) as i32;

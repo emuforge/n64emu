@@ -284,6 +284,10 @@ impl parts::Rdp for RealRdp {
         self.rdp.waits().all().iter().map(|(name, wait)| (*name, wait.count, wait.nanos)).collect()
     }
 
+    fn host_times(&self) -> Vec<(&'static str, u64, u64)> {
+        self.rdp.host_times()
+    }
+
     fn waited_nanos(&self) -> u64 {
         self.rdp.waits().nanos()
     }
@@ -302,12 +306,12 @@ impl parts::Rdp for RealRdp {
 }
 
 /// The core's picture for `n64-rdp`'s.
-fn picture(n64_rdp::Picture { width, height, field }: n64_rdp::Picture) -> Picture {
+fn picture(n64_rdp::Picture { width, height, field, whole, at }: n64_rdp::Picture) -> Picture {
     let field = field.map(|field| match field {
         n64_rdp::Parity::Even => Parity::Even,
         n64_rdp::Parity::Odd => Parity::Odd,
     });
-    Picture { width, height, field }
+    Picture { width, height, field, whole, at }
 }
 
 /// **The bit order of the ninth bits, in one place.** `n64-rdp` keeps one bit for each byte of RDRAM, eight in a byte, and bit 7 is the first

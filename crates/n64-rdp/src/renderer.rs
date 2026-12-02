@@ -55,7 +55,7 @@ use crate::batch::{
 };
 use crate::compile::{self, Compiler, Shader};
 use crate::memory::{PAGE, Rdram, pack_ninth, unpack_ninth};
-use crate::vulkan::{Buffer, Groups, Part, Pipeline, Recorder, Submitted};
+use crate::vulkan::{Buffer, Groups, Part, Pipeline, Recorder, Spare, Submitted};
 use crate::{Error, Gpu};
 
 /// The blender's divider, as a table from paraLLEl-RDP (its `luts.hpp`): 16 divisors with 2,048 dividends each.
@@ -71,6 +71,76 @@ const DATA: usize = 0x8_0000;
 /// After so many batches, or so many primitives, the GPU gets them. Nothing here depends on time.
 const MOST_BATCHES: usize = 8;
 const MOST_PRIMITIVES: usize = 256;
+/// **For developers:** what the host does for the RDP, for [`Profile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// Taking commands and putting them into batches.
+    Commands,
+    /// Recording a batch's work for the GPU.
+    Record,
+    /// Finding and copying what the console changed, for the GPU.
+    Upload,
+    /// Giving the GPU what was recorded.
+    Submit,
+    /// Asking the GPU which submissions are done, and letting go of them.
+    Reclaim,
+    /// Waiting for the GPU.
+    Wait,
+    /// Copying what the GPU wrote back to RDRAM.
+    Finish,
+    /// Recording a picture.
+    Picture,
+    /// Copying a picture out.
+    Take,
+}
+
+impl Work {
+    pub(crate) const ALL: [(Work, &'static str); 9] = [
+        (Work::Commands, "commands"),
+        (Work::Record, "record"),
+        (Work::Upload, "upload"),
+        (Work::Submit, "submit"),
+        (Work::Reclaim, "reclaim"),
+        (Work::Wait, "wait"),
+        (Work::Finish, "finish"),
+        (Work::Picture, "picture"),
+        (Work::Take, "take"),
+    ];
+}
+
+/// **For developers:** the host's time in each [`Work`], each without the parts inside of it, while it is on. It uses the host's clock and
+/// changes no result.
+#[derive(Debug, Default)]
+pub(crate) struct Profile {
+    pub(crate) on: bool,
+    /// When each part that is going on began, and the time of the parts inside of it.
+    stack: Vec<(std::time::Instant, u64)>,
+    /// Calls and nanoseconds of each part.
+    pub(crate) parts: [(u64, u64); Work::ALL.len()],
+}
+
+impl Profile {
+    pub(crate) fn enter(&mut self) {
+        if self.on {
+            self.stack.push((std::time::Instant::now(), 0));
+        }
+    }
+
+    pub(crate) fn exit(&mut self, part: Work) {
+        if !self.on {
+            return;
+        }
+        let Some((began, inside)) = self.stack.pop() else { return };
+        let all = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let entry = &mut self.parts[part as usize];
+        entry.0 += 1;
+        entry.1 += all.saturating_sub(inside);
+        if let Some(outer) = self.stack.last_mut() {
+            outer.1 += all;
+        }
+    }
+}
+
 /// **For developers:** why this process waits for the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Why {
@@ -79,6 +149,9 @@ pub(crate) enum Why {
     State,
     Full,
 }
+
+/// How many finished submissions' objects are kept for the next ones.
+const MOST_SPARE: usize = 4;
 
 /// How many submissions the GPU can be behind before the next one waits for the first.
 const MOST_SUBMITTED: usize = 16;
@@ -99,8 +172,47 @@ pub(crate) fn bytes(words: &[u32]) -> Vec<u8> {
 #[derive(Default)]
 pub(crate) struct Upload {
     bytes: Vec<u8>,
-    pages: Vec<(usize, usize)>,
-    ninth: Vec<(usize, usize)>,
+    /// Where in `bytes`, whether it goes to the ninth bits or else to RDRAM, where in that buffer, and how many bytes.
+    copies: Vec<(usize, bool, usize, usize)>,
+}
+
+impl Upload {
+    /// Adds a copy, to the last one when it goes on from there.
+    fn add(&mut self, from: usize, hidden: bool, to: usize, length: usize) {
+        if let Some(last) = self.copies.last_mut()
+            && last.1 == hidden
+            && last.0 + last.3 == from
+            && last.2 + last.3 == to
+        {
+            last.3 += length;
+        } else if length > 0 {
+            self.copies.push((from, hidden, to, length));
+        }
+    }
+}
+
+/// The parts of a page (as offsets in it) that are inside of `ranges`, or with `inside` false those outside of them. `ranges` are in order and
+/// apart, in bytes of RDRAM.
+pub(crate) fn parts_of_page(page: usize, ranges: &[Range<u32>], inside: bool) -> Vec<Range<usize>> {
+    let (start, end) = (page * PAGE_BYTES, (page + 1) * PAGE_BYTES);
+    let mut out = Vec::new();
+    let mut at = start;
+    for range in ranges {
+        let (first, last) = ((range.start as usize).max(start), (range.end as usize).min(end));
+        if first >= last {
+            continue;
+        }
+        if inside {
+            out.push(first - start..last - start);
+        } else if at < first {
+            out.push(at - start..first - start);
+        }
+        at = last;
+    }
+    if !inside && at < end {
+        out.push(at - start..end - start);
+    }
+    out
 }
 
 /// Puts page numbers that follow each other together: first page, and how many.
@@ -258,9 +370,12 @@ pub(crate) struct Renderer {
     batches: usize,
     primitives: usize,
     submitted: Vec<Submitted>,
+    /// The objects of finished submissions, emptied, for the next recorders.
+    spare: Vec<Spare>,
     /// **For developers:** why this process waited for the GPU, and whether the host's time is measured. No result depends on them.
     pub(crate) waits: crate::Waits,
     pub(crate) time_waits: bool,
+    pub(crate) profile: Profile,
     /// The upscaled copy, when there is one.
     pub(crate) upscaled: Option<Upscaled>,
     /// For tests: copies all of RDRAM each time, and not only what is needed.
@@ -313,8 +428,10 @@ impl Renderer {
             batches: 0,
             primitives: 0,
             submitted: Vec::new(),
+            spare: Vec::new(),
             waits: crate::Waits::default(),
             time_waits: false,
+            profile: Profile::default(),
             upscaled: None,
             copy_all: false,
             poison: None,
@@ -466,38 +583,88 @@ impl Renderer {
     }
 
     pub(crate) fn recorder(&mut self) -> Result<Recorder, Error> {
-        match self.recorder.take() {
-            Some(recorder) => Ok(recorder),
-            None => Recorder::new(&self.gpu),
+        match (self.recorder.take(), self.spare.pop()) {
+            (Some(recorder), spare) => {
+                self.spare.extend(spare);
+                Ok(recorder)
+            }
+            (None, Some(spare)) => Recorder::again(spare),
+            (None, None) => Recorder::new(&self.gpu),
         }
     }
 
-    /// Takes what the console changed on these pages. `ninth` are the pages whose ninth bits are needed.
-    pub(crate) fn changed(&self, memory: &mut Rdram, needed: &[usize], ninth: &[usize]) -> Upload {
+    /// Keeps the objects of a finished submission for the next recorder, a few at most.
+    fn keep_spare(&mut self, spare: Option<Spare>) {
+        if self.spare.len() < MOST_SPARE {
+            self.spare.extend(spare);
+        }
+    }
+
+    /// Takes what the console changed on these pages. `ninth` are the pages whose ninth bits are needed. **`written` are the bytes that
+    /// commands which the GPU has could write** (in order, apart, and whole 8 bytes): the GPU's copy is newer there, and the console's
+    /// is not copied over it. The console never writes there before a `finish`, so all that it changed is outside of them.
+    pub(crate) fn changed(
+        &mut self,
+        memory: &mut Rdram,
+        needed: &[usize],
+        ninth: &[usize],
+        written: &[Range<u32>],
+    ) -> Upload {
+        self.profile.enter();
+        let result = self.changed_untimed(memory, needed, ninth, written);
+        self.profile.exit(Work::Upload);
+        result
+    }
+
+    fn changed_untimed(
+        &self,
+        memory: &mut Rdram,
+        needed: &[usize],
+        ninth: &[usize],
+        written: &[Range<u32>],
+    ) -> Upload {
         let all: Vec<usize> = (0..(self.size / PAGE) as usize).collect();
         let (needed, ninth) = if self.copy_all { (&all[..], &all[..]) } else { (needed, ninth) };
-        let needed: Vec<usize> =
-            needed.iter().copied().filter(|page| memory.changed.take(*page)).collect();
-        let ninth: Vec<usize> =
-            ninth.iter().copied().filter(|page| memory.changed_ninth.take(*page)).collect();
-        let mut upload = Upload { pages: runs(&needed), ninth: runs(&ninth), ..Upload::default() };
-        for page in needed {
+        let mut upload = Upload::default();
+        for page in needed.iter().copied().filter(|page| memory.changed.take(*page)) {
             let start = upload.bytes.len();
             upload.bytes.resize(start + PAGE_BYTES, 0);
             swap_words(
                 &memory.bytes[page * PAGE_BYTES..][..PAGE_BYTES],
                 &mut upload.bytes[start..],
             );
+            for part in parts_of_page(page, written, false) {
+                upload.add(start + part.start, false, page * PAGE_BYTES + part.start, part.len());
+            }
         }
-        for page in ninth {
+        for page in ninth.iter().copied().filter(|page| memory.changed_ninth.take(*page)) {
+            let start = upload.bytes.len();
             let packed = &memory.ninth[page * PAGE_BYTES / 8..][..PAGE_BYTES / 8];
             upload.bytes.extend(packed.iter().flat_map(|byte| unpack_ninth(*byte)));
+            // Two bytes of RDRAM have one byte here.
+            for part in parts_of_page(page, written, false) {
+                let (from, length) = (part.start / 2, part.len() / 2);
+                upload.add(start + from, true, page * PAGE_PAIRS + from, length);
+            }
         }
         upload
     }
 
     /// Records the copies of `upload`, and then those of `data` to the start of the buffer for a batch.
     pub(crate) fn copy_up(
+        &mut self,
+        recorder: &mut Recorder,
+        upload: &Upload,
+        data: &[u8],
+        to: &Arc<Buffer>,
+    ) -> Result<(), Error> {
+        self.profile.enter();
+        let result = self.copy_up_untimed(recorder, upload, data, to);
+        self.profile.exit(Work::Upload);
+        result
+    }
+
+    fn copy_up_untimed(
         &mut self,
         recorder: &mut Recorder,
         upload: &Upload,
@@ -514,28 +681,38 @@ impl Renderer {
             first.copy_from_slice(&upload.bytes);
             second.copy_from_slice(data);
         })?;
-        let mut from = 0;
-        for (list, buffer, unit) in
-            [(&upload.pages, &self.rdram, PAGE_BYTES), (&upload.ninth, &self.hidden, PAGE_PAIRS)]
-        {
-            for (first, count) in list {
-                recorder.copy(&host, from, buffer, first * unit, count * unit)?;
-                from += count * unit;
-            }
+        for &(from, hidden, at, length) in &upload.copies {
+            let buffer = if hidden { &self.hidden } else { &self.rdram };
+            recorder.copy(&host, from, buffer, at, length)?;
         }
         if !data.is_empty() {
-            recorder.copy(&host, from, to, 0, data.len())?;
+            recorder.copy(&host, upload.bytes.len(), to, 0, data.len())?;
         }
         recorder.barrier();
         Ok(())
     }
 
-    /// Records a batch. `first` is the number of its first primitive since reset.
+    /// Records a batch. `first` is the number of its first primitive since reset. `written` are the bytes that the batches before it
+    /// could write, as [`Renderer::changed`] takes them.
     pub(crate) fn run(
         &mut self,
         batch: &Batch,
         first: u32,
         memory: &mut Rdram,
+        written: &[Range<u32>],
+    ) -> Result<(), Error> {
+        self.profile.enter();
+        let result = self.run_untimed(batch, first, memory, written);
+        self.profile.exit(Work::Record);
+        result
+    }
+
+    fn run_untimed(
+        &mut self,
+        batch: &Batch,
+        first: u32,
+        memory: &mut Rdram,
+        written: &[Range<u32>],
     ) -> Result<(), Error> {
         if batch.is_empty() {
             return Ok(());
@@ -551,7 +728,7 @@ impl Renderer {
         let drawn_pages = pages(&drawn, self.size);
         let image = drawn.clone();
         drawn.extend(batch.loads.iter().cloned());
-        let upload = self.changed(memory, &pages(&drawn, self.size), &drawn_pages);
+        let upload = self.changed(memory, &pages(&drawn, self.size), &drawn_pages, written);
 
         // All parts of the batch, one after the other. An empty one still gets some bytes, as each shader is given a range.
         let target = batch.target;
@@ -994,6 +1171,13 @@ impl Renderer {
 
     /// Gives the GPU what was recorded.
     pub(crate) fn submit(&mut self) -> Result<(), Error> {
+        self.profile.enter();
+        let result = self.submit_untimed();
+        self.profile.exit(Work::Submit);
+        result
+    }
+
+    fn submit_untimed(&mut self) -> Result<(), Error> {
         (self.batches, self.primitives) = (0, 0);
         if let Some(recorder) = self.recorder.take() {
             self.submitted.push(recorder.submit()?);
@@ -1004,6 +1188,13 @@ impl Renderer {
     /// Lets go of the submissions that the GPU is done with, from the first on, without waiting. When there are many, it waits for the
     /// first ones, so that the GPU is never more than [`MOST_SUBMITTED`] submissions behind and their buffers are used again.
     fn reclaim(&mut self) -> Result<(), Error> {
+        self.profile.enter();
+        let result = self.reclaim_untimed();
+        self.profile.exit(Work::Reclaim);
+        result
+    }
+
+    fn reclaim_untimed(&mut self) -> Result<(), Error> {
         let mut done = 0;
         let mut full = false;
         for (i, submitted) in self.submitted.iter().enumerate() {
@@ -1015,8 +1206,9 @@ impl Renderer {
             done = i + 1;
         }
         let began = self.began(full);
-        for submitted in self.submitted.drain(..done) {
-            submitted.wait()?;
+        let finished: Vec<Submitted> = self.submitted.drain(..done).collect();
+        for submitted in finished {
+            self.keep_spare(submitted.wait()?);
         }
         if full {
             self.waited(Why::Full, began);
@@ -1045,12 +1237,19 @@ impl Renderer {
 
     /// Waits for the submissions from the first on until none of them names `buffer`, and counts it when one was not done yet.
     pub(crate) fn wait_for(&mut self, buffer: &Arc<Buffer>, why: Why) -> Result<(), Error> {
+        self.profile.enter();
+        let result = self.wait_for_untimed(buffer, why);
+        self.profile.exit(Work::Wait);
+        result
+    }
+
+    fn wait_for_untimed(&mut self, buffer: &Arc<Buffer>, why: Why) -> Result<(), Error> {
         let began = self.began(true);
         let mut waited = false;
         while !buffer.is_free() && !self.submitted.is_empty() {
             let first = self.submitted.remove(0);
             waited |= !first.is_done()?;
-            first.wait()?;
+            self.keep_spare(first.wait()?);
         }
         if waited {
             self.waited(why, began);
@@ -1060,11 +1259,18 @@ impl Renderer {
 
     /// Waits for everything that was submitted, and counts why.
     pub(crate) fn wait(&mut self, why: Why) -> Result<(), Error> {
+        self.profile.enter();
+        let result = self.wait_untimed(why);
+        self.profile.exit(Work::Wait);
+        result
+    }
+
+    fn wait_untimed(&mut self, why: Why) -> Result<(), Error> {
         let submitted = std::mem::take(&mut self.submitted);
         let began = self.began(!submitted.is_empty());
         let any = !submitted.is_empty();
         for submitted in submitted {
-            submitted.wait()?;
+            self.keep_spare(submitted.wait()?);
         }
         if any {
             self.waited(why, began);
@@ -1072,8 +1278,27 @@ impl Renderer {
         Ok(())
     }
 
-    /// Runs everything, and copies these pages, with their ninth bits, to `memory`. Nothing in it changes if something fails.
-    pub(crate) fn finish(&mut self, written: &[usize], memory: &mut Rdram) -> Result<(), Error> {
+    /// Runs everything, and copies these pages, with their ninth bits, to `memory`: **only the bytes in `exact`** (in order, apart, whole 8
+    /// bytes), which are all that commands could write. The rest of a page is the console's, which can have changed it. With
+    /// [`Renderer::copy_all`], whole pages. Nothing in `memory` changes if something fails.
+    pub(crate) fn finish(
+        &mut self,
+        written: &[usize],
+        exact: &[Range<u32>],
+        memory: &mut Rdram,
+    ) -> Result<(), Error> {
+        self.profile.enter();
+        let result = self.finish_untimed(written, exact, memory);
+        self.profile.exit(Work::Finish);
+        result
+    }
+
+    fn finish_untimed(
+        &mut self,
+        written: &[usize],
+        exact: &[Range<u32>],
+        memory: &mut Rdram,
+    ) -> Result<(), Error> {
         let all: Vec<usize> = (0..(self.size / PAGE) as usize).collect();
         let written = if self.copy_all { &all[..] } else { written };
         if written.is_empty() {
@@ -1082,7 +1307,7 @@ impl Renderer {
         }
         if self.copy_all {
             // What the console changed and the GPU does not have yet would be lost.
-            let upload = self.changed(memory, &all, &all);
+            let upload = self.changed(memory, &all, &all, exact);
             let mut recorder = self.recorder()?;
             let buffer = self.data.clone();
             self.copy_up(&mut recorder, &upload, &[], &buffer)?;
@@ -1123,18 +1348,26 @@ impl Renderer {
                 "a batch had more to draw than there is room for, so its result is not known";
             return Err(Error { device_lost: false, message: message.into() });
         }
+        let copy_all = self.copy_all;
         host.with(0..pairs + written.len() * PAGE_PAIRS, |bytes| {
             let (words, hidden) = bytes.split_at(pairs);
             for (i, page) in written.iter().enumerate() {
-                swap_words(
-                    &words[i * PAGE_BYTES..][..PAGE_BYTES],
-                    &mut memory.bytes[page * PAGE_BYTES..][..PAGE_BYTES],
-                );
-                let packed = &mut memory.ninth[page * PAGE_BYTES / 8..][..PAGE_BYTES / 8];
-                for (packed, four) in
-                    packed.iter_mut().zip(hidden[i * PAGE_PAIRS..].as_chunks::<4>().0)
-                {
-                    *packed = pack_ninth(*four);
+                let parts = if copy_all {
+                    std::iter::once(0..PAGE_BYTES).collect()
+                } else {
+                    parts_of_page(*page, exact, true)
+                };
+                for part in parts {
+                    swap_words(
+                        &words[i * PAGE_BYTES + part.start..][..part.len()],
+                        &mut memory.bytes[page * PAGE_BYTES + part.start..][..part.len()],
+                    );
+                    let packed =
+                        &mut memory.ninth[(page * PAGE_BYTES + part.start) / 8..][..part.len() / 8];
+                    let pairs = &hidden[i * PAGE_PAIRS + part.start / 2..][..part.len() / 2];
+                    for (packed, four) in packed.iter_mut().zip(pairs.as_chunks::<4>().0) {
+                        *packed = pack_ninth(*four);
+                    }
                 }
             }
         })

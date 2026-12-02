@@ -42,7 +42,7 @@ pub enum Parity {
     Odd,
 }
 
-/// What [`Rdp::picture`] made. The default one has no pixels.
+/// What [`Rdp::picture`] made: **only the dots that the VI shows,** each with alpha 255, without a border. The default one has no pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Picture {
     /// Pixels in a row.
@@ -51,6 +51,12 @@ pub struct Picture {
     pub height: u32,
     /// The field, if the picture is interlaced. The console weaves the fields, and nothing here keeps the last one.
     pub field: Option<Parity>,
+    /// **The whole picture that a television shows, in the same dots,** of which this is a part: 640 by 240 (288 on PAL) for each field, times
+    /// the scale. It has the shape of the television's picture, 4:3, so a front end shows the dots at that shape. The rest of it is never
+    /// shown by the VI, and is not made.
+    pub whole: [u32; 2],
+    /// Where this picture is in the whole one: its first column and row.
+    pub at: [u32; 2],
 }
 
 /// **For developers:** how often this process waited for the GPU for one reason, and for how long. Only numbers, in no state.

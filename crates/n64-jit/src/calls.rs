@@ -1,26 +1,31 @@
 //! **Calls from compiled code into Rust,** for what a unit does not do itself: an access to the rest of the console, a cache miss, an
-//! instruction's rare case. The front end writes them as safe Rust functions ([`CallFn`]); this crate makes the `extern "C"` function that
-//! compiled code calls, which turns the frame's pointers back into references, calls it, and makes the regions again.
+//! instruction's rare case. The front end writes them as safe Rust functions ([`CallFn`]), by their numbers for each type of host that it
+//! runs on ([`OnHost::call`]); this crate makes the `extern "C"` function that compiled code calls, which turns the frame's pointers back into
+//! references, calls it, and makes the regions again.
+//!
+//! **A unit's code does not depend on the host:** it calls the `n`th entry of the frame's table, which [`Jit::run`](crate::Jit::run) fills
+//! for the host of that run. So every host's list has to have the same calls in the same order.
 //!
 //! A call is slow next to compiled code (an indirect call, and the regions made again), so a unit should call out only where the console
 //! has to be seen, and never for ordinary instructions.
 
 use crate::FrontEnd;
 use crate::frame::{RawFrame, Slot};
+use crate::jit::OnHost;
 
-/// A function that compiled code can call, with two arguments and a result. What they mean is the front end's.
-pub type CallFn<F> = for<'a> fn(&mut Call<'a, F>, u64, u64) -> u64;
+/// A function that compiled code can call, on a host of type `H`, with two arguments and a result. What they mean is the front end's.
+pub type CallFn<F, H> = for<'a> fn(&mut Call<'a, F, H>, u64, u64) -> u64;
 
 /// What a [`CallFn`] is given: the state, the rest of the console, and the time left before the limit.
-pub struct Call<'a, F: FrontEnd> {
+pub struct Call<'a, F: FrontEnd, H: ?Sized> {
     /// The guest state.
     pub state: &'a mut F::State,
     /// The rest of the console.
-    pub host: &'a mut F::Host,
+    pub host: &'a mut H,
     pub(crate) frame: &'a mut RawFrame,
 }
 
-impl<F: FrontEnd> Call<'_, F> {
+impl<F: FrontEnd, H: ?Sized> Call<'_, F, H> {
     /// The guest cycles that are left before the limit, after what the unit spent so far. It is current: a unit writes it before each call.
     #[must_use]
     pub fn left(&self) -> i64 {
@@ -40,7 +45,7 @@ impl<F: FrontEnd> Call<'_, F> {
     }
 
     /// The limit is now `cycles` from here, if that is earlier than it was: something that the scheduler has to see happens then. It
-    /// spends nothing.
+    /// spends nothing, and holds for the rest of the run of the dispatcher.
     pub fn stop_within(&mut self, cycles: u64) {
         let limit = i64::try_from(cycles).unwrap_or(i64::MAX);
         if limit < self.frame.left {
@@ -56,52 +61,30 @@ impl<F: FrontEnd> Call<'_, F> {
     }
 }
 
-/// A front end's table of calls. [`Emit::call`](crate::Emit::call) names one by its number in the table, in the order given here.
-pub struct Calls<F: FrontEnd> {
-    pub(crate) slots: Box<[Slot]>,
-    _front: std::marker::PhantomData<fn(F)>,
+/// **The table of calls for a host of type `H`:** what the frame points to while a unit runs on such a host.
+pub(crate) fn slots<F: OnHost<H>, H: ?Sized>() -> Box<[Slot]> {
+    (0..F::CALL_COUNT).map(|number| slot::<F, H>(F::call(number))).collect()
 }
 
-impl<F: FrontEnd> Calls<F> {
-    /// The table of these functions.
-    #[must_use]
-    pub fn new(functions: &[CallFn<F>]) -> Self {
-        let slots = functions
-            .iter()
-            .map(|&function| Slot {
-                trampoline: trampoline::<F> as *const u8,
-                function: function as *const u8,
-            })
-            .collect();
-        Self { slots, _front: std::marker::PhantomData }
-    }
-
-    /// How many there are.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    /// Whether there are none.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
+/// Whether a table is the one for a host of type `H`, entry by entry. Then it can be used for it, whatever host it was made for.
+pub(crate) fn are_slots<F: OnHost<H>, H: ?Sized>(slots: &[Slot]) -> bool {
+    slots.len() == F::CALL_COUNT
+        && slots.iter().enumerate().all(|(number, have)| *have == slot::<F, H>(F::call(number)))
 }
 
-impl<F: FrontEnd> std::fmt::Debug for Calls<F> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Calls").field("len", &self.slots.len()).finish()
-    }
+fn slot<F: OnHost<H>, H: ?Sized>(function: CallFn<F, H>) -> Slot {
+    Slot { trampoline: trampoline::<F, H> as *const u8, function: function as *const u8 }
 }
 
-/// What compiled code calls for a slot of a [`Calls<F>`].
+/// What compiled code calls for a slot of a table of [`slots`] for `F` and `H`.
 ///
 /// # Safety
-/// `frame` is the frame that [`Engine::enter`](crate::Engine::enter) made for a run with a front end of type `F`, with pointers from its
-/// `&mut F::State` and `&mut F::Host`, which it does not use while compiled code runs. Compiled code does not touch memory while this runs,
-/// so the references made here are the only ones. `slot` is one of that run's `Calls<F>`, whose `function` is a [`CallFn<F>`].
-unsafe extern "C" fn trampoline<F: FrontEnd>(
+/// `frame` is the frame that the engine made for a run with a front end of type `F` on a host of type `H`, with a pointer from its
+/// `&mut F::State` and one to a `&mut H` on its stack (a host can be unsized, so the frame points to the reference), which it does not use
+/// while compiled code runs. Compiled code does not touch memory while this runs, so
+/// the references made here are the only ones. `slot` is one of a table that [`slots`] made for `F` and `H` (or that [`are_slots`] found to
+/// be equal to one), whose `function` is a [`CallFn<F, H>`].
+unsafe extern "C" fn trampoline<F: OnHost<H>, H: ?Sized>(
     frame: *mut RawFrame,
     slot: *const Slot,
     a: u64,
@@ -109,12 +92,13 @@ unsafe extern "C" fn trampoline<F: FrontEnd>(
 ) -> u64 {
     // SAFETY: as above.
     let (frame, slot) = unsafe { (&mut *frame, &*slot) };
-    // SAFETY: `Calls::new` made `function` from a `CallFn<F>`, and this is only called through a `Calls<F>`'s slot.
-    let function: CallFn<F> = unsafe { std::mem::transmute::<*const u8, CallFn<F>>(slot.function) };
-    // SAFETY: as above: the frame's state and host are a `&mut F::State` and a `&mut F::Host` that nothing else uses now, and they are
-    // not inside the frame, which lives on `Engine::enter`'s stack.
-    let (state, host) =
-        unsafe { (&mut *frame.state.cast::<F::State>(), &mut *frame.host.cast::<F::Host>()) };
+    // SAFETY: `slot` made `function` from a `CallFn<F, H>`, and this trampoline is only in slots made for `F` and `H`.
+    let function: CallFn<F, H> =
+        unsafe { std::mem::transmute::<*const u8, CallFn<F, H>>(slot.function) };
+    // SAFETY: as above: the frame's state is a `&mut F::State` and its host points to a `&mut H` on the engine's stack, which nothing else
+    // uses now; neither is inside the frame.
+    let (state, host): (&mut F::State, &mut H) =
+        unsafe { (&mut *frame.state.cast::<F::State>(), &mut **frame.host.cast::<&mut H>()) };
     let result =
         function(&mut Call { state: &mut *state, host: &mut *host, frame: &mut *frame }, a, b);
     frame.regions = F::regions(state, host);

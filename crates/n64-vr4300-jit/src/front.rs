@@ -16,10 +16,9 @@
 //!   middle of a block, so [`FrontEnd::spend`] adds nothing.
 
 use std::collections::HashMap;
-use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use n64_jit::{Call, Calls, Emit, Error, FrontEnd, REGIONS, RawRegion, Source};
+use n64_jit::{Call, CallFn, Emit, Error, FrontEnd, OnHost, REGIONS, RawRegion, Source};
 use n64_vr4300::{Bus, NO_ANSWER, Size, Vr4300};
 
 use crate::build::{self, CALL_BRANCHED_BACK, Reason};
@@ -80,9 +79,9 @@ pub struct FrontCounts {
     pub not_owned: u64,
 }
 
-/// The front end, for a bus of type `B`.
-pub struct Front<B: Bus> {
-    calls: Calls<Self>,
+/// The front end, for buses of any type ([`OnHost`]).
+#[derive(Default)]
+pub struct Front {
     owners: Owners,
     pending: Vec<Pending>,
     /// The sources that were made, and for each key where one of their blocks starts, those that have it.
@@ -98,37 +97,18 @@ pub struct Front<B: Bus> {
     ended: bool,
     /// What it counted.
     pub counts: FrontCounts,
-    _bus: PhantomData<fn(&mut B)>,
 }
 
-impl<B: Bus> std::fmt::Debug for Front<B> {
+impl std::fmt::Debug for Front {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Front").field("counts", &self.counts).finish_non_exhaustive()
-    }
-}
-
-impl<B: Bus> Default for Front<B> {
-    fn default() -> Self {
-        Self {
-            calls: Calls::new(&[branched_back::<B>, step::<B>]),
-            owners: Owners::default(),
-            pending: Vec::new(),
-            sources: Vec::new(),
-            known: HashMap::new(),
-            starts: HashMap::new(),
-            inside: std::collections::HashSet::new(),
-            until: u64::MAX,
-            ended: false,
-            counts: FrontCounts::default(),
-            _bus: PhantomData,
-        }
     }
 }
 
 /// **After a compiled branch back that was taken:** the interpreter's search for loops that wait, which can pass whole rounds of the loop.
 /// Their time is spent; the rest of the block (its delay slot) goes on only if it starts before the limit, which it always does as only
 /// rounds that end before it are passed.
-fn branched_back<B: Bus>(call: &mut Call<'_, Front<B>>, _: u64, _: u64) -> u64 {
+fn branched_back<B: Bus>(call: &mut Call<'_, Front, B>, _: u64, _: u64) -> u64 {
     debug_assert_eq!(CALL_BRANCHED_BACK, 0);
     let before = call.state.now();
     call.state.block_branched_back();
@@ -144,7 +124,7 @@ fn branched_back<B: Bus>(call: &mut Call<'_, Front<B>>, _: u64, _: u64) -> u64 {
 /// second (a branch's delay slot) only if the first left the processor at the start of the slot at `slot`, before its limit, as the
 /// interpreter's run would only go on then. Their time is spent. It gives where the processor is at the start of an instruction outside a
 /// delay slot, or [`build::NOT_AT_START`].
-fn step<B: Bus>(call: &mut Call<'_, Front<B>>, steps: u64, slot: u64) -> u64 {
+fn step<B: Bus>(call: &mut Call<'_, Front, B>, steps: u64, slot: u64) -> u64 {
     let before = call.state.now();
     call.state.block_step(call.host);
     let ok = steps < 2
@@ -189,7 +169,7 @@ const fn window_of(source: &Source) -> (u32, bool) {
     (source.address as u32 & !(WINDOW - 1), source.mode & 1 != 0)
 }
 
-impl<B: Bus> Front<B> {
+impl Front {
     /// Keeps a source, once, for the keys where its blocks start, with the lines that each block needs, and the keys inside its blocks.
     fn remember(&mut self, plan: &Unit, source: &Source) {
         if self.known.contains_key(source) {
@@ -213,10 +193,10 @@ impl<B: Bus> Front<B> {
     }
 }
 
-impl<B: Bus> FrontEnd for Front<B> {
+impl FrontEnd for Front {
     type State = Vr4300;
-    type Host = B;
     const REGIONS: usize = 4;
+    const CALL_COUNT: usize = 2;
     const NAME: [u8; 4] = NAME;
 
     fn key(state: &Vr4300) -> u64 {
@@ -230,18 +210,7 @@ impl<B: Bus> FrontEnd for Front<B> {
     /// Nothing: compiled code writes the time itself.
     fn spend(_: &mut Vr4300, _: u64) {}
 
-    fn regions(state: &mut Vr4300, _: &mut B) -> [RawRegion; REGIONS] {
-        let caches = state.caches();
-        let region = |(base, bytes): (*mut u8, usize)| RawRegion { base, mask: bytes as u64 - 1 };
-        let mut regions = [RawRegion::none(); REGIONS];
-        regions[build::DATA_WORDS.0 as usize] = region(caches.data_words);
-        regions[build::DATA_TAGS.0 as usize] = region(caches.data_tags);
-        regions[build::CODE_WORDS.0 as usize] = region(caches.code_words);
-        regions[build::CODE_TAGS.0 as usize] = region(caches.code_tags);
-        regions
-    }
-
-    fn source(&mut self, state: &Vr4300, _: &B, wanted: u64) -> Option<Source> {
+    fn source(&mut self, state: &mut Vr4300, wanted: u64) -> Option<Source> {
         if wanted == NOWHERE {
             return None;
         }
@@ -346,6 +315,28 @@ impl<B: Bus> FrontEnd for Front<B> {
             .collect();
         build::unit(emit, &plan, wide, &owners, &entries)
     }
+}
+
+impl<B: Bus> OnHost<B> for Front {
+    fn call(number: usize) -> CallFn<Self, B> {
+        match number as u32 {
+            CALL_BRANCHED_BACK => branched_back::<B>,
+            _ => step::<B>,
+        }
+    }
+
+    fn regions(state: &mut Vr4300, _: &mut B) -> [RawRegion; REGIONS] {
+        let caches = state.cache_arrays();
+        let mut regions = [RawRegion::none(); REGIONS];
+        let mut put = |at: n64_jit::RegionId, words: &mut [u32]| {
+            regions[at.0 as usize] = RawRegion::of_words(words).unwrap_or(RawRegion::none());
+        };
+        put(build::DATA_WORDS, caches.data_words);
+        put(build::DATA_TAGS, caches.data_tags);
+        put(build::CODE_WORDS, caches.code_words);
+        put(build::CODE_TAGS, caches.code_tags);
+        regions
+    }
 
     /// When the time has reached the processor's limit, it first looks at everything as the interpreter's run does
     /// ([`Vr4300::block_attend`]); if the processor has reached the end of its run then, the run of `n64-jit` ends after this
@@ -387,10 +378,6 @@ impl<B: Bus> FrontEnd for Front<B> {
             return;
         }
         state.block_step(host);
-    }
-
-    fn calls(&self) -> &Calls<Self> {
-        &self.calls
     }
 
     /// The run ends where the processor's does, which its step finds.

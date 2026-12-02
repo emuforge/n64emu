@@ -32,7 +32,7 @@ impl Weaver {
         frame: u64,
         rgba: &'a [u8],
     ) -> (&'a [u8], (u32, u32)) {
-        let Picture { width, height, field } = picture;
+        let Picture { width, height, field, .. } = picture;
         let row = width as usize * 4;
         let Some(field) = field.filter(|_| row > 0 && rgba.len() == row * height as usize) else {
             self.of = None;
@@ -65,7 +65,7 @@ mod tests {
 
     /// A field with one dot in each of its two rows.
     fn field(parity: Parity, rows: [u8; 2]) -> (Picture, Vec<u8>) {
-        let picture = Picture { width: 1, height: 2, field: Some(parity) };
+        let picture = Picture { width: 1, height: 2, field: Some(parity), ..Picture::default() };
         (picture, rows.iter().flat_map(|&row| [row; 4]).collect())
     }
 
@@ -93,10 +93,10 @@ mod tests {
     #[test]
     fn a_picture_that_is_not_interlaced_is_given_back() {
         let mut weaver = Weaver::default();
-        let picture = Picture { width: 1, height: 1, field: None };
+        let picture = Picture { width: 1, height: 1, field: None, ..Picture::default() };
         assert_eq!(weaver.weave(picture, 0, &[1, 2, 3, 4]), (&[1, 2, 3, 4][..], (1, 1)));
         // Neither does one whose size is wrong stop it
-        let wrong = Picture { width: 5, height: 5, field: Some(Parity::Odd) };
+        let wrong = Picture { width: 5, height: 5, field: Some(Parity::Odd), ..Picture::default() };
         assert_eq!(weaver.weave(wrong, 1, &[9]), (&[9][..], (5, 5)));
     }
 }

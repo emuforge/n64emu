@@ -144,6 +144,20 @@ pub struct LimitParts {
     pub used_at: u64,
 }
 
+/// **The caches' arrays, borrowed,** for a recompiler that gives them to compiled code as regions (`n64_jit::RawRegion::of_words`), which
+/// keep to their sizes by themselves. The same arrays as [`Caches`].
+#[derive(Debug)]
+pub struct CacheArrays<'a> {
+    /// The data cache's words, with the first byte of a word in its highest bits.
+    pub data_words: &'a mut [u32; 2048],
+    /// Its tags, with the physical address from bit 12 on, [`DATA_VALID`] and [`DATA_DIRTY`].
+    pub data_tags: &'a mut [u32; 512],
+    /// The instruction cache's words, line by line.
+    pub code_words: &'a mut [u32; 4096],
+    /// Its tags, with the physical address from bit 12 on and [`DATA_VALID`].
+    pub code_tags: &'a mut [u32; 512],
+}
+
 /// The caches' tag bits: a valid line, and a data line that was written to.
 pub const DATA_VALID: u32 = crate::cache::VALID;
 /// See [`DATA_VALID`].
@@ -262,6 +276,16 @@ impl Vr4300 {
     /// after this. It is no state, and changes nothing that the processor does.
     pub const fn take_exit_note(&mut self) -> u64 {
         std::mem::replace(&mut self.scratch.exit_note, 0)
+    }
+
+    /// The caches' arrays, borrowed.
+    pub fn cache_arrays(&mut self) -> CacheArrays<'_> {
+        CacheArrays {
+            data_words: &mut self.data.words,
+            data_tags: &mut self.data.tags,
+            code_words: &mut self.code.words,
+            code_tags: &mut self.code.tags,
+        }
     }
 
     /// Where the caches' arrays are.

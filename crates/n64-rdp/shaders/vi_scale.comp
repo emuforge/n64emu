@@ -1,4 +1,5 @@
-// Changed for n64emu: a compute shader over buffers, which writes 0 where nothing is shown. Pixels outside of its source are 0. Its noise has a number of its own.
+// Changed for n64emu: a compute shader over buffers, which makes only the area that is shown (from area_start, area_size dots, which is the
+// result's size), and writes 0 where a line is cut off in it. Pixels outside of its source are 0. Its noise has a number of its own.
 #version 450
 /* Copyright (c) 2020 Themaister
  *
@@ -68,7 +69,7 @@ layout(push_constant, std430) uniform Registers
     int info_y_shift;
     ivec2 source_size;
     ivec2 result_size;
-    // Where something is shown: the first pixel, and how many.
+    // Where something is shown: the first pixel, and how many. The result has only these.
     ivec2 area_start;
     ivec2 area_size;
 } registers;
@@ -116,13 +117,11 @@ layout(constant_id = 2) const bool FETCH_BUG = false;
 
 void main()
 {
-    // Handles crop where we start scanning out at an offset.
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (!is_inside(pixel, registers.result_size))
+    // The dot in the result, and where it is in the whole picture.
+    ivec2 local = ivec2(gl_GlobalInvocationID.xy);
+    if (!is_inside(local, registers.area_size) || !is_inside(local, registers.result_size))
         return;
-    write_result(pixel, 0, uvec4(0u));
-    if (!is_inside(pixel - registers.area_start, registers.area_size))
-        return;
+    ivec2 pixel = local + registers.area_start;
     ivec2 coord = pixel + registers.frag_coord_offset;
 
     int info_index = coord.y >> registers.info_y_shift;
@@ -144,7 +143,10 @@ void main()
     // Scissor against HStart/End, also handles serrate where we skip every other line.
     if (coord.x < h_start_clamp || coord.x >= h_end_clamp ||
             ((coord.y & registers.serrate_mask) != registers.serrate_select))
+    {
+        write_result(local, 0, uvec4(0u));
         return;
+    }
 
     // Shift the X coord to be relative to sampling, this can change per scanline.
     coord.x -= h_start;
@@ -196,5 +198,5 @@ void main()
     else if (GAMMA_DITHER)
         c00 = min(c00 + noise_get_partial_gamma_dither(), uvec3(0xff));
 
-    write_result(pixel, 0, uvec4(c00, 255u));
+    write_result(local, 0, uvec4(c00, 255u));
 }

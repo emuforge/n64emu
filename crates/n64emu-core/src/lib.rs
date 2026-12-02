@@ -139,6 +139,13 @@ pub struct Picture {
     pub height: u32,
     /// Which field it is, when it is interlaced.
     pub field: Option<Parity>,
+    /// **The whole picture of a television, in the same dots,** of which this is the part that the VI shows: 640 by 240 (288 on PAL) for
+    /// each field. It has a television's shape, 4:3, so a dot's width is to its height as `4 * whole[1]` is to `3 * whole[0]` (with two
+    /// fields woven, `whole[1]` counts twice). The picture is shown at `4 * width / whole[0]` by `3 * height / whole[1]`. The VI shows
+    /// nothing in the rest, which is not made.
+    pub whole: [u32; 2],
+    /// Where this picture is in the whole one: its first column and row.
+    pub at: [u32; 2],
 }
 
 /// How often something happened whose meaning is not clear, so that it can be counted in games. It is in no state, and

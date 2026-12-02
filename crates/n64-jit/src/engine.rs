@@ -10,10 +10,10 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 
 use crate::FrontEnd;
-use crate::calls::Calls;
 use crate::emit::Emit;
-use crate::frame::{Exit, RawFrame, Stop};
+use crate::frame::{Exit, RawFrame, Slot, Stop};
 use crate::heap::Heap;
+use crate::jit::OnHost;
 
 /// How the engine compiles. **Developers' settings, never a player's:** they change the speed of compiling and of compiled code, and
 /// never what comes out. Read from the command line of `n64emu-dev`, never from the environment.
@@ -71,9 +71,18 @@ pub struct Unit {
     pub(crate) entries: u32,
     pub(crate) bytes: u32,
     pub(crate) engine: u64,
+    /// What it was made for: the size of the state, the number of regions and of calls, which its offsets were checked against.
+    pub(crate) made_for: (usize, usize, usize),
 }
 
 impl Unit {
+    /// Whether it can run with front end `F`: its state is at least as large, and it has at least as many regions and calls as the unit
+    /// was made for.
+    pub(crate) fn fits<F: FrontEnd>(&self) -> bool {
+        let (state, regions, calls) = self.made_for;
+        size_of::<F::State>() >= state && F::REGIONS >= regions && F::CALL_COUNT >= calls
+    }
+
     /// How many entries it has.
     #[must_use]
     pub const fn entries(&self) -> u32 {
@@ -200,6 +209,7 @@ impl Engine {
             call_signature,
             size_of::<F::State>(),
             F::REGIONS,
+            F::CALL_COUNT,
             entries,
             lockstep,
         );
@@ -211,55 +221,69 @@ impl Engine {
             .map_err(|why| Error::Ir(format!("{:?}", why.inner)))?;
         let code = self.heap.add(compiled.code_buffer()).ok_or(Error::Full)?;
         let bytes = u32::try_from(compiled.code_buffer().len()).unwrap_or(u32::MAX);
-        Ok(Unit { code, entries, bytes, engine: self.id })
+        let made_for = (size_of::<F::State>(), F::REGIONS, F::CALL_COUNT);
+        Ok(Unit { code, entries, bytes, engine: self.id, made_for })
     }
 
-    /// **Enters a unit** at one of its entries, with `left` guest cycles before the limit, and returns when it stops. It is one call of a
-    /// unit's function: [`Jit::run`](crate::Jit::run) is the dispatcher that goes from unit to unit.
+    /// **Enters a unit** at one of its entries, on a host of type `H`, with `left` guest cycles before the limit, and returns when it
+    /// stops. It is one call of a unit's function: [`Jit::run`](crate::Jit::run) is the dispatcher that goes from unit to unit. It makes
+    /// the table of calls for `H` each time, which allocates: it is for tests.
     ///
     /// # Panics
-    /// If `unit` is another engine's, or the unit returned a number that is no [`Stop`] (a fault in its code).
-    pub fn enter<F: FrontEnd>(
+    /// If `unit` is another engine's or was made for a front end with a smaller state, or fewer regions or calls, or the unit returned a
+    /// number that is no [`Stop`] (a fault in its code).
+    pub fn enter<F: OnHost<H>, H: ?Sized>(
         &self,
         unit: Unit,
         entry: u32,
         state: &mut F::State,
-        host: &mut F::Host,
-        calls: &Calls<F>,
+        host: &mut H,
         left: i64,
     ) -> Exit {
-        self.enter_moved(unit, entry, state, host, calls, left).0
+        assert!(unit.fits::<F>(), "a unit made for another front end");
+        let slots = crate::calls::slots::<F, H>();
+        self.enter_with::<F, H>(unit, entry, state, host, &slots, left).0
     }
 
-    /// The same, and how many cycles calls into Rust moved the limit earlier ([`Call::stop_within`](crate::Call::stop_within)), for
-    /// the dispatcher, which keeps the limit for the rest of its run.
-    pub(crate) fn enter_moved<F: FrontEnd>(
+    /// The same, with a table of calls that [`crate::calls::slots`] made for `F` and `H` (or one that is equal to it), and how many
+    /// cycles calls into Rust moved the limit earlier ([`Call::stop_within`](crate::Call::stop_within)), for the dispatcher, which keeps
+    /// the limit for the rest of its run.
+    pub(crate) fn enter_with<F: OnHost<H>, H: ?Sized>(
         &self,
         unit: Unit,
         entry: u32,
         state: &mut F::State,
-        host: &mut F::Host,
-        calls: &Calls<F>,
+        host: &mut H,
+        slots: &[Slot],
         left: i64,
     ) -> (Exit, u64) {
         assert_eq!(unit.engine, self.id, "a unit of another engine");
+        // The dispatcher's units are all made for `F`; `enter` checks those that it is given
+        debug_assert!(unit.fits::<F>(), "a unit made for another front end");
+        debug_assert!(crate::calls::are_slots::<F, H>(slots), "a table of calls of another host");
         let regions = F::regions(state, host);
+        // The frame points to this reference, which is thin whether the host is sized or not
+        let mut host: &mut H = host;
         let mut frame = RawFrame {
             state: std::ptr::from_mut(state).cast(),
-            host: std::ptr::from_mut(host).cast(),
-            calls: calls.slots.as_ptr(),
+            host: (&raw mut host).cast(),
+            calls: slots.as_ptr(),
             left,
             budget: left,
             next: 0,
             moved: 0,
             contact: 0,
+            note: 0,
             regions,
         };
         // SAFETY: `unit.code` is the start of a function that `compile` copied into this engine's heap, which is never given back while the
-        // engine lives (checked above), and which has the signature `Code`. The frame lives on this stack for the whole call; its state and
-        // host come from the `&mut` given here, which are not used until the call returns (only the trampolines of `calls` make references
-        // from them, while compiled code waits). Compiled code reaches memory only through the frame, by `Emit`'s checked offsets and masked
-        // regions; that is the contract of `Emit`, which the crate's docs state.
+        // engine lives (checked above), and which has the signature `Code`. The frame lives on this stack for the whole call, and so does the
+        // reference to the host that it points to; its state and host come from the `&mut` given here, which are not used until the call
+        // returns (only the trampolines of `slots`, which were made
+        // for `F` and `H`, make references from them while compiled code waits). Compiled code reaches memory only through the frame, by
+        // `Emit`'s checked offsets and masked regions, and calls only entries below the number that `Emit::call` checked against
+        // `F::CALL_COUNT`, which `slots` has, for the state, regions and calls of `F` (`Unit::fits`); that is the contract of `Emit`, which
+        // the crate's docs state.
         let stop = unsafe {
             let code: Code = std::mem::transmute::<*const u8, Code>(unit.code);
             code(&raw mut frame, entry)
@@ -267,6 +291,6 @@ impl Engine {
         let stop = Stop::from_u32(stop).expect("a unit returned no stop");
         let cycles = u64::try_from(left - frame.left - frame.moved).unwrap_or(0);
         let moved = u64::try_from(frame.moved).unwrap_or(0);
-        (Exit { stop, next: frame.next, cycles }, moved)
+        (Exit { stop, next: frame.next, cycles, note: frame.note }, moved)
     }
 }
