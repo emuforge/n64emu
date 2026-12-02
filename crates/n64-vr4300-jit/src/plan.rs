@@ -256,6 +256,10 @@ pub struct Block {
     /// The lines of the window (`index / 8`) whose words its code uses, besides the first two words, which the processor has fetched
     /// already and which its code compares.
     pub lines: Vec<usize>,
+    /// For a block that ends with a compiled branch and slot: whether the words that they fetch (where the program goes, and the word
+    /// after it, on each way the branch can go) are known from the source, so that its code takes them from there, with their lines
+    /// among `lines`. Otherwise, as for JR, they are fetched from the cache's arrays when it runs.
+    pub fetches_known: bool,
 }
 
 /// A unit's plan: its blocks, the first being its root.
@@ -354,6 +358,7 @@ impl Unit {
                 length: scan.length,
                 end: scan.end,
                 lines: Vec::new(),
+                fetches_known: false,
             });
         }
         // Where each ends, now that the blocks are known.
@@ -362,8 +367,9 @@ impl Unit {
             block.end = end;
         }
         for number in 0..plan.blocks.len() {
-            let lines = plan.lines(&plan.blocks[number]);
+            let (lines, fetches_known) = plan.lines(&plan.blocks[number]);
             plan.blocks[number].lines = lines;
+            plan.blocks[number].fetches_known = fetches_known;
         }
         Some(plan)
     }
@@ -502,7 +508,7 @@ impl Unit {
     }
 
     /// The lines whose words a block's code uses: those of its own words from the third on, and the two after it when it falls through.
-    fn lines(&self, block: &Block) -> Vec<usize> {
+    fn lines(&self, block: &Block) -> (Vec<usize>, bool) {
         // The last word that one of its instructions but a branch and a delay slot fetches.
         let last = match block.end {
             End::Fall(_) | End::Step { .. } => block.start + block.length + 1,
@@ -511,8 +517,36 @@ impl Unit {
         };
         let mut lines: Vec<usize> =
             (block.start + 2..=last).filter(|&at| at < WINDOW_WORDS).map(|at| at / 8).collect();
+        // What a branch and its slot fetch: known from the source if each way's two words are.
+        let afters = self.afters(block);
+        let known = afters.as_ref().is_some_and(|afters| {
+            afters
+                .iter()
+                .all(|&at| at + 1 < WINDOW_WORDS && self.fetchable(at) && self.fetchable(at + 1))
+        });
+        if known {
+            for at in afters.unwrap_or_default() {
+                lines.extend([at / 8, (at + 1) / 8]);
+            }
+        }
+        lines.sort_unstable();
         lines.dedup();
-        lines
+        (lines, known)
+    }
+
+    /// Where the program can go after the delay slot of a block's compiled branch, as indexes of the window, if all are known when
+    /// compiling and in the window: the target, and after the slot for a branch that can be not taken. `None` for JR and JALR, and targets
+    /// outside of the window.
+    #[must_use]
+    pub fn afters(&self, block: &Block) -> Option<Vec<usize>> {
+        let End::Branch { slot: true, .. } = block.end else { return None };
+        let at = block.start + block.length - 2;
+        let word = self.word(at);
+        let mut afters = vec![self.index(static_target(word, self.address(at))?)?];
+        if !is_unconditional(word) {
+            afters.push(at + 2);
+        }
+        Some(afters)
     }
 
     /// **The source of a unit,** as the code cache keeps it: the window's words, with [`NOT_CACHED`] for all lines that the unit does not

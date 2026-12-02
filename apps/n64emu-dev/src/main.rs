@@ -996,6 +996,19 @@ fn print_jit(counts: &n64emu_core::RecompilerCounts, frames: u64) {
     println!("counter jit_not_compiled {}", named(&kinds, &front.kinds));
     println!("counter jit_slow_path {}", named(&["alu", "load", "store", "branch"], &front.slow));
     println!("counter jit_lines owned {} not_owned {}", front.owned, front.not_owned);
+    let native =
+        front.run_instructions - front.interpreted_instructions - front.called_instructions;
+    println!(
+        "counter jit_instructions run {} native {native} interpreted {} interpreted_steps {} called {} called_steps {} compiled {} code_bytes_per_compiled {:.1} compile_us_per_compiled {:.2}",
+        front.run_instructions,
+        front.interpreted_instructions,
+        front.interpreted_steps,
+        front.called_instructions,
+        front.called_steps,
+        front.compiled_instructions,
+        jit.code_bytes as f64 / front.compiled_instructions.max(1) as f64,
+        jit.compile_nanos as f64 / 1e3 / front.compiled_instructions.max(1) as f64,
+    );
     println!(
         "counter jit_interpreted {}",
         named(&n64emu_core::RECOMPILER_INTERPRETED, &front.interpreted)

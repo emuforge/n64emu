@@ -91,6 +91,19 @@ pub struct FrontCounts {
     /// Compiled instructions that took the interpreter's slow way: arithmetic (an overflow), loads, stores and branches (a fetch that the
     /// cache did not have there).
     pub slow: [u64; 4],
+    /// **For the cost of an instruction:** instructions that ended in runs of `n64-jit`...
+    pub run_instructions: u64,
+    /// ... guest instructions that compiled code was made of (each block's, once for each unit)...
+    pub compiled_instructions: u64,
+    /// ... instructions that ended in steps of the interpreter from the dispatcher, and those steps ...
+    pub interpreted_instructions: u64,
+    /// ... see `interpreted_instructions`.
+    pub interpreted_steps: u64,
+    /// ... instructions that ended in calls from compiled code (steps of the interpreter, rounds of loops that wait that were passed), and
+    /// the steps among them.
+    pub called_instructions: u64,
+    /// See `called_instructions`.
+    pub called_steps: u64,
     /// Steps of the interpreter in runs, by [`INTERPRETED`].
     pub interpreted: [u64; 6],
     /// Lines that got an owner after they were compared.
@@ -138,8 +151,10 @@ impl std::fmt::Debug for Front {
 /// rounds that end before it are passed.
 fn branched_back<B: Bus>(call: &mut Call<'_, Front, B>, _: u64, _: u64) -> u64 {
     debug_assert_eq!(CALL_BRANCHED_BACK, 0);
-    let before = call.state.now();
+    let (before, count) = (call.state.now(), call.state.instructions());
     call.state.block_branched_back();
+    let ended = call.state.instructions() - count;
+    call.state.note_called(ended, 0);
     let passed = call.state.now() - before;
     call.spend(passed);
     if call.state.now() >= call.state.limit() {
@@ -153,7 +168,7 @@ fn branched_back<B: Bus>(call: &mut Call<'_, Front, B>, _: u64, _: u64) -> u64 {
 /// interpreter's run would only go on then. Their time is spent. It gives where the processor is at the start of an instruction outside a
 /// delay slot, or [`build::NOT_AT_START`].
 fn step<B: Bus>(call: &mut Call<'_, Front, B>, steps: u64, slot: u64) -> u64 {
-    let before = call.state.now();
+    let (before, count) = (call.state.now(), call.state.instructions());
     call.state.block_step(call.host);
     let ok = steps < 2
         || call.state.at_start() == Some(true)
@@ -162,6 +177,8 @@ fn step<B: Bus>(call: &mut Call<'_, Front, B>, steps: u64, slot: u64) -> u64 {
     if steps >= 2 && ok {
         call.state.block_step(call.host);
     }
+    let ended = call.state.instructions() - count;
+    call.state.note_called(ended, if steps >= 2 && ok { 2 } else { 1 });
     let passed = call.state.now() - before;
     call.spend(passed);
     match call.state.at_start() {
@@ -346,7 +363,11 @@ impl FrontEnd for Front {
                 .then_some(offset as usize / 4)
         };
         let roots: Vec<usize> = entries.iter().filter_map(|&entry| index(entry)).collect();
-        let Some(plan) = Unit::new(window, source.words.to_vec(), &roots) else {
+        let plan = Unit::new(window, source.words.to_vec(), &roots);
+        self.counts.compiled_instructions += plan
+            .as_ref()
+            .map_or(0, |plan| plan.blocks.iter().map(|block| block.length as u64).sum());
+        let Some(plan) = plan else {
             // No block at any entry: each leaves for the interpreter.
             let empty =
                 Unit { window, words: Vec::new(), blocks: Vec::new(), by_start: HashMap::new() };
@@ -435,7 +456,10 @@ impl<B: Bus> OnHost<B> for Front {
             self.ended = true;
             return;
         }
+        let count = state.instructions();
         state.block_step(host);
+        self.counts.interpreted_instructions += state.instructions() - count;
+        self.counts.interpreted_steps += 1;
     }
 
     /// The run ends where the processor's does, which its step finds.

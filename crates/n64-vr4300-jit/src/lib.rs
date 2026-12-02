@@ -144,7 +144,12 @@ impl<B: Bus> Blocks<B> for Runner<'_> {
         // The run goes on over the processor's own limits and the bus's stops that it may pass, and ends where the processor's run
         // ends: the processor finds that itself (`Front`'s step).
         jit.front.until = self.until;
+        let count = cpu.instructions();
         let end = jit.run(cpu, bus, self.until);
+        jit.front.counts.run_instructions += cpu.instructions() - count;
+        let (called, steps) = cpu.take_called();
+        jit.front.counts.called_instructions += called;
+        jit.front.counts.called_steps += steps;
         self.run_ends[usize::from(end != RunEnd::Limit)] += 1;
         match end {
             RunEnd::Limit | RunEnd::Contact => true,

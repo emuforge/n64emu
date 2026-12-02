@@ -317,6 +317,9 @@ pub struct Scratch {
     pub code_kept: [[Kept; 2]; 512],
     /// Why compiled code last left for the interpreter, which it writes before it leaves and a recompiler reads, only for its counters.
     pub exit_note: u64,
+    /// For a recompiler's counters: instructions that ended in calls from its compiled code (steps of the interpreter, and rounds of
+    /// loops that wait which were passed), and steps made in them ([`Vr4300::take_called`]).
+    pub called: (u64, u64),
 }
 
 impl PartialEq for Scratch {
@@ -358,6 +361,7 @@ impl Default for Scratch {
             code_owner: [0; 512],
             code_kept: [[Kept::default(); 2]; 512],
             exit_note: 0,
+            called: (0, 0),
         }
     }
 }

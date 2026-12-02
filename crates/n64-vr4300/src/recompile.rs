@@ -306,6 +306,17 @@ impl Vr4300 {
         }
     }
 
+    /// **For a recompiler's counters:** notes that a call from its compiled code ended `instructions` instructions in `steps` steps.
+    pub const fn note_called(&mut self, instructions: u64, steps: u64) {
+        self.scratch.called.0 += instructions;
+        self.scratch.called.1 += steps;
+    }
+
+    /// What [`Vr4300::note_called`] noted since the last time, which is 0 again after this.
+    pub fn take_called(&mut self) -> (u64, u64) {
+        std::mem::take(&mut self.scratch.called)
+    }
+
     /// Where the caches' arrays are.
     pub fn caches(&mut self) -> Caches {
         let bytes = |words: &mut [u32]| (words.as_mut_ptr().cast::<u8>(), 4 * words.len());

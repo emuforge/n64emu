@@ -21,8 +21,6 @@
 //! start. A branch and its delay slot fetch where the program goes from the cache's arrays, as the interpreter's fetch does when its line is
 //! there; otherwise the unit exits before the branch or the slot, and the interpreter fetches.
 
-use std::collections::HashMap;
-
 use n64_jit::ir::types::{I8, I32, I64};
 use n64_jit::ir::{Block as Ir, FunctionBuilder, InstBuilder, IntCC, Value, Variable};
 use n64_jit::{Emit, Error, RegionId, Stop};
@@ -181,6 +179,8 @@ struct Branch {
     slot_word: Value,
     /// The word at `after`, which the branch fetched.
     fetched: Value,
+    /// The word after it, when it is known from the source (then nothing is fetched when it runs).
+    fetched_next: Option<Value>,
     likely: bool,
 }
 
@@ -190,13 +190,20 @@ struct Compiler<'e, 'a> {
     plan: &'e Unit,
     wide: bool,
     layout: Layout,
+    /// Where each block is entered from outside of it: from an entry of the unit, or after a step of the interpreter. Memory has the
+    /// boundary there, which this reads.
     heads: Vec<Ir>,
-    /// The blocks that exit for the interpreter at an index of the window.
-    interpret: HashMap<usize, Ir>,
-    /// The exit for the interpreter from the middle of a block, with the pipeline, the time and the key as its parameters.
-    exit: Ir,
+    /// Where each block goes on from its head, or from a block before it in the unit, with the boundary in variables.
+    bodies: Vec<Ir>,
+    /// The shared exits ([`Stop::Fallback`], [`Stop::Changed`], [`Stop::Limit`]), with the boundary as their parameters.
+    exits: [Ir; 3],
     now: Variable,
     instructions: Variable,
+    /// What the boundary at a block's start has besides the pipeline: what the instruction before gives late, the waits, and the limit.
+    in_needed: Variable,
+    in_waited: Variable,
+    in_fetch: Variable,
+    limit: Variable,
     /// The boundary before the current instruction, as an exit for the interpreter writes it.
     boundary: Option<Boundary>,
 }
@@ -223,6 +230,7 @@ pub fn unit(
     entries: &[(u64, Option<usize>)],
 ) -> Result<(), Error> {
     let heads: Vec<Ir> = plan.blocks.iter().map(|_| emit.builder().create_block()).collect();
+    let bodies: Vec<Ir> = plan.blocks.iter().map(|_| emit.builder().create_block()).collect();
     let starts = emit.entries().to_vec();
     for (&start, &(_, block)) in starts.iter().zip(entries) {
         if let Some(block) = block {
@@ -230,26 +238,34 @@ pub fn unit(
             emit.builder().ins().jump(heads[block], &[]);
         }
     }
-    let exit = emit.builder().create_block();
     let b = emit.builder();
-    for ty in [I64, I64, I32, I32, I8, I64, I64, I64, I64, I64, I64] {
-        b.append_block_param(exit, ty);
+    let exits = [(); 3].map(|()| b.create_block());
+    for exit in exits {
+        for ty in [I64, I64, I32, I32, I8, I64, I64, I64, I64, I64, I64] {
+            b.append_block_param(exit, ty);
+        }
     }
-    let now = b.declare_var(I64);
-    let instructions = b.declare_var(I64);
+    let [now, instructions, in_needed, in_waited, in_fetch, limit] =
+        [(); 6].map(|()| b.declare_var(I64));
     let mut c = Compiler {
         emit,
         plan,
         wide,
         layout: layout(),
         heads,
-        interpret: HashMap::new(),
-        exit,
+        bodies,
+        exits,
         now,
         instructions,
+        in_needed,
+        in_waited,
+        in_fetch,
+        limit,
         boundary: None,
     };
-    c.fill_exit();
+    for (exit, stop) in exits.into_iter().zip([Stop::Fallback, Stop::Changed, Stop::Limit]) {
+        c.fill_exit(exit, stop);
+    }
     for (&start, &(key, block)) in starts.iter().zip(entries) {
         if block.is_none() {
             c.b().switch_to_block(start);
@@ -260,7 +276,6 @@ pub fn unit(
     for (block, owners) in owners.iter().enumerate().take(plan.blocks.len()) {
         c.block(block, owners);
     }
-    c.fill_interpret();
     Ok(())
 }
 
@@ -371,8 +386,7 @@ impl<'a> Compiler<'_, 'a> {
 
     /// The shared exit for the interpreter: it writes the pipeline, the time and the count of instructions, with nothing waited for, as
     /// after the start of the instruction's EX.
-    fn fill_exit(&mut self) {
-        let exit = self.exit;
+    fn fill_exit(&mut self, exit: Ir, stop: Stop) {
         self.b().switch_to_block(exit);
         let params = self.b().block_params(exit).to_vec();
         let l = self.layout;
@@ -389,7 +403,7 @@ impl<'a> Compiler<'_, 'a> {
         let note = self.b().ins().ushr_imm(params[10], i64::from(REASON_SHIFT));
         self.store(l.exit_note, note);
         let next = self.b().ins().band_imm(params[10], (1 << REASON_SHIFT) - 1);
-        self.emit.exit(Stop::Fallback, next);
+        self.emit.exit(stop, next);
     }
 
     /// Writes why the unit leaves for the interpreter, for the counters.
@@ -418,8 +432,43 @@ impl<'a> Compiler<'_, 'a> {
             key,
         ];
         let args: Vec<_> = args.iter().map(|&value| value.into()).collect();
-        let exit = self.exit;
+        let exit = self.exits[0];
         self.b().ins().jump(exit, &args);
+    }
+
+    /// Exits at the start of a block, from its body, where the boundary is in variables: it writes it first.
+    fn or_exit_at_start(&mut self, fine: Value, start: usize, stop: Stop, reason: Option<Reason>) {
+        let (go_on, out) = (self.b().create_block(), self.b().create_block());
+        self.b().ins().brif(fine, go_on, &[], out, &[]);
+        self.b().switch_to_block(out);
+        let pipe = self.pipe_at(start);
+        let delayed = self.b().ins().iconst(I8, 0);
+        let (now, count) = (self.var(self.now), self.var(self.instructions));
+        let (needed, waited, fetch) =
+            (self.var(self.in_needed), self.var(self.in_waited), self.var(self.in_fetch));
+        let key = self.key_at(start) | reason.map_or(0, |reason| (reason as u64) << REASON_SHIFT);
+        let key = self.constant(key);
+        let args = [
+            pipe.pc,
+            pipe.next,
+            pipe.word,
+            pipe.next_word,
+            delayed,
+            now,
+            count,
+            needed,
+            waited,
+            fetch,
+            key,
+        ];
+        let args: Vec<_> = args.iter().map(|&value| value.into()).collect();
+        let exit = self.exits[match stop {
+            Stop::Changed => 1,
+            Stop::Limit => 2,
+            _ => 0,
+        }];
+        self.b().ins().jump(exit, &args);
+        self.b().switch_to_block(go_on);
     }
 
     /// Goes on in a new block if `fine` is not 0, and exits for the interpreter at `pipe` otherwise.
@@ -443,47 +492,6 @@ impl<'a> Compiler<'_, 'a> {
         self.b().switch_to_block(go_on);
     }
 
-    /// The block of a target, for [`Emit::end_block`]: `None` leaves the unit.
-    fn then(&mut self, target: Target) -> Option<Ir> {
-        match target {
-            Target::Block(block) => Some(self.heads[block]),
-            Target::Interpret => None,
-            Target::Outside => None,
-        }
-    }
-
-    /// The block that exits for the interpreter at an index, which memory has the whole state of.
-    fn interpret_at(&mut self, index: usize) -> Ir {
-        if let Some(&block) = self.interpret.get(&index) {
-            return block;
-        }
-        // It is filled at the end, as the builder fills one block at a time.
-        let block = self.b().create_block();
-        self.interpret.insert(index, block);
-        block
-    }
-
-    /// Fills the blocks that exit for the interpreter.
-    fn fill_interpret(&mut self) {
-        let mut blocks: Vec<(usize, Ir)> =
-            self.interpret.iter().map(|(&index, &block)| (index, block)).collect();
-        blocks.sort_unstable_by_key(|&(index, _)| index);
-        for (index, block) in blocks {
-            self.b().switch_to_block(block);
-            self.note(Reason::NotCompiled);
-            let next = self.key_at(index);
-            self.emit.exit_at(Stop::Fallback, next);
-        }
-    }
-
-    /// Where `end_block` goes for a target in the window.
-    fn then_at(&mut self, target: Target, index: Option<usize>) -> Option<Ir> {
-        match (target, index) {
-            (Target::Interpret, Some(index)) => Some(self.interpret_at(index)),
-            _ => self.then(target),
-        }
-    }
-
     /// Writes the boundary at the end of a block: the pipeline, what the last instruction gives late, its wait, the time and the count.
     fn store_end(&mut self, pipe: Pipe, needed: Needs, waited: Value) {
         let l = self.layout;
@@ -502,37 +510,75 @@ impl<'a> Compiler<'_, 'a> {
         self.store(l.instructions, count);
     }
 
-    /// Ends a block that took `cycles` and what its first instruction waited for (`extra`, an `i64` of 0 to 2), going on at `next`.
-    fn end(&mut self, cycles: Cycles, extra: Value, next: Value, then: Option<Ir>) {
-        let most = u32::from(cycles.may_interlock) + u32::from(cycles.may_wait);
-        if most == 0 {
-            self.emit.end_block_to(cycles.fixed, next, then);
+    /// **Ends a block** that took `cycles` and what its first instruction waited for (`extra`, an `i64` of 0 to 2), going on at `next`
+    /// in `then`. With `boundary`, the boundary is not in memory: the ways out of the unit write it (with `note`), and the way to `then`
+    /// (a block's body) does not, but sets the variables of its start.
+    fn end(
+        &mut self,
+        cycles: Cycles,
+        extra: Value,
+        next: Value,
+        then: Option<Ir>,
+        boundary: Option<(Pipe, Needs, Value)>,
+        note: Option<Reason>,
+    ) {
+        let total = self.b().ins().iadd_imm(extra, i64::from(cycles.fixed));
+        let Some((pipe, needed, waited)) = boundary else {
+            self.emit.end_block_by(total, next, then, &mut |_| {});
             return;
+        };
+        if then.is_some() {
+            let (needed_value, zero) = (self.constant(needed), self.constant(0));
+            self.set_var(self.in_needed, needed_value);
+            self.set_var(self.in_waited, waited);
+            self.set_var(self.in_fetch, zero);
         }
-        let blocks: Vec<Ir> = (0..=most).map(|_| self.b().create_block()).collect();
-        let mut switch = n64_jit::ir::Switch::new();
-        for (more, &block) in blocks.iter().enumerate().skip(1) {
-            switch.set_entry(more as u128, block);
-        }
-        switch.emit(self.b(), extra, blocks[0]);
-        for (more, &block) in blocks.iter().enumerate() {
-            self.b().switch_to_block(block);
-            self.emit.end_block_to(cycles.fixed + more as u32, next, then);
+        let l = self.layout;
+        let delayed = self.b().ins().iconst(I8, i64::from(pipe.delayed));
+        let needed = self.constant(needed);
+        let zero = self.constant(0);
+        let note = note.map(|reason| self.constant(reason as u64));
+        let (now, count) = (self.now, self.instructions);
+        self.emit.end_block_by(total, next, then, &mut |emit: &mut Emit<'_>| {
+            emit.store_state(l.pc, pipe.pc);
+            emit.store_state(l.next, pipe.next);
+            emit.store_state(l.word, pipe.word);
+            emit.store_state(l.next_word, pipe.next_word);
+            emit.store_state(l.delayed, delayed);
+            emit.store_state(l.needed, needed);
+            emit.store_state(l.waited, waited);
+            emit.store_state(l.waited_fetch, zero);
+            let now = emit.builder().use_var(now);
+            emit.store_state(l.now, now);
+            let count = emit.builder().use_var(count);
+            emit.store_state(l.instructions, count);
+            if let Some(note) = note {
+                emit.store_state(l.exit_note, note);
+            }
+        });
+    }
+
+    /// Where a block's end goes for a target: a block's body, or out of the unit (with the note for one that the interpreter runs).
+    fn body_of(&self, target: Target) -> (Option<Ir>, Option<Reason>) {
+        match target {
+            Target::Block(block) => (Some(self.bodies[block]), None),
+            Target::Interpret => (None, Some(Reason::NotCompiled)),
+            Target::Outside => (None, None),
         }
     }
 
-    /// One block.
+    /// One block: its head, which reads the boundary from memory, and its body.
     #[allow(clippy::too_many_lines)]
     fn block(&mut self, number: usize, owners: &[(usize, u64)]) {
         let plan = self.plan;
         let block = plan.blocks[number].clone();
         let s = block.start;
-        let head = self.heads[number];
         let here = self.key_at(s);
         let cycles = cycles(plan, number);
         let l = self.layout;
+        // The head: the processor's words have to be the block's; then the boundary into variables.
+        let head = self.heads[number];
         self.b().switch_to_block(head);
-        // 1. The words.
         let word = self.emit.load_state(I32, l.word);
         let next_word = self.emit.load_state(I32, l.next_word);
         let first = self.b().ins().bxor_imm(word, i64::from(plan.word(s).cast_signed()));
@@ -540,17 +586,31 @@ impl<'a> Compiler<'_, 'a> {
         let differs = self.b().ins().bor(first, second);
         let same = self.b().ins().icmp_imm(IntCC::Equal, differs, 0);
         self.or_exit_plain(same, Stop::Fallback, here, Some(Reason::Words));
+        for (offset, variable) in [
+            (l.needed, self.in_needed),
+            (l.waited, self.in_waited),
+            (l.waited_fetch, self.in_fetch),
+            (l.now, self.now),
+            (l.instructions, self.instructions),
+            (l.limit, self.limit),
+        ] {
+            let value = self.load(offset);
+            self.set_var(variable, value);
+        }
+        let body = self.bodies[number];
+        self.b().ins().jump(body, &[]);
+        // The body: its lines, what its first instruction waits for, and the time.
+        self.b().switch_to_block(body);
         for &(line, owner) in owners {
             let found = self.load(l.code_owner + 8 * line);
             let same = self.b().ins().icmp_imm(IntCC::Equal, found, owner.cast_signed());
-            self.or_exit_plain(same, Stop::Changed, here, None);
+            self.or_exit_at_start(same, s, Stop::Changed, None);
         }
-        // 2. What the first instruction waits for.
         let first_word = plan.word(s);
         let zero = self.constant(0);
-        let needed = self.load(l.needed);
-        let waited_before = self.load(l.waited);
-        let fetch = self.load(l.waited_fetch);
+        let needed = self.var(self.in_needed);
+        let waited_before = self.var(self.in_waited);
+        let fetch = self.var(self.in_fetch);
         let interlock = if cycles.may_interlock {
             let needs = Instruction(first_word).needs(true).cast_signed();
             let hit = self.b().ins().band_imm(needed, needs);
@@ -562,29 +622,27 @@ impl<'a> Compiler<'_, 'a> {
             zero
         };
         let wait = if cycles.may_wait {
+            // The store before is in memory at once, and the count of instructions in its variable.
             let after_store = self.load(l.after_store);
-            let count = self.load(l.instructions);
+            let count = self.var(self.instructions);
             let busy = self.b().ins().icmp(IntCC::Equal, after_store, count);
             self.b().ins().uextend(I64, busy)
         } else {
             zero
         };
         let extra = self.b().ins().iadd(interlock, wait);
-        // 3. The time: as `Emit::begin_block` does, with what the first instruction waits for, which is known only now.
+        // The time: as `Emit::begin_block` does, with what the first instruction waits for, which is known only now.
         let left = self.emit.left();
         let need =
             self.b().ins().iadd_imm(extra, i64::from(cycles.fixed + u32::from(cycles.steps)));
         let fits = self.b().ins().icmp(IntCC::SignedGreaterThanOrEqual, left, need);
-        self.or_exit_plain(fits, Stop::Limit, here, None);
+        self.or_exit_at_start(fits, s, Stop::Limit, None);
         // And before the processor's own limit, where the interpreter looks at interrupts, the timer, the write buffer and the bus.
-        let now = self.load(l.now);
-        let limit = self.load(l.limit);
+        let now = self.var(self.now);
+        let limit = self.var(self.limit);
         let end = self.b().ins().iadd(now, need);
         let fits = self.b().ins().icmp(IntCC::UnsignedLessThanOrEqual, end, limit);
-        self.or_exit_plain(fits, Stop::Fallback, here, Some(Reason::NearLimit));
-        let count = self.load(l.instructions);
-        self.set_var(self.now, now);
-        self.set_var(self.instructions, count);
+        self.or_exit_at_start(fits, s, Stop::Fallback, Some(Reason::NearLimit));
         self.boundary = Some(Boundary { now, needed, waited: waited_before, fetch });
         self.add_now(interlock);
         // The instructions.
@@ -627,8 +685,10 @@ impl<'a> Compiler<'_, 'a> {
             let after = s + block.length;
             match block.end {
                 End::Step { branch, taken, not_taken } => {
-                    // The boundary before the instruction that is stepped; at the block's start, memory has it already.
-                    if block.length != 0 {
+                    // The boundary before the instruction that is stepped, in memory for the interpreter.
+                    if block.length == 0 {
+                        self.store_start(s);
+                    } else {
                         let pipe = self.pipe_at(after);
                         self.store_end(pipe, needed, waited);
                     }
@@ -645,10 +705,9 @@ impl<'a> Compiler<'_, 'a> {
                 }
                 End::Fall(target) => {
                     let pipe = self.pipe_at(after);
-                    self.store_end(pipe, needed, waited);
                     let next = self.constant(self.key_at(after));
-                    let then = self.then_at(target, Some(after));
-                    self.end(cycles, extra, next, then);
+                    let (then, note) = self.body_of(target);
+                    self.end(cycles, extra, next, then, Some((pipe, needed, waited)), note);
                 }
                 End::Branch { .. } => unreachable!("a branch has its index"),
             }
@@ -665,7 +724,8 @@ impl<'a> Compiler<'_, 'a> {
                 self.add_now(one);
             }
         }
-        let branch = self.branch(at, pipe);
+        let afters = if block.fetches_known { plan.afters(&block) } else { None };
+        let branch = self.branch(at, pipe, afters.as_deref());
         // The delay slot is the current instruction now.
         let slot_pc = self.constant(plan.address(at + 1));
         let at_slot = Pipe {
@@ -687,10 +747,16 @@ impl<'a> Compiler<'_, 'a> {
             return;
         }
         let slot_word = plan.word(at + 1);
-        // The slot fetches the word after where the program goes.
+        // The slot fetches the word after where the program goes: known from the source, or from the cache's arrays.
         let after4 = self.b().ins().iadd_imm(branch.after, 4);
-        let (quick, fetched) = self.quick_fetch(after4);
-        self.or_exit(quick, at_slot, Reason::SlowPath);
+        let fetched = match branch.fetched_next {
+            Some(word) => word,
+            None => {
+                let (quick, fetched) = self.quick_fetch(after4);
+                self.or_exit(quick, at_slot, Reason::SlowPath);
+                fetched
+            }
+        };
         let end_pipe = Pipe {
             pc: branch.after,
             next: after4,
@@ -698,24 +764,23 @@ impl<'a> Compiler<'_, 'a> {
             next_word: fetched,
             delayed: false,
         };
+        let known = branch.fetched_next.is_some();
         let zero_wait = zero;
-        // Ends one way: `taken` says which, if known when it runs.
+        // Ends one way: to a block's body where the words are known from the source, to its head (which compares them) otherwise.
         let finish = |c: &mut Self, needed: Needs, target: Option<Target>, which: Option<usize>| {
-            c.store_end(end_pipe, needed, zero_wait);
-            match (target, which) {
-                (Some(target), Some(index)) => {
-                    let next = c.constant(c.key_at(index));
-                    let then = c.then_at(target, Some(index));
-                    c.end(cycles, extra, next, then);
+            let next = match which {
+                Some(index) => c.constant(c.key_at(index)),
+                None => c.key_of(branch.after, None),
+            };
+            match target.unwrap_or(Target::Outside) {
+                Target::Block(block) if !known => {
+                    c.store_end(end_pipe, needed, zero_wait);
+                    let head = c.heads[block];
+                    c.end(cycles, extra, next, Some(head), None, None);
                 }
-                (Some(target), None) => {
-                    let next = c.key_of(branch.after, None);
-                    let then = c.then_at(target, None);
-                    c.end(cycles, extra, next, then);
-                }
-                (None, _) => {
-                    let next = c.key_of(branch.after, None);
-                    c.end(cycles, extra, next, None);
+                target => {
+                    let (then, note) = c.body_of(target);
+                    c.end(cycles, extra, next, then, Some((end_pipe, needed, zero_wait)), note);
                 }
             }
         };
@@ -753,6 +818,28 @@ impl<'a> Compiler<'_, 'a> {
         }
     }
 
+    /// Writes the boundary at a block's start from its variables, for a step of the interpreter there.
+    fn store_start(&mut self, start: usize) {
+        let l = self.layout;
+        let pipe = self.pipe_at(start);
+        self.store(l.pc, pipe.pc);
+        self.store(l.next, pipe.next);
+        self.emit.store_state(l.word, pipe.word);
+        self.emit.store_state(l.next_word, pipe.next_word);
+        let delayed = self.b().ins().iconst(I8, 0);
+        self.emit.store_state(l.delayed, delayed);
+        for (offset, variable) in [
+            (l.needed, self.in_needed),
+            (l.waited, self.in_waited),
+            (l.waited_fetch, self.in_fetch),
+            (l.now, self.now),
+            (l.instructions, self.instructions),
+        ] {
+            let value = self.var(variable);
+            self.store(offset, value);
+        }
+    }
+
     /// **The interpreter's step** for the instruction at `at` (and its delay slot, with `steps` 2), whose boundary memory has. Then the
     /// block ends: it goes on in the block of one of `targets` (an index of the window, and where it goes) that the processor is at, or
     /// leaves for the dispatcher. In lockstep, the unit leaves for the interpreter before the step instead, so that only compiled code is
@@ -772,7 +859,7 @@ impl<'a> Compiler<'_, 'a> {
             // leave to itself.
             if cycles.fixed != 0 {
                 let exit = self.b().create_block();
-                self.end(cycles, extra, next, Some(exit));
+                self.end(cycles, extra, next, Some(exit), None, None);
                 self.b().switch_to_block(exit);
             }
             self.note(Reason::NotCompiled);
@@ -791,7 +878,7 @@ impl<'a> Compiler<'_, 'a> {
             self.b().switch_to_block(there);
             let next = self.constant(self.key_at(index));
             let head = self.heads[block];
-            self.end(cycles, extra, next, Some(head));
+            self.end(cycles, extra, next, Some(head), None, None);
             self.b().switch_to_block(elsewhere);
         }
         // Anywhere else, or not at the start of an instruction: the dispatcher finds where.
@@ -824,7 +911,7 @@ impl<'a> Compiler<'_, 'a> {
 
     /// A branch or jump at `at`, and the end of its step: where the program goes after its delay slot, and the word there fetched. It exits
     /// before it changes anything if the cache does not have that word.
-    fn branch(&mut self, at: usize, pipe: Pipe) -> Branch {
+    fn branch(&mut self, at: usize, pipe: Pipe, known: Option<&[usize]>) -> Branch {
         let word = self.plan.word(at);
         let i = Instruction(word);
         let pc = self.plan.address(at);
@@ -880,8 +967,27 @@ impl<'a> Compiler<'_, 'a> {
         };
         // A condition that cannot be false.
         let taken = taken.filter(|_| !crate::plan::is_unconditional(word));
-        let (quick, fetched) = self.quick_fetch(after);
-        self.or_exit(quick, pipe, Reason::SlowPath);
+        // Where the program goes, and the word after it: from the source, whose lines the block checked, or from the cache's arrays.
+        let (fetched, fetched_next) = match known {
+            Some(afters) => {
+                let words = |c: &mut Self, offset: usize| {
+                    let first = c.word_constant(c.plan.word(afters[0] + offset));
+                    match (taken, afters.get(1)) {
+                        (Some(condition), Some(&other)) => {
+                            let second = c.word_constant(c.plan.word(other + offset));
+                            c.b().ins().select(condition, first, second)
+                        }
+                        _ => first,
+                    }
+                };
+                (words(self, 0), Some(words(self, 1)))
+            }
+            None => {
+                let (quick, fetched) = self.quick_fetch(after);
+                self.or_exit(quick, pipe, Reason::SlowPath);
+                (fetched, None)
+            }
+        };
         if let Some(number) = link {
             let back = self.constant(back);
             self.set(number, back);
@@ -896,7 +1002,7 @@ impl<'a> Compiler<'_, 'a> {
             _ => slot_word,
         };
         self.count_step();
-        Branch { taken, after, slot_word, fetched, likely }
+        Branch { taken, after, slot_word, fetched, fetched_next, likely }
     }
 
     /// After a branch or jump back that was taken, the search for loops that wait, as the interpreter's step does it: while it skips
