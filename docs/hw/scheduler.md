@@ -285,6 +285,25 @@ and built here when they are merged):
   steady and would end the lead at once (the short leads before reads of DPC_CURRENT follow those writes). It would remove one short
   lead of each such pair, with all that undoing a kept write needs.
 
+**Built (`fa30c97`),** with side R's `n64_rsp::Bus::may_call_ahead` and a `rewind` that stays right after these reads (`5b43b13`). The
+core's bus answers them from `Rcp::ahead` (the RDP's registers and their steady times at the lead's start). hashcmp: the same as `23ec1b7`
+in all 900 frames of the four games, with and without `--jit`; `--each-rsp-step` against a plain run of the same build: the same in all 900
+frames of Banjo-Kazooie. Per frame, before (`c4bcbb3`) and after:
+
+| | Mario | GoldenEye | Banjo | MK64 |
+|---|---|---|---|---|
+| `rsp_run_to_call` calls | 2,261 → 1,907 | 1,997 → 1,690 | 2,188 → 1,312 | 642 → 626 |
+| its mean cycles per call | 150 → 178 | 141 → 167 | 61 → 406 | 352 → 362 |
+| `rsp_run_to` calls | 2,267 → 1,891 | 2,007 → 1,655 | 11,991 → 1,285 | 635 → 600 |
+| leads that end before reading DPC_CURRENT | 281 → 0 | 259 → 0 | 527 → 0 | 14 → 0 |
+| leads that end before reading DPC_STATUS | 441 → 351 | 598 → 518 | 678 → 277 | 352 → 318 |
+
+User cycles (`perf stat -e cycles:u`, two rounds alternating with `c4bcbb3`, mean): **Banjo-Kazooie 38.92G before and 33.68G after
+(−13%; both rounds agree within 1%),** Mario 40.44G and 39.73G, GoldenEye 32.52G and 31.77G, Mario Kart 64 25.43G and 25.67G (the last
+three within the noise of other agents' runs). In Banjo the leads are no longer short, so they are no longer skipped, and the RSP is not
+brought up at each of the processor's accesses to RDRAM any more. The leads that still end before reading DPC_STATUS read it after its
+steady time (the RDP is drawing), and the short ones end before the RSP writes DPC_END, which is not done ahead.
+
 ### 3. Banjo-Kazooie
 
 In Banjo-Kazooie the RSP runs mostly in catch-ups at the processor's accesses to RDRAM (9,200 a frame), as its leads are left out: after four
@@ -292,7 +311,7 @@ short leads in a row, 64 chances to lead are skipped (`SHORT_LEAD`, `SKIPPED_LEA
 DPC_CURRENT,** a loop that waits for the RDP. A catch-up at an access can only be left out where the RSP makes no call of the bus of any
 kind by then (a read of the RDP's registers at an earlier time, made later, would see the interface at a later time). `far_event` is
 such a bound, and allows only 225 of the 11,989 a frame. **So the step for Banjo is step 2:** leads that pass that loop are long, and
-are not skipped. No other change is planned for it; `far_event` is not used.
+are not skipped (as measured above). No other change is planned for it; `far_event` is not used.
 
 ## What is not counted
 
