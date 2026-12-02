@@ -30,8 +30,9 @@
 //! - **Loops:** they go over the bits of a number, or over the lines that one load can write to (read).
 //! - **Order:** a full barrier is between two passes where the second one uses what the first one wrote. Those without one between them write to different
 //!   buffers. Memory of a workgroup is set before a barrier and then used (read).
-//! - **Two invocations that write the same byte:** color and depth images that overlap at different addresses. **This is not fixed.**
-//!   [`crate::Rdp::overlaps`] counts it.
+//! - **Two invocations that use the same byte:** when color and depth images overlap at different addresses, each primitive is a batch of its own. It
+//!   reads a copy of what was there before it, writes its color, and after a barrier its depth. Two pixels never have the same byte of color, or
+//!   of depth, as an image has at most as many bytes as RDRAM (read). [`crate::Rdp::overlaps`] counts these primitives.
 //!
 //! **Not gone through:** 8-bit and 16-bit texels of the other formats and 32-bit ones, the combiner, the rest of the depth test, conversions between numbers of different
 //! sizes, and all shaders with random commands on a device.
@@ -126,6 +127,8 @@ pub(crate) struct Renderer {
     pub(crate) rdram: Arc<Buffer>,
     /// The ninth bits: a byte with two of them for each 16 bits of RDRAM.
     pub(crate) hidden: Arc<Buffer>,
+    /// RDRAM and the ninth bits before a batch whose color and depth overlap. It is made when there is one.
+    before: Option<[Arc<Buffer>; 2]>,
     tmem: Arc<Buffer>,
     /// TMEM as it is after each load of a batch.
     tmem_after: Arc<Buffer>,
@@ -150,7 +153,7 @@ pub(crate) struct Renderer {
     clear_counts: Arc<Pipeline>,
     /// One for each state, color format, and so on. **Each is compiled before it is used, and nothing is drawn with another in its place.**
     rasterizers: BTreeMap<[u32; 8], Arc<Pipeline>>,
-    blenders: BTreeMap<(u32, bool), Arc<Pipeline>>,
+    blenders: BTreeMap<(u32, bool, u32), Arc<Pipeline>>,
     recorder: Option<Recorder>,
     batches: usize,
     primitives: usize,
@@ -192,6 +195,7 @@ impl Renderer {
             size,
             rdram: local(size as usize)?,
             hidden: local(size as usize / 2)?,
+            before: None,
             tmem: local(TMEM)?,
             tmem_after: local(LOADS * TMEM)?,
             // One mode looks at the line after the last one, which can be one past the end.
@@ -512,7 +516,16 @@ impl Renderer {
             }
             recorder.barrier();
 
-            let pipeline = self.blender(target)?;
+            let before = if batch.overlaps() {
+                self.copy_before(&mut recorder, &drawn_pages)?
+            } else {
+                [self.rdram.clone(), self.hidden.clone()]
+            };
+            let passes: &[u32] = if batch.overlaps() { &[1, 2] } else { &[0] };
+            let pipelines = passes
+                .iter()
+                .map(|pass| self.blender(target, *pass))
+                .collect::<Result<Vec<_>, _>>()?;
             let first = [
                 all(&self.rdram),
                 all(&self.hidden),
@@ -522,6 +535,8 @@ impl Renderer {
                 all(&self.alpha),
                 all(&self.coverage),
                 all(&self.offsets),
+                all(&before[0]),
+                all(&before[1]),
             ];
             let second = [
                 triangles,
@@ -552,15 +567,12 @@ impl Renderer {
                 (1 << groups_of_32) - 1,
             ]);
             let tile = TILE as u32;
-            let groups =
-                Groups::Direct([target.width.div_ceil(tile), batch.height.div_ceil(tile), 1]);
-            recorder.run(
-                &pipeline,
-                &[&first, &second, std::slice::from_ref(&constants)],
-                &push,
-                groups,
-            )?;
-            recorder.barrier();
+            let groups = [target.width.div_ceil(tile), batch.height.div_ceil(tile), 1];
+            for pipeline in &pipelines {
+                let sets: [&[Part<'_>]; 3] = [&first, &second, std::slice::from_ref(&constants)];
+                recorder.run(pipeline, &sets, &push, Groups::Direct(groups))?;
+                recorder.barrier();
+            }
             self.clear_counts(&mut recorder)?;
         }
         recorder.barrier();
@@ -571,6 +583,34 @@ impl Renderer {
             self.submit()?;
         }
         Ok(())
+    }
+
+    /// Copies the pages that a batch can draw to, so that they can be read while the batch changes them.
+    fn copy_before(
+        &mut self,
+        recorder: &mut Recorder,
+        drawn: &[usize],
+    ) -> Result<[Arc<Buffer>; 2], Error> {
+        let before = match &self.before {
+            Some(there) => there.clone(),
+            None => {
+                let made = [
+                    self.gpu.buffer(self.size as usize, false)?,
+                    self.gpu.buffer(self.size as usize / 2, false)?,
+                ];
+                self.before.insert(made).clone()
+            }
+        };
+        recorder.barrier();
+        for (first, count) in runs(drawn) {
+            for (from, to, unit) in
+                [(&self.rdram, &before[0], PAGE_BYTES), (&self.hidden, &before[1], PAGE_PAIRS)]
+            {
+                recorder.copy(from, first * unit, to, first * unit, count * unit)?;
+            }
+        }
+        recorder.barrier();
+        Ok(before)
     }
 
     fn rasterizer(&mut self, state: &[u32; 8]) -> Result<Arc<Pipeline>, Error> {
@@ -595,8 +635,9 @@ impl Renderer {
         Ok(made)
     }
 
-    fn blender(&mut self, target: Target) -> Result<Arc<Pipeline>, Error> {
-        let key = (target.format as u32, target.color == target.depth);
+    /// `pass` is 0, or 1 and then 2 when color and depth overlap at different addresses.
+    fn blender(&mut self, target: Target, pass: u32) -> Result<Arc<Pipeline>, Error> {
+        let key = (target.format as u32, target.color == target.depth, pass);
         if let Some(there) = self.blenders.get(&key) {
             return Ok(there.clone());
         }
@@ -611,8 +652,9 @@ impl Renderer {
             (5, PRIMITIVES as u32),
             (6, SIZE as u32),
             (7, 0),
+            (8, pass),
         ];
-        let made = Pipeline::new(&self.gpu, code, &[8, 13, 1], 20, &constants)?;
+        let made = Pipeline::new(&self.gpu, code, &[10, 13, 1], 20, &constants)?;
         self.blenders.insert(key, made.clone());
         Ok(made)
     }

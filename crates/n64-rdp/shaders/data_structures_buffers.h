@@ -45,6 +45,27 @@ layout(set = 0, binding = 1, std430) buffer HiddenVRAM
 	mem_u8 data[];
 } hidden_vram;
 
+// RDRAM and its ninth bits as they were before this batch. Only used when the color and depth images overlap (OVERLAP_PASS).
+layout(set = 0, binding = 8, std430) readonly buffer Before32
+{
+	uint data[];
+} before32;
+
+layout(set = 0, binding = 8, std430) readonly buffer Before16
+{
+	mem_u16 data[];
+} before16;
+
+layout(set = 0, binding = 8, std430) readonly buffer Before8
+{
+	mem_u8 data[];
+} before8;
+
+layout(set = 0, binding = 9, std430) readonly buffer HiddenBefore
+{
+	mem_u8 data[];
+} hidden_before;
+
 layout(set = 0, binding = 2, std430) readonly buffer TMEM16
 {
 	TMEMInstance16Mem instances[];

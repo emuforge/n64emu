@@ -1024,6 +1024,80 @@ pub fn all(many: u64) -> Vec<Scene> {
     scenes
 }
 
+/// One frame as games draw it: 320 by 240 with 16 bits, cleared color and depth, and 1,600 triangles with shade, a perspective texture,
+/// depth and antialiasing, with a new texture after each 50 of them. Most are about 20 pixels wide.
+pub fn typical_frame(seed: u64) -> Vec<u64> {
+    let mut r = Random(seed);
+    let mut list = List::default();
+    let fill = Modes { cycle: 3, ..Modes::default() };
+    for (address, color) in [(0x20_0000, 0xFFFC_FFFC), (0x10_0000, 0x0001_0001)] {
+        list.color_image(0, 2, 320, address).scissor(0, 0, 320 * 4, 240 * 4, 0, 0);
+        list.modes(&fill).fill_color(color).fill_rectangle(0, 0, 319 * 4, 239 * 4).pipe_sync();
+    }
+    list.depth_image(0x20_0000);
+    for group in 0..32u64 {
+        list.texture_image(0, 2, 32, 0x30_0000 + group as u32 * 0x800);
+        list.tile(7, [0, 2], 8, 0, 0, [0; 4], [0; 4]).tile_area(0x34, 7, [0, 0, 31 * 4, 31 * 4]);
+        list.tile(0, [0, 2], 8, 0, 0, [0, 0, 5, 0], [0, 0, 5, 0]).tile_area(
+            0x32,
+            0,
+            [0, 0, 31 * 4, 31 * 4],
+        );
+        // Opaque, and for each fourth group blended with what is there.
+        let clear = group % 4 == 3;
+        list.modes(&Modes {
+            cycle: group % 2,
+            perspective: 1,
+            sample: 1,
+            bilerp0: 1,
+            bilerp1: 1,
+            dither_alpha: 3,
+            blend: 0x0050,
+            aa: 1,
+            read: 1,
+            z_compare: 1,
+            z_update: u64::from(!clear),
+            z_mode: if clear { 2 } else { 0 },
+            force_blend: u64::from(clear),
+            ..Modes::default()
+        });
+        list.combine_as([1, 8, 4, 7], [7, 7, 7, 4]);
+        for _ in 0..50 {
+            let (x, y) = (r.range(0, 320) as f64, r.range(0, 240) as f64);
+            let mut corner = || {
+                let mut values = [0.0; 8];
+                for value in &mut values[..4] {
+                    *value = r.below(256) as f64;
+                }
+                values[4] = r.below(1024) as f64;
+                values[5] = r.below(1024) as f64;
+                values[6] = r.range(0x2000, 0x7000) as f64;
+                values[7] = r.below(0x7000) as f64;
+                Corner { x: x + r.range(-10, 11) as f64, y: y + r.range(-10, 11) as f64, values }
+            };
+            let corners = [corner(), corner(), corner()];
+            list.triangle(7, 0, 0, corners);
+        }
+        list.pipe_sync();
+    }
+    list.sync_full();
+    list.words
+}
+
+/// 200 typical frames, each with a texture that the game changed and a wait at its end: only for timing.
+pub fn frames() -> Scene {
+    let textures = Random(5).bytes(0x1_0000);
+    let mut steps = vec![Step::Write(0x30_0000, textures.clone())];
+    for frame in 0..200 {
+        steps.extend([
+            Step::Write(0x30_0000, textures[..0x800].to_vec()),
+            Step::Commands(typical_frame(frame)),
+            Step::Finish,
+        ]);
+    }
+    Scene { name: "frames".into(), size: 0x80_0000, steps, noise: false }
+}
+
 /// A scene as a file: "RDPLIST1", the memory's size, then the steps, all as little-endian 32-bit numbers.
 /// Bytes of memory are in the N64's order, with zeros up to a multiple of four.
 pub fn file(scene: &Scene) -> Vec<u8> {

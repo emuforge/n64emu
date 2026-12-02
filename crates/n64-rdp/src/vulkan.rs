@@ -600,7 +600,7 @@ pub(crate) enum Groups<'a> {
 }
 
 /// How many storage buffers the shader with the most of them has.
-const BUFFERS: u32 = 22;
+const BUFFERS: u32 = 24;
 
 /// How many descriptor sets one pool has.
 const SETS: u32 = 256;

@@ -318,70 +318,6 @@ fn after_a_reset_only_memory_is_left_and_another_rdp_s_memory_is_refused() {
     }
 }
 
-/// One frame as games draw it: 320 by 240 with 16 bits, cleared color and depth, and 1,600 triangles with shade, a perspective texture,
-/// depth and antialiasing, with a new texture after each 50 of them. Most are about 20 pixels wide.
-fn typical_frame(seed: u64) -> Vec<u64> {
-    let mut r = lists::Random(seed);
-    let mut list = List::default();
-    let fill = Modes { cycle: 3, ..Modes::default() };
-    for (address, color) in [(0x20_0000, 0xFFFC_FFFC), (0x10_0000, 0x0001_0001)] {
-        list.color_image(0, 2, 320, address).scissor(0, 0, 320 * 4, 240 * 4, 0, 0);
-        list.modes(&fill).fill_color(color).fill_rectangle(0, 0, 319 * 4, 239 * 4).pipe_sync();
-    }
-    list.depth_image(0x20_0000);
-    for group in 0..32u64 {
-        list.texture_image(0, 2, 32, 0x30_0000 + group as u32 * 0x800);
-        list.tile(7, [0, 2], 8, 0, 0, [0; 4], [0; 4]).tile_area(0x34, 7, [0, 0, 31 * 4, 31 * 4]);
-        list.tile(0, [0, 2], 8, 0, 0, [0, 0, 5, 0], [0, 0, 5, 0]).tile_area(
-            0x32,
-            0,
-            [0, 0, 31 * 4, 31 * 4],
-        );
-        // Opaque, and for each fourth group blended with what is there.
-        let clear = group % 4 == 3;
-        list.modes(&Modes {
-            cycle: group % 2,
-            perspective: 1,
-            sample: 1,
-            bilerp0: 1,
-            bilerp1: 1,
-            dither_alpha: 3,
-            blend: 0x0050,
-            aa: 1,
-            read: 1,
-            z_compare: 1,
-            z_update: u64::from(!clear),
-            z_mode: if clear { 2 } else { 0 },
-            force_blend: u64::from(clear),
-            ..Modes::default()
-        });
-        list.combine_as([1, 8, 4, 7], [7, 7, 7, 4]);
-        for _ in 0..50 {
-            let (x, y) = (r.range(0, 320) as f64, r.range(0, 240) as f64);
-            let mut corner = || {
-                let mut values = [0.0; 8];
-                for value in &mut values[..4] {
-                    *value = r.below(256) as f64;
-                }
-                values[4] = r.below(1024) as f64;
-                values[5] = r.below(1024) as f64;
-                values[6] = r.range(0x2000, 0x7000) as f64;
-                values[7] = r.below(0x7000) as f64;
-                lists::Corner {
-                    x: x + r.range(-10, 11) as f64,
-                    y: y + r.range(-10, 11) as f64,
-                    values,
-                }
-            };
-            let corners = [corner(), corner(), corner()];
-            list.triangle(7, 0, 0, corners);
-        }
-        list.pipe_sync();
-    }
-    list.sync_full();
-    list.words
-}
-
 /// `cargo test --release -p n64-rdp --test gpu typical -- --ignored --nocapture`. It checks nothing but that all frames work.
 /// **The times are those of one machine,** and other programs that use the GPU change them.
 #[test]
@@ -405,7 +341,7 @@ fn how_long_a_typical_frame_takes() {
             memory.write(0x30_0000..0x31_0000).copy_from_slice(&textures);
             let mut times = Vec::new();
             for frame in 0..200 {
-                let list = typical_frame(frame);
+                let list = lists::typical_frame(frame);
                 // The game changes one texture in each frame.
                 memory.write(0x30_0000..0x30_0800).copy_from_slice(&textures[..0x800]);
                 let start = std::time::Instant::now();
@@ -579,4 +515,55 @@ fn broken_commands_stay_inside_of_their_memory_and_give_the_same_each_time() {
     }
     assert!(ran > 0, "there was no device that this may run on");
     println!("seed {seed} passed");
+}
+
+/// `N64_RDP_SEED=39 N64_RDP_UNTIL=120 ...`: runs a seed's commands up to one of them, 12 times, and prints which bytes differ, with how often color and
+/// depth overlapped. It is for making a failure smaller, and only ever runs on a CPU device.
+#[test]
+#[ignore = "it is for looking at one seed"]
+fn look_at_one_seed() {
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let seed = number("N64_RDP_SEED").expect("N64_RDP_SEED is not set");
+    let (size, groups) = broken(seed);
+    let words: Vec<u64> = groups.concat();
+    let mut commands = Vec::new();
+    let mut rest = &words[..];
+    while let Some((command, left)) =
+        rest.first().and_then(|first| rest.split_at_checked(n64_rdp::length(*first)))
+    {
+        commands.push(command);
+        rest = left;
+    }
+    let until = number("N64_RDP_UNTIL").unwrap_or(commands.len() as u64) as usize;
+    let list: Vec<u64> = commands[..until.min(commands.len())].concat();
+    for (name, kind, gpu) in gpus() {
+        if !device::random_allowed(kind) {
+            continue;
+        }
+        let mut results: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut overlaps = None;
+        for _ in 0..12 {
+            let (mut rdp, mut memory) = Rdp::new(&gpu, size).unwrap();
+            let mut r = lists::Random(!seed);
+            let bytes = r.bytes(size as usize);
+            memory.write(0..size).copy_from_slice(&bytes);
+            rdp.commands(&list, &mut memory).unwrap();
+            rdp.finish(&mut memory).unwrap();
+            overlaps = Some(rdp.overlaps());
+            results.push((memory.bytes().to_vec(), memory.ninth().to_vec()));
+        }
+        let differ: Vec<usize> = (0..size as usize)
+            .filter(|at| results.iter().any(|result| result.0[*at] != results[0].0[*at]))
+            .collect();
+        let ninth = (0..size as usize / 8)
+            .filter(|at| results.iter().any(|result| result.1[*at] != results[0].1[*at]))
+            .count();
+        println!(
+            "LOOK {name}: {until} of {} commands, {overlaps:?}: {} bytes and {ninth} ninth bytes differ; from {:x?} to {:x?}",
+            commands.len(),
+            differ.len(),
+            differ.first(),
+            differ.last()
+        );
+    }
 }

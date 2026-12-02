@@ -19,3 +19,12 @@ fn the_scenes_are_the_same_each_time_and_can_be_written() {
     }
     std::fs::write(format!("{folder}/names"), names.concat()).unwrap();
 }
+
+#[test]
+fn the_frames_for_timing_can_be_written() {
+    let Ok(folder) = std::env::var("N64_RDP_FRAMES") else {
+        println!("N64_RDP_FRAMES is not set, so no file was written");
+        return;
+    };
+    std::fs::write(format!("{folder}/frames.list"), lists::file(&lists::frames())).unwrap();
+}

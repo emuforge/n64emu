@@ -19,6 +19,7 @@
  * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+// Changed for n64emu: when color and depth overlap at different addresses, it reads a copy, and writes one after the other.
 // Changed for n64emu: each variable has a first value.
 // Changed for n64emu: there are no marks for changed bytes at the original size, as n64emu copies whole pages. There is no constant of 8 bits, so that this is valid without 8-bit arithmetic.
 #ifndef MEMORY_INTERFACING_H_
@@ -43,6 +44,30 @@ const uint RDRAM_MASK_8 = RDRAM_SIZE - 1u;
 const uint RDRAM_MASK_16 = RDRAM_MASK_8 >> 1u;
 const uint RDRAM_MASK_32 = RDRAM_MASK_8 >> 2u;
 
+// 0: color and depth are apart, or at the same address. Otherwise they overlap at different addresses. Then the batch has one
+// primitive, reads what was there before it, and is run twice: 1 writes only color, and after that 2 writes only depth.
+layout(constant_id = 8) const int OVERLAP_PASS = 0;
+
+uint read_vram32(uint index)
+{
+	return OVERLAP_PASS != 0 ? before32.data[index] : vram32.data[index];
+}
+
+uint read_vram16(uint index)
+{
+	return OVERLAP_PASS != 0 ? uint(before16.data[index]) : uint(vram16.data[index]);
+}
+
+uint read_vram8(uint index)
+{
+	return OVERLAP_PASS != 0 ? uint(before8.data[index]) : uint(vram8.data[index]);
+}
+
+uint read_hidden(uint index)
+{
+	return OVERLAP_PASS != 0 ? uint(hidden_before.data[index]) : uint(hidden_vram.data[index]);
+}
+
 layout(constant_id = 1) const int FB_FMT = 0;
 layout(constant_id = 2) const bool FB_COLOR_DEPTH_ALIAS = false;
 
@@ -62,8 +87,8 @@ void load_vram_color(uint index, uint slice)
 	{
 		index &= RDRAM_MASK_8;
 		index += slice * RDRAM_SIZE;
-		u8 word = u8(vram8.data[index ^ 3u]);
-		current_color = u8x4(word, word, word, u8(hidden_vram.data[index >> 1]));
+		u8 word = u8(read_vram8(index ^ 3u));
+		current_color = u8x4(word, word, word, u8(read_hidden(index >> 1)));
 		break;
 	}
 
@@ -71,9 +96,9 @@ void load_vram_color(uint index, uint slice)
 	{
 		index &= RDRAM_MASK_16;
 		index += slice * (RDRAM_SIZE >> 1);
-		uint word = uint(vram16.data[index ^ 1u]);
+		uint word = read_vram16(index ^ 1u);
 		uvec3 rgb = uvec3(word >> 8u, word >> 3u, word << 2u) & 0xf8u;
-		current_color = u8x4(rgb, (u8(hidden_vram.data[index]) << U8_C(5)) | u8((word & 1) << 7));
+		current_color = u8x4(rgb, (u8(read_hidden(index)) << U8_C(5)) | u8((word & 1) << 7));
 		break;
 	}
 
@@ -81,7 +106,7 @@ void load_vram_color(uint index, uint slice)
 	{
 		index &= RDRAM_MASK_16;
 		index += slice * (RDRAM_SIZE >> 1);
-		uint word = uint(vram16.data[index ^ 1u]);
+		uint word = read_vram16(index ^ 1u);
 		current_color = u8x4(u8x3(word >> 8u), word & 0xff);
 		break;
 	}
@@ -90,7 +115,7 @@ void load_vram_color(uint index, uint slice)
 	{
 		index &= RDRAM_MASK_32;
 		index += slice * (RDRAM_SIZE >> 2);
-		uint word = vram32.data[index];
+		uint word = read_vram32(index);
 		current_color = u8x4((uvec4(word) >> uvec4(24, 16, 8, 0)) & uvec4(0xff));
 		break;
 	}
@@ -154,14 +179,14 @@ void load_vram_depth(uint index, uint slice)
 {
 	index &= RDRAM_MASK_16;
 	index += slice * (RDRAM_SIZE >> 1);
-	u16 word = u16(vram16.data[index ^ 1u]);
+	u16 word = u16(read_vram16(index ^ 1u));
 	current_depth = word >> U16_C(2);
-	current_dz = u8(hidden_vram.data[index]) | u8((word & U16_C(3)) << U16_C(2));
+	current_dz = u8(read_hidden(index)) | u8((word & U16_C(3)) << U16_C(2));
 }
 
 void store_vram_color(uint index, uint slice)
 {
-	if (current_color_dirty)
+	if (current_color_dirty && OVERLAP_PASS != 2)
 	{
 		switch (FB_FMT)
 		{
@@ -230,7 +255,7 @@ void store_vram_depth(uint index, uint slice)
 {
 	if (!FB_COLOR_DEPTH_ALIAS)
 	{
-		if (current_depth_dirty)
+		if (current_depth_dirty && OVERLAP_PASS != 1)
 		{
 			index &= RDRAM_MASK_16;
 			index += slice * (RDRAM_SIZE >> 1);

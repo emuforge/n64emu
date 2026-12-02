@@ -100,7 +100,8 @@ pub(crate) enum Format {
 pub struct Overlaps {
     /// Primitives whose color and depth images start at the same address. The base has a rule for that.
     pub same_address: u64,
-    /// Primitives whose color and depth images overlap and start at different addresses. **What they give is not defined.**
+    /// Primitives whose color and depth images overlap and start at different addresses. Each is drawn by itself, reads what was there
+    /// before it, and writes its color and then its depth. **That order is a guess.** It is also slow.
     pub different_address: u64,
 }
 
@@ -125,19 +126,22 @@ impl Target {
         start..start + bytes
     }
 
+    /// Whether color and depth start at different addresses, and share a byte in their first `height` lines. It can be too much, and never too little.
+    pub(crate) fn overlaps(&self, height: u32, size: u32) -> bool {
+        let (color, depth) = (self.color_bytes(height), self.depth_bytes(height));
+        self.color != self.depth
+            && wrapped(&color, size)
+                .any(|c| wrapped(&depth, size).any(|d| c.start < d.end && d.start < c.end))
+    }
+
     /// Counts one primitive that can touch lines up to `height`, at any X. So it can count too many, and never too few. Drawing in fill
     /// and copy mode counts too, as the shader reads depth there.
     fn count(&self, height: u32, size: u32, overlaps: &mut Overlaps) {
         if height == 0 || self.width == 0 {
         } else if self.color == self.depth {
             overlaps.same_address += 1;
-        } else {
-            let (color, depth) = (self.color_bytes(height), self.depth_bytes(height));
-            if wrapped(&color, size)
-                .any(|c| wrapped(&depth, size).any(|d| c.start < d.end && d.start < c.end))
-            {
-                overlaps.different_address += 1;
-            }
+        } else if self.overlaps(height, size) {
+            overlaps.different_address += 1;
         }
     }
 
@@ -430,6 +434,8 @@ pub(crate) struct Batch {
     pub height: u32,
     /// The same for the last primitive alone.
     last_height: u32,
+    /// See [`Batch::overlaps`].
+    alone: bool,
     /// Something can write depth.
     depth_written: bool,
 }
@@ -505,13 +511,28 @@ impl Batch {
             .any(|w| wrapped(range, size).any(|r| r.start < w.end && w.start < r.end))
     }
 
-    fn draw(&mut self, r: &mut Registers, mut edges: Edges, attributes: &mut [u32; 32]) {
+    /// Adds a primitive, or changes nothing and gives `false` if the batch has to run first.
+    fn draw(
+        &mut self,
+        r: &mut Registers,
+        mut edges: Edges,
+        attributes: &mut [u32; 32],
+        size: u32,
+    ) -> bool {
         let modes = r.get(0x2F);
         let m = |bit: u32, flag: u32| if modes >> bit & 1 != 0 { flag } else { 0 };
         let scissor = r.scissor();
         let scissor_word = r.get(0x2D);
         let cycle = bits(modes, 52, 2);
         let dither = bits(modes, 36, 4);
+        let last_line = (edges.yl - 1).min(scissor[3] as i32 - 1) >> 2;
+        let last_height = (last_line + 1).max(0) as u32;
+        // One whose images overlap is alone, as each primitive has to see what the one before it wrote.
+        let alone = self.target.overlaps(self.height.max(last_height), size);
+        if self.primitives() != 0 && (alone || self.alone) {
+            return false;
+        }
+        self.alone = alone;
 
         // A middle corner above the first line is never seen.
         if edges.ym < edges.yh & !3 {
@@ -525,8 +546,7 @@ impl Batch {
         }
 
         self.squares += edges.squares(scissor);
-        let last_line = (edges.yl - 1).min(scissor[3] as i32 - 1) >> 2;
-        self.last_height = (last_line + 1).max(0) as u32;
+        self.last_height = last_height;
         self.height = self.height.max(self.last_height);
         let first_line = edges.yh.max(scissor[1] as i32) >> 2;
         if last_line < first_line {
@@ -653,6 +673,12 @@ impl Batch {
         self.indices.extend([first, 0, word([a, b, c, d]), word([e, f, g, h])]);
         self.depth_written |= depth_update;
         r.primitives = r.primitives.wrapping_add(1);
+        true
+    }
+
+    /// Whether its one primitive draws where color and depth overlap at different addresses.
+    pub(crate) fn overlaps(&self) -> bool {
+        self.alone
     }
 
     /// Finds what a primitive needs of its textures, and their one format and size if all that it can use have the same.
@@ -911,7 +937,9 @@ pub(crate) fn take(
                     attributes[place] = value as u32;
                 }
             }
-            batch.draw(r, edges, &mut attributes);
+            if !batch.draw(r, edges, &mut attributes, size) {
+                return Taken::RunFirst;
+            }
         }
         0x24 | 0x25 | 0x36 => {
             let at = |shift| bits(first, shift, 12) as i32;
@@ -935,7 +963,9 @@ pub(crate) fn take(
                     (attributes[21], attributes[24], attributes[28]) = (dt, ds, ds);
                 }
             }
-            batch.draw(r, edges, &mut attributes);
+            if !batch.draw(r, edges, &mut attributes, size) {
+                return Taken::RunFirst;
+            }
         }
         0x29 => return Taken::SyncFull,
         0x30 | 0x33 | 0x34 => {

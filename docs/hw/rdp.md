@@ -68,9 +68,9 @@ the divot filter takes out single pixels that stand out, and at last it is scale
   compiled, and say what they do not see.
 - Lines in a load are worked out with whole numbers, and not with floating point.
 
-**Not promised: when the color image and the depth image overlap at different addresses.** Then several parts of a shader can use the same byte, in an
-order that is not defined. `Rdp::overlaps` counts primitives for which that can happen. Whether games do it is not known. **As long as games could,
-n64emu cannot be called a stepped core.**
+**When the color image and the depth image overlap at different addresses,** pixels use each other's bytes. Then each primitive is drawn by itself. It reads what was
+there before it, and all of its color is written before its depth. **That order is a guess,** and such drawing is slow. `Rdp::overlaps` counts these primitives.
+In the base, the result depends on the order in which the GPU runs. The tests with broken commands found that this was so here too, before it was changed.
 
 Where the base has no defined result, n64emu has one. **Each of these is a guess** until it is measured on a console:
 
@@ -108,6 +108,8 @@ wrong has to be found on a console.
 - **54 lists without noise** (three of each kind) give the same bytes as the base without any change, with the port on an Arc A750 and the base on llvmpipe. With
   both on the Arc, and the base waiting for its shaders, 52 of them are the same. The other two use a palette with a YUV texture, which the base does not define.
 - All 63 lists, those with noise too, were run twice on the Arc, with an empty shader cache and then with a full one. All results were the same.
+- **Random and broken commands** run on llvmpipe only, with one process for each seed. Each seed runs three times, and has to give the same each time. No
+  page outside of `pending_writes` may change. No failure is no proof.
 - Two drivers cannot show that others agree. Pictures have not been compared.
 
 **Tests take a CPU device such as llvmpipe, and never the first GPU that they find.** A real GPU needs its exact name in `N64_RDP_TEST_DEVICE` for that run, and
@@ -122,5 +124,5 @@ Building the crate needs no shader compiler, as the compiled shaders are in the 
 
 ## What a device needs
 
-Vulkan 1.1, `VK_KHR_8bit_storage`, 8-bit and 16-bit values in storage buffers, 22 storage buffers for a shader, and a queue for
+Vulkan 1.1, `VK_KHR_8bit_storage`, 8-bit and 16-bit values in storage buffers, 24 storage buffers for a shader, and a queue for
 compute. Calculating with such values is optional. The base needs host memory import for its fastest way, and n64emu does not.
