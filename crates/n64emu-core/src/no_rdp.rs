@@ -1,7 +1,7 @@
 //! **The memory without an RDP.** Commands take their emulated time and draw nothing, and there is no picture. It needs no GPU.
 //!
-//! The trials that find a cartridge's security chip use it ([`crate::trial`]), as does the developer program while the real
-//! one is not joined. **A game that looks at what the RDP would have drawn sees something else,** so
+//! The trials that find a cartridge's security chip use it ([`crate::trial`]), and so do the core's own tests that are not about
+//! the RDP. **A game that looks at what the RDP would have drawn sees something else,** so
 //! [`NoRdp::drew`] says when that could be.
 
 use std::ops::Range;

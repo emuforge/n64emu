@@ -2,7 +2,8 @@
 //! so that a measurement can replace one without a search for it. They are in cycles of the RCP (62.5 MHz, 16 ns),
 //! where nothing else is said.
 //!
-//! One of them was fitted to our own measurement on one console, the owner's ([`READ_ANSWER`]); the others were not measured by us.
+//! Some of them were fitted to our own measurements on one console, the owner's, or measured there in part ([`READ_ANSWER`],
+//! [`BURST_GAP`], [`RSP_DMA_START`], [`PI_ADDRESS`], [`SAMPLE_MORE`] and [`NINTH_BITS`]); the others were not measured by us.
 //! `docs/hw/memory-and-bus.md` and the pages beside it say more about each.
 
 // What the data sheet of NEC's uPD488170L says (1995 data book, page 299 and 298), in clocks of 4 ns. An RCP cycle has 4.
