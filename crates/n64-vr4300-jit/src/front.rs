@@ -16,6 +16,7 @@
 //!   middle of a block, so [`FrontEnd::spend`] adds nothing.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use n64_jit::{Call, CallFn, Emit, Error, FrontEnd, OnHost, REGIONS, RawRegion, Source};
@@ -37,13 +38,38 @@ pub const NOWHERE: u64 = u64::MAX;
 #[derive(Debug)]
 pub struct Owners {
     instance: u64,
-    ids: HashMap<(u32, [u32; 8]), u64>,
+    ids: HashMap<(u32, [u32; 8]), u64, BuildHasherDefault<Mix>>,
+}
+
+/// A cheap hasher for the maps that are looked in at run time: it multiplies and rotates each word in. They are only the front end's
+/// own maps, whose keys come from the console's words, and never decide what comes out.
+#[derive(Default)]
+pub struct Mix(u64);
+
+impl Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7CC1_B727_220A_95);
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
 }
 
 impl Default for Owners {
     fn default() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self { instance: NEXT.fetch_add(1, Ordering::Relaxed) << 32, ids: HashMap::new() }
+        Self { instance: NEXT.fetch_add(1, Ordering::Relaxed) << 32, ids: HashMap::default() }
     }
 }
 
@@ -87,7 +113,7 @@ pub struct Front {
     sources: Vec<Source>,
     /// The number of each of them.
     known: HashMap<Source, usize>,
-    starts: HashMap<u64, Vec<(usize, Vec<usize>)>>,
+    starts: HashMap<u64, Vec<(usize, Vec<usize>)>, BuildHasherDefault<Mix>>,
     /// The keys inside blocks of those units, but for their starts.
     inside: std::collections::HashSet<u64>,
     /// The `until` of the console's run of the processor.
@@ -265,11 +291,24 @@ impl FrontEnd for Front {
     /// **A block found a line with another owner:** the source's lines that the cache has with the same words get their owners again,
     /// and the block goes on if all of its own are among them.
     fn recheck(&mut self, state: &mut Vr4300, key: u64, source: &Source) -> bool {
-        self.own_lines(state, source);
-        let Some(&at) = self.known.get(source) else { return false };
-        let lines =
-            self.starts.get(&key).and_then(|known| known.iter().find(|(other, _)| *other == at));
-        lines.is_some_and(|(_, lines)| lines_are_cached(state, source, lines))
+        // The block's own lines, found by the source's words (comparing them is cheaper than hashing them).
+        let Some(known) = self.starts.get(&key) else { return false };
+        let Some((_, lines)) = known.iter().find(|(at, _)| self.sources[*at] == *source) else {
+            return false;
+        };
+        let (window, _) = window_of(source);
+        let lines = lines.clone();
+        lines.iter().all(|&line| {
+            let physical = window + 32 * line as u32;
+            let words: [u32; 8] = source.words[8 * line..8 * line + 8].try_into().unwrap_or([0; 8]);
+            let same = state.cached_line(kseg0(physical), physical) == Some(&words);
+            if same {
+                let owner = self.owners.of(physical, words);
+                state.set_line_owner((physical >> 5 & 511) as usize, owner);
+                self.counts.owned += 1;
+            }
+            same
+        })
     }
 
     fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
