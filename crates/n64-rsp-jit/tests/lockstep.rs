@@ -245,3 +245,23 @@ fn a_microcode_that_comes_back_finds_its_unit_again() {
     assert_eq!(reported(&rsp, "found_again"), 1, "{}", rsp.recompiler_report().unwrap_or_default());
     assert!(reported(&rsp, "compiled_cycles") > 1000);
 }
+
+#[test]
+fn a_word_of_imem_that_is_no_code_does_not_make_another_microcode() {
+    let (mut rsp, mut console) = (Rsp::new(), Console::default());
+    rsp.set_recompiler(Some(recompiler(Check::Off)));
+    // The same loop each time, with a count after it in IMEM that differs, as games have.
+    for n in 0..4u32 {
+        let at = 1000 * u64::from(n) + 1;
+        rsp.reset(at);
+        let mut program = vec![addiu(1, 1, 1), j(0), NOP];
+        program.resize(0x40, NOP);
+        program.push(n);
+        load(&mut rsp, &mut console, at, &program);
+        rsp.write(at, STATUS, 1, &mut console);
+        rsp.run_to(at + 900, &mut console);
+    }
+    let report = rsp.recompiler_report().unwrap_or_default();
+    assert!(report.contains("rsp_jit microcodes 1 "), "{report}");
+    assert_eq!(reported(&rsp, "found_again"), 3, "{report}");
+}
