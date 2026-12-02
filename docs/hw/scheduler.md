@@ -234,6 +234,22 @@ and only the processor's own run is cut otherwise. The RSP's stops inside it go 
 for the RSP, the VI and the RDP; hashcmp on the four games; and `--each-rsp-step` against a plain run on one game. Counters: the
 processor's runs per frame, and `processor_waits` should fall to the cases where the pins change.
 
+**Built (`3281e57`).** hashcmp: the same as `23ec1b7` in all 900 frames of the four games; `--each-rsp-step` against a plain run
+of the same build: the same in all 900 frames of Mario. Per frame, before (`37666c4`) and after:
+
+| | Mario | GoldenEye | Banjo | MK64 |
+|---|---|---|---|---|
+| `processor` calls | 1,288.7 → 601.6 | 1,497.5 → 329.9 | 860.4 → 301.2 | 1,333.5 → 89.2 |
+| its mean cycles per call | 1,096.6 → 1,434.8 | 883.3 → 1,056.3 | 1,515.1 → 3,222.2 | 1,018.1 → 3,344.4 |
+| of them under 16 cycles | 269 → 9 | 423 → 4 | 253 → 2 | 409 → 1 |
+| `processor_held` calls | 254.6 → 3.7 | 411.0 → 4.3 | 238.8 → 3.2 | 395.3 → 5.9 |
+| its mean cycles per call | 605.9 → 192,876 | 597.3 → 285,524 | 1,109.2 → 189,375 | 532.5 → 216,744 |
+
+The RSP's calls did not change, as this step is only the processor's. **No change in user cycles could be measured** (`perf stat -e
+cycles:u`, two rounds alternating with `37666c4`, mean): Mario 41.65G before and 42.38G after, GoldenEye 33.76G and 32.87G, Banjo
+40.17G and 40.44G, Mario Kart 64 26.77G and 26.80G. One build's two rounds differ by up to 5% (Mario after: 40.72G and 44.03G), as other
+agents ran at the same time. The runs that went were short ones of a loop that waits, which cost little each.
+
 ### 2. The RSP's lead goes on across its reads of the RDP's registers, where they are known ahead
 
 **What it rests on:** `Dpc::steady_until` (the core's): the first time after now at which these registers could read otherwise, if only
