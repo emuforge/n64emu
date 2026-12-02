@@ -292,8 +292,8 @@ pub(crate) struct Cpu {
 #[derive(Default)]
 pub(crate) struct Recompiling {
     mode: crate::console::Recompiler,
-    /// It is made for the bus's type, which this does not name.
-    jit: Option<Box<dyn n64_vr4300_jit::AnyJit>>,
+    /// One for every type of bus: the console's, and the one that holds the pins while the processor waits.
+    jit: Option<Box<n64_vr4300_jit::Jit>>,
 }
 
 impl Recompiling {
@@ -308,8 +308,8 @@ impl Recompiling {
         self.jit.as_ref().map(|jit| jit.counts())
     }
 
-    /// Runs the processor, with it if it is on.
-    fn run<P: Parts>(&mut self, processor: &mut Vr4300, bus: &mut Bus<P>, until: u64) {
+    /// Runs the processor, with it if it is on, on a bus of any type.
+    fn run<B: n64_vr4300::Bus>(&mut self, processor: &mut Vr4300, bus: &mut B, until: u64) {
         use crate::console::Recompiler;
         use n64_vr4300_jit::Jit;
         if self.mode == Recompiler::Off {
@@ -322,13 +322,13 @@ impl Recompiling {
             } else {
                 n64_jit::Check::Off
             };
-            match Jit::<Bus<P>>::new(check) {
+            match Jit::new(check) {
                 Ok(jit) => self.jit = Some(Box::new(jit)),
                 // Without a recompiler for this host, the interpreter runs.
                 Err(_) => self.mode = Recompiler::Off,
             }
         }
-        match self.jit.as_mut().and_then(|jit| jit.as_any().downcast_mut::<Jit<Bus<P>>>()) {
+        match self.jit.as_mut() {
             Some(jit) => jit.run(processor, bus, until),
             None => processor.run(bus, until),
         }
@@ -560,8 +560,8 @@ impl<P: Parts> Processor<P> for Cpu {
             stop <= bus.stop_at()
                 && Processor::<P>::waits_until(self).is_some_and(|until| stop < until)
         );
-        // While it waits, the interpreter runs it: the recompiler is made for the bus's own type. Loops that wait are passed by it.
-        self.processor.run(&mut Waiting { bus, pins, stop }, u64::MAX);
+        // While it waits, with the pins as they were: the recompiler too, as its units serve every type of bus
+        self.recompiler.run(&mut self.processor, &mut Waiting { bus, pins, stop }, u64::MAX);
     }
 
     fn now(&self) -> u64 {

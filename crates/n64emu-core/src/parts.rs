@@ -10,7 +10,7 @@ use forge_state::{StateIo, Stateful};
 use crate::{Counter, Pad, Pak, Picture, bus::Bus, pi::Domain, rcp::Rcp};
 
 /// Which parts a console is made of.
-pub(crate) trait Parts: Sized + 'static {
+pub(crate) trait Parts: Sized {
     type Processor: Processor<Self>;
     type Rsp: Rsp<Self>;
     type Rdp: Rdp;
@@ -259,7 +259,7 @@ pub(crate) trait RspBus {
 
 /// The RDP, with the main memory that it shares with the console, and the VI's picture. **It knows no time,** and the
 /// console decides when something is done.
-pub(crate) trait Rdp: Kept + 'static {
+pub(crate) trait Rdp: Kept {
     /// How many 64-bit words the command has that starts with this one. It is at least 1 and at most 22.
     fn length(first: u64) -> usize;
     /// The memory's bytes. Where [`Rdp::pending_writes`] has them, [`Rdp::finish`] comes first.
