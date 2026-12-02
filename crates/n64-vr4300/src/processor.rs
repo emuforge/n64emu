@@ -629,7 +629,7 @@ impl Vr4300 {
     /// Does everything that has to be done before the current instruction starts. Whether it can start: if not, the
     /// processor has reached its stop.
     #[inline(never)]
-    fn attend<B: Bus>(&mut self, bus: &mut B, until: u64) -> bool {
+    pub(crate) fn attend<B: Bus>(&mut self, bus: &mut B, until: u64) -> bool {
         self.scratch.until = until;
         loop {
             let stop = self.stop(bus);
@@ -831,7 +831,7 @@ impl Vr4300 {
     /// Starts the current instruction's EX. Whether it can go on: if not, time has passed, and everything has to be looked at
     /// before it starts again.
     #[inline(always)]
-    fn begin(&mut self) -> bool {
+    pub(crate) fn begin(&mut self) -> bool {
         self.pipe.needed | self.pipe.waited == 0 || self.begin_late()
     }
 
@@ -909,7 +909,7 @@ impl Vr4300 {
 
     /// Runs the current instruction, and fetches the one after the next.
     #[inline(always)]
-    fn step<B: Bus>(&mut self, bus: &mut B) {
+    pub(crate) fn step<B: Bus>(&mut self, bus: &mut B) {
         debug_assert!(self.buffer.due() > self.now, "a write has not been made");
         if !self.begin() {
             return;
@@ -918,29 +918,33 @@ impl Vr4300 {
         let outcome = self.execute(bus, &mut flow);
         self.scratch.ahead = 0;
         match outcome {
-            Ok(()) => {
-                // A branch back that is taken, or a jump back
-                let back = flow.branches && flow.after <= self.pipe.pc;
-                self.pipe.delayed = flow.branches;
-                self.pipe.pc = self.pipe.next;
-                self.pipe.next = flow.after;
-                self.pipe.word = self.pipe.next_word;
-                self.now += 1;
-                self.instructions += 1;
-                // The same line as before, without a call.
-                if flow.after.rotate_right(2) >> 3 == self.scratch.fetch_line {
-                    self.pipe.next_word = self.code.word(flow.after);
-                } else {
-                    match self.fetch(bus, flow.after) {
-                        Some(word) => self.pipe.next_word = word,
-                        None => self.pipe.stage = Stage::Fetch,
-                    }
-                }
-                if back {
-                    self.branched_back();
-                }
-            }
+            Ok(()) => self.advance(bus, flow),
             Err(halt) => self.end(halt),
+        }
+    }
+
+    /// The end of a step that ended as usual: the next instruction becomes the current one, and the one after it is fetched.
+    #[inline(always)]
+    pub(crate) fn advance<B: Bus>(&mut self, bus: &mut B, flow: Flow) {
+        // A branch back that is taken, or a jump back
+        let back = flow.branches && flow.after <= self.pipe.pc;
+        self.pipe.delayed = flow.branches;
+        self.pipe.pc = self.pipe.next;
+        self.pipe.next = flow.after;
+        self.pipe.word = self.pipe.next_word;
+        self.now += 1;
+        self.instructions += 1;
+        // The same line as before, without a call.
+        if flow.after.rotate_right(2) >> 3 == self.scratch.fetch_line {
+            self.pipe.next_word = self.code.word(flow.after);
+        } else {
+            match self.fetch(bus, flow.after) {
+                Some(word) => self.pipe.next_word = word,
+                None => self.pipe.stage = Stage::Fetch,
+            }
+        }
+        if back {
+            self.branched_back();
         }
     }
 

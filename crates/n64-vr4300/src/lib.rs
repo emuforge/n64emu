@@ -40,10 +40,13 @@ mod execute;
 mod instruction;
 mod memory;
 mod processor;
+pub mod recompile;
 mod space;
 mod state;
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 mod timing;
 mod tlb;
 mod wait;
