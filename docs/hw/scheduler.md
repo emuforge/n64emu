@@ -262,7 +262,8 @@ its own. It answers a read of the RDP's registers at a cycle before their steady
 that steady time, so that the RSP's loops that wait for the RDP are passed as when it does not lead. **Every other call ends the lead
 before it,** as now. The lead is undone as before.
 
-**This needs two things of n64-rsp that its public interface does not have** (side R):
+**This needs two things of n64-rsp that its public interface does not have** (side R; asked for by the main session on 2026-12-02,
+and built here when they are merged):
 - `run_to_call` that lets some calls through: before each call of the bus, it asks the bus whether this one may be made now (its kind,
   the RDP's register for `read_dpc`, its cycle), and stops before it, as now, when not. For example a provided method of `n64_rsp::Bus`,
   `fn may_call_ahead(&mut self, call: CallKind, at: u64) -> bool { false }`, which `run_to_call` asks.
@@ -273,7 +274,13 @@ before it,** as now. The lead is undone as before.
 - **A row of the DMA cannot be timed ahead.** Its time comes from the RDRAM channel, which serves whoever asks first, in the order of
   the calls (`rdram.rs`, a guess). While the RSP leads, the processor's accesses at earlier times have not been made yet. At only 22 to
   38% of the leads that end before a row was the channel as it was at the lead's start (the table above). That is too few to guess and
-  undo, so a row still ends a lead. Changing that order is a change of the memory's model (a guess), which is the owner's, not this.
+  undo, so a row still ends a lead.
+  **This sets a floor on the RSP's calls:** at least one for each row of its DMA, about 700 to 1,250 a frame in these games (the rows'
+  starts, reads and writes in the tables above), so a few hundred cycles per call while the processor runs, not thousands.
+  **The memory's model stays as it is for now** (the main session, 2026-12-02). The RSP's recompiler is measured first: at a few hundred
+  cycles per call, the cost of a call may already be small next to compiled code (the first recompiler lost at calls of a few cycles).
+  If it is not, how RDRAM serves the RSP's DMA, the processor and the RDP is decided by a measurement on the owner's console, and not by
+  a guess chosen for speed.
 - **The RSP's writes of DPC_END and DPC_START are not kept for later:** right after them the RDP fetches, so the reads that follow are not
   steady and would end the lead at once (the short leads before reads of DPC_CURRENT follow those writes). It would remove one short
   lead of each such pair, with all that undoing a kept write needs.
