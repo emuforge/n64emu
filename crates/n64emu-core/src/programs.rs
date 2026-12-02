@@ -112,6 +112,41 @@ pub fn file(program: &[u32]) -> Vec<u8> {
     file
 }
 
+/// A cartridge's data with this boot code at 40h, and this game at 1000h, whose entry (the header's word at 8) is `80000400`.
+pub fn file_with_game(boot: &[u32], game: &[u32]) -> Vec<u8> {
+    let mut file = file(boot);
+    file[8..12].copy_from_slice(&GAME_ENTRY.to_be_bytes());
+    for (bytes, word) in file[0x1000..].as_chunks_mut::<4>().0.iter_mut().zip(game) {
+        *bytes = word.to_be_bytes();
+    }
+    file
+}
+
+/// Where [`file_with_game`]'s game begins.
+pub const GAME_ENTRY: u32 = 0x8000_0400;
+
+/// **A boot code that needs what IMEM has, as the 6105's does:** it reads IMEM's first word before anything wrote it, and then goes around for
+/// ever. Its own start can never pass a trial here.
+pub fn reads_imem() -> Vec<u32> {
+    [&set(T0, 0xA400_1000)[..], &[lw(T1, 0, T0), beq(ZERO, ZERO, -1), NOP]].concat()
+}
+
+/// **The game of our own test ROM for our own start** ([`file_with_game`] with [`reads_imem`]): it ends the boot, and then keeps in DMEM's
+/// F00h, F04h and F08h the words of RDRAM at 318h, 300h and 3F0h, where our start leaves the memory's size (at 3F0h for a 6105) and the TV
+/// type.
+pub fn own_start_game() -> Vec<u32> {
+    let keep = |from: u32, to: u32| -> Vec<u32> {
+        [&set(T0, from)[..], &[lw(T1, 0, T0)], &set(T0, to), &[sw(T1, 0, T0)]].concat()
+    };
+    [
+        keep(0xA000_0318, DMEM_RESULTS),
+        keep(0xA000_0300, DMEM_RESULTS + 4),
+        keep(0xA000_03F0, DMEM_RESULTS + 8),
+        end_boot(),
+    ]
+    .concat()
+}
+
 pub fn rom(program: &[u32]) -> Arc<Rom> {
     Arc::new(Rom::from_file(file(program)).unwrap())
 }

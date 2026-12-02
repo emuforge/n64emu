@@ -578,7 +578,8 @@ pub fn own_start(
             (0x308, 0xB000_0000),
             (0x30C, begin.registers[21] as u32),
             (0x314, begin.registers[23] as u32),
-            (0x318, memory),
+            // n64brew's RDRAM page: the 6105's boot code keeps the memory's size at 3F0h, and the others at 318h
+            (if cic == Cic::C6105 { 0x3F0 } else { 0x318 }, memory),
         ],
         rdram: Rdram {
             delay: 0x2838_1808,

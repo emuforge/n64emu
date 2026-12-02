@@ -32,6 +32,7 @@
 //! | `--isviewer` | IS-Viewer 64 in the cartridge's space (`docs/development.md`): what a program gives it is printed as lines that start with `isviewer `, with `?` for each byte that is not printable ASCII. **It prints what the program wrote: only for our test programs, never for games** |
 //! | `--exceptions` | prints each exception that the processor takes before the boot ends: its cycle, its kind (Cause's ExcCode and its name), the vector, EPC (ErrorEPC for an NMI), BadVAddr for the exceptions of addresses and the TLB, whether it was in a delay slot, Cause's interrupt pins, and Status's IE, EXL, ERL and BEV, Cause's CE and Status's CU bits; and before them each change of Status (up to a thousand): its cycle, the address of the instruction and the new value. After a line `after_boot`, the same for the rest of the run, up to a thousand of each. The processor runs one instruction at a time then, which is slower and changes nothing else |
 //! | `--compare ID=VALUE` | runs the game twice to where its boot code jumps to the game (the first instruction outside of the RSP's memories), once as the other options say and once with that setting changed (such as `own_start=always`), and prints only where the two differ: `differs NAME` for a register, `differs NAME START+LENGTH hash A B` for a range of a memory, a count for each memory, and in ranges of up to 64 bytes the addresses of the words that differ. **It never prints a value** of a register or a memory. Each run's line `entry` says whether it got there, at which cycle, and which chips' rule for the entry gives that address (`docs/hw/controllers-and-pif.md`) |
+//! | `--compare-frames N` | with `--compare`, both runs then go on for N frames without input, and are compared again after a line `after_frames N` |
 //! | `--own-start-wait CYCLES` | how many cycles our own start waits before the game begins, in place of its guess. `--compare` sets it for its second run to how long the first one took, unless it is given |
 //! | `--own-start-try NAME=VALUE` | a part of our own start with another value, by its name (`n64_pif::boot::OwnStart::try_value`), to find what other chips' boot code leaves with `--compare` |
 //! | `--screenshot FRAME:PATH` | writes the picture after that frame to a PNG file, for a person to look at. It is the only thing that shows the game's own output |
@@ -81,6 +82,7 @@ struct Run {
     isviewer: bool,
     memory_hashes: Vec<(usize, usize)>,
     compare: Option<(usize, usize)>,
+    compare_frames: u64,
     entry: bool,
     screenshots: Vec<(u64, String)>,
 }
@@ -125,6 +127,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         isviewer: false,
         memory_hashes: Vec::new(),
         compare: None,
+        compare_frames: 0,
         entry: false,
         screenshots: Vec::new(),
     };
@@ -148,6 +151,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--exceptions" => run.exceptions = true,
             "--isviewer" => run.isviewer = true,
             "--entry" => run.entry = true,
+            "--compare-frames" => run.compare_frames = number(&value(&mut at, argument)?)?,
             "--screenshot" => {
                 let given = value(&mut at, argument)?;
                 let (frame, path) = given.split_once(':').ok_or("FRAME:PATH")?;
@@ -524,12 +528,26 @@ fn main() -> ExitCode {
     }
     if let Some((place, value)) = run.compare {
         // The second waits as long as the first took, so that both are at the same time
-        let Some(one) = at_entry(&game, &run.options) else { return ExitCode::from(1) };
+        let Some((mut first, one)) = at_entry(&game, &run.options) else {
+            return ExitCode::from(1);
+        };
         let mut options = run.options.clone();
         options.settings[place] = value;
         options.own_start_wait = Some(run.options.own_start_wait.unwrap_or(one.cycle));
-        let Some(other) = at_entry(&game, &options) else { return ExitCode::from(1) };
+        let Some((mut second, other)) = at_entry(&game, &options) else { return ExitCode::from(1) };
         print_differences(&one, &other);
+        if run.compare_frames > 0 {
+            // Both go on from the same cycle, so that their frames end at the same times
+            for console in [&mut first, &mut second] {
+                for _ in 0..run.compare_frames {
+                    if console.run_frame(NO_PADS, false).is_err() {
+                        break;
+                    }
+                }
+            }
+            println!("after_frames {}", run.compare_frames);
+            print_differences(&first.snapshot(), &second.snapshot());
+        }
         return ExitCode::SUCCESS;
     }
     let Some(mut console) = start(&game, &run.options, false) else {
@@ -662,11 +680,12 @@ fn to_entry(console: &mut Console) -> bool {
     reached
 }
 
-/// A console made with these options, at the game's entry.
-fn at_entry(game: &[u8], options: &Options) -> Option<n64emu_core::Snapshot> {
+/// A console made with these options, at the game's entry, and what it has there.
+fn at_entry(game: &[u8], options: &Options) -> Option<(Console, n64emu_core::Snapshot)> {
     let mut console = start(game, options, false)?;
     to_entry(&mut console);
-    Some(console.snapshot())
+    let snapshot = console.snapshot();
+    Some((console, snapshot))
 }
 
 /// How finely memories are compared: blocks of 4 KiB, and in a block that differs, pieces of 16 bytes.
@@ -677,18 +696,26 @@ const WORDS: usize = 0x40;
 /// At most so many ranges are printed for each memory.
 const RANGES: usize = 64;
 
-/// Prints where two snapshots differ: only names, ranges, counts and hashes.
+/// Prints where two snapshots differ.
 fn print_differences(one: &n64emu_core::Snapshot, other: &n64emu_core::Snapshot) {
-    println!("cycles {} {}", one.cycle, other.cycle);
+    for line in differences(one, other) {
+        println!("{line}");
+    }
+}
+
+/// Where two snapshots differ, as lines: only names, ranges, counts and hashes, and never a value.
+fn differences(one: &n64emu_core::Snapshot, other: &n64emu_core::Snapshot) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!("cycles {} {}", one.cycle, other.cycle));
     for ((name, a), (_, b)) in one.registers.iter().zip(&other.registers) {
         if a != b {
-            println!("differs {name}");
+            lines.push(format!("differs {name}"));
         }
     }
     for ((name, a), (_, b)) in one.memories.iter().zip(&other.memories) {
         let name = name.replace(' ', "_");
         if a.len() != b.len() {
-            println!("differs {name} length");
+            lines.push(format!("differs {name} length"));
             continue;
         }
         if a == b {
@@ -714,7 +741,10 @@ fn print_differences(one: &n64emu_core::Snapshot, other: &n64emu_core::Snapshot)
             }
         }
         let bytes: usize = ranges.iter().map(|(start, end)| end - start).sum();
-        println!("differs {name} blocks {blocks} ranges {} bytes_in_them {bytes}", ranges.len());
+        lines.push(format!(
+            "differs {name} blocks {blocks} ranges {} bytes_in_them {bytes}",
+            ranges.len()
+        ));
         // In a short range, which words differ: only their addresses
         let words: Vec<String> = ranges
             .iter()
@@ -724,17 +754,18 @@ fn print_differences(one: &n64emu_core::Snapshot, other: &n64emu_core::Snapshot)
             .map(|at| format!("{at:#x}"))
             .collect();
         if !words.is_empty() {
-            println!("differs {name} words {}", words.join(","));
+            lines.push(format!("differs {name} words {}", words.join(",")));
         }
         for &(start, end) in ranges.iter().take(RANGES) {
-            println!(
+            lines.push(format!(
                 "differs {name} {start:#x}+{:#x} hash {:016x} {:016x}",
                 end - start,
                 hash(&a[start..end]),
                 hash(&b[start..end])
-            );
+            ));
         }
     }
+    lines
 }
 
 /// A PNG file of a picture with four bytes for each dot, without compression, so that it needs no library: its data is in stored blocks
@@ -848,6 +879,41 @@ mod tests {
         ] {
             assert!(parse(&arguments(&format!("{wrong} game"))).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_comparison_names_what_differs_and_never_shows_a_value() {
+        let snapshot = |register: u64, byte: u8| n64emu_core::Snapshot {
+            cycle: 7,
+            registers: vec![("t0".into(), register), ("t1".into(), 5)],
+            memories: vec![
+                ("rdram".into(), {
+                    let mut memory = vec![0; 0x3000];
+                    memory[0x1234] = byte;
+                    memory[0x2F00] = byte;
+                    memory
+                }),
+                ("imem".into(), vec![1; 16]),
+            ],
+        };
+        let lines = differences(&snapshot(0x1234_5678, 0xAB), &snapshot(0x0BAD_F00D, 0xCD));
+        assert_eq!(
+            lines[..3],
+            ["cycles 7 7", "differs t0", "differs rdram blocks 2 ranges 2 bytes_in_them 32"]
+        );
+        assert_eq!(lines[3], "differs rdram words 0x1234,0x2f00");
+        assert!(lines[4].starts_with("differs rdram 0x1230+0x10 hash "));
+        assert!(lines[5].starts_with("differs rdram 0x2f00+0x10 hash "));
+        assert_eq!(lines.len(), 6);
+        for value in ["12345678", "305419896", "badf00d", "195948557", "ab", "cd", "171", "205"] {
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| !line.split([' ', ',', '+']).any(|word| word.ends_with(value))),
+                "{value}"
+            );
+        }
+        assert!(differences(&snapshot(1, 2), &snapshot(1, 2)) == ["cycles 7 7"]);
     }
 
     #[test]

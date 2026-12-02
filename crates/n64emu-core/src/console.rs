@@ -501,6 +501,8 @@ pub(crate) fn black(region: Region, rgba: &mut Vec<u8>) -> Picture {
     Picture { width, height, field: None }
 }
 
+#[cfg(test)]
+mod own_start_tests;
 mod snapshot;
 #[cfg(test)]
 mod tests;
