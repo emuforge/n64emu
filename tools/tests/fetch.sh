@@ -13,14 +13,14 @@
 # - Clones fetch one commit only, and their remote is removed afterwards.
 #
 # Exit status: 0 all done, 4 a tool that is needed is missing (the message says which, and how it is installed;
-# install nothing without the owner), 1 anything else.
+# install nothing without the word of the person whose machine it is), 1 anything else.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 : "${N64_TESTS:?set N64_TESTS to the folder for downloaded tests}"
 mkdir -p "$N64_TESTS"
 status=0
 
-missing() { echo "fetch: $1 needs $2. To install it (only with the owner's word): $3" >&2; status=4; }
+missing() { echo "fetch: $1 needs $2. To install it (only with the word of the person whose machine it is): $3" >&2; status=4; }
 
 download() { # URL FILE: downloads once
   [[ -s "$2" ]] && return 0
