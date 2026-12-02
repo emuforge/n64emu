@@ -385,6 +385,47 @@ fn how_long_a_typical_frame_takes() {
     }
 }
 
+/// `cargo test --release -p n64-rdp --test gpu one_at_a_time -- --ignored --nocapture`: the CPU's time in [`Rdp::commands`] when a console gives the
+/// commands of a typical frame one at a time, and asks for [`Rdp::pending`] after each. It checks nothing. **The times are those of one machine.**
+#[test]
+#[ignore = "it only measures"]
+fn how_long_commands_take_one_at_a_time() {
+    for (name, _, gpu) in gpus() {
+        let (mut rdp, mut memory) = Rdp::new(&gpu, 0x80_0000).unwrap();
+        let textures = lists::Random(5).bytes(0x1_0000);
+        memory.write(0x30_0000..0x31_0000).copy_from_slice(&textures);
+        let (mut inside, mut calls, mut pages, mut pending_ranges) =
+            (std::time::Duration::ZERO, 0u64, 0u64, 0u64);
+        let frames = 200;
+        for frame in 0..frames {
+            let list = lists::typical_frame(frame);
+            let mut rest = &list[..];
+            while let Some(first) = rest.first() {
+                let (command, left) = rest.split_at(n64_rdp::length(*first).min(rest.len()));
+                rest = left;
+                let start = std::time::Instant::now();
+                rdp.commands(command, &mut memory).unwrap();
+                let ranges = rdp.pending();
+                inside += start.elapsed();
+                calls += 1;
+                pending_ranges += ranges.len() as u64;
+                pages += ranges
+                    .iter()
+                    .map(|r| u64::from((r.end - r.start) / n64_rdp::PAGE))
+                    .sum::<u64>();
+            }
+            rdp.finish(&mut memory).unwrap();
+        }
+        println!(
+            "{name}: {calls} calls in {frames} frames, {:.2?} in commands() for each frame, {:.2?} for each call; on average {} pages pending in {} ranges",
+            inside / frames as u32,
+            inside / calls as u32,
+            pages / calls,
+            pending_ranges / calls
+        );
+    }
+}
+
 /// How one run of a seed differs from the plain one.
 #[derive(Clone, Copy, Debug, Default)]
 struct Way {

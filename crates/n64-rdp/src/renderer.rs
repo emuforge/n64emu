@@ -115,7 +115,8 @@ pub(crate) fn pages(ranges: &[Range<u32>], size: u32) -> Vec<usize> {
     list
 }
 
-/// Pages as ranges of bytes, as the console gets them.
+/// Pages as ranges of bytes, as the console gets them. The way that [`crate::memory::PageSet`] is checked against.
+#[cfg(test)]
 pub(crate) fn ranges(pages: &[usize]) -> Vec<Range<u32>> {
     runs(pages)
         .into_iter()

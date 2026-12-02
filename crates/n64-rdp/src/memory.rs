@@ -81,6 +81,84 @@ impl Pages {
     }
 }
 
+/// A set of pages of RDRAM, one bit for each. Adding to it and listing it need no sorting, and it is never made larger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageSet(Vec<u64>);
+
+impl PageSet {
+    /// No pages, for `size` bytes of RDRAM.
+    pub(crate) fn new(size: u32) -> PageSet {
+        PageSet(vec![0; ((size / PAGE) as usize).div_ceil(64)])
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.fill(0);
+    }
+
+    /// Adds the pages from `first` up to and with `last`.
+    fn add_pages(&mut self, first: usize, last: usize) {
+        for word in first / 64..=last / 64 {
+            let low = if word == first / 64 { first % 64 } else { 0 };
+            let high = if word == last / 64 { last % 64 } else { 63 };
+            if let Some(bits) = self.0.get_mut(word) {
+                *bits |= (u64::MAX >> (63 - high)) & (u64::MAX << low);
+            }
+        }
+    }
+
+    /// Adds the pages of a range of bytes. It can go past the end of RDRAM (`size`, a power of two), and then goes on at its start.
+    pub(crate) fn add(&mut self, range: &Range<u32>, size: u32) {
+        for part in crate::batch::wrapped(range, size) {
+            self.add_pages((part.start / PAGE) as usize, ((part.end - 1) / PAGE) as usize);
+        }
+    }
+
+    /// Adds all pages of another set of the same size.
+    pub(crate) fn add_all(&mut self, other: &PageSet) {
+        for (bits, more) in self.0.iter_mut().zip(&other.0) {
+            *bits |= more;
+        }
+    }
+
+    /// The pages of this set and of `also`, as ranges of bytes in order, in `out`, which keeps its room.
+    pub(crate) fn ranges(&self, also: &PageSet, out: &mut Vec<Range<u32>>) {
+        out.clear();
+        let mut start = None;
+        for (i, (a, b)) in self.0.iter().zip(&also.0).enumerate() {
+            let bits = a | b;
+            if bits == 0 && start.is_none() || bits == u64::MAX && start.is_some() {
+                continue;
+            }
+            for bit in 0..64 {
+                let page = (i * 64 + bit) as u32;
+                match (bits >> bit & 1 != 0, start) {
+                    (true, None) => start = Some(page),
+                    (false, Some(first)) => {
+                        out.push(first * PAGE..page * PAGE);
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(first) = start {
+            out.push(first * PAGE..(self.0.len() * 64) as u32 * PAGE);
+        }
+    }
+
+    /// The numbers of its pages, in order, in `out`, which keeps its room.
+    pub(crate) fn pages(&self, out: &mut Vec<usize>) {
+        out.clear();
+        for (i, bits) in self.0.iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 {
+                out.push(i * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+    }
+}
+
 /// RDRAM and its ninth bits, as ordinary memory of this process. [`crate::Rdp::new`] makes it, and only that [`crate::Rdp`] takes it.
 #[derive(Debug)]
 pub struct Rdram {
@@ -211,6 +289,45 @@ mod tests {
             memory.write_ninth(range.clone()).fill(0);
             assert_eq!(marked(&mut memory.changed_ninth), pages, "{range:?}");
             assert_eq!(marked(&mut memory.changed), [], "the bytes are left alone");
+        }
+    }
+
+    #[test]
+    fn a_set_of_pages_lists_the_same_pages_and_ranges_as_sorting_them() {
+        let mut seed = 3u64;
+        let mut next = |end: u32| {
+            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+            ((seed >> 33) % u64::from(end)) as u32
+        };
+        for size in [0x40_0000, 0x80_0000] {
+            for _ in 0..2000 {
+                let mut lists = [Vec::new(), Vec::new()];
+                for list in &mut lists {
+                    for _ in 0..next(6) {
+                        // Near the start and the end, past the end, and as long as all of RDRAM or longer.
+                        let start = [0, size - next(4000), next(size), 0xFF_FFFF - next(3000)]
+                            [next(4) as usize];
+                        let length =
+                            [next(3000), next(0x10_0000), size + next(10), 0][next(4) as usize];
+                        list.push(start..start + length);
+                    }
+                }
+                let mut sets = [PageSet::new(size), PageSet::new(size)];
+                for (set, list) in sets.iter_mut().zip(&lists) {
+                    for range in list {
+                        set.add(range, size);
+                    }
+                }
+                let all: Vec<Range<u32>> = lists.concat();
+                let expected = crate::renderer::pages(&all, size);
+                let (mut ranges, mut pages) = (Vec::new(), Vec::new());
+                sets[0].ranges(&sets[1], &mut ranges);
+                assert_eq!(ranges, crate::renderer::ranges(&expected), "{all:x?}");
+                let [mut first, second] = sets;
+                first.add_all(&second);
+                first.pages(&mut pages);
+                assert_eq!(pages, expected, "{all:x?}");
+            }
         }
     }
 
