@@ -509,10 +509,11 @@ impl<F: FrontEnd> Jit<F> {
         Ok(id)
     }
 
-    /// **Compiles the units of a hot list,** at the start, before the game runs. Units whose sources are not what the console has now are
-    /// still made: they are only entered where the words fit. Each is made with the entries that this build's front end gives for the
-    /// list's keys ([`FrontEnd::entries`]), so a list from another build is only less useful. A unit that the cache has already, with all
-    /// of those keys, is not made again.
+    /// **Compiles the units of a hot list,** at the start, before the game runs, **piece by piece as play would** ([`FrontEnd::entries_beside`],
+    /// [`FrontEnd::build_beside`]): for each listed key in its order (the order in which they were first entered), a piece is made unless a
+    /// unit of its source has an entry there already. Units whose sources are not what the console has now are still made: they are only
+    /// entered where the words fit. Each piece has the entries that this build's front end gives, so a list from another build is only less
+    /// useful.
     ///
     /// # Errors
     /// The heap is full, or a front end's fault, or the list is another front end's (then nothing is made). Units made before it stay.
@@ -521,23 +522,37 @@ impl<F: FrontEnd> Jit<F> {
             return Err(Error::FrontEnd("a hot list of another front end".into()));
         }
         for (source, keys) in &hot.units {
-            let mut entries = Vec::new();
             for &key in keys {
-                merge(&mut entries, self.front.entries(source, key));
-            }
-            if entries.is_empty() {
-                continue;
-            }
-            let id = match self.cache.find(source) {
-                Some(id)
-                    if keys.iter().all(|key| self.cache.units[id.0 as usize].2.contains(key)) =>
-                {
-                    id
+                let mut known = Vec::new();
+                let mut has = None;
+                for id in self.cache.all(source) {
+                    let unit_keys = &self.cache.units[id.0 as usize].2;
+                    if unit_keys.contains(&key) {
+                        has = Some(id);
+                        break;
+                    }
+                    merge(&mut known, unit_keys.iter().copied());
                 }
-                _ => self.compile(source.clone(), entries, &[], true)?,
-            };
-            let hot_keys = &mut self.hot[id.0 as usize];
-            for &key in keys {
+                let id = match has {
+                    Some(id) => id,
+                    None => {
+                        let entries = if known.is_empty() {
+                            self.front.entries(source, key)
+                        } else {
+                            self.front.entries_beside(source, key, &known)
+                        };
+                        let mut keys = Vec::new();
+                        merge(&mut keys, entries);
+                        if !keys.contains(&key) {
+                            continue;
+                        }
+                        if !known.is_empty() {
+                            self.counts.pieces += 1;
+                        }
+                        self.compile(source.clone(), keys, &known, true)?
+                    }
+                };
+                let hot_keys = &mut self.hot[id.0 as usize];
                 if !hot_keys.contains(&key) {
                     hot_keys.push(key);
                 }

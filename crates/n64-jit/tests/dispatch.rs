@@ -757,7 +757,9 @@ fn a_hot_list_compiles_its_units_at_the_start_and_nothing_is_compiled_in_play() 
     }
     assert_eq!((one, one_host.log), (two, two_host.log));
     let (a, b) = (first.counts(), second.counts());
-    assert_eq!(b.compiled_at_start, hot.units.len() as u64);
+    // As play made them: the same pieces, of the same sources
+    assert_eq!((b.compiled_at_start, b.pieces), (a.compiled_in_play, a.pieces), "{a:?} {b:?}");
+    assert!(b.compiled_at_start >= hot.units.len() as u64);
     assert_eq!(b.compiled_in_play, 0);
     // Its units ran (not always at the same keys, as the front end's mark of the page it checked last comes in another order)
     assert!(a.entries > 0 && b.entries > 0, "{a:?} {b:?}");
