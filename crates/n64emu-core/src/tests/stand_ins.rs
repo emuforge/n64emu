@@ -134,6 +134,10 @@ pub(super) struct Script {
     pub sum: u64,
     pub starts: u32,
     pub frozen: bool,
+    /// How often it caught up while it waited ([`Processor::run_held`]). It is in no state.
+    pub held: u64,
+    /// How many times longer its random waits are than at first.
+    pub slower: u64,
 }
 
 impl Stateful for Script {
@@ -167,7 +171,12 @@ impl Script {
             return self.todo.get(self.done).map(|&(at, what)| (at.max(self.free), what));
         };
         let wait = numbers.below(400);
-        Some((self.free + wait * wait / 100, random_access(&mut numbers)))
+        let at = self.free + wait * wait / 100 * (1 + self.slower);
+        // A slower one also starts the RSP again, so that it runs much of the time
+        if self.slower != 0 && numbers.below(4) == 0 {
+            return Some((at, Do::Write(0x0404_0010, Size::Word, numbers.next())));
+        }
+        Some((at, random_access(&mut numbers)))
     }
 
     fn note(&mut self, at: u64, value: u64, cycles: u64) {
@@ -234,14 +243,44 @@ impl<P: Parts> Processor<P> for Script {
     }
 
     fn run(&mut self, bus: &mut Bus<P>) {
+        self.run_as(bus, None);
+    }
+
+    /// It waits until its next access, as the real one waits in a loop.
+    fn waits_until(&self) -> Option<u64> {
+        if self.frozen {
+            return None;
+        }
+        Some(self.next().map_or(u64::MAX, |(at, _)| at))
+    }
+
+    fn run_held(&mut self, bus: &mut Bus<P>, pins: u8, stop: u64) {
+        let until = <Self as Processor<P>>::waits_until(self);
+        assert!(stop <= bus.stop_at() && until.is_some_and(|until| stop < until));
+        self.held += 1;
+        self.run_as(bus, Some((pins, stop)));
+    }
+
+    fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
+    fn fits(read: &Self, at: u64) -> bool {
+        read.now >= at
+    }
+}
+
+impl Script {
+    /// Runs, with the pins and the stop of the bus, or these.
+    fn run_as<P: Parts>(&mut self, bus: &mut Bus<P>, held: Option<(u8, u64)>) {
         loop {
-            let pins = bus.interrupts();
+            let pins = held.map_or_else(|| bus.interrupts(), |held| held.0);
             if pins != self.pins {
                 self.pins = pins;
                 self.changes.push((self.now, pins));
                 self.note(0, pins.into(), 0);
             }
-            let stop = bus.stop_at();
+            let stop = held.map_or_else(|| bus.stop_at(), |held| held.1);
             let next = self.next().filter(|&(at, _)| at < stop && !self.frozen);
             let Some((at, what)) = next else {
                 self.now = self.now.max(stop);
@@ -270,14 +309,6 @@ impl<P: Parts> Processor<P> for Script {
             }
             self.done += 1;
         }
-    }
-
-    fn freeze(&mut self) {
-        self.frozen = true;
-    }
-
-    fn fits(read: &Self, at: u64) -> bool {
-        read.now >= at
     }
 }
 

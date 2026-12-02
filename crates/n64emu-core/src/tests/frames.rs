@@ -235,6 +235,36 @@ fn an_rsp_that_runs_late_gives_the_same_as_one_that_stops_the_processor_at_each_
 }
 
 #[test]
+fn a_processor_that_waits_and_is_not_run_for_the_rsp_s_stops_does_the_same_as_one_that_is() {
+    let (mut parked, mut held) = (0, 0);
+    for seed in 1..=8 {
+        let mut parks = random::<Late>(seed);
+        let mut runs = random::<Late>(seed);
+        runs.bus.parks = false;
+        // With stops at each of the RSP's events, so that there are many
+        for console in [&mut parks, &mut runs] {
+            console.processor.slower = seed % 4 * 8;
+            console.bus.exact_rsp = seed % 2 == 0;
+            console.bus.look_at_rsp();
+        }
+        for frame in 0..6 {
+            parks.run_frame(NO_PADS, true).unwrap();
+            runs.run_frame(NO_PADS, true).unwrap();
+            // The sum has the time, the value and the length of each access, and each change of the interrupt pins as it was seen
+            assert_eq!(parks.processor.sum, runs.processor.sum, "{seed} {frame}");
+            assert_eq!(parks.processor.changes, runs.processor.changes, "{seed} {frame}");
+            assert!(parks.save_state().unwrap() == runs.save_state().unwrap(), "{seed} {frame}");
+            assert_eq!(parks.sound(), runs.sound());
+        }
+        parked += parks.stops()[0].parked;
+        held += parks.processor.held;
+        assert_eq!(runs.stops()[0].parked, 0);
+    }
+    println!("{parked} parked, {held} held");
+    assert!(parked > 1000 && held > 20, "{parked} {held}");
+}
+
+#[test]
 fn saving_loading_and_catching_up_at_any_time_change_nothing() {
     for seed in 1..=6 {
         let mut numbers = Numbers(seed * 77);

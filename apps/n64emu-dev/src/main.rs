@@ -662,15 +662,28 @@ fn main() -> ExitCode {
             stop.parked
         );
     }
-    let n64emu_core::WaitCounts { branches_back, compared, rounds_run, cycles_run, rounds_passed, cycles_passed } =
-        console.wait_counts();
+    let n64emu_core::WaitCounts {
+        branches_back,
+        compared,
+        rounds_run,
+        cycles_run,
+        rounds_passed,
+        cycles_passed,
+    } = console.wait_counts();
     println!(
         "waits branches_back {branches_back} compared {compared} rounds_run {rounds_run} cycles_run {cycles_run} rounds_passed {rounds_passed} cycles_passed {cycles_passed}"
     );
     let rdp = console.rdp_counts();
     println!(
         "rdp commands {} words {} pending_ranges {} most_pending_ranges {} pictures {} writes {} bytes {} ninth_writes {}",
-        rdp.commands, rdp.words, rdp.pending_ranges, rdp.most_pending_ranges, rdp.pictures, rdp.writes, rdp.bytes, rdp.ninth_writes
+        rdp.commands,
+        rdp.words,
+        rdp.pending_ranges,
+        rdp.most_pending_ranges,
+        rdp.pictures,
+        rdp.writes,
+        rdp.bytes,
+        rdp.ninth_writes
     );
     let users = ["processor", "rsp_dma", "pi_dma", "si_dma", "sound", "fetch", "picture", "state"];
     for (user, [read, write, all]) in users.iter().zip(rdp.finishes) {

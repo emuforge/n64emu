@@ -187,7 +187,8 @@ fn a_run_in_pieces_and_with_states_at_random_times_is_the_same_as_one_in_one_go(
             pieces.bus.rcp.sound.clear();
             while !pieces.bus.rcp.frame_ended {
                 pieces.step();
-                match numbers.below(30_000) {
+                // Waits are passed, so that a frame has few steps
+                match numbers.below(300) {
                     0 => {
                         pieces.bus.catch_up();
                         cuts += 1;
