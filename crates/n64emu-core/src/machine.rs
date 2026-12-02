@@ -67,9 +67,11 @@ impl<P: Parts> Machine<P> {
     /// The game's boot code begins. **The RCP is not reset** (n64brew's PIF-NUS page says so for a reset): only the
     /// RSP's memories and the PI's settings are as the boot before it left them.
     fn start(&mut self, boot: &Boot, nmi: bool) {
-        let Bus { rsp, rcp, .. } = &mut self.bus;
+        self.bus.behind();
+        let Bus { rsp, rcp, rsp_ran, .. } = &mut self.bus;
         let cycle = rcp.cycle();
         rsp.run_to(cycle, rcp);
+        *rsp_ran = (*rsp_ran).max(cycle);
         for (bytes, at) in boot.rsp.as_chunks::<4>().0.iter().zip((0x0400_0000..).step_by(4)) {
             rsp.write(cycle, at, u32::from_be_bytes(*bytes), rcp);
         }

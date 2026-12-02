@@ -30,6 +30,8 @@
 //! | `--rsp-counts` | counts how often the RSP would stop the processor with each of its bounds, and prints it (slower) |
 //! | `--rsp-spins` | estimates how many of the RSP's cycles are spent going around a loop with the same scalar registers, and how many of them while its DMA runs (slower) |
 //! | `--exact-waits` | runs each step of the processor's loops that wait, and passes none. Only the speed may differ |
+//! | `--quantum N` | **inexact:** the RSP stops the processor no earlier than N RCP cycles after the last stop or access, whatever its signals say, so that both run in longer pieces. Games run otherwise. For measuring what longer pieces could give |
+//! | `--no-lead` | the RSP does not lead the processor up to its next call of the bus. Only the speed may differ |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--isviewer` | IS-Viewer 64 in the cartridge's space (`docs/development.md`): what a program gives it is printed as lines that start with `isviewer `, with `?` for each byte that is not printable ASCII. **It prints what the program wrote: only for our test programs, never for games** |
 //! | `--exceptions` | prints each exception that the processor takes before the boot ends: its cycle, its kind (Cause's ExcCode and its name), the vector, EPC (ErrorEPC for an NMI), BadVAddr for the exceptions of addresses and the TLB, whether it was in a delay slot, Cause's interrupt pins, and Status's IE, EXL, ERL and BEV, Cause's CE and Status's CU bits; and before them each change of Status (up to a thousand): its cycle, the address of the instruction and the new value. After a line `after_boot`, the same for the rest of the run, up to a thousand of each. The processor runs one instruction at a time then, which is slower and changes nothing else |
@@ -83,6 +85,8 @@ struct Run {
     rsp_counts: bool,
     each_rsp_step: bool,
     exact_waits: bool,
+    quantum: u64,
+    no_lead: bool,
     rsp_spins: bool,
     accesses_memory: bool,
     chips: bool,
@@ -109,7 +113,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -134,6 +138,8 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         rsp_counts: false,
         each_rsp_step: false,
         exact_waits: false,
+        quantum: 0,
+        no_lead: false,
         rsp_spins: false,
         accesses_memory: false,
         chips: false,
@@ -174,6 +180,8 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--rsp-counts" => run.rsp_counts = true,
             "--each-rsp-step" => run.each_rsp_step = true,
             "--exact-waits" => run.exact_waits = true,
+            "--quantum" => run.quantum = number(&value(&mut at, argument)?)?,
+            "--no-lead" => run.no_lead = true,
             "--rsp-spins" => run.rsp_spins = true,
             "--accesses-memory" => run.accesses_memory = true,
             "--chips" => run.chips = true,
@@ -597,6 +605,8 @@ fn main() -> ExitCode {
     console.count_rsp(run.rsp_counts);
     console.stop_for_each_rsp_step(run.each_rsp_step);
     console.pass_waits(!run.exact_waits);
+    console.set_quantum(run.quantum);
+    console.lead_rsp(!run.no_lead);
     if run.rsp_spins {
         console.count_rsp_spins(true);
     }
@@ -711,6 +721,8 @@ fn main() -> ExitCode {
     {
         println!("shader_list not written: {why}");
     }
+    let [led, undone] = console.lead_counts();
+    println!("rsp_leads {led} undone {undone}");
     for stop in console.stops().iter().filter(|stop| stop.count > 0) {
         let apart = stop.cycles / stop.count;
         println!(

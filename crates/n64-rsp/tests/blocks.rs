@@ -267,3 +267,152 @@ fn with_slack_no_interrupt_comes_before_next_signal_and_no_write_to_the_rdp_befo
     println!("{later} bounds later than without slack");
     assert!(later > 200, "{later}");
 }
+
+/// A program of straight runs that end with a jump to an address in a register, some of which change that register on the way, and
+/// places that set the interrupt, write to the RDP or start a DMA. The registers point at the starts of runs.
+fn jumps(random: &mut Random) -> (Vec<u32>, Vec<u32>) {
+    let mut program = Vec::new();
+    let mut starts = Vec::new();
+    while program.len() < 960 {
+        starts.push(program.len() as u32 * 4);
+        let jump = 1 + random.below(8);
+        for _ in 0..random.below(12) {
+            program.push(match random.below(40) {
+                0..=5 => ori(jump, 0, random.below(0x400) as i32 * 4),
+                6 => mtc0(29, 4),
+                7 => mtc0(0, 8 + random.below(8)),
+                8 => mtc0(23, 2),
+                9 => lw(1 + random.below(10), random.below(0x400) as i32 * 4, 0),
+                10 if random.below(8) == 0 => BREAK,
+                _ => addiu(9 + random.below(10), 9 + random.below(10), random.below(100) as i32),
+            });
+        }
+        program.push(if random.below(4) == 0 { special(0x09, 31, jump, 0) } else { jr(jump) });
+        program.push(addiu(9 + random.below(10), 0, 1));
+    }
+    (program, starts)
+}
+
+/// With jumps to addresses in registers whose targets are known, nothing that `next_signal` is for comes before it.
+#[test]
+fn a_known_target_of_a_jump_to_a_register_keeps_next_signal_right() {
+    let mut random = Random::new(34);
+    let mut signals = 0;
+    for round in 0..3000 {
+        let (program, starts) = jumps(&mut random);
+        let mut console = Console { time: Some(400), ..Console::default() };
+        let mut rsp = Rsp::new();
+        load(&mut rsp, &mut console, 0, &program);
+        for register in &mut rsp.scalar.r[1..9] {
+            *register = starts[random.below(starts.len() as u32) as usize];
+        }
+        rsp.scalar.r[29] = 0xaaaa_aa00 | random.below(4) << 3;
+        rsp.scalar.r[23] = random.below(4) << 12 | 0xff8;
+        rsp.write(10, PC, starts[random.below(starts.len() as u32) as usize], &mut console);
+        rsp.write(10, STATUS, 1 | 1 << 8, &mut console);
+        let mut at = 10 + u64::from(random.below(40));
+        rsp.run_to(at, &mut console);
+        let signal = rsp.next_signal();
+        console.calls.clear();
+        let mut exact = rsp.clone();
+        exact.set_plain_steps(true);
+        for _ in 0..300 {
+            at += 1;
+            exact.run_to(at, &mut console);
+        }
+        let first = console
+            .calls
+            .iter()
+            .find(|(_, call)| matches!(call, Call::Interrupt(..) | Call::WriteDpc(..)));
+        if let Some((time, call)) = first {
+            signals += 1;
+            let bound = signal.expect("there is a signal, so there has to be a time");
+            assert!(bound <= *time, "round {round}: {call:?} at {time} before {bound}");
+        }
+    }
+    // Without the check of what is written before the jump, round 1842 fails here.
+    println!("{signals} signals");
+    assert!(signals > 1000, "{signals}");
+}
+
+/// `run_to_call` makes no call, stops just before the first cycle that has one, and is then the same as `run_to` up to there.
+#[test]
+fn running_to_a_call_makes_none_and_stops_where_run_to_would_be() {
+    let mut random = Random::new(35);
+    let mut stops = 0;
+    for round in 0..600 {
+        let (mut rsp, mut console) = start(&mut random, round % 3);
+        let (mut exact, mut its_console) = (rsp.clone(), console.clone());
+        exact.set_plain_steps(random.below(2) == 0);
+        let mut at = 10;
+        for _ in 0..40 {
+            let size = 1 << random.below(12);
+            let until = at + u64::from(random.below(size));
+            let calls = console.calls.len();
+            let reached = rsp.run_to_call(until, &mut console);
+            assert_eq!(console.calls.len(), calls, "round {round}: a call before {reached}");
+            assert!(
+                reached >= at && reached <= until,
+                "round {round}: {reached} from {at} to {until}"
+            );
+            exact.run_to(reached, &mut its_console);
+            assert!(rsp == exact, "round {round} at {reached}");
+            assert_eq!(console, its_console, "round {round} at {reached}");
+            at = reached;
+            if reached < until {
+                stops += 1;
+                assert_eq!(rsp.next_event(), Some(reached + 1), "round {round}");
+                // The cycle with the call, with calls.
+                let calls = its_console.calls.len();
+                exact.run_to(reached + 1, &mut its_console);
+                assert!(
+                    its_console.calls.len() > calls,
+                    "round {round}: no call at {}",
+                    reached + 1
+                );
+                rsp.run_to(reached + 1, &mut console);
+                assert!(rsp == exact && console == its_console, "round {round} at {}", reached + 1);
+                at = reached + 1;
+            }
+            if random.below(4) == 0 {
+                let (kind, value) = (random.next(), random.next());
+                let read = access(&mut rsp, &mut console, at, kind, value);
+                assert_eq!(access(&mut exact, &mut its_console, at, kind, value), read);
+            }
+        }
+    }
+    println!("{stops} stops before calls");
+    assert!(stops > 3000, "{stops}");
+}
+
+/// A rewind makes the RSP the same as a copy made at the mark, after any run without calls, again and again.
+#[test]
+fn a_rewind_gives_the_state_of_the_mark() {
+    let mut random = Random::new(36);
+    let mut rewinds = 0;
+    for round in 0..600 {
+        let (mut rsp, mut console) = start(&mut random, round % 3);
+        let mut at = 10 + u64::from(random.below(500));
+        rsp.run_to(at, &mut console);
+        assert!(!Rsp::new().rewind());
+        rsp.mark();
+        let (copy, its_console) = (rsp.clone(), console.clone());
+        for _ in 0..1 + random.below(4) {
+            let size = 1 << random.below(12);
+            let reached = rsp.run_to_call(at + u64::from(random.below(size)), &mut console);
+            assert!(rsp.rewind(), "round {round}");
+            assert!(rsp == copy, "round {round}: not the same after running to {reached}");
+            rewinds += 1;
+        }
+        // It goes on the same as the copy.
+        let mut copy = (copy, its_console);
+        at += 1 + u64::from(random.below(2000));
+        rsp.run_to(at, &mut console);
+        copy.0.run_to(at, &mut copy.1);
+        assert!(rsp == copy.0 && console == copy.1, "round {round}");
+        // An access forgets the mark.
+        access(&mut rsp, &mut console, at, random.next(), random.next());
+        assert!(!rsp.rewind(), "round {round}");
+    }
+    assert!(rewinds > 1000, "{rewinds}");
+}

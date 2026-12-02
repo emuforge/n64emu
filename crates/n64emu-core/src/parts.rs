@@ -136,6 +136,23 @@ pub(crate) trait Rsp<P: Parts>: Kept {
         self.run_to(to, bus);
         to
     }
+    /// **Runs up to `at` at the most, and makes no call of the bus at all:** it stops at the end of the last cycle before the first one in
+    /// which it would make one, and gives that cycle. It is the same as [`Rsp::run_to`] of it. It can stop earlier, and gives at least its own
+    /// time. The default goes up to just before [`Rsp::next_event`], which is never later than such a call.
+    fn run_to_call(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
+        let to = self.next_event().map_or(at, |event| event.saturating_sub(1).min(at));
+        self.run_to(to, bus);
+        to
+    }
+    /// **Remembers the state as it is now, cheaply,** for [`Rsp::rewind`]. `false`: it cannot, and the console does not let it lead.
+    fn mark(&mut self) -> bool {
+        false
+    }
+    /// **Goes back to the state at the last mark,** as after `run_to` up to its time. It is only asked when the RSP made no call of the bus
+    /// and had no access since. `false`: there is no mark.
+    fn rewind(&mut self) -> bool {
+        false
+    }
     /// The first time at which [`Rsp::run_to`] can use anything of the bus, or what can be seen of it changes by itself. It can be
     /// too early, and never too late. `None` is never. It is after the last call, and every call here can change it.
     fn next_event(&self) -> Option<u64>;

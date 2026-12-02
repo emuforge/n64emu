@@ -92,6 +92,7 @@ impl Rsp {
         self.run_to(at, bus);
         self.wait.forget();
         self.blocks.leave();
+        self.mark.forget();
         let index = (address & 0xffc) as usize;
         match address >> 18 & 3 {
             0 => {
@@ -121,6 +122,7 @@ impl Rsp {
         self.run_to(at, bus);
         self.wait.forget();
         self.blocks.leave();
+        self.mark.forget();
         let index = (address & 0xffc) as usize;
         match address >> 18 & 3 {
             0 => {

@@ -596,6 +596,19 @@ impl<P: Parts> Rsp<P> for RealRsp {
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
         Self::run_to(self, at, bus);
     }
+    fn run_to_signal(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
+        Self::run_to_signal(self, at, bus)
+    }
+    fn run_to_call(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
+        Self::run_to_call(self, at, bus)
+    }
+    fn mark(&mut self) -> bool {
+        Self::mark(self);
+        true
+    }
+    fn rewind(&mut self) -> bool {
+        Self::rewind(self)
+    }
     fn next_event(&self) -> Option<u64> {
         Self::next_event(self)
     }
