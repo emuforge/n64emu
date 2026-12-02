@@ -996,6 +996,10 @@ fn print_jit(counts: &n64emu_core::RecompilerCounts, frames: u64) {
     println!("counter jit_not_compiled {}", named(&kinds, &front.kinds));
     println!("counter jit_slow_path {}", named(&["alu", "load", "store", "branch"], &front.slow));
     println!("counter jit_lines owned {} not_owned {}", front.owned, front.not_owned);
+    println!(
+        "counter jit_interpreted {}",
+        named(&n64emu_core::RECOMPILER_INTERPRETED, &front.interpreted)
+    );
 }
 
 /// The lines of `--calls` for one part, if it had calls.

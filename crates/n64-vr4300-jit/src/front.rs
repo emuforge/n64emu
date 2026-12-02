@@ -16,6 +16,7 @@
 //!   middle of a block, so [`FrontEnd::spend`] adds nothing.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use n64_jit::{Call, CallFn, Emit, Error, FrontEnd, OnHost, REGIONS, RawRegion, Source};
@@ -37,13 +38,38 @@ pub const NOWHERE: u64 = u64::MAX;
 #[derive(Debug)]
 pub struct Owners {
     instance: u64,
-    ids: HashMap<(u32, [u32; 8]), u64>,
+    ids: HashMap<(u32, [u32; 8]), u64, BuildHasherDefault<Mix>>,
+}
+
+/// A cheap hasher for the maps that are looked in at run time: it multiplies and rotates each word in. They are only the front end's
+/// own maps, whose keys come from the console's words, and never decide what comes out.
+#[derive(Default)]
+pub struct Mix(u64);
+
+impl Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
 }
 
 impl Default for Owners {
     fn default() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self { instance: NEXT.fetch_add(1, Ordering::Relaxed) << 32, ids: HashMap::new() }
+        Self { instance: NEXT.fetch_add(1, Ordering::Relaxed) << 32, ids: HashMap::default() }
     }
 }
 
@@ -65,11 +91,22 @@ pub struct FrontCounts {
     /// Compiled instructions that took the interpreter's slow way: arithmetic (an overflow), loads, stores and branches (a fetch that the
     /// cache did not have there).
     pub slow: [u64; 4],
+    /// Steps of the interpreter in runs, by [`INTERPRETED`].
+    pub interpreted: [u64; 6],
     /// Lines that got an owner after they were compared.
     pub owned: u64,
     /// Lines that were to get one, but the cache had other words by then.
     pub not_owned: u64,
 }
+
+/// Why the interpreter ran a step in a run ([`FrontCounts::interpreted`]): no unit (or none that starts) at a place where one could; the time
+/// at the processor's limit; a delay slot; an access or fetch that waits; outside kseg0's cached code in Kernel mode; right after a unit
+/// left for the interpreter there.
+pub const INTERPRETED: [&str; 6] =
+    ["no_unit", "at_limit", "delay_slot", "waits", "outside", "after_exit"];
+
+/// Sources that have a block at a key: each by its number, with the lines of the window that the block needs.
+type Known = Vec<(usize, Vec<usize>)>;
 
 /// The front end, for buses of any type ([`OnHost`]).
 #[derive(Default)]
@@ -79,7 +116,7 @@ pub struct Front {
     sources: Vec<Source>,
     /// The number of each of them.
     known: HashMap<Source, usize>,
-    starts: HashMap<u64, Vec<(usize, Vec<usize>)>>,
+    starts: HashMap<u64, Known, BuildHasherDefault<Mix>>,
     /// The keys inside blocks of those units, but for their starts.
     inside: std::collections::HashSet<u64>,
     /// The `until` of the console's run of the processor.
@@ -257,11 +294,24 @@ impl FrontEnd for Front {
     /// **A block found a line with another owner:** the source's lines that the cache has with the same words get their owners again,
     /// and the block goes on if all of its own are among them.
     fn recheck(&mut self, state: &mut Vr4300, key: u64, source: &Source) -> bool {
-        self.own_lines(state, source);
-        let Some(&at) = self.known.get(source) else { return false };
-        let lines =
-            self.starts.get(&key).and_then(|known| known.iter().find(|(other, _)| *other == at));
-        lines.is_some_and(|(_, lines)| lines_are_cached(state, source, lines))
+        // The block's own lines, found by the source's words (comparing them is cheaper than hashing them).
+        let Some(known) = self.starts.get(&key) else { return false };
+        let Some((_, lines)) = known.iter().find(|(at, _)| self.sources[*at] == *source) else {
+            return false;
+        };
+        let (window, _) = window_of(source);
+        let lines = lines.clone();
+        lines.iter().all(|&line| {
+            let physical = window + 32 * line as u32;
+            let words: [u32; 8] = source.words[8 * line..8 * line + 8].try_into().unwrap_or([0; 8]);
+            let same = state.cached_line(kseg0(physical), physical) == Some(&words);
+            if same {
+                let owner = self.owners.of(physical, words);
+                state.set_line_owner((physical >> 5 & 511) as usize, owner);
+                self.counts.owned += 1;
+            }
+            same
+        })
     }
 
     fn entries(&mut self, source: &Source, wanted: u64) -> Vec<u64> {
@@ -353,7 +403,14 @@ impl<B: Bus> OnHost<B> for Front {
     /// ([`Vr4300::block_attend`]); if the processor has reached the end of its run then, the run of `n64-jit` ends after this
     /// ([`FrontEnd::after_step`]).
     fn interpret(&mut self, state: &mut Vr4300, host: &mut B) {
-        if let Some(reason) = Reason::of(state.take_exit_note()) {
+        let note = state.take_exit_note();
+        let why = match state.why_no_entry() {
+            0 if note != 0 => 5,
+            0 => 0,
+            why => usize::from(why),
+        };
+        self.counts.interpreted[why] += 1;
+        if let Some(reason) = Reason::of(note) {
             self.counts.reasons[reason as usize - 1] += 1;
             let word = state.current_word();
             match reason {

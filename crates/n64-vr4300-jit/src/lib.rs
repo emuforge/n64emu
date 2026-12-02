@@ -21,7 +21,7 @@ use n64_jit::{Check, HotList, RunEnd, Settings};
 use n64_vr4300::recompile::Blocks;
 use n64_vr4300::{Bus, Vr4300};
 
-pub use front::{Front, FrontCounts, NAME};
+pub use front::{Front, FrontCounts, INTERPRETED, NAME};
 
 /// **For developers:** what the recompiler did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

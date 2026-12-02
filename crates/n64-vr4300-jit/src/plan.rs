@@ -29,8 +29,9 @@ pub const WINDOW_WORDS: usize = WINDOW as usize / 4;
 pub const NOT_CACHED: u32 = 0x4C0F_FFFF;
 /// How many instructions a block has at most.
 pub const LONGEST_BLOCK: usize = 64;
-/// How many instructions a unit has at most: more makes compiling slow.
-pub const LARGEST_UNIT: usize = 768;
+/// How many instructions a unit has at most: more makes compiling slow, and units from other places compile the same code again (768 until
+/// milestone 3: Mario's second run took 131 G user cycles with 96, against 138 to 141 G with 768, and compiled 13.9 s at its start against 16).
+pub const LARGEST_UNIT: usize = 96;
 
 /// What is done with an instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
