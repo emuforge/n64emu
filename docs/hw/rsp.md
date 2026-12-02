@@ -141,22 +141,31 @@ start and end. Banjo-Kazooie reads DPC_CURRENT and DPC_STATUS 10,700 times each,
 runs a median of 16 to 32 cycles in Super Mario 64 and 8 to 16 in Banjo-Kazooie. **So runs end at the console, not in compiled code:** calls that end
 sooner (reads of the RDP's registers, the ends of DMA rows) are the scheduler's to make cheaper (`Bus::may_call_ahead` lets a lead read the RDP's registers).
 
-**Hot code** (`n64emu-dev --hot FILE`, `Console::use_hot_code`): the RSP's list has each microcode's words and all keys that it was asked about,
-and is compiled before the first frame; a second run compiles nothing during play. User cycles, 900 frames (`perf stat -e cycles:u`, build `16f5ae8`,
-2026-12-02, other agents busy on the machine):
+**Hot code and pieces** (`n64emu-dev --hot FILE`, `Console::use_hot_code`; `n64-jit` v2): a new key gets a piece of its own with only the code
+that the unit's other pieces do not have. The RSP's list has each microcode's words and all keys that it was asked about, and is compiled before the
+first frame (as whole units, by `n64-jit`'s `prepare`); a second run compiles nothing during play. User cycles, 900 frames (`perf stat -e cycles:u`,
+build `3bfbfb3`, 2026-12-02, the core answering `may_call_ahead`, other agents busy on the machine):
 
 | | interpreter | first run | second run |
 |---|---|---|---|
-| Super Mario 64 (USA) | 39.6G | 86.6G (43 units in play, 11.2 s compiling) | 52.6G (7 units at start, 2.1 s) |
-| Banjo-Kazooie (USA) | 39.4G | 67.8G (35 units in play, 5.6 s) | 49.9G (6 units at start, 1.0 s) |
+| Super Mario 64 (USA) | 39.4G | 50.8G (1,597 units in play, 1,590 of them pieces; 1.0 s compiling) | 41.7G (7 units at start, 2.25 s; none in play) |
+| Banjo-Kazooie (USA) | 34.0G | 44.6G (982 in play; 0.5 s) | 35.7G (6 units at start, 1.18 s; none in play) |
 
-**Where a second run's time goes** (`perf record`, shares of all user cycles, Super Mario 64 / Banjo-Kazooie): compiling at start 17% / 8%, and planning
-again each key of the list at start (2.0 s / 0.9 s) and each key that is looked up again after a change of microcode (169,000 lookups, 2.8 µs each)
-about 18% / 13%; compiled code itself 5% / 4%; the interpreter's own functions for instructions that units call (mostly the vector unit's loads and
-stores) 6.5% / 3.5%, more than compiled code; the dispatcher about 1.4% / 3.5% (26 ns / 15 ns per run) with finding the key 3% / 3% (about 20 ns each);
-`n64-rsp`'s steps with the console 5% / 11%. The processor, the RDP and the core take what they take with the interpreter. Without what is done at
-start, Super Mario 64's frames take about 34G (with the lookups) against the interpreter's 39.6G, and Banjo-Kazooie's about 41G against 39.4G: estimates
-from the shares, not measurements.
+**Where a second run's time goes** (`perf record`, by function, put into kinds; build `3bfbfb3`): the processor and the RDP take what they take with
+the interpreter. Compiling at start is 24% of Super Mario 64's cycles and 14% of Banjo-Kazooie's. **The RSP's own work in play is about 12.5G cycles
+in Super Mario 64 against the interpreter's 21.9G, and 9.8G in Banjo-Kazooie against 14.4G** (sums of the kinds below, not a measurement of their
+own). Per piece of work in Super Mario 64, at 4.7 GHz:
+
+| | cost |
+|---|---|
+| compiled code | 6.0 host cycles (1.3 ns) per RSP cycle, against 54.5 for the interpreter with all that is around it |
+| calls from compiled code into Rust (mostly the vector unit's loads and stores, by the interpreter's own functions) | 10.9 host cycles per RSP cycle |
+| the dispatcher (`Jit::run`, the directory, keys, places) | about 23 ns per event (5.8 million runs, 4.1 million entries, 6.4 million steps of the interpreter in runs) |
+| a step of the interpreter inside a run | about 19 ns |
+| a step or block that uses the console, run by `n64-rsp` | about 335 ns, 1.7 million in 900 frames |
+
+So at a call of a few hundred RSP cycles that ends at an access of the console, the RSP would cost about 40% of the interpreter's time; what limits it
+is first the calls into Rust for the vector unit's loads and stores, then the steps that use the console, then the start's compiling as whole units.
 
 ## How it was checked
 
