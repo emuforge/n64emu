@@ -143,7 +143,8 @@ impl Rsp {
                 }
             }
         }
-        if !same {
+        // Nothing is promised, so the state is not compared either. A console that does not answer costs as before.
+        if !same || steady <= wait.dpc_last {
             wait.known = true;
             wait.pc = scalar.pc;
             wait.next_pc = scalar.next_pc;

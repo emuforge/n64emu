@@ -91,6 +91,7 @@ impl Rsp {
     pub fn read<B: Bus + ?Sized>(&mut self, at: u64, address: u32, bus: &mut B) -> u32 {
         self.run_to(at, bus);
         self.wait.forget();
+        self.blocks.leave();
         let index = (address & 0xffc) as usize;
         match address >> 18 & 3 {
             0 => {
@@ -119,6 +120,7 @@ impl Rsp {
     pub fn write<B: Bus + ?Sized>(&mut self, at: u64, address: u32, value: u32, bus: &mut B) {
         self.run_to(at, bus);
         self.wait.forget();
+        self.blocks.leave();
         let index = (address & 0xffc) as usize;
         match address >> 18 & 3 {
             0 => {

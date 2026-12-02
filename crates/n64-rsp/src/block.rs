@@ -62,6 +62,10 @@ pub(crate) struct Blocks {
     generation: u32,
     /// Each step runs in the plain way, for comparing.
     pub(crate) plain: bool,
+    /// Where a block was left before its end, as the time was up: the address, the step in [`Blocks::steps`] that comes next, and
+    /// the block's end. The RSP goes on there, also in a delay slot, as nothing else has changed since: a step that is not in a
+    /// block, an access, a loaded state or a change of IMEM forgets it.
+    resume: Option<(u16, usize, usize)>,
 }
 
 impl Default for Blocks {
@@ -72,6 +76,7 @@ impl Default for Blocks {
             used: 0,
             generation: 1,
             plain: false,
+            resume: None,
         }
     }
 }
@@ -102,6 +107,19 @@ impl Blocks {
     pub(crate) fn forget(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.used = 0;
+        self.resume = None;
+    }
+
+    /// Something else may have changed the program counter or the pipeline.
+    #[inline(always)]
+    pub(crate) fn leave(&mut self) {
+        self.resume = None;
+    }
+
+    /// Whether the RSP goes on in a block that it left at this address.
+    #[inline(always)]
+    pub(crate) fn resumes(&self, pc: u16) -> bool {
+        self.resume.is_some_and(|(at, ..)| at == pc)
     }
 }
 
@@ -112,19 +130,27 @@ impl Rsp {
     }
 
     /// Runs steps of the block that starts here, as [`Rsp::run_to`] would run them one by one, up to `at` and not at or after the DMA row's
-    /// end. The program is not in a delay slot, and its address is a multiple of 4. At least the first step runs.
+    /// end. The program is not in a delay slot, or goes on in a block that it left there, and its address is a multiple of 4. At least
+    /// the first step runs.
     #[inline(never)]
     pub(crate) fn run_block<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
-        let index = usize::from(self.scalar.pc >> 2) % COUNT;
-        let header = self.blocks.headers[index];
-        let header = if header.generation == self.blocks.generation && header.entry == self.pipeline
-        {
-            header
-        } else {
-            self.plan(index)
+        let (start, end) = match self.blocks.resume.take() {
+            Some((pc, next, end)) if pc == self.scalar.pc => (next, end),
+            _ => {
+                let index = usize::from(self.scalar.pc >> 2) % COUNT;
+                let header = self.blocks.headers[index];
+                let header = if header.generation == self.blocks.generation
+                    && header.entry == self.pipeline
+                {
+                    header
+                } else {
+                    self.plan(index)
+                };
+                let start = usize::from(header.start);
+                (start, start + usize::from(header.length))
+            }
         };
-        let start = usize::from(header.start);
-        for n in start..start + usize::from(header.length) {
+        for n in start..end {
             let step = self.blocks.steps[n];
             let now = self.clock;
             let mut target = self.execute_word(step.first, step.first_word, now, bus);
@@ -140,6 +166,9 @@ impl Rsp {
                 self.arrive(at.saturating_add(1).min(self.dma.due), bus);
             }
             if self.status.halted || self.clock > at || self.clock >= self.dma.due {
+                if n + 1 < end && !self.status.halted {
+                    self.blocks.resume = Some((self.scalar.pc, n + 1, end));
+                }
                 return;
             }
         }

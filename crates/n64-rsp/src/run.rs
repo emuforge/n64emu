@@ -39,10 +39,15 @@ impl Rsp {
     pub fn run_to<B: Bus + ?Sized>(&mut self, at: u64, bus: &mut B) {
         loop {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
-                if !(self.scalar.delay || self.scalar.pc & 3 != 0 || self.blocks.plain) {
+                let pc = self.scalar.pc;
+                if !(self.blocks.plain
+                    || pc & 3 != 0
+                    || self.scalar.delay && !self.blocks.resumes(pc))
+                {
                     self.run_block(at, bus);
                     continue;
                 }
+                self.blocks.leave();
                 self.step(bus);
                 // A jump or branch back was taken.
                 if self.scalar.delay && self.scalar.next_pc < self.scalar.pc {
@@ -57,8 +62,8 @@ impl Rsp {
         self.look_ahead();
     }
 
-    /// One step: an instruction, or two that run beside each other.
-    #[inline]
+    /// One step: an instruction, or two that run beside each other. Blocks run most steps, so this one is not inlined.
+    #[inline(never)]
     fn step<B: Bus + ?Sized>(&mut self, bus: &mut B) {
         let at = self.clock;
         let mut step = Step::default();
