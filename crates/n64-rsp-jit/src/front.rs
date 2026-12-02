@@ -19,8 +19,8 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use n64_jit::{
-    CallStats, Calls, Check, Counts, Emit, Error, FrontEnd, Jit, REGIONS, RawRegion, RunEnd,
-    Settings, Source, Stop,
+    CallStats, Calls, Check, Counts, Emit, Error, FrontEnd, HotList, Jit, REGIONS, RawRegion,
+    RunEnd, Settings, Source, Stop,
 };
 use n64_rsp::recompile::Recompiler;
 use n64_rsp::transfer::Memory;
@@ -94,6 +94,26 @@ impl Front {
             inside: HashSet::new(),
         });
         self.families.len() - 1
+    }
+
+    /// A family for each unit of a hot list, with its keys as asked already, so that they are compiled when they come.
+    fn learn(&mut self, hot: &HotList) {
+        for (source, keys) in &hot.units {
+            if source.words.len() != 1024
+                || self.families.iter().any(|family| family.source == *source)
+            {
+                continue;
+            }
+            let imem = imem_of(source);
+            let read = plan::unit(&imem, keys).read();
+            self.families.push(Family {
+                imem,
+                source: source.clone(),
+                read,
+                asked: keys.iter().copied().collect(),
+                inside: HashSet::new(),
+            });
+        }
     }
 
     /// The family of what IMEM has now.
@@ -620,5 +640,32 @@ impl Recompiler for RspJit {
 
     fn report(&self) -> String {
         self.text()
+    }
+
+    /// Its microcodes (families) from the list, and then `n64-jit` compiles each unit's keys ([`Jit::prepare`]).
+    fn prepare(&mut self, list: &[u8]) -> Result<(), String> {
+        let hot = HotList::from_bytes(list).ok_or("no hot list")?;
+        if hot.front_end != <Front as FrontEnd>::NAME {
+            return Err("a hot list of another front end".into());
+        }
+        self.jit.front.learn(&hot);
+        self.jit.prepare(&hot).map_err(|why| why.to_string())
+    }
+
+    /// `n64-jit`'s list, with all the keys that each unit's microcode was asked about, as its units were made from all of them
+    /// ([`FrontEnd::entries`]).
+    fn hot_code(&self) -> Option<Vec<u8>> {
+        let mut hot = self.jit.hot_list();
+        for (source, keys) in &mut hot.units {
+            if let Some(family) =
+                self.jit.front.families.iter().find(|family| family.source == *source)
+            {
+                let mut asked: Vec<u64> =
+                    family.asked.iter().copied().filter(|key| !keys.contains(key)).collect();
+                asked.sort_unstable();
+                keys.extend(asked);
+            }
+        }
+        Some(hot.to_bytes())
     }
 }

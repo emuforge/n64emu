@@ -35,6 +35,21 @@ pub trait Recompiler {
     fn report(&self) -> String {
         String::new()
     }
+
+    /// **Compiles the code that was hot in an earlier run** (the bytes of [`Recompiler::hot_code`]), before the game runs. It changes no
+    /// result. An error says why nothing (or not all) was made; what was made stays.
+    ///
+    /// # Errors
+    /// The bytes are no list of this recompiler, or it could not compile them.
+    fn prepare(&mut self, list: &[u8]) -> Result<(), String> {
+        let _ = list;
+        Err("this recompiler keeps no hot code".into())
+    }
+
+    /// **The code that was hot in this run,** as bytes for the app to keep for the game and give to [`Recompiler::prepare`] next time.
+    fn hot_code(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Where the recompiler is kept. A copy of the RSP has none, and it is not in a state.
@@ -163,6 +178,23 @@ impl Rsp {
     #[must_use]
     pub fn recompiler_report(&self) -> Option<String> {
         self.recompiler.0.as_ref().map(|recompiler| recompiler.report() + &self.accesses.report())
+    }
+
+    /// **Compiles the recompiler's hot code of an earlier run** ([`Recompiler::prepare`]). An error if there is no recompiler.
+    ///
+    /// # Errors
+    /// What [`Recompiler::prepare`] says, or that there is no recompiler.
+    pub fn prepare_recompiler(&mut self, list: &[u8]) -> Result<(), String> {
+        match &mut self.recompiler.0 {
+            Some(recompiler) => recompiler.prepare(list),
+            None => Err("no recompiler".into()),
+        }
+    }
+
+    /// The recompiler's hot code of this run ([`Recompiler::hot_code`]), if there is a recompiler that keeps it.
+    #[must_use]
+    pub fn recompiler_hot_code(&self) -> Option<Vec<u8>> {
+        self.recompiler.0.as_ref().and_then(|recompiler| recompiler.hot_code())
     }
 
     /// For a recompiler: does what one instruction does that calls no [`Bus`](crate::Bus) and is no branch, as the interpreter does,
