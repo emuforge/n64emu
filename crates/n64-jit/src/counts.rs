@@ -21,8 +21,11 @@ pub struct Counts {
     pub stops: [u64; STOPS],
     /// Steps of the interpreter for [`Stop::Fallback`](crate::Stop::Fallback).
     pub fallbacks: u64,
-    /// Steps of the interpreter at keys that no unit has (yet).
+    /// Steps of the interpreter at keys that no unit has (yet), and after a unit found its words changed ([`Stop::Changed`](crate::Stop::Changed)).
     pub not_compiled: u64,
+    /// Steps of the interpreter up to the limit, after a unit stopped before it as its next block would have passed it
+    /// ([`Emit::begin_block`](crate::Emit::begin_block)).
+    pub limit_steps: u64,
     /// Units compiled at the start, from the [`HotList`](crate::HotList).
     pub compiled_at_start: u64,
     /// **Units compiled during play:** the target is none after the first run of a game.
