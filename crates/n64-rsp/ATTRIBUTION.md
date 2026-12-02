@@ -24,9 +24,18 @@ it rests on. They have no part in n64emu: please report its problems here, and n
 | `registers.rs` | `io.cpp`, `interpreter-scc.cpp`, `interpreter-ipu.cpp`, `rsp.hpp` |
 | `rsp.rs` | `rsp.hpp`, `rsp.cpp`, `serialization.cpp` |
 
-`lib.rs` (the interface), `cache.rs` (what is found ahead from a program), `count.rs` (counts for developers), `state.rs` (savestates) and the tests in `tests/` are our own.
+**Our own** (MPL-2.0): `lib.rs` (the interface), `cache.rs` (what is found ahead from a program), `block.rs` (steps found once and run
+again), `wait.rs` (loops that wait are passed), `mark.rs` (a cheap way back), `recompile.rs` (what a recompiler gets), `count.rs` (counts
+for developers), `state.rs` (savestates), the tests in `tests/` and `examples/speed.rs`. Ported files that have parts of our own say so
+in their headers.
 
-**Not ported:** the recompiler, the debugger, the disassembler, and emux, which is for debugging in emulators. No other part of ares was read.
+**Not ported:** the recompiler, the debugger, the disassembler, and emux, which is for debugging in emulators. Of ares, only its
+`LICENSE`, the messages of its history (below) and these files of `ares/n64/rsp/` were read: the ones above, the start of `emux.cpp`,
+and `recompiler.cpp` for its design.
+
+n64emu's recompiler for the RSP, [`n64-rsp-jit`](../n64-rsp-jit/ATTRIBUTION.md), is our own, and not a port of ares's. What each
+instruction does in it is written again from this crate, so it has ares's notice too. Some of its ideas are also in ares's recompiler,
+which was read for its design and of which no code was used.
 
 ## What ares's history says about its sources
 
