@@ -8,9 +8,9 @@ permissions:
 jobs:
   emulator:
     uses: emuforge/forge/.github/workflows/emulator.yml@main
-  # When there is an app to package (apps/n64emu and packaging/), this names each build, makes its
-  # Linux packages, and publishes a pre-release for each commit to main. It has to be here
-  # before the launch:
+  # This names each build, makes its Linux packages, and publishes a pre-release for each commit
+  # to main. It needs packaging/, which n64emu does not have yet, and has to be on before the
+  # launch:
   #
   # release:
   #   needs: emulator
