@@ -232,8 +232,9 @@ impl Console {
             named(name, u64::from(Rsp::read(&mut rsp, cycle, address, &mut bus.rcp)));
         }
         let mut rsp_memories = vec![0; 0x2000];
-        for (bytes, address) in rsp_memories.chunks_exact_mut(4).zip((0x0400_0000..).step_by(4)) {
-            bytes.copy_from_slice(&Rsp::read(&mut rsp, cycle, address, &mut bus.rcp).to_be_bytes());
+        let words = rsp_memories.as_chunks_mut::<4>().0.iter_mut();
+        for (bytes, address) in words.zip((0x0400_0000..).step_by(4)) {
+            *bytes = Rsp::read(&mut rsp, cycle, address, &mut bus.rcp).to_be_bytes();
         }
         let imem = rsp_memories.split_off(0x1000);
         memories.push(("dmem".into(), rsp_memories));

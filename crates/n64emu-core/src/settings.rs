@@ -33,8 +33,8 @@ pub(crate) const REGION: usize = 0;
 pub(crate) const MEMORY: usize = 1;
 pub(crate) const SAVE: usize = 2;
 pub(crate) const CIC: usize = 3;
-pub(crate) const OWN_START: usize = 4;
-pub(crate) const FIRST_PAK: usize = 5;
+pub(crate) const FIRST_PAK: usize = 4;
+pub(crate) const OWN_START: usize = 8;
 
 /// All settings, in their order. [`Console::set`](crate::Console::set) takes a place in this list.
 pub const SETTINGS: &[Setting] = &[
@@ -85,6 +85,10 @@ pub const SETTINGS: &[Setting] = &[
         default: 0,
         restart: true,
     },
+    Setting { id: "pak1", name: "Controller 1", ..PAK },
+    Setting { id: "pak2", name: "Controller 2", ..PAK },
+    Setting { id: "pak3", name: "Controller 3", ..PAK },
+    Setting { id: "pak4", name: "Controller 4", ..PAK },
     Setting {
         id: "own_start",
         name: "Start the game",
@@ -97,10 +101,6 @@ pub const SETTINGS: &[Setting] = &[
         default: 1,
         restart: true,
     },
-    Setting { id: "pak1", name: "Controller 1", ..PAK },
-    Setting { id: "pak2", name: "Controller 2", ..PAK },
-    Setting { id: "pak3", name: "Controller 3", ..PAK },
-    Setting { id: "pak4", name: "Controller 4", ..PAK },
 ];
 
 /// A button of the controller.
@@ -155,8 +155,8 @@ mod tests {
             assert!(SETTINGS[..at].iter().all(|other| other.id != setting.id), "{}", setting.id);
         }
         let places =
-            [REGION, MEMORY, SAVE, CIC, OWN_START, FIRST_PAK].map(|place| SETTINGS[place].id);
-        assert_eq!(places, ["region", "memory", "save", "cic", "own_start", "pak1"]);
+            [REGION, MEMORY, SAVE, CIC, FIRST_PAK, OWN_START].map(|place| SETTINGS[place].id);
+        assert_eq!(places, ["region", "memory", "save", "cic", "pak1", "own_start"]);
     }
 
     #[test]
