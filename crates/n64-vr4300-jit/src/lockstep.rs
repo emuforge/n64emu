@@ -166,12 +166,28 @@ pub(crate) fn run<B: Bus>(
     start: u32,
     cpu: &mut Vr4300,
     bus: &mut B,
-    length: usize,
+    words: &[u32],
+    table: *const crate::compile::Chain,
 ) -> u32 {
+    let length = words.len();
     let before = cpu.clone();
     let (stop, pins) = (bus.stop_at(), bus.interrupts());
     let mut recorder = Recorder { bus, log: Vec::new() };
-    let steps = Jit::call(code, start, cpu, &mut recorder);
+    let mut ctx = crate::Ctx {
+        cpu: std::ptr::from_mut(cpu),
+        bus: std::ptr::from_mut(&mut recorder).cast(),
+        step: crate::step::<Recorder<'_, B>>,
+        advance: crate::advance::<Recorder<'_, B>>,
+        begin: crate::begin,
+        back: crate::back,
+        table,
+        next_code: 0,
+        next_start: 0,
+        next_block: 0,
+        recheck: crate::recheck,
+    };
+    let end = Jit::call(code, start, &mut ctx);
+    let steps = end - start;
     let log = recorder.log;
     let mut reference = before.clone();
     let mut replay = Replay { log: &log, at: 0, stop, pins, wrong: Cell::new(None) };
@@ -181,13 +197,17 @@ pub(crate) fn run<B: Bus>(
     let wrong = replay.wrong.take();
     let differences = reference.differences(cpu);
     if wrong.is_some() || replay.at != log.len() || !differences.is_empty() {
+        eprintln!(
+            "start {start} words {words:08X?}\ninterpreter from before:\n{}\nblock from before:\n{}",
+            before.differences(&reference),
+            before.differences(cpu)
+        );
         panic!(
-            "lockstep: a block of {length} instructions, entered at {:X}, made {steps} steps, from cycle {}.\ncalls: {wrong:?}, {} of {} made\n{differences}\nwords: {:X?}",
+            "lockstep: a block of {length} instructions, entered at {:X}, made {steps} steps, from cycle {}.\ncalls: {wrong:?}, {} of {} made\n{differences}",
             before.pc(),
             before.now(),
             replay.at,
             log.len(),
-            (0..length).map(|k| before.pc() + 4 * k as u64).collect::<Vec<_>>(),
         );
     }
     steps

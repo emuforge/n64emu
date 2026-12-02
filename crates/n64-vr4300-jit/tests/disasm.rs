@@ -31,6 +31,10 @@ fn a_small_block_can_be_shown() {
         0xFFFF_FFFF_8000_1000,
         false,
         &plan,
+        [n64_vr4300_jit::compile::LineCheck::default(); 4].as_mut_ptr(),
+        &[0; 8],
+        &[128],
+        true,
     );
     let compiled = context.compile(&*isa, &mut Default::default()).unwrap();
     println!("{} bytes\n{}", compiled.code_buffer().len(), compiled.vcode.as_ref().unwrap());

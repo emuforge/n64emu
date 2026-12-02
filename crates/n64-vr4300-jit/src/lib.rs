@@ -23,7 +23,8 @@ use cranelift_module::{Module, default_libcall_names};
 use n64_vr4300::recompile::{Blocks, KSEG0_BASE, KSEG0_SIZE};
 use n64_vr4300::{Bus, Vr4300};
 
-/// What compiled code gets: the processor, the bus, and the interpreter's functions that it calls. `compile` has its offsets.
+/// What compiled code gets: the processor, the bus, the interpreter's functions that it calls, the table for chaining, and where a block puts
+/// the next one. `compile` has its offsets.
 #[repr(C)]
 struct Ctx {
     cpu: *mut Vr4300,
@@ -31,13 +32,34 @@ struct Ctx {
     step: unsafe extern "C" fn(*mut Ctx, u64) -> u32,
     advance: unsafe extern "C" fn(*mut Ctx, u64, u32, u64) -> u32,
     begin: unsafe extern "C" fn(*mut Ctx) -> u32,
+    back: unsafe extern "C" fn(*mut Ctx, u64) -> u32,
+    table: *const compile::Chain,
+    next_code: u64,
+    next_start: u64,
+    next_block: u64,
+    recheck: unsafe extern "C" fn(*mut Ctx, *mut compile::LineCheck) -> u32,
 }
 
 const _: () = {
     assert!(std::mem::offset_of!(Ctx, step) == compile::CTX_STEP as usize);
     assert!(std::mem::offset_of!(Ctx, advance) == compile::CTX_ADVANCE as usize);
     assert!(std::mem::offset_of!(Ctx, begin) == compile::CTX_BEGIN as usize);
+    assert!(std::mem::offset_of!(Ctx, back) == compile::CTX_BACK as usize);
+    assert!(std::mem::offset_of!(Ctx, table) == compile::CTX_TABLE as usize);
+    assert!(std::mem::offset_of!(Ctx, next_code) == compile::CTX_NEXT as usize);
+    assert!(std::mem::offset_of!(Ctx, recheck) == compile::CTX_RECHECK as usize);
+    assert!(std::mem::size_of::<compile::Chain>() == 32);
 };
+
+/// After a branch back that was taken, the search for loops that wait.
+///
+/// # Safety
+/// As for [`step`].
+unsafe extern "C" fn back(ctx: *mut Ctx, expected: u64) -> u32 {
+    // SAFETY: as in `step`; the bus is not used.
+    let cpu = unsafe { &mut *(*ctx).cpu };
+    u32::from(cpu.block_branched_back(expected))
+}
 
 /// The interpreter's step, for an instruction that the block does not do itself. Whether the block can go on at `expected`.
 ///
@@ -77,6 +99,24 @@ unsafe extern "C" fn begin(ctx: *mut Ctx) -> u32 {
     u32::from(cpu.block_begin())
 }
 
+/// Compares a line of the instruction cache with a block's words again, after it was written. If they are the same, the check keeps how often it
+/// was written now. Whether they are.
+///
+/// # Safety
+/// As for [`step`], and `check` is one of the block's, which it keeps as long as its code can run.
+unsafe extern "C" fn recheck(ctx: *mut Ctx, check: *mut compile::LineCheck) -> u32 {
+    // SAFETY: as in `step`; the processor is only read, and `check` is the block's own, which nothing else uses while it runs.
+    let (cpu, check) = unsafe { (&*(*ctx).cpu, &mut *check) };
+    let (from, count) = (check.from as usize, check.count as usize);
+    let same = cpu
+        .cached_line(check.address, check.physical)
+        .is_some_and(|line| line[from..from + count] == check.words[..count]);
+    if same {
+        check.kept = cpu.code_writes(check.line as usize);
+    }
+    u32::from(same)
+}
+
 /// A block's code, and the instruction where it starts.
 type Code = unsafe extern "C" fn(*mut Ctx, u32) -> u32;
 
@@ -84,11 +124,18 @@ type Code = unsafe extern "C" fn(*mut Ctx, u32) -> u32;
 struct Block {
     /// The words of its instructions, and the one after them that it fetches itself.
     words: Vec<u32>,
-    length: usize,
-    /// Whether it ends with a branch and its delay slot.
-    branches: bool,
+    plan: compile::Plan,
     /// None for a place where no block can be made.
     code: Option<Code>,
+    /// Its address and physical address.
+    pc: u64,
+    physical: u32,
+    /// The checks of its lines of the instruction cache, which its code reads and the interpreter's `recheck` writes. Only kept here,
+    /// so that they live as long as the code.
+    #[allow(dead_code)]
+    checks: Box<[compile::LineCheck]>,
+    /// Whether addresses have 64 bits in it.
+    wide: bool,
 }
 
 /// **For developers:** what the recompiler did.
@@ -110,6 +157,25 @@ pub struct Counts {
     pub elsewhere: u64,
     /// Blocks that were compared with the interpreter (lockstep).
     pub compared: u64,
+    /// Blocks that were run from another one without going back to the interpreter's loop.
+    pub chained: u64,
+    /// Times that a block found a line written since its words were checked, and they were still the same.
+    pub rechecked: u64,
+    /// Steps of the interpreter at places that have not run often enough to be compiled yet.
+    pub not_yet: u64,
+}
+
+/// A block that was made, as a front end can keep it ([`Jit::blocks`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptBlock {
+    /// Its address.
+    pub pc: u64,
+    /// Its physical address.
+    pub physical: u32,
+    /// Whether addresses have 64 bits in it.
+    pub wide: bool,
+    /// Its words.
+    pub words: Vec<u32>,
 }
 
 /// The recompiler and its blocks.
@@ -121,10 +187,16 @@ pub struct Jit {
     blocks: Vec<Block>,
     /// Blocks by the physical address and the address mode of each of their instructions where they can be entered, with its number in the block.
     by_place: HashMap<u64, (u32, u32)>,
-    /// The last ones that were found, by the address's bits: the key, the block, and the instruction.
-    recent: Vec<(u64, u32, u32)>,
+    /// The table for chaining, which compiled code reads: the last block that was found at each place, by the address's bits.
+    table: Box<[compile::Chain]>,
+    /// How often places without a block were reached.
+    reached: HashMap<u64, u32>,
+    /// How often a place is reached before a block is made there.
+    lazy: u32,
     counts: Counts,
     lockstep: bool,
+    /// For developers: blocks are not chained (`N64_JIT_NO_CHAINS`).
+    no_chains: bool,
 }
 
 impl std::fmt::Debug for Jit {
@@ -135,9 +207,6 @@ impl std::fmt::Debug for Jit {
             .finish_non_exhaustive()
     }
 }
-
-/// How many places the table of recently found blocks has.
-const RECENT: usize = 1 << 13;
 
 impl Jit {
     /// A recompiler without blocks. `lockstep` compares the whole state and all calls to the bus with the interpreter after each block, and
@@ -156,7 +225,8 @@ impl Jit {
         flags.set("regalloc_algorithm", &regalloc).expect("a Cranelift setting");
         flags.set("use_colocated_libcalls", "false").expect("a Cranelift setting");
         flags.set("is_pic", "false").expect("a Cranelift setting");
-        flags.set("enable_verifier", "false").expect("a Cranelift setting");
+        let verify = if std::env::var_os("N64_JIT_VERIFY").is_some() { "true" } else { "false" };
+        flags.set("enable_verifier", verify).expect("a Cranelift setting");
         let isa = cranelift_native::builder()
             .expect("a host that Cranelift supports")
             .finish(settings::Flags::new(flags))
@@ -170,9 +240,12 @@ impl Jit {
             call_conv,
             blocks: Vec::new(),
             by_place: HashMap::new(),
-            recent: vec![(0, 0, 0); RECENT],
+            table: vec![compile::Chain::default(); 1 << compile::TABLE_BITS].into_boxed_slice(),
+            reached: HashMap::new(),
+            lazy: std::env::var("N64_JIT_LAZY").ok().and_then(|n| n.parse().ok()).unwrap_or(50),
             counts: Counts::default(),
             lockstep,
+            no_chains: std::env::var_os("N64_JIT_NO_CHAINS").is_some(),
         }
     }
 
@@ -180,6 +253,42 @@ impl Jit {
     #[must_use]
     pub const fn counts(&self) -> Counts {
         self.counts
+    }
+
+    /// The blocks that were made, so that a front end can keep them for a game and have them made again at its next start
+    /// ([`Jit::prepare`]): the address, the physical address, the address mode, and the words.
+    #[must_use]
+    pub fn blocks(&self) -> Vec<KeptBlock> {
+        self.blocks
+            .iter()
+            .filter(|block| block.code.is_some())
+            .map(|block| KeptBlock {
+                pc: block.pc,
+                physical: block.physical,
+                wide: block.wide,
+                words: block.words.clone(),
+            })
+            .collect()
+    }
+
+    /// Makes blocks that were kept, before they are needed. Each is only used where the processor and its cache have its words, as any other.
+    pub fn prepare(&mut self, cpu: &Vr4300, kept: &[KeptBlock]) {
+        for block in kept {
+            let key = u64::from(block.physical) | u64::from(block.wide) << 32 | 1 << 33;
+            if self.by_place.contains_key(&key) {
+                continue;
+            }
+            let entry = n64_vr4300::recompile::Entry {
+                pc: block.pc,
+                physical: block.physical,
+                wide: block.wide,
+                word: block.words.first().copied().unwrap_or(0),
+                next_word: block.words.get(1).copied().unwrap_or(0),
+                now: 0,
+                limit: 0,
+            };
+            self.add_words(cpu, &entry, key, &block.words);
+        }
     }
 
     /// Runs the processor as [`Vr4300::run`] does, with blocks where there are some.
@@ -205,41 +314,36 @@ impl Jit {
         words
     }
 
-    /// Whether the block's words are still those that the processor and the cache have.
-    /// It is entered at its instruction `start`, at `pc`.
-    fn still_good(
-        cpu: &Vr4300,
-        block: &Block,
-        start: usize,
-        pc: u64,
-        physical: u32,
-        first: [u32; 2],
-    ) -> bool {
-        let words = &block.words[start..];
-        if words.first() != Some(&first[0]) || words.len() > 1 && words[1] != first[1] {
-            return false;
-        }
-        let mut at = 2;
-        while at < words.len() {
-            let address = pc.wrapping_add(4 * at as u64);
-            let Some(line) = cpu.cached_line(address, physical.wrapping_add(4 * at as u32)) else {
-                return false;
-            };
-            let from = (address >> 2 & 7) as usize;
-            let count = (8 - from).min(words.len() - at);
-            if line[from..from + count] != words[at..at + count] {
-                return false;
-            }
-            at += count;
-        }
-        true
-    }
-
     /// Makes a block.
-    fn make(&mut self, pc: u64, wide: bool, known: &[u32]) -> Block {
+    fn make(&mut self, cpu: &Vr4300, pc: u64, physical: u32, wide: bool, known: &[u32]) -> Block {
         let plan = compile::plan(known);
+        let words = plan.words.clone();
+        // A check for each line of the cache that the words are in.
+        let mut checks: Vec<compile::LineCheck> = Vec::new();
+        let mut line_of = Vec::new();
+        for (at, &word) in words.iter().enumerate() {
+            let address = pc.wrapping_add(4 * at as u64);
+            let line = (address >> 5 & 511) as u32;
+            if checks.last().is_none_or(|check| check.line != line) {
+                checks.push(compile::LineCheck {
+                    kept: cpu.code_writes(line as usize),
+                    line,
+                    from: (address >> 2 & 7) as u32,
+                    count: 0,
+                    address,
+                    physical: physical.wrapping_add(4 * at as u32),
+                    words: [0; 8],
+                });
+            }
+            let check = checks.last_mut().expect("a check");
+            check.words[check.count as usize] = word;
+            check.count += 1;
+            line_of.push(checks.len() - 1);
+        }
+        let lines: Vec<usize> = checks.iter().map(|check| check.line as usize).collect();
+        let mut checks = checks.into_boxed_slice();
         if plan.length == 0 {
-            return Block { words: plan.words, length: 0, branches: false, code: None };
+            return Block { words, plan, code: None, checks, wide, pc, physical };
         }
         let started = Instant::now();
         self.module.clear_context(&mut self.context);
@@ -250,7 +354,15 @@ impl Jit {
             pc,
             wide,
             &plan,
+            checks.as_mut_ptr(),
+            &line_of,
+            &lines,
+            std::env::var_os("N64_JIT_NO_LOOPS").is_none(),
         );
+        if std::env::var("N64_JIT_DUMP").is_ok_and(|at| at == format!("{pc:X}")) {
+            let shown: Vec<String> = plan.words.iter().map(|word| format!("{word:08X}")).collect();
+            eprintln!("block at {pc:X}: {}\n{}", shown.join(" "), self.context.func.display());
+        }
         let signature = compile::block_signature(self.call_conv);
         let id = self
             .module
@@ -269,44 +381,79 @@ impl Jit {
         let code = unsafe { std::mem::transmute::<*const u8, Code>(pointer) };
         self.counts.compiled += 1;
         self.counts.compile_nanos += Duration::as_nanos(&started.elapsed()) as u64;
-        Block { words: plan.words, length: plan.length, branches: plan.branches, code: Some(code) }
+        Block { words, plan, code: Some(code), checks, wide, pc, physical }
+    }
+
+    /// The place of the table for chaining for a key.
+    const fn place(key: u64) -> usize {
+        (key >> 2) as usize & ((1 << compile::TABLE_BITS) - 1)
     }
 
     /// Makes a block that starts at the entry, and keeps it for each place where it can be entered that has none, and for the entry.
-    fn add(
+    fn add(&mut self, cpu: &Vr4300, entry: &n64_vr4300::recompile::Entry, key: u64) -> usize {
+        let known = Self::known_words(cpu, entry.pc, entry.physical, [entry.word, entry.next_word]);
+        self.add_words(cpu, entry, key, &known)
+    }
+
+    /// The same with the words that are known.
+    fn add_words(
         &mut self,
         cpu: &Vr4300,
         entry: &n64_vr4300::recompile::Entry,
         key: u64,
-        first: [u32; 2],
+        known: &[u32],
     ) -> usize {
-        let known = Self::known_words(cpu, entry.pc, entry.physical, first);
-        let block = self.make(entry.pc, entry.wide, &known);
+        let block = self.make(cpu, entry.pc, entry.physical, entry.wide, known);
         let index = self.blocks.len();
-        let places =
-            if block.code.is_some() { block.length - usize::from(block.branches) } else { 1 };
-        for k in 1..places {
-            self.by_place.entry(key + 4 * k as u64).or_insert((index as u32, k as u32));
+        if let Some(code) = block.code {
+            for k in 0..block.plan.length {
+                if block.plan.is_slot(k) {
+                    continue;
+                }
+                let key = key + 4 * k as u64;
+                if k == 0 || !self.by_place.contains_key(&key) {
+                    self.by_place.insert(key, (index as u32, k as u32));
+                    self.table[Self::place(key)] = compile::Chain {
+                        key,
+                        code: code as u64,
+                        start: k as u64,
+                        block: index as u64,
+                    };
+                }
+            }
+        } else {
+            self.by_place.insert(key, (index as u32, 0));
         }
-        self.by_place.insert(key, (index as u32, 0));
         self.blocks.push(block);
         index
     }
 
-    /// Runs a block's code, and gives how many steps it made.
-    fn call<B: Bus>(code: Code, start: u32, cpu: &mut Vr4300, bus: &mut B) -> u32 {
-        let mut ctx = Ctx {
+    /// Runs a block's code, and gives where it left. Then `ctx` has the next block, if there is one.
+    fn call(code: Code, start: u32, ctx: &mut Ctx) -> u32 {
+        ctx.next_code = 0;
+        // SAFETY: `code` was made by `compile::build`. It only reads and writes fields of the processor at the offsets of
+        // `recompile::layout`, with their types, the caches' arrays at indexes that it masks to their sizes, its own `writes`, which its
+        // block keeps as long as the code can be called, the table for chaining at a masked index, and `ctx`. It calls only the functions in
+        // `ctx`, with `ctx`. The processor and the bus are not used by anything else until it returns, so the pointers in `ctx` are the only
+        // way to them.
+        unsafe { code(ctx, start) }
+    }
+
+    /// A `Ctx` for a processor and a bus.
+    fn ctx<B: Bus>(&self, cpu: &mut Vr4300, bus: &mut B) -> Ctx {
+        Ctx {
             cpu: std::ptr::from_mut(cpu),
             bus: std::ptr::from_mut(bus).cast(),
             step: step::<B>,
             advance: advance::<B>,
             begin,
-        };
-        // SAFETY: `code` was made by `compile::build`. It only reads and writes fields of the processor at the offsets of
-        // `recompile::layout`, with their types, and the data cache's arrays at indexes that it masks to their sizes. It calls only the
-        // functions in `ctx`, with `ctx`. `cpu` and `bus` are not used here until it returns, so its pointers are the only way to them.
-        let end = unsafe { code(&raw mut ctx, start) };
-        end - start
+            back,
+            table: self.table.as_ptr(),
+            next_code: 0,
+            next_start: 0,
+            next_block: 0,
+            recheck,
+        }
     }
 }
 
@@ -321,33 +468,67 @@ impl<B: Bus> Blocks<B> for Jit {
             return false;
         };
         let key = u64::from(entry.physical) | u64::from(entry.wide) << 32 | 1 << 33;
-        let slot = (entry.physical >> 2) as usize & (RECENT - 1);
-        let first = [entry.word, entry.next_word];
-        let (mut index, mut start) = match self.recent[slot] {
-            (found, index, start) if found == key => (index as usize, start as usize),
-            _ => match self.by_place.get(&key) {
-                Some(&(index, start)) => (index as usize, start as usize),
-                None => (self.add(cpu, &entry, key, first), 0),
-            },
+        let found = self.table[Self::place(key)];
+        let (mut index, mut start) = if found.key == key {
+            (found.block as usize, found.start as usize)
+        } else if let Some(&(index, start)) = self.by_place.get(&key) {
+            (index as usize, start as usize)
+        } else {
+            let reached = self.reached.entry(key).or_insert(0);
+            *reached += 1;
+            if *reached < self.lazy {
+                self.counts.not_yet += 1;
+                return false;
+            }
+            self.reached.remove(&key);
+            (self.add(cpu, &entry, key), 0)
         };
-        if !Self::still_good(cpu, &self.blocks[index], start, entry.pc, entry.physical, first) {
-            self.counts.dropped += 1;
-            (index, start) = (self.add(cpu, &entry, key, first), 0);
-        }
-        self.recent[slot] = (key, index as u32, start as u32);
-        let Some(code) = self.blocks[index].code else {
+        if self.blocks[index].code.is_none() {
             self.counts.elsewhere += 1;
             return false;
-        };
-        self.counts.runs += 1;
-        let start = start as u32;
-        let steps = if self.lockstep {
+        }
+        if self.lockstep {
+            let code = self.blocks[index].code.expect("code");
+            self.counts.runs += 1;
             self.counts.compared += 1;
-            lockstep::run(code, start, cpu, bus, self.blocks[index].length)
-        } else {
-            Self::call(code, start, cpu, bus)
-        };
-        self.counts.block_steps += u64::from(steps);
+            let words = self.blocks[index].words.clone();
+            let steps = lockstep::run(code, start as u32, cpu, bus, &words, self.table.as_ptr());
+            self.counts.block_steps += u64::from(steps);
+            if steps == 0 {
+                // Its words were not the processor's: a new block at this place, next time.
+                self.counts.dropped += 1;
+                self.by_place.remove(&key);
+                self.table[Self::place(key)] = compile::Chain::default();
+                return false;
+            }
+            return true;
+        }
+        let mut ctx = self.ctx(cpu, bus);
+        let mut made_again = false;
+        loop {
+            let Some(code) = self.blocks[index].code else { break };
+            self.counts.runs += 1;
+            let end = Self::call(code, start as u32, &mut ctx);
+            if end == start as u32 {
+                // The processor's words were not the block's: a new block at this place, once.
+                // SAFETY: the block has returned, so nothing else uses the processor.
+                let cpu = unsafe { &mut *ctx.cpu };
+                let Some(entry) = cpu.block_entry().filter(|_| !made_again) else { break };
+                self.counts.dropped += 1;
+                made_again = true;
+                let key = u64::from(entry.physical) | u64::from(entry.wide) << 32 | 1 << 33;
+                (index, start) = (self.add(cpu, &entry, key), 0);
+                ctx.table = self.table.as_ptr();
+                continue;
+            }
+            made_again = false;
+            self.counts.block_steps += u64::from(end - start as u32);
+            if ctx.next_code == 0 || self.no_chains {
+                break;
+            }
+            self.counts.chained += 1;
+            (index, start) = (ctx.next_block as usize, ctx.next_start as usize);
+        }
         true
     }
 }

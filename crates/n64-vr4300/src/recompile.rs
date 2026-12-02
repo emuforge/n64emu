@@ -75,6 +75,17 @@ pub struct Layout {
     pub data_words: usize,
     /// `[u32; 512]`.
     pub data_tags: usize,
+    /// `[u32; 4096]`: the instruction cache's words, line by line.
+    pub code_words: usize,
+    /// `[u32; 512]`: its tags, with the physical address from bit 12 on and [`DATA_VALID`].
+    pub code_tags: usize,
+    /// `[u32; 512]`: how often each line of the instruction cache was written ([`Vr4300::code_writes`]).
+    pub code_writes: usize,
+    /// `u32`: how many branches back the search for loops that wait leaves alone before it looks again. While it is not 0, a branch back
+    /// that is taken only takes 1 from it, and adds 1 to `branches_back`.
+    pub watch_skip: usize,
+    /// `u64`: see `watch_skip`.
+    pub branches_back: usize,
 }
 
 /// Where the fields are.
@@ -102,6 +113,11 @@ pub const fn layout() -> Layout {
         filled_at: offset_of!(Vr4300, pipe.filled_at),
         data_words: offset_of!(Vr4300, data.words),
         data_tags: offset_of!(Vr4300, data.tags),
+        code_words: offset_of!(Vr4300, code.words),
+        code_tags: offset_of!(Vr4300, code.tags),
+        code_writes: offset_of!(Vr4300, scratch.code_writes),
+        watch_skip: offset_of!(Vr4300, scratch.watch.skip),
+        branches_back: offset_of!(Vr4300, scratch.watch.counts.branches_back),
     }
 }
 
@@ -191,6 +207,20 @@ impl Vr4300 {
             && self.pipe.stage == Stage::Start
             && self.pipe.fault == Fault::None
             && self.now + cycles <= self.scratch.limit
+    }
+
+    /// How often a line of the instruction cache was written, as far as a recompiler needs to know: it changes with each write of its tag
+    /// or words, and when a state is loaded.
+    #[must_use]
+    pub const fn code_writes(&self, line: usize) -> u32 {
+        self.scratch.code_writes[line & 511]
+    }
+
+    /// After a compiled branch or jump back that was taken, whose delay slot is now the current instruction: looks for a loop that waits, as
+    /// the interpreter's step does. Whether the block can go on at `expected`.
+    pub fn block_branched_back(&mut self, expected: u64) -> bool {
+        self.branched_back();
+        self.can_go_on(expected, 1)
     }
 
     /// The data cache's line for a virtual address, for tests of compiled code.

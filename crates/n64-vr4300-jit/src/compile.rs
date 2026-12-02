@@ -1,39 +1,83 @@
 //! How a block is made: which instructions it has, and the code for them, with Cranelift.
 //!
-//! **A block is a sequence of whole steps of the interpreter** (`n64_vr4300::recompile`). Its code keeps the general registers, the time
-//! and the count of instructions in the host's registers, and writes them back before it calls the interpreter and when it leaves. All that
-//! it does itself is what the interpreter's step does for the same instruction, in the same order:
+//! **A block is a sequence of whole steps of the interpreter** (`n64_vr4300::recompile`), from an address on, through branches that are not
+//! taken, up to a jump or a branch that is taken, with its delay slot. Its code keeps the general registers, the time and the count of
+//! instructions in the host's registers, and writes them back before it calls the interpreter and when it leaves. All that it does itself is
+//! what the interpreter's step does for the same instruction, in the same order:
 //!
 //! 1. **The interlock** (`begin`): where the instruction before was compiled, what it gives late is known here, and so is whether the
-//!    current one needs it. Otherwise (at the start, and after each call), the interpreter's own `block_begin` is called when there is
+//!    current one needs it. Otherwise (at an entry, and after each call), the interpreter's own `block_begin` is called when there is
 //!    anything to wait for.
 //! 2. **The instruction.** Integer arithmetic, logic, shifts, HI and LO, branches and jumps are compiled. Loads and stores of bytes to
 //!    doublewords are compiled for the case that the interpreter takes without a call: kseg0, aligned, the data cache has the line, and its
 //!    rest is not still on its way. That includes the wait after a store to the cache (4.6.7). Everything else, and each of these when its
 //!    case is not there (and an overflow), is the interpreter's whole step (`block_step`).
-//! 3. **The end of the step:** the next instruction becomes the current one, and the one after it comes from the instruction cache. Inside a
-//!    block, these words were checked when the block was entered. After a branch or jump, and at the end of a block, the interpreter's own
-//!    `block_advance` does it, also as it looks for loops that wait.
+//! 3. **The end of the step:** the next instruction becomes the current one, and the one after it comes from the instruction cache: inside the
+//!    block from the words that it was made from, and after a branch or jump from the cache's line, when that is in kseg0 and the cache has it.
+//!    Otherwise the interpreter's own `block_advance` fetches it. A branch back that is taken calls the interpreter's search for loops that wait.
 //!
-//! Between two steps, a block leaves when `now` has reached `limit`, as the interpreter would then look at everything ([`Vr4300::run`]).
+//! **A block is entered at any of its instructions but a delay slot,** if the processor's current and next word are the block's. Where its
+//! code fetches a word of the block itself, it first compares how often that line of the instruction cache was written with what it was when
+//! the line's words were last checked ([`LineCheck`]). If the line was written since, its words are compared again, and if they are not the
+//! block's any more or the line is not there, the interpreter fetches. After each call, the block goes on only if the processor's words are
+//! still the block's.
+//!
+//! Between two steps, a block leaves when `now` has reached `limit`, as the interpreter would then look at everything (`Vr4300::run`).
 //! After a call, it goes on only if the interpreter is at the next instruction, at its start and with nothing that has to be looked at.
+//! **At its end, it finds the next block** in a table that its code reads, and gives it back to be run at once.
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    AbiParam, Block as IrBlock, InstBuilder, MemFlags, Signature, Type, UserFuncName, Value, types,
+    AbiParam, Block as IrBlock, BlockCall, InstBuilder, JumpTableData, MemFlags, SigRef, Signature,
+    Type, UserFuncName, Value, types,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use n64_vr4300::recompile::{
-    DATA_DIRTY, DATA_VALID, Instruction, KSEG0_BASE, Layout, Needs, general, layout,
+    DATA_DIRTY, DATA_VALID, Instruction, KSEG0_BASE, KSEG0_SIZE, Layout, Needs, general, layout,
 };
 
-#[allow(unused_imports)]
-use n64_vr4300::Vr4300;
-
 /// How many instructions a block has at most.
-pub const LONGEST: usize = 64;
+pub const LONGEST: usize = 96;
+
+/// What a block keeps of one of its lines of the instruction cache: how often it was written when its words were last checked, and the
+/// words. `kept` is read by the block's code.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct LineCheck {
+    /// `Vr4300::code_writes` of the line when its words were last found to be the block's.
+    pub kept: u32,
+    /// The line of the instruction cache.
+    pub line: u32,
+    /// Where the block's words begin in the line, and how many there are.
+    pub from: u32,
+    /// See `from`.
+    pub count: u32,
+    /// The address and the physical address of the block's first word in the line.
+    pub address: u64,
+    /// See `address`.
+    pub physical: u32,
+    /// The block's words in the line.
+    pub words: [u32; 8],
+}
+
+/// How many places the table of blocks for chaining has, as a power of 2.
+pub const TABLE_BITS: u32 = 14;
+
+/// A place of the table for chaining. `key` is 0 where there is none.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct Chain {
+    /// The physical address, with the address mode in bit 32 and bit 33 set.
+    pub key: u64,
+    /// The block's code.
+    pub code: u64,
+    /// Where it is entered.
+    pub start: u64,
+    /// The block's number.
+    pub block: u64,
+}
 
 /// What is done with an instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,37 +141,68 @@ pub fn is_branch(word: u32) -> bool {
     matches!(classify(word), Op::Branch | Op::Stop)
 }
 
+/// Whether a compiled branch or jump is always taken: jumps, and branches whose condition cannot be false, such as BEQ of a register with itself.
+#[must_use]
+pub fn is_unconditional(word: u32) -> bool {
+    let i = Instruction(word);
+    match i.opcode() {
+        0x00 | 0x02 | 0x03 => true,
+        0x04 | 0x14 => i.rs() == i.rt(),
+        0x06 | 0x16 => i.rs() == 0,
+        0x01 => i.rs() == 0 && i.rt() & 1 == 1,
+        _ => false,
+    }
+}
+
 /// The plan of a block: its instructions, from words that the processor has or the instruction cache has.
 #[derive(Clone, Debug)]
 pub struct Plan {
-    /// The instructions' words, and the word after them that the last one fetches inside the block, if any.
+    /// The instructions' words, and the word after them that the last one but one fetches inside the block, if any.
     pub words: Vec<u32>,
     /// How many instructions the block runs.
     pub length: usize,
-    /// Whether it ends with a branch and its delay slot.
-    pub branches: bool,
+}
+
+impl Plan {
+    /// Whether instruction `k` is a delay slot.
+    #[must_use]
+    pub fn is_slot(&self, k: usize) -> bool {
+        k > 0 && classify(self.words[k - 1]) == Op::Branch
+    }
+
+    /// Whether the block goes on after the branch at `k`, when it is not taken.
+    #[must_use]
+    pub fn goes_on_after(&self, k: usize) -> bool {
+        !is_unconditional(self.words[k])
+            && k + 2 < self.length
+            && classify(self.words[k + 1]) != Op::StepAndEnd
+    }
 }
 
 /// Which instructions a block at `pc` has, from the words that are known there: the current one, the next one, and those that the cache
 /// has after them. Inside a block, the step of instruction `k` fetches word `k + 2` itself, but for a branch, its delay slot, and the last.
 #[must_use]
 pub fn plan(known: &[u32]) -> Plan {
+    let most = known.len().min(LONGEST);
     let mut length = 0;
-    while length < known.len().min(LONGEST) {
-        let word = known[length];
-        match classify(word) {
+    let mut ends_with_branch = false;
+    while length < most {
+        match classify(known[length]) {
             Op::Stop => break,
             Op::Branch => {
                 // With its delay slot, which may not branch.
                 match known.get(length + 1) {
-                    Some(&slot) if !is_branch(slot) => {
-                        return Plan {
-                            words: known[..length + 2].to_vec(),
-                            length: length + 2,
-                            branches: true,
-                        };
-                    }
+                    Some(&slot) if !is_branch(slot) && length + 1 < most => {}
                     _ => break,
+                }
+                // A delay slot after which the block has to end ends it.
+                let goes_on = !is_unconditional(known[length])
+                    && length + 3 < most
+                    && classify(known[length + 1]) != Op::StepAndEnd;
+                length += 2;
+                if !goes_on {
+                    ends_with_branch = true;
+                    break;
                 }
             }
             Op::StepAndEnd => {
@@ -137,16 +212,23 @@ pub fn plan(known: &[u32]) -> Plan {
             _ => length += 1,
         }
     }
-    // Instruction `length - 2` fetches word `length` inside the block.
-    if length >= 2 && length >= known.len() {
-        length = known.len() - 1;
+    if !ends_with_branch {
+        // The last instruction but one fetches word `length` inside the block.
+        if length >= known.len() {
+            length = known.len().saturating_sub(1);
+        }
+        // A branch may not lose its delay slot.
+        if length > 0 && classify(known[length - 1]) == Op::Branch {
+            length -= 1;
+        }
     }
     let words = known[..(length + 1).min(known.len())].to_vec();
-    Plan { words, length, branches: false }
+    Plan { words, length }
 }
 
 /// The signature of a block: `fn(*mut Ctx, start: u32) -> u32`. It starts at its instruction `start`, and gives the number of the
-/// instruction where it left: so it made that many steps less `start`.
+/// instruction where it left: so it made that many steps less `start`. That is `start` itself only when the processor's words were not
+/// the block's.
 pub fn block_signature(call_conv: CallConv) -> Signature {
     let mut signature = Signature::new(call_conv);
     signature.params.push(AbiParam::new(types::I64));
@@ -161,6 +243,23 @@ pub const CTX_STEP: i32 = 16;
 pub const CTX_ADVANCE: i32 = 24;
 /// Where the interlock is in `Ctx`.
 pub const CTX_BEGIN: i32 = 32;
+/// Where the search for loops that wait is in `Ctx`.
+pub const CTX_BACK: i32 = 40;
+/// Where the table for chaining is in `Ctx`.
+pub const CTX_TABLE: i32 = 48;
+/// Where a block puts the next block's code, its start and its number, or 0 for the code.
+pub const CTX_NEXT: i32 = 56;
+/// Where the check of a line's words is in `Ctx`.
+pub const CTX_RECHECK: i32 = 80;
+
+/// Where the pipeline is at a boundary between steps.
+#[derive(Clone, Copy)]
+enum Pipe {
+    /// At instruction `k`, which is not a delay slot.
+    At(usize),
+    /// At the delay slot `k` of the branch before it.
+    Slot(usize),
+}
 
 /// What is known on the path that the code takes when nothing unusual happens.
 #[derive(Clone, Copy)]
@@ -168,8 +267,27 @@ struct Fast {
     block: IrBlock,
     /// What the instruction before gives late (`pipe.needed`), if it was compiled.
     needed: Needs,
+    pipe: Pipe,
     /// Whether the pipeline's addresses and words in memory are those of this boundary.
     pipe_in_memory: bool,
+    /// The block's line of the instruction cache that was checked last on this path.
+    checked: Option<usize>,
+}
+
+/// What a branch leaves for its delay slot.
+#[derive(Clone, Copy)]
+struct SlotInfo {
+    /// Whether it is taken.
+    condition: Value,
+    /// Where the program goes after the delay slot.
+    after: Value,
+    /// The delay slot's word: 0 if it is that of a likely branch that is not taken.
+    word: Value,
+    likely: bool,
+    /// Whether the block goes on when it is not taken.
+    goes_on: bool,
+    /// Where it goes when taken, if that is known ahead.
+    target: Option<u64>,
 }
 
 /// Makes the code of a block.
@@ -183,24 +301,39 @@ pub struct Compiler<'a> {
     instructions: Variable,
     waited: Variable,
     limit: Variable,
+    /// The word after a delay slot, which the branch fetched.
+    slot_next: Variable,
+    /// Steps made in rounds of loops inside the block, which what it gives adds.
+    rounds: Variable,
     /// The registers in host variables, and those of them that memory does not have.
     cached: u32,
     dirty: u32,
     pc: u64,
     words: Vec<u32>,
     wide: bool,
-    step_signature: cranelift_codegen::ir::SigRef,
-    advance_signature: cranelift_codegen::ir::SigRef,
-    begin_signature: cranelift_codegen::ir::SigRef,
+    slot: Option<SlotInfo>,
+    /// The block's `LineCheck`s, the number of the one for each word, and their lines of the cache.
+    checks: u64,
+    line_of: Vec<usize>,
+    lines: Vec<usize>,
+    /// Where the block can be entered, by instruction: none for a delay slot.
+    entries: Vec<Option<IrBlock>>,
+    /// Whether a branch back into the block goes on in it. Then what the block gives is not its number of steps.
+    loops: bool,
+    step_signature: SigRef,
+    advance_signature: SigRef,
+    begin_signature: SigRef,
 }
 
 const I64: Type = types::I64;
+const I32: Type = types::I32;
 
 fn flags() -> MemFlags {
     MemFlags::trusted()
 }
 
-/// Makes a block's function in `context`.
+/// Makes a block's function in `context`. `checks` points to the block's [`LineCheck`]s, `line_of` has the number of the one for each word,
+/// and `lines` their lines of the cache.
 pub fn build(
     context: &mut Context,
     function_context: &mut FunctionBuilderContext,
@@ -208,24 +341,28 @@ pub fn build(
     pc: u64,
     wide: bool,
     plan: &Plan,
+    checks: *mut LineCheck,
+    line_of: &[usize],
+    lines: &[usize],
+    loops: bool,
 ) {
     context.func.signature = block_signature(call_conv);
     context.func.name = UserFuncName::user(0, 0);
     let mut b = FunctionBuilder::new(&mut context.func, function_context);
     let mut step = Signature::new(call_conv);
     step.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
-    step.returns.push(AbiParam::new(types::I32));
+    step.returns.push(AbiParam::new(I32));
     let mut advance = Signature::new(call_conv);
     advance.params.extend([
         AbiParam::new(I64),
         AbiParam::new(I64),
-        AbiParam::new(types::I32),
+        AbiParam::new(I32),
         AbiParam::new(I64),
     ]);
-    advance.returns.push(AbiParam::new(types::I32));
+    advance.returns.push(AbiParam::new(I32));
     let mut begin = Signature::new(call_conv);
     begin.params.push(AbiParam::new(I64));
-    begin.returns.push(AbiParam::new(types::I32));
+    begin.returns.push(AbiParam::new(I32));
     let step_signature = b.import_signature(step);
     let advance_signature = b.import_signature(advance);
     let begin_signature = b.import_signature(begin);
@@ -236,6 +373,10 @@ pub fn build(
     let cpu = b.ins().load(I64, flags(), ctx, 0);
     let regs = [(); 32].map(|()| b.declare_var(I64));
     let [now, instructions, waited, limit] = [(); 4].map(|()| b.declare_var(I64));
+    let slot_next = b.declare_var(I32);
+    let rounds = b.declare_var(I32);
+    let zero = b.ins().iconst(I32, 0);
+    b.def_var(rounds, zero);
     let mut c = Compiler {
         b,
         layout: layout(),
@@ -246,11 +387,19 @@ pub fn build(
         instructions,
         waited,
         limit,
+        slot_next,
+        rounds,
         cached: 0,
         dirty: 0,
         pc,
         words: plan.words.clone(),
         wide,
+        slot: None,
+        checks: checks as u64,
+        line_of: line_of.to_vec(),
+        lines: lines.to_vec(),
+        entries: Vec::new(),
+        loops,
         step_signature,
         advance_signature,
         begin_signature,
@@ -260,16 +409,16 @@ pub fn build(
     let nowhere = c.b.create_block();
     let table: Vec<_> = (0..plan.length)
         .map(|k| {
-            let to = if plan.branches && k + 1 == plan.length { nowhere } else { entries[k] };
-            cranelift_codegen::ir::BlockCall::new(to, [], &mut c.b.func.dfg.value_lists)
+            let to = if plan.is_slot(k) { nowhere } else { entries[k] };
+            BlockCall::new(to, [], &mut c.b.func.dfg.value_lists)
         })
         .collect();
-    let default = cranelift_codegen::ir::BlockCall::new(nowhere, [], &mut c.b.func.dfg.value_lists);
-    let table =
-        c.b.func.dfg.jump_tables.push(cranelift_codegen::ir::JumpTableData::new(default, &table));
+    let default = BlockCall::new(nowhere, [], &mut c.b.func.dfg.value_lists);
+    let table = c.b.func.dfg.jump_tables.push(JumpTableData::new(default, &table));
     c.b.ins().br_table(start, table);
     c.b.switch_to_block(nowhere);
     c.give(0);
+    c.entries = (0..plan.length).map(|k| (!plan.is_slot(k)).then_some(entries[k])).collect();
     c.compile(plan, &entries);
     c.b.seal_all_blocks();
     c.b.finalize();
@@ -317,18 +466,23 @@ impl Compiler<'_> {
 
     /// Writes the registers that memory does not have, on the current path.
     fn store_registers(&mut self) {
+        self.store_some_registers(u32::MAX);
+    }
+
+    /// The same for some of them.
+    fn store_some_registers(&mut self, which: u32) {
         for number in 1..32 {
-            if self.dirty >> number & 1 != 0 {
+            if (self.dirty & which) >> number & 1 != 0 {
                 let value = self.b.use_var(self.regs[number]);
                 self.set_field(self.layout.general + 8 * number, value);
             }
         }
     }
 
-    /// Reads the registers that are kept in variables again, after a call.
-    fn reload_registers(&mut self) {
+    /// Reads registers into their variables again.
+    fn reload_registers(&mut self, which: u32) {
         for number in 1..32 {
-            if self.cached >> number & 1 != 0 {
+            if which >> number & 1 != 0 {
                 let value = self.field(self.layout.general + 8 * number);
                 self.b.def_var(self.regs[number], value);
             }
@@ -353,28 +507,66 @@ impl Compiler<'_> {
         self.set_field(self.layout.instructions, instructions);
     }
 
+    /// Adds 1 to the time and the count of instructions: a step's own cycle.
+    fn count_step(&mut self) {
+        let now = self.b.use_var(self.now);
+        let now = self.b.ins().iadd_imm(now, 1);
+        self.b.def_var(self.now, now);
+        let count = self.b.use_var(self.instructions);
+        let count = self.b.ins().iadd_imm(count, 1);
+        self.b.def_var(self.instructions, count);
+    }
+
     fn address_of(&self, k: usize) -> u64 {
         self.pc.wrapping_add(4 * k as u64)
     }
 
-    /// Writes the pipeline as it is at the start of instruction `k`, which is not a delay slot.
-    fn store_pipe(&mut self, k: usize) {
-        let pc = self.address_of(k);
-        let (word, next_word) = (self.words[k], self.words.get(k + 1).copied().unwrap_or(0));
-        self.set_field_const(self.layout.pc, pc);
-        self.set_field_const(self.layout.next, pc.wrapping_add(4));
-        let word = self.b.ins().iconst(types::I32, i64::from(word));
-        self.b.ins().store(flags(), word, self.cpu, self.layout.word as i32);
-        let next_word = self.b.ins().iconst(types::I32, i64::from(next_word));
-        self.b.ins().store(flags(), next_word, self.cpu, self.layout.next_word as i32);
-        let delayed = self.b.ins().iconst(types::I8, 0);
+    fn store_word(&mut self, offset: usize, word: Value) {
+        self.b.ins().store(flags(), word, self.cpu, offset as i32);
+    }
+
+    /// Writes the pipeline of a boundary: the addresses and words of the current and the next instruction, and whether it is a delay slot.
+    fn store_pipe_values(
+        &mut self,
+        pc: Value,
+        next: Value,
+        word: Value,
+        next_word: Value,
+        slot: bool,
+    ) {
+        self.set_field(self.layout.pc, pc);
+        self.set_field(self.layout.next, next);
+        self.store_word(self.layout.word, word);
+        self.store_word(self.layout.next_word, next_word);
+        let delayed = self.b.ins().iconst(types::I8, i64::from(slot));
         self.b.ins().store(flags(), delayed, self.cpu, self.layout.delayed as i32);
     }
 
-    /// Writes everything that the interpreter has to see at instruction `k`, with `needed` for the interlock.
-    fn store_all(&mut self, k: usize, fast: Fast) {
+    fn store_pipe(&mut self, pipe: Pipe) {
+        match pipe {
+            Pipe::At(k) => {
+                let pc = self.address_of(k);
+                let (word, next_word) =
+                    (self.words[k], self.words.get(k + 1).copied().unwrap_or(0));
+                let pc = self.constant(pc);
+                let next = self.b.ins().iadd_imm(pc, 4);
+                let word = self.b.ins().iconst(I32, i64::from(word));
+                let next_word = self.b.ins().iconst(I32, i64::from(next_word));
+                self.store_pipe_values(pc, next, word, next_word, false);
+            }
+            Pipe::Slot(k) => {
+                let info = self.slot.expect("a branch before a delay slot");
+                let pc = self.constant(self.address_of(k));
+                let next_word = self.b.use_var(self.slot_next);
+                self.store_pipe_values(pc, info.after, info.word, next_word, true);
+            }
+        }
+    }
+
+    /// Writes everything that the interpreter has to see at a boundary, with `needed` for the interlock.
+    fn store_all(&mut self, fast: Fast) {
         if !fast.pipe_in_memory {
-            self.store_pipe(k);
+            self.store_pipe(fast.pipe);
         }
         self.set_field_const(self.layout.needed, fast.needed);
         let waited = self.b.use_var(self.waited);
@@ -384,21 +576,28 @@ impl Compiler<'_> {
     }
 
     fn give(&mut self, steps: usize) {
-        let steps = self.b.ins().iconst(types::I32, steps as i64);
+        let rounds = self.b.use_var(self.rounds);
+        let steps = self.b.ins().iadd_imm(rounds, steps as i64);
         self.b.ins().return_(&[steps]);
     }
 
-    /// Calls the interpreter's step for instruction `k`, and gives whether it is at the next one, so that the block can go on.
-    fn call_step(&mut self, expected: u64) -> Value {
-        let function = self.b.ins().load(I64, flags(), self.ctx, CTX_STEP);
+    /// Calls one of the interpreter's functions that take `ctx` and an expected address, and give whether the block can go on there.
+    fn call_expecting(&mut self, at: i32, signature: SigRef, expected: u64) -> Value {
+        let function = self.b.ins().load(I64, flags(), self.ctx, at);
         let expected = self.constant(expected);
-        let call = self.b.ins().call_indirect(self.step_signature, function, &[self.ctx, expected]);
+        let call = self.b.ins().call_indirect(signature, function, &[self.ctx, expected]);
         self.b.inst_results(call)[0]
     }
 
-    fn call_advance(&mut self, after: Value, branches: bool, expected: Value) -> Value {
+    /// Calls the interpreter's step for the current instruction.
+    fn call_step(&mut self, expected: u64) -> Value {
+        self.call_expecting(CTX_STEP, self.step_signature, expected)
+    }
+
+    fn call_advance(&mut self, after: Value, branches: bool, expected: u64) -> Value {
         let function = self.b.ins().load(I64, flags(), self.ctx, CTX_ADVANCE);
-        let branches = self.b.ins().iconst(types::I32, i64::from(branches));
+        let branches = self.b.ins().iconst(I32, i64::from(branches));
+        let expected = self.constant(expected);
         let call = self.b.ins().call_indirect(
             self.advance_signature,
             function,
@@ -416,23 +615,72 @@ impl Compiler<'_> {
         next
     }
 
+    /// The word at an address, if the interpreter's fetch would find it in the instruction cache without a call: in kseg0, a multiple of 4,
+    /// and its line there. Gives whether it is, and the word.
+    fn quick_fetch(&mut self, address: Value) -> (Value, Value) {
+        let offset = self.b.ins().iadd_imm(address, KSEG0_BASE.wrapping_neg() as i64);
+        let inside = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, offset, KSEG0_SIZE as i64);
+        let low = self.b.ins().band_imm(address, 3);
+        let aligned = self.b.ins().icmp_imm(IntCC::Equal, low, 0);
+        let line = self.b.ins().ushr_imm(address, 5);
+        let line = self.b.ins().band_imm(line, 511);
+        let tag_at = self.b.ins().ishl_imm(line, 2);
+        let tag_at = self.b.ins().iadd(self.cpu, tag_at);
+        let tag = self.b.ins().uload32(flags(), tag_at, self.layout.code_tags as i32);
+        let want = self.b.ins().band_imm(offset, 0xFFFF_F000);
+        let want = self.b.ins().bor_imm(want, i64::from(DATA_VALID));
+        let has = self.b.ins().icmp(IntCC::Equal, tag, want);
+        let word_at = self.b.ins().band_imm(address, 0x3FFC);
+        let word_at = self.b.ins().iadd(self.cpu, word_at);
+        let word = self.b.ins().load(I32, flags(), word_at, self.layout.code_words as i32);
+        let quick = self.b.ins().band(inside, aligned);
+        let quick = self.b.ins().band(quick, has);
+        (quick, word)
+    }
+
+    /// The dynamic interlock at an entry or after a call, as the interpreter does it, if there is anything to wait for.
+    fn begin_from_memory(&mut self, k: usize, merge: IrBlock) {
+        let needed = self.field(self.layout.needed);
+        let waited = self.b.use_var(self.waited);
+        let either = self.b.ins().bor(needed, waited);
+        let (call, done) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(either, call, &[], done, &[]);
+        self.b.switch_to_block(call);
+        let function = self.b.ins().load(I64, flags(), self.ctx, CTX_BEGIN);
+        let call_inst = self.b.ins().call_indirect(self.begin_signature, function, &[self.ctx]);
+        let goes_on = self.b.inst_results(call_inst)[0];
+        // The registers that only the variables have are written back before it leaves.
+        let (next, leave) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(goes_on, next, &[], leave, &[]);
+        self.b.switch_to_block(leave);
+        self.store_registers();
+        self.give(k + 1);
+        self.b.switch_to_block(next);
+        self.reload_times();
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        let zero = self.constant(0);
+        self.b.def_var(self.waited, zero);
+        self.b.ins().jump(merge, &[]);
+    }
+
     /// The whole block.
+    #[allow(clippy::too_many_lines)]
     fn compile(&mut self, plan: &Plan, entries: &[IrBlock]) {
         let n = plan.length;
         let mut fast: Option<Fast> = None;
-        // Paths on which memory has everything, as after a call of the interpreter.
-        let mut pending = Vec::new();
-        // The branch's condition and where the program goes after the delay slot.
-        let mut branch: Option<(Value, Value, bool)> = None;
+        // Paths on which memory has the pipeline, the interlock and the times, as at an entry or after a call of the interpreter, with the
+        // registers whose variables they have.
+        let mut pending: Vec<(IrBlock, u32)> = Vec::new();
         for k in 0..n {
-            if !(plan.branches && k + 1 == n) {
-                pending.push(entries[k]);
+            let is_slot = plan.is_slot(k);
+            if !is_slot {
+                pending.push((entries[k], 0));
             }
             let word = self.words[k];
             let i = Instruction(word);
             let op = classify(word);
             let last = k + 1 == n;
-            let slot = plan.branches && last;
             let merge = self.b.create_block();
             let compiled = !matches!(op, Op::Step | Op::StepAndEnd | Op::Stop);
             // The fast path to the boundary: leave if the limit has come.
@@ -444,7 +692,7 @@ impl Compiler<'_> {
                 let (leave, stay) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().brif(reached, leave, &[], stay, &[]);
                 self.b.switch_to_block(leave);
-                self.store_all(k, f);
+                self.store_all(f);
                 self.give(k);
                 self.b.switch_to_block(stay);
                 if compiled {
@@ -461,7 +709,7 @@ impl Compiler<'_> {
                         self.b.switch_to_block(leave);
                         let zero = self.constant(0);
                         self.b.def_var(self.waited, zero);
-                        self.store_all(k, Fast { needed: 0, ..f });
+                        self.store_all(Fast { needed: 0, ..f });
                         self.give(k + 1);
                         self.b.switch_to_block(stay);
                     }
@@ -474,177 +722,439 @@ impl Compiler<'_> {
                 }
                 self.b.ins().jump(merge, &[]);
             }
-            for &path in &pending {
+            let had_pending = !pending.is_empty();
+            for &(path, defined) in &pending {
                 self.b.switch_to_block(path);
-                self.reload_registers();
-                self.reload_times();
-                if compiled {
-                    // The interlock as the interpreter does it, if there is anything to wait for.
-                    let needed = self.field(self.layout.needed);
-                    let waited = self.b.use_var(self.waited);
-                    let either = self.b.ins().bor(needed, waited);
-                    let (call, done) = (self.b.create_block(), self.b.create_block());
-                    self.b.ins().brif(either, call, &[], done, &[]);
-                    self.b.switch_to_block(call);
-                    let function = self.b.ins().load(I64, flags(), self.ctx, CTX_BEGIN);
-                    let call_inst =
-                        self.b.ins().call_indirect(self.begin_signature, function, &[self.ctx]);
-                    let goes_on = self.b.inst_results(call_inst)[0];
-                    let next = self.go_on_or_leave(goes_on, k + 1);
-                    self.b.switch_to_block(next);
-                    self.reload_times();
-                    self.b.ins().jump(done, &[]);
-                    self.b.switch_to_block(done);
-                    let zero = self.constant(0);
-                    self.b.def_var(self.waited, zero);
+                if !is_slot {
+                    // The processor's words have to be the block's.
+                    let word = self.b.ins().load(I32, flags(), self.cpu, self.layout.word as i32);
+                    let mut differs = self.b.ins().bxor_imm(word, i64::from(self.words[k] as i32));
+                    if let Some(&next) = self.words.get(k + 1) {
+                        let next_word =
+                            self.b.ins().load(I32, flags(), self.cpu, self.layout.next_word as i32);
+                        let other = self.b.ins().bxor_imm(next_word, i64::from(next as i32));
+                        differs = self.b.ins().bor(differs, other);
+                    }
+                    let (leave, stay) = (self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(differs, leave, &[], stay, &[]);
+                    self.b.switch_to_block(leave);
+                    self.store_some_registers(defined);
+                    self.give(k);
+                    self.b.switch_to_block(stay);
                 }
-                self.b.ins().jump(merge, &[]);
+                self.reload_registers(self.cached & !defined);
+                self.reload_times();
+                if is_slot {
+                    let next_word =
+                        self.b.ins().load(I32, flags(), self.cpu, self.layout.next_word as i32);
+                    self.b.def_var(self.slot_next, next_word);
+                }
+                if compiled {
+                    self.begin_from_memory(k, merge);
+                } else {
+                    self.b.ins().jump(merge, &[]);
+                }
             }
-            let pipe_in_memory = fast.is_none();
             pending.clear();
             self.b.switch_to_block(merge);
-            let here = Fast { block: merge, needed: 0, pipe_in_memory };
+            let pipe = if is_slot { Pipe::Slot(k) } else { Pipe::At(k) };
+            let checked = if had_pending { None } else { fast.and_then(|f| f.checked) };
+            let here =
+                Fast { block: merge, needed: 0, pipe, pipe_in_memory: fast.is_none(), checked };
+            fast = None;
+            let goes_on_after_slot = is_slot && self.slot.is_some_and(|info| info.goes_on);
             if !compiled {
                 // The interpreter's step. `needed` and `waited` are in memory on all paths.
                 if !here.pipe_in_memory {
-                    self.store_pipe(k);
+                    self.store_pipe(pipe);
                 }
                 self.store_times();
-                self.store_registers();
-                self.dirty = 0;
-                let go_on = self.call_step(self.address_of(k + 1));
-                if last || op == Op::StepAndEnd {
+                if last || op == Op::StepAndEnd || is_slot && !goes_on_after_slot {
+                    self.store_registers();
+                    self.call_step(self.address_of(k + 1));
                     self.give(k + 1);
-                    fast = None;
                     break;
                 }
-                let next = self.go_on_or_leave(go_on, k + 1);
+                let next = self.step_keeping(i, k);
                 pending.push(next);
-                fast = None;
+                if is_slot {
+                    self.slot = None;
+                }
                 continue;
             }
-            // What the instruction does. Paths that call the interpreter's step for it come back here.
             let mut slow = Vec::new();
-            if slot {
-                let (condition, after, likely) = branch.expect("a delay slot after a branch");
-                if likely {
+            if op == Op::Branch {
+                fast = Some(self.branch_step(k, i, here, plan.goes_on_after(k), &mut pending));
+                continue;
+            }
+            if is_slot {
+                let info = self.slot.expect("a branch before a delay slot");
+                if info.likely {
                     let (body, skip) = (self.b.create_block(), self.b.create_block());
-                    let tail = self.b.create_block();
-                    self.b.ins().brif(condition, body, &[], skip, &[]);
+                    self.b.ins().brif(info.condition, body, &[], skip, &[]);
                     let (cached, dirty) = (self.cached, self.dirty);
-                    self.b.switch_to_block(skip);
-                    self.set_field_const(self.layout.needed, 0);
-                    let waited = self.b.use_var(self.waited);
-                    self.set_field(self.layout.waited, waited);
-                    self.store_registers();
-                    self.b.ins().jump(tail, &[]);
                     self.b.switch_to_block(body);
-                    let fast_here = Fast { block: body, ..here };
-                    let needed = self.instruction(k, i, op, fast_here, &mut slow);
-                    self.set_field_const(self.layout.needed, needed);
-                    let waited = self.b.use_var(self.waited);
-                    self.set_field(self.layout.waited, waited);
-                    self.store_registers();
-                    self.b.ins().jump(tail, &[]);
-                    self.b.switch_to_block(tail);
-                    (self.cached, self.dirty) = (cached & self.cached, dirty);
+                    let needed = self.instruction(k, i, op, here, &mut slow);
+                    self.end_path(k, info, Fast { needed, ..here });
+                    (self.cached, self.dirty) = (cached, dirty);
+                    self.b.switch_to_block(skip);
+                    if info.goes_on {
+                        let block = self.slot_goes_on(k, here, skip, 0, &mut pending);
+                        self.count_step();
+                        fast = Some(Fast {
+                            block,
+                            needed: 0,
+                            pipe: Pipe::At(k + 1),
+                            pipe_in_memory: false,
+                            checked: Some(self.line_of[k + 2]),
+                        });
+                    } else {
+                        self.end_path(k, info, here);
+                    }
                 } else {
                     let needed = self.instruction(k, i, op, here, &mut slow);
-                    self.set_field_const(self.layout.needed, needed);
-                    let waited = self.b.use_var(self.waited);
-                    self.set_field(self.layout.waited, waited);
-                    self.store_registers();
+                    if info.goes_on {
+                        let (taken, not) = (self.b.create_block(), self.b.create_block());
+                        self.b.ins().brif(info.condition, taken, &[], not, &[]);
+                        let (cached, dirty) = (self.cached, self.dirty);
+                        self.b.switch_to_block(taken);
+                        self.end_path(k, info, Fast { needed, ..here });
+                        (self.cached, self.dirty) = (cached, dirty);
+                        self.b.switch_to_block(not);
+                        let block = self.slot_goes_on(k, here, not, needed, &mut pending);
+                        self.count_step();
+                        fast = Some(Fast {
+                            block,
+                            needed,
+                            pipe: Pipe::At(k + 1),
+                            pipe_in_memory: false,
+                            checked: Some(self.line_of[k + 2]),
+                        });
+                    } else {
+                        self.end_path(k, info, Fast { needed, ..here });
+                    }
                 }
-                self.store_times();
-                let after = self.b.ins().iadd_imm(after, 4);
-                let anything = self.constant(0);
-                self.call_advance(after, false, anything);
-                self.give(n);
-                for path in slow {
-                    self.b.switch_to_block(path);
-                    self.give(n);
+                for (path, defined) in slow {
+                    if info.goes_on {
+                        pending.push((path, defined));
+                    } else {
+                        self.b.switch_to_block(path);
+                        self.store_some_registers(defined);
+                        self.give(k + 1);
+                    }
                 }
-                return;
-            }
-            if op == Op::Branch {
-                let (condition, after, likely) = self.branch(k, i);
-                let next_word = if likely {
-                    let slot_word = self.b.ins().iconst(types::I32, i64::from(self.words[k + 1]));
-                    let zero = self.b.ins().iconst(types::I32, 0);
-                    Some(self.b.ins().select(condition, slot_word, zero))
-                } else {
-                    None
-                };
-                self.store_all(k, here);
-                if let Some(next_word) = next_word {
-                    self.b.ins().store(flags(), next_word, self.cpu, self.layout.next_word as i32);
+                self.slot = None;
+                if fast.is_none() && pending.is_empty() {
+                    break;
                 }
-                let expected = self.constant(self.address_of(k + 1));
-                let go_on = self.call_advance(after, true, expected);
-                self.dirty = 0;
-                let next = self.go_on_or_leave(go_on, k + 1);
-                pending.push(next);
-                branch = Some((condition, after, likely));
-                fast = None;
                 continue;
             }
             let needed = self.instruction(k, i, op, here, &mut slow);
             // The paths that took the interpreter's step.
             let current = self.b.current_block().expect("a block");
-            for path in slow {
-                self.b.switch_to_block(path);
+            for (path, defined) in slow {
                 if last {
+                    // Only the registers that this path has: the others are not dirty on it.
+                    self.b.switch_to_block(path);
+                    self.store_some_registers(defined);
                     self.give(n);
                 } else {
-                    // `call_step` was made there, and its result is the block's only parameter.
-                    let go_on = self.b.block_params(path)[0];
-                    let next = self.go_on_or_leave(go_on, k + 1);
-                    pending.push(next);
+                    pending.push((path, defined));
                 }
             }
             self.b.switch_to_block(current);
             if last {
                 // The end of the block: the interpreter fetches what comes after it.
-                self.store_all(k, Fast { needed, ..here });
+                self.store_all(Fast { needed, ..here });
                 let after = self.constant(self.address_of(k + 2));
-                let anything = self.constant(0);
-                self.call_advance(after, false, anything);
+                self.call_advance(after, false, 0);
                 self.give(n);
-                fast = None;
                 break;
             }
-            // The next instruction becomes the current one, and the one after it is in the block's words.
-            let now = self.b.use_var(self.now);
-            let now = self.b.ins().iadd_imm(now, 1);
-            self.b.def_var(self.now, now);
-            let count = self.b.use_var(self.instructions);
-            let count = self.b.ins().iadd_imm(count, 1);
-            self.b.def_var(self.instructions, count);
-            fast = Some(Fast { block: current, needed, pipe_in_memory: false });
+            // The next instruction becomes the current one, and the one after it is in the block's words, if its line is still the same.
+            let line = self.line_of[k + 2];
+            let block = if here.checked == Some(line) {
+                current
+            } else {
+                let ok = self.check_line(line);
+                let (fine, miss) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(ok, fine, &[], miss, &[]);
+                self.b.switch_to_block(miss);
+                self.store_all(Fast { needed, ..here });
+                let after = self.constant(self.address_of(k + 2));
+                let go_on = self.call_advance(after, false, self.address_of(k + 1));
+                let next = self.go_on_or_leave(go_on, k + 1);
+                pending.push((next, self.cached));
+                self.b.switch_to_block(fine);
+                fine
+            };
+            self.count_step();
+            fast = Some(Fast {
+                block,
+                needed,
+                pipe: Pipe::At(k + 1),
+                pipe_in_memory: false,
+                checked: Some(line),
+            });
         }
-        // A block that ends without a branch, after a step that went on.
+        // Nothing is left: a block always ends with a step that leaves.
         if let Some(f) = fast {
             self.b.switch_to_block(f.block);
-            self.store_all(n, f);
+            self.store_all(f);
             self.give(n);
         }
-        for path in pending {
+        for (path, _) in pending {
             self.b.switch_to_block(path);
             self.give(n);
         }
     }
 
-    /// A slow path: the interpreter's step for instruction `k`, after its interlock. Gives the block, whose parameter is whether to go on.
-    fn slow_path(&mut self, k: usize, here: Fast, slow: &mut Vec<IrBlock>) -> IrBlock {
+    /// A branch or jump at `k`, and the end of its step: the delay slot becomes the current instruction, and where the program goes after it
+    /// is fetched. Gives the fast path to the delay slot.
+    fn branch_step(
+        &mut self,
+        k: usize,
+        i: Instruction,
+        here: Fast,
+        goes_on: bool,
+        pending: &mut Vec<(IrBlock, u32)>,
+    ) -> Fast {
+        let (condition, after, likely) = self.branch(k, i);
+        let slot_word = self.b.ins().iconst(I32, i64::from(self.words[k + 1]));
+        let word = if likely {
+            let zero = self.b.ins().iconst(I32, 0);
+            self.b.ins().select(condition, slot_word, zero)
+        } else {
+            slot_word
+        };
+        let joined = self.b.create_block();
+        let miss = self.b.create_block();
+        if goes_on {
+            let (fetch, not) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(condition, fetch, &[], not, &[]);
+            self.b.switch_to_block(not);
+            let ok = self.check_line(self.line_of[k + 2]);
+            let fine = self.b.create_block();
+            self.b.ins().brif(ok, fine, &[], miss, &[]);
+            self.b.switch_to_block(fine);
+            let next_word = self.b.ins().iconst(I32, i64::from(self.words[k + 2]));
+            self.b.def_var(self.slot_next, next_word);
+            self.b.ins().jump(joined, &[]);
+            self.b.switch_to_block(fetch);
+        }
+        let (quick, fetched) = self.quick_fetch(after);
+        let hit = self.b.create_block();
+        self.b.ins().brif(quick, hit, &[], miss, &[]);
+        self.b.switch_to_block(hit);
+        self.b.def_var(self.slot_next, fetched);
+        self.b.ins().jump(joined, &[]);
+        // A miss, or an address that the interpreter has to fetch: its whole end of the step.
+        self.b.switch_to_block(miss);
+        self.store_all(here);
+        if likely {
+            self.store_word(self.layout.next_word, word);
+        }
+        let go_on = self.call_advance(after, true, self.address_of(k + 1));
+        let next = self.go_on_or_leave(go_on, k + 1);
+        pending.push((next, self.cached));
+        self.b.switch_to_block(joined);
+        self.count_step();
+        let slot = self.address_of(k + 1);
+        let target = match i.opcode() {
+            0 => None,
+            2 | 3 => Some(i.jump(slot)),
+            _ => Some(i.branch(slot)),
+        };
+        self.slot = Some(SlotInfo { condition, after, word, likely, goes_on, target });
+        let at_slot = Fast {
+            block: joined,
+            needed: 0,
+            pipe: Pipe::Slot(k + 1),
+            pipe_in_memory: false,
+            checked: None,
+        };
+        // A branch back that is taken is looked at for a loop that waits.
+        let slot = self.address_of(k + 1);
+        let target = if matches!(i.opcode(), 2 | 3) { i.jump(slot) } else { i.branch(slot) };
+        let direct = i.opcode() != 0;
+        if direct && target > self.address_of(k) {
+            return at_slot;
+        }
+        let pc = self.address_of(k) as i64;
+        let back = self.b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, after, pc);
+        let (look, call, stay) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(back, look, &[], stay, &[]);
+        // What `branched_back` does first, here: while it skips branches, it only counts them.
+        self.b.switch_to_block(look);
+        let skip = self.b.ins().load(I32, flags(), self.cpu, self.layout.watch_skip as i32);
+        let (skips, _) = (self.b.create_block(), ());
+        self.b.ins().brif(skip, skips, &[], call, &[]);
+        self.b.switch_to_block(skips);
+        let less = self.b.ins().iadd_imm(skip, -1);
+        self.b.ins().store(flags(), less, self.cpu, self.layout.watch_skip as i32);
+        let count = self.field(self.layout.branches_back);
+        let count = self.b.ins().iadd_imm(count, 1);
+        self.set_field(self.layout.branches_back, count);
+        self.b.ins().jump(stay, &[]);
+        self.b.switch_to_block(call);
+        let (cached, dirty) = (self.cached, self.dirty);
+        self.store_all(at_slot);
+        let go_on = self.call_expecting(CTX_BACK, self.step_signature, self.address_of(k + 1));
+        let next = self.go_on_or_leave(go_on, k + 1);
+        pending.push((next, self.cached));
+        (self.cached, self.dirty) = (cached, dirty);
+        Fast { block: stay, ..at_slot }
+    }
+
+    /// The end of a delay slot's step when the branch is taken: the program goes on at `after`, whose word was fetched, and the word after
+    /// it is fetched. Then the block leaves, and gives the next block if the table for chaining has one.
+    fn end_path(&mut self, k: usize, info: SlotInfo, at_slot: Fast) {
+        let after4 = self.b.ins().iadd_imm(info.after, 4);
+        let (quick, fetched) = self.quick_fetch(after4);
+        let (hit, miss) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(quick, hit, &[], miss, &[]);
+        let (cached, dirty) = (self.cached, self.dirty);
+        self.b.switch_to_block(miss);
+        self.store_all(at_slot);
+        self.call_advance(after4, false, 0);
+        self.give(k + 1);
+        (self.cached, self.dirty) = (cached, dirty);
+        self.b.switch_to_block(hit);
+        self.count_step();
+        let word = self.b.use_var(self.slot_next);
+        self.store_pipe_values(info.after, after4, word, fetched, false);
+        self.store_all(Fast { pipe_in_memory: true, ..at_slot });
+        // The next block, if the limit has not come.
+        let now = self.b.use_var(self.now);
+        let limit = self.b.use_var(self.limit);
+        let early = self.b.ins().icmp(IntCC::UnsignedLessThan, now, limit);
+        let (look, done) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(early, look, &[], done, &[]);
+        self.b.switch_to_block(look);
+        // A loop back into this block goes on in it.
+        let inside = info.target.and_then(|target| {
+            let at = target.wrapping_sub(self.pc) / 4;
+            let entry = (target.wrapping_sub(self.pc) % 4 == 0)
+                .then(|| self.entries.get(at as usize).copied().flatten());
+            entry.flatten().map(|entry| (target, entry))
+        });
+        if let Some((target, entry)) = inside.filter(|_| self.loops) {
+            let same = self.b.ins().icmp_imm(IntCC::Equal, info.after, target as i64);
+            let (again, elsewhere) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(same, again, &[], elsewhere, &[]);
+            self.b.switch_to_block(again);
+            let at = (target.wrapping_sub(self.pc) / 4) as i64;
+            let rounds = self.b.use_var(self.rounds);
+            let rounds = self.b.ins().iadd_imm(rounds, k as i64 + 1 - at);
+            self.b.def_var(self.rounds, rounds);
+            self.b.ins().jump(entry, &[]);
+            self.b.switch_to_block(elsewhere);
+        }
+        let offset = self.b.ins().iadd_imm(info.after, KSEG0_BASE.wrapping_neg() as i64);
+        let physical = self.b.ins().band_imm(offset, 0xFFFF_FFFF);
+        let key = self.b.ins().bor_imm(physical, (i64::from(self.wide) << 32) | 1 << 33);
+        let place = self.b.ins().ushr_imm(physical, 2);
+        let place = self.b.ins().band_imm(place, (1 << TABLE_BITS) - 1);
+        let place = self.b.ins().ishl_imm(place, 5);
+        let table = self.b.ins().load(I64, flags(), self.ctx, CTX_TABLE);
+        let entry = self.b.ins().iadd(table, place);
+        let found = self.b.ins().load(I64, flags(), entry, 0);
+        let same = self.b.ins().icmp(IntCC::Equal, found, key);
+        let (chain, _) = (self.b.create_block(), ());
+        self.b.ins().brif(same, chain, &[], done, &[]);
+        self.b.switch_to_block(chain);
+        for at in 1..4 {
+            let value = self.b.ins().load(I64, flags(), entry, 8 * at);
+            self.b.ins().store(flags(), value, self.ctx, CTX_NEXT + 8 * (at - 1));
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.give(k + 1);
+    }
+
+    /// Whether a line of the block is still what it was: how often it was written is what its check kept, or its words are compared
+    /// again, and are the same. Gives an `i32` that is 0 if not.
+    fn check_line(&mut self, check: usize) -> Value {
+        let record = self.constant(self.checks + (check * std::mem::size_of::<LineCheck>()) as u64);
+        let kept = self.b.ins().load(I32, flags(), record, 0);
+        let line = self.lines[check];
+        let writes =
+            self.b.ins().load(I32, flags(), self.cpu, (self.layout.code_writes + 4 * line) as i32);
+        let same = self.b.ins().icmp(IntCC::Equal, kept, writes);
+        let done = self.b.create_block();
+        self.b.append_block_param(done, I32);
+        let call = self.b.create_block();
+        let one = self.b.ins().iconst(I32, 1);
+        self.b.ins().brif(same, done, &[one.into()], call, &[]);
+        self.b.switch_to_block(call);
+        let function = self.b.ins().load(I64, flags(), self.ctx, CTX_RECHECK);
+        let call_inst =
+            self.b.ins().call_indirect(self.step_signature, function, &[self.ctx, record]);
+        let result = self.b.inst_results(call_inst)[0];
+        self.b.ins().jump(done, &[result.into()]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
+    }
+
+    /// A delay slot whose branch was not taken, at `k`, and the block goes on: the word after the next one is the block's, if its line is
+    /// still the same, or the interpreter fetches it. Gives the block where the fast path goes on.
+    fn slot_goes_on(
+        &mut self,
+        k: usize,
+        at_slot: Fast,
+        from: IrBlock,
+        needed: Needs,
+        pending: &mut Vec<(IrBlock, u32)>,
+    ) -> IrBlock {
+        self.b.switch_to_block(from);
+        let ok = self.check_line(self.line_of[k + 2]);
+        let (fine, miss) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(ok, fine, &[], miss, &[]);
+        self.b.switch_to_block(miss);
+        self.store_all(Fast { needed, ..at_slot });
+        let after = self.constant(self.address_of(k + 2));
+        let go_on = self.call_advance(after, false, self.address_of(k + 1));
+        let next = self.go_on_or_leave(go_on, k + 1);
+        pending.push((next, self.cached));
+        self.b.switch_to_block(fine);
+        fine
+    }
+
+    /// The interpreter's step for instruction `k`, from the current path, where memory has the pipeline, the interlock and the times. Only the
+    /// registers that the instruction can use are written back first, and read again after it. If the block cannot go on, the others are
+    /// written back, and it leaves. Gives the path where it goes on, with the registers whose variables it has.
+    fn step_keeping(&mut self, i: Instruction, k: usize) -> (IrBlock, u32) {
+        let touched = (1u32 << i.rs() | 1 << i.rt() | 1 << i.rd()) & !1;
+        self.store_some_registers(touched);
+        let go_on = self.call_step(self.address_of(k + 1));
+        let (next, leave) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(go_on, next, &[], leave, &[]);
+        self.b.switch_to_block(leave);
+        self.store_some_registers(!touched);
+        self.give(k + 1);
+        self.b.switch_to_block(next);
+        self.reload_registers(self.cached & touched);
+        (next, self.cached)
+    }
+
+    /// A slow path: the interpreter's step for instruction `k`, after its interlock. Gives the block to jump to, and keeps where it goes on
+    /// in `slow`.
+    fn slow_path(&mut self, k: usize, here: Fast, slow: &mut Vec<(IrBlock, u32)>) -> IrBlock {
         let path = self.b.create_block();
-        let after = self.b.create_block();
-        self.b.append_block_param(after, types::I32);
         let current = self.b.current_block().expect("a block");
         self.b.switch_to_block(path);
-        self.store_all(k, Fast { needed: 0, ..here });
-        let go_on = self.call_step(self.address_of(k + 1));
-        self.b.ins().jump(after, &[go_on.into()]);
-        slow.push(after);
+        let at = Fast { needed: 0, ..here };
+        if !at.pipe_in_memory {
+            self.store_pipe(at.pipe);
+        }
+        self.set_field_const(self.layout.needed, 0);
+        let waited = self.b.use_var(self.waited);
+        self.set_field(self.layout.waited, waited);
+        self.store_times();
+        let i = Instruction(self.words[k]);
+        let next = self.step_keeping(i, k);
+        slow.push(next);
         self.b.switch_to_block(current);
         path
     }
@@ -656,7 +1166,7 @@ impl Compiler<'_> {
         i: Instruction,
         op: Op,
         here: Fast,
-        slow: &mut Vec<IrBlock>,
+        slow: &mut Vec<(IrBlock, u32)>,
     ) -> Needs {
         match op {
             Op::Alu => {
@@ -681,7 +1191,7 @@ impl Compiler<'_> {
         self.b.ins().sextend(I64, low)
     }
 
-    fn alu(&mut self, k: usize, i: Instruction, here: Fast, slow: &mut Vec<IrBlock>) {
+    fn alu(&mut self, k: usize, i: Instruction, here: Fast, slow: &mut Vec<(IrBlock, u32)>) {
         let (rs, rt, rd) = (i.rs(), i.rt(), i.rd());
         let b = |s: &mut Self| s.get(rs);
         let t = |s: &mut Self| s.get(rt);
@@ -890,7 +1400,7 @@ impl Compiler<'_> {
         i: Instruction,
         bytes: u8,
         here: Fast,
-        slow: &mut Vec<IrBlock>,
+        slow: &mut Vec<(IrBlock, u32)>,
     ) -> (Value, Value) {
         let address = self.effective(i);
         let offset = self.b.ins().iadd_imm(address, KSEG0_BASE.wrapping_neg() as i64);
@@ -951,7 +1461,7 @@ impl Compiler<'_> {
         bytes: u8,
         signed: bool,
         here: Fast,
-        slow: &mut Vec<IrBlock>,
+        slow: &mut Vec<(IrBlock, u32)>,
     ) {
         let (at, _) = self.quick_access(k, i, bytes, here, slow);
         let offset = self.layout.data_words as i32;
@@ -970,7 +1480,14 @@ impl Compiler<'_> {
         self.set(i.rt(), value);
     }
 
-    fn store(&mut self, k: usize, i: Instruction, bytes: u8, here: Fast, slow: &mut Vec<IrBlock>) {
+    fn store(
+        &mut self,
+        k: usize,
+        i: Instruction,
+        bytes: u8,
+        here: Fast,
+        slow: &mut Vec<(IrBlock, u32)>,
+    ) {
         let value = self.get(i.rt());
         let (at, tag_at) = self.quick_access(k, i, bytes, here, slow);
         let offset = self.layout.data_words as i32;
@@ -997,6 +1514,8 @@ impl Compiler<'_> {
         let next = self.b.ins().iadd_imm(count, 1);
         self.set_field(self.layout.after_store, next);
     }
+
+    /// A branch or jump: its condition, where the program goes after its delay slot, and whether it is likely.
 
     /// A branch or jump: its condition, where the program goes after its delay slot, and whether it is likely.
     fn branch(&mut self, k: usize, i: Instruction) -> (Value, Value, bool) {
