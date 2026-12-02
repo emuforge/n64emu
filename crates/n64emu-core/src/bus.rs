@@ -192,6 +192,8 @@ pub(crate) struct Bus<P: Parts> {
     pub(crate) exact_rsp: bool,
     /// The processor is not run for the RSP's stops while it waits ([`crate::machine::Machine`]'s `parked`). Nothing may differ but the speed.
     pub(crate) parks: bool,
+    /// **It is not run for the other events either,** while what it sees stays the same. Nothing may differ but the speed.
+    pub(crate) parks_at_events: bool,
     /// **The processor does not return for a stop that is only the RSP's** ([`Bus::pass_stop`]). Nothing may differ but the speed.
     pub(crate) passes_stops: bool,
     /// **For developers:** what is counted of the RSP's loops, while it is there.
@@ -303,6 +305,7 @@ impl<P: Parts> Bus<P> {
             guesses: crate::Guesses::default(),
             exact_rsp: false,
             parks: true,
+            parks_at_events: true,
             passes_stops: true,
             rsp_spins: None,
             imem_watch: None,

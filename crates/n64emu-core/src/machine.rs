@@ -137,20 +137,23 @@ impl<P: Parts> Machine<P> {
         self.for_processor();
     }
 
-    /// **The processor waits, and is not run for the RSP's stops** while nothing that it sees changes: they only bring the RSP up to its time.
-    /// When the pins change, or something else happens, it catches up to that time with the pins as they were, as it would have, and
-    /// then goes on as usual. Without the RSP's stops, it is run as before. `until` is [`Processor::waits_until`].
+    /// **The processor waits, and is not run for the events that it cannot see** while nothing that it sees changes: they happen in their
+    /// order, and the RSP's stops only bring the RSP up to their time. A loop that waits uses nothing of the bus (`n64_vr4300`'s `wait.rs`),
+    /// so it sees only its interrupt pins, and the PIF's NMI and freeze. When the pins change, or the PIF does something, or the frame ends,
+    /// or its own wait ends ([`Processor::waits_until`]), it catches up to that time with the pins as they were, as it would have, and then
+    /// goes on as usual. Without [`Bus::parks_at_events`](crate::bus::Bus), it is parked only for the RSP's stops. `until` is
+    /// [`Processor::waits_until`].
     fn parked(&mut self, until: u64) {
         let mut last = None;
         loop {
             let (next, first) = (self.bus.rcp.events.next(), self.bus.rcp.events.first());
-            if first != Event::Rsp || to_processor(next) >= until {
+            if to_processor(next) >= until || first != Event::Rsp && !self.bus.parks_at_events {
                 break;
             }
             let pins = self.bus.interrupts();
             // Up to the next other event, or the processor's own time, and not at them: there, the processor has to be there too
             let other = self.bus.rcp.events.after_rsp();
-            let at = if other <= next || self.bus.counts_rsp() {
+            let at = if first != Event::Rsp || other <= next || self.bus.counts_rsp() {
                 self.bus.advance(next);
                 next
             } else {
@@ -162,7 +165,7 @@ impl<P: Parts> Machine<P> {
             if self.bus.interrupts() != pins || !rcp.for_processor.is_empty() || rcp.frame_ended {
                 break;
             }
-            self.bus.stops[Event::Rsp as usize].parked += 1;
+            self.bus.stops[first as usize].parked += 1;
         }
         match last {
             Some((pins, at)) => {

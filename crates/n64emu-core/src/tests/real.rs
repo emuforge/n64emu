@@ -350,11 +350,9 @@ fn the_scheduler_s_counters_change_nothing_and_count_each_part_s_calls() {
             let (processor, rsp) = (part("processor"), part("rsp_run_to"));
             let rsp_ran =
                 rsp.cycles + part("rsp_run_to_call").cycles + part("rsp_run_to_signal").cycles;
-            // The processor ran for most of three frames, and the RSP's programs ran
-            assert!(
-                processor.calls > 0 && processor.cycles > 1_000_000,
-                "{number} {parks} {processor:?}"
-            );
+            // The processor ran for most of three frames, parked or not, and the RSP's programs ran
+            let ran = processor.cycles + part("processor_held").cycles;
+            assert!(processor.calls > 0 && ran > 1_000_000, "{number} {parks} {processor:?}");
             assert!(rsp_ran > 100, "{number} {parks} {rsp_ran}");
             // The VI is off, so each frame ends at its limit
             assert!(part("frame_limit").calls >= 3, "{number} {parks}");
@@ -433,4 +431,36 @@ fn an_idle_rsp_that_is_not_run_until_it_is_needed_does_the_same_as_one_that_is_r
             );
         }
     }
+}
+
+#[test]
+fn a_processor_parked_across_all_events_does_the_same_as_one_parked_only_for_the_rsp_s_stops() {
+    use crate::programs::{rsp_runs_vi_interrupts, rsp_waits_for_dpc};
+    let programs =
+        [rsp_rounds(), rsp_waits_for_dpc(40), rsp_waits_for_dpc(900), rsp_runs_vi_interrupts()];
+    let mut all_parked = 0;
+    for (number, program) in programs.iter().enumerate() {
+        for leads in [true, false] {
+            let mut over_all = console(program);
+            let mut only_rsp = console(program);
+            only_rsp.bus.parks_at_events = false;
+            for console in [&mut over_all, &mut only_rsp] {
+                console.bus.leads = leads;
+            }
+            for frame in 0..4 {
+                over_all.run_frame(NO_PADS, true).unwrap();
+                only_rsp.run_frame(NO_PADS, true).unwrap();
+                let same = over_all.save_state().unwrap() == only_rsp.save_state().unwrap();
+                assert!(same, "{number} {leads} {frame}");
+                assert_eq!(over_all.sound(), only_rsp.sound());
+            }
+            // Parked at events that are not the RSP's
+            let others = |console: &Machine<Joined>| -> u64 {
+                console.stops()[1..].iter().map(|stop| stop.parked).sum()
+            };
+            assert_eq!(others(&only_rsp), 0);
+            all_parked += others(&over_all);
+        }
+    }
+    assert!(all_parked > 100, "{all_parked}");
 }
