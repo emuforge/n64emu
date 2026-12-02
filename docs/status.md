@@ -2,7 +2,15 @@
 
 What works today, and what does not. `ROADMAP.md` says what comes next.
 
-**No game runs yet.** These parts are written, and each is tested by itself. **The processor has its floating point arithmetic, and the rest is not joined.** Nothing was compared with a console:
+**Games start, and the first pictures are there,** and nobody has played one yet. All parts are joined. Nothing was compared with a console.
+
+- **Starting games:** in a fixed random sample of 40 of a person's own games (seed 20261201), 38 ended their boot, with the CIC found by trial, and ran
+  their RSP, DMAs, sound and RDP. **Games with the 6105 CIC do not start yet** (two in that sample): their boot code stops early, and why is not known.
+  Super Mario 64 (USA) showed its title screen and Mario's face in the app, on a hidden screen, with the RDP on llvmpipe.
+- Values that no source gives, and with which games start, are named guesses: the stack pointer at the start of the boot code, and what a 32-bit write
+  in MI's normal mode puts on the other half of the bus ([memory and the bus](hw/memory-and-bus.md), [the PIF](hw/controllers-and-pif.md)).
+
+The parts:
 
 - **The processor's interpreter,** from NEC's manual: tested with its own programs, and cut into pieces in many ways with the same result. What the manual does not say is a
   [named guess](hw/cpu.md), and the multiplication bug of early consoles is missing.
