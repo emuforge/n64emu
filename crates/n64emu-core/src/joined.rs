@@ -746,8 +746,16 @@ impl<P: Parts> n64_rsp::Bus for Rcp<P> {
     fn dma_write(&mut self, at: u64, address: u32, data: &[u8]) {
         RspBus::dma_write(self, at, address, data);
     }
+    /// **During a lead,** the RDP's registers as they were at its start ([`crate::rcp::Ahead`]), before their steady times; nothing in the
+    /// console changes, and nothing is counted, as a lead can be undone.
     fn read_dpc(&mut self, at: u64, register: u8) -> u32 {
-        RspBus::read_dpc(self, at, register)
+        match &self.ahead {
+            Some(ahead) => {
+                debug_assert!(at < ahead.steady[usize::from(register & 7)]);
+                ahead.values[usize::from(register & 7)]
+            }
+            None => RspBus::read_dpc(self, at, register),
+        }
     }
     fn write_dpc(&mut self, at: u64, register: u8, value: u32, dmem: &[u8; 4096]) {
         RspBus::write_dpc(self, at, register, value, dmem);
@@ -755,8 +763,27 @@ impl<P: Parts> n64_rsp::Bus for Rcp<P> {
     fn set_interrupt(&mut self, at: u64, on: bool) {
         RspBus::set_interrupt(self, at, on);
     }
+    /// During a lead, the first of these registers' steady times from its start.
     fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
-        RspBus::dpc_steady_until(self, at, registers)
+        match &self.ahead {
+            Some(ahead) => (0..8)
+                .filter(|register| registers >> register & 1 != 0)
+                .map(|register| ahead.steady[register])
+                .min()
+                .unwrap_or(u64::MAX)
+                .max(at),
+            None => RspBus::dpc_steady_until(self, at, registers),
+        }
+    }
+    /// **What a lead may do ahead:** read the RDP's registers before their steady times, and ask how long they stay so.
+    fn may_call_ahead(&mut self, call: n64_rsp::CallKind, at: u64) -> bool {
+        match (&self.ahead, call) {
+            (None, _) => false,
+            (Some(ahead), n64_rsp::CallKind::ReadDpc(register)) => {
+                at < ahead.steady[usize::from(register & 7)]
+            }
+            (Some(_), n64_rsp::CallKind::DpcSteady) => true,
+        }
     }
 }
 

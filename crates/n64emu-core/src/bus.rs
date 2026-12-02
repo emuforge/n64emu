@@ -207,6 +207,9 @@ pub(crate) struct Bus<P: Parts> {
     lead: Option<u64>,
     /// The RSP may lead. Nothing may differ but the speed.
     pub(crate) leads: bool,
+    /// **A lead goes on across the RSP's reads of the RDP's registers** where they are known ([`crate::rcp::Ahead`]). Nothing may differ
+    /// but the speed.
+    pub(crate) reads_ahead: bool,
     /// **For developers:** how often it led, and how often that had to be undone.
     pub(crate) lead_counts: [u64; 2],
     /// How far it leads at the most now: a quarter after it was undone, and twice as far after it was not, up to [`LEAD`]. A processor that
@@ -312,6 +315,7 @@ impl<P: Parts> Bus<P> {
             rsp_ran: 0,
             lead: None,
             leads: true,
+            reads_ahead: true,
             lead_counts: [0; 2],
             lead_window: LEAD,
             quantum: 0,
@@ -436,6 +440,9 @@ impl<P: Parts> Bus<P> {
             return;
         }
         let to = from + self.lead_window;
+        if self.reads_ahead {
+            self.rcp.ahead = Some(self.rcp.ahead());
+        }
         if let Some(calls) = &mut self.rcp.calls {
             calls.lead_channel = Some(self.rcp.devices.bank.channel.clone());
         }
@@ -443,6 +450,7 @@ impl<P: Parts> Bus<P> {
             count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToCall, Why::Stop, |rsp, rcp| {
                 rsp.run_to_call(to, rcp)
             });
+        self.rcp.ahead = None;
         if let Some(calls) = &mut self.rcp.calls
             && let (false, cycles) = calls.last_rsp
         {

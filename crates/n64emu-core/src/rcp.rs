@@ -164,6 +164,22 @@ pub(crate) struct Rcp<P: Parts> {
     pub(crate) trace: Option<Box<Trace>>,
     /// **For developers:** how long the scheduler's calls into each part run ([`crate::calls`]), while this is there. It is in no state.
     pub(crate) calls: Option<Box<SchedulerCalls>>,
+    /// **While the RSP leads:** the RDP's registers as they are when the lead began, and until when each of them stays so
+    /// ([`Ahead`]). It is in no state, and there only during [`crate::bus::Bus`]'s lead.
+    pub(crate) ahead: Option<Ahead>,
+}
+
+/// **The RDP's registers as they are at a lead's start,** to answer the RSP's reads of them ahead of the console, where they are known
+/// (`n64_rsp::Bus::may_call_ahead`): a read at a cycle before a register's steady time gives its value now. `Dpc::steady_until` says
+/// until when each reads the same, if only the interface's own steps happen; it can be too early and never too late. What else could
+/// change them earlier undoes the lead: the processor's writes of these registers (`Bus::behind`), and the RSP's own writes, which end a
+/// lead before them. The processor's other uses of RDRAM can only delay the RDP's fetches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ahead {
+    /// Each register's value.
+    pub(crate) values: [u32; 8],
+    /// Each register's first cycle at which it could read otherwise.
+    pub(crate) steady: [u64; 8],
 }
 
 /// **For developers: what the console did, as a hash,** to find where two runs that should be the same part. Times are the RCP's cycles.
@@ -346,6 +362,7 @@ impl<P: Parts> Rcp<P> {
             isviewer: None,
             trace: None,
             calls: None,
+            ahead: None,
         };
         new.begin_frame(0);
         new.find_events();
@@ -507,6 +524,19 @@ impl<P: Parts> Rcp<P> {
             self.look_at(Event::Ai);
         }
         self.look_at(Event::Rdp);
+    }
+
+    /// **The RDP's registers now, for a lead of the RSP** ([`Ahead`]): the interface comes up to now first, as before any use of the
+    /// memory. Its fetches up to now take their turn at the memory now rather than at its next use, which comes later and is not earlier in
+    /// time, so nothing that uses the memory changes.
+    pub(crate) fn ahead(&mut self) -> Ahead {
+        self.run_rdp();
+        let cycle = self.cycle();
+        let dpc = &self.devices.dpc;
+        Ahead {
+            values: std::array::from_fn(|register| dpc.read(cycle, register as u8)),
+            steady: std::array::from_fn(|register| dpc.steady_until(cycle, 1 << register)),
+        }
     }
 
     /// The AI comes up to now, after what the RDP did until then.
