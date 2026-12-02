@@ -102,6 +102,21 @@ Halting the RSP does not stop a DMA. A reset does, and nothing of the row that r
 
 What an instruction does is kept apart from how it is found and timed, so that a recompiler can be added in a crate of its own. There is none yet.
 
+## A recompiler: the plan
+
+**Nothing of it is built, and the owner decides how far it goes.** In Super Mario 64 (USA), the RSP's functions take about 53% of the developer program's time in
+900 frames, about 15 ns of host time for each of its cycles, and the core runs it in pieces of about 8 cycles.
+
+1. **Blocks, in safe Rust in this crate:** the steps from an address up to a branch and its delay slot, with their cycles found ahead from the pipeline's
+   state at the start, kept for each address and state, and forgotten when IMEM changes. Running one does no fetching, pairing or pipeline work.
+2. **Machine code, only if the owner wants it after that,** in a crate of its own that has all of the `unsafe` (`n64-rsp-jit`), behind a trait of this crate. As in
+   ares's recompiler, the scalar unit and the time would be machine code, and the vector unit would call this crate's own functions. The way to make the code would most likely be
+   `dynasm` (MPL-2.0), as a new dependency of the workspace.
+3. **The interpreter stays, and is the reference.** A switch runs it alone. The same random tests compare both after each call, and the hashes of each frame in games.
+
+Without any cost of the RSP, those 900 frames would take about half as long. A recompiler with the vector unit as calls is guessed to make the whole about 1.4 to 1.6
+times as fast. That is a guess from a profile, not a measurement.
+
 ## How it was checked
 
 - **It was compared with ares's own RSP,** compiled by itself at the same commit, with nothing else of ares: one step at a
