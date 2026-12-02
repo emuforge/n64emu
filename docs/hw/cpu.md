@@ -222,3 +222,13 @@ instruction needs, so a recompiler is what could take the processor from about a
   for a block and is a large dependency (Apache-2.0 with the LLVM exception). dynasm (MPL-2.0) only assembles templates, so making a block costs almost nothing, but each kind of host
   needs its own backend, with more `unsafe`. As blocks are kept by their words, they are seldom made again, and Cranelift's slower start would matter less than one backend
   for all hosts. A first step without machine code could be blocks of decoded instructions in safe Rust.
+
+### State on 2026-12-02
+
+**A prototype exists, is off by default and is slower than the interpreter.** It is the crate `n64-vr4300-jit` (Cranelift 0.128.4, Apache-2.0 WITH LLVM-exception; `region` for executable memory, MIT), switched on by `--jit` in n64emu-dev and `Options::recompiler` in the core.
+
+- **What works:** blocks of integer ALU, HI/LO, branches and jumps, and the cache-hit case of loads and stores, through branches that are not taken, made from the instruction cache's words and kept by physical address. Everything else calls the interpreter's own step. The exact interlocks, the cache model and the timing are kept. Line write counters check that the words are current, the next block is chained from compiled code, and a block is compiled after 50 entries. The random-program tests pass with blocks as one more way to cut a run, with and without a lockstep mode that compares every block with the interpreter. Mario's wait counts and final cycle are the same as the interpreter's. The hashes were not compared.
+- **Numbers** (Super Mario 64, 900 frames, `perf stat -e cycles:u`, on top of the RSP lead `23ec1b7`): 39.5 G without it, 90.5 G at `a3ae499`, 69.6 G at `492aff6`, and 55.3 G with a threshold of 10,000 entries.
+- **Where the time goes:** compiling 27% (about 1 ms and 5 KB a block), interpreter fallbacks 6 to 8%, glue (block lookup and calls into the interpreter) 8%, the compiled code itself 2.6%. In tight loops the compiled code is 4.4 times (integers) and 2.7 times (cached loads and stores) as fast as the interpreter.
+- **What is left, in order:** smaller IR per block (shared exits, no store sequence at each boundary) so that a block compiles in about 0.1 to 0.2 ms; compiled FPU, MULT/DIV and LWC1/SWC1, not fallbacks; finding why only 35% of block runs chain; and hot blocks kept per game and compiled at start. The owner accepts compiling at load time, so that removes compiling from play.
+- **Unfinished at the last commit:** the debug-build test of the random programs was not rerun after the last change. TLB-mapped code (GoldenEye) is not compiled.

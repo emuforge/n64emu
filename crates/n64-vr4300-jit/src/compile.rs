@@ -306,6 +306,8 @@ pub struct Compiler<'a> {
     rounds: Variable,
     /// The block that returns what it is given.
     leave: IrBlock,
+    /// Empty blocks that are to leave with so many steps, filled at the end, so that no block is left before it is finished.
+    leaving: Vec<(IrBlock, usize)>,
     /// The registers in host variables, and those of them that memory does not have.
     cached: u32,
     dirty: u32,
@@ -391,6 +393,7 @@ pub fn build(
         slot_next,
         rounds,
         leave,
+        leaving: Vec::new(),
         cached: 0,
         dirty: 0,
         pc,
@@ -422,6 +425,10 @@ pub fn build(
     c.give(0);
     c.entries = (0..plan.length).map(|k| (!plan.is_slot(k)).then_some(entries[k])).collect();
     c.compile(plan, &entries);
+    for (path, steps) in std::mem::take(&mut c.leaving) {
+        c.b.switch_to_block(path);
+        c.give(steps);
+    }
     c.b.switch_to_block(leave);
     let steps = c.b.block_params(leave)[0];
     c.b.ins().return_(&[steps]);
@@ -673,7 +680,10 @@ impl Compiler<'_> {
             let compiled = !matches!(op, Op::Step | Op::StepAndEnd | Op::Stop);
             // The fast path to the boundary: leave if the limit has come.
             if let Some(f) = fast {
-                self.b.switch_to_block(f.block);
+                // It is usually the current block already.
+                if self.b.current_block() != Some(f.block) {
+                    self.b.switch_to_block(f.block);
+                }
                 let now = self.b.use_var(self.now);
                 let limit = self.b.use_var(self.limit);
                 let reached = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, now, limit);
@@ -837,9 +847,8 @@ impl Compiler<'_> {
                     if info.goes_on {
                         pending.push((path, defined));
                     } else {
-                        self.b.switch_to_block(path);
                         self.store_some_registers(defined);
-                        self.give(k + 1);
+                        self.leaving.push((path, k + 1));
                     }
                 }
                 self.slot = None;
@@ -854,14 +863,12 @@ impl Compiler<'_> {
             for (path, defined) in slow {
                 if last {
                     // Only the registers that this path has: the others are not dirty on it.
-                    self.b.switch_to_block(path);
                     self.store_some_registers(defined);
-                    self.give(n);
+                    self.leaving.push((path, n));
                 } else {
                     pending.push((path, defined));
                 }
             }
-            self.b.switch_to_block(current);
             if last {
                 // The end of the block: the interpreter fetches what comes after it.
                 self.store_all(Fast { needed, ..here });
@@ -898,7 +905,9 @@ impl Compiler<'_> {
         }
         // Nothing is left: a block always ends with a step that leaves.
         if let Some(f) = fast {
-            self.b.switch_to_block(f.block);
+            if self.b.current_block() != Some(f.block) {
+                self.b.switch_to_block(f.block);
+            }
             self.store_all(f);
             self.give(n);
         }
@@ -1132,16 +1141,13 @@ impl Compiler<'_> {
         self.b.switch_to_block(leave);
         self.store_some_registers(!touched);
         self.give(k + 1);
-        self.b.switch_to_block(next);
-        self.reload_registers(self.cached & touched);
+        // `next` stays empty until the path that goes on is made there.
         (next, self.cached)
     }
 
-    /// A slow path: the interpreter's step for instruction `k`, after its interlock. Gives the block to jump to, and keeps where it goes on
-    /// in `slow`.
-    fn slow_path(&mut self, k: usize, here: Fast, slow: &mut Vec<(IrBlock, u32)>) -> IrBlock {
-        let path = self.b.create_block();
-        let current = self.b.current_block().expect("a block");
+    /// A slow path in `path`, which the current block has just branched to: the interpreter's step for instruction `k`, after its
+    /// interlock. Keeps where it goes on in `slow`. The current block is another one after it.
+    fn slow_path(&mut self, path: IrBlock, k: usize, here: Fast, slow: &mut Vec<(IrBlock, u32)>) {
         self.b.switch_to_block(path);
         let at = Fast { needed: 0, ..here };
         if !at.pipe_in_memory {
@@ -1154,8 +1160,6 @@ impl Compiler<'_> {
         let i = Instruction(self.words[k]);
         let next = self.step_keeping(i, k);
         slow.push(next);
-        self.b.switch_to_block(current);
-        path
     }
 
     /// The instruction's own work on the fast path. Gives what it gives late, for the interlock.
@@ -1268,9 +1272,10 @@ impl Compiler<'_> {
                             self.b.ins().ssub_overflow(x, y)
                         };
                         let result = if wide { result } else { self.b.ins().sextend(I64, result) };
-                        let path = self.slow_path(k, here, slow);
+                        let path = self.b.create_block();
                         let fine = self.b.create_block();
                         self.b.ins().brif(overflow, path, &[], fine, &[]);
+                        self.slow_path(path, k, here, slow);
                         self.b.switch_to_block(fine);
                         self.set(rd, result);
                     }
@@ -1335,9 +1340,10 @@ impl Compiler<'_> {
                         };
                         let (result, overflow) = self.b.ins().sadd_overflow(x, y);
                         let result = if wide { result } else { self.b.ins().sextend(I64, result) };
-                        let path = self.slow_path(k, here, slow);
+                        let path = self.b.create_block();
                         let fine = self.b.create_block();
                         self.b.ins().brif(overflow, path, &[], fine, &[]);
+                        self.slow_path(path, k, here, slow);
                         self.b.switch_to_block(fine);
                         self.set(rt, result);
                     }
@@ -1422,9 +1428,10 @@ impl Compiler<'_> {
         let quick = self.b.ins().band(inside, aligned);
         let quick = self.b.ins().band(quick, has);
         let quick = self.b.ins().band(quick, filled);
-        let path = self.slow_path(k, here, slow);
+        let path = self.b.create_block();
         let fine = self.b.create_block();
         self.b.ins().brif(quick, fine, &[], path, &[]);
+        self.slow_path(path, k, here, slow);
         self.b.switch_to_block(fine);
         // The wait after a store to the data cache (4.6.7).
         let after_store = self.field(self.layout.after_store);
