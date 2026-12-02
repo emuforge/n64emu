@@ -1224,7 +1224,23 @@ mod tests {
         }
     }
 
-    /// Whether the binning shader takes a square for a primitive: `bin_primitive` of `shaders/binning.h`, at the original size. `lo` and `hi` are the
+    /// The checksum (FNV-1a over its bytes) of `shaders/binning.h` that [`shader_takes`] and [`Edges::across_in_shader`] were last compared with, line by line.
+    const BINNING: u64 = 12633104117121222881;
+
+    #[test]
+    fn the_copy_of_the_binning_shader_is_of_the_shader_that_is_there() {
+        let text = include_bytes!("../shaders/binning.h");
+        let sum = text.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01B3)
+        });
+        assert_eq!(
+            sum, BINNING,
+            "shaders/binning.h changed: compare shader_takes and across_in_shader with it again, then record {sum}"
+        );
+    }
+
+    /// Whether the binning shader takes a square for a primitive: a copy of `bin_primitive` of `shaders/binning.h`, at the original size. **It is a copy,**
+    /// with `Edges::across_in_shader` for `interpolate_xs`, so it can drift: the test above notices when the shader changes. `lo` and `hi` are the
     /// first and last pixel of the square.
     fn shader_takes(e: &Edges, lo: [i32; 2], hi: [i32; 2], scissor: [u32; 4]) -> bool {
         let [left, top, right, bottom] = scissor.map(|v| v as i32);
@@ -1250,15 +1266,47 @@ mod tests {
 
     #[test]
     fn the_estimate_of_squares_is_never_less_than_what_the_shader_takes() {
-        let mut r = Random(1);
+        estimate_against_shader(1, 6000);
+    }
+
+    /// `N64_RDP_TRIANGLES=1000000 cargo test --release -p n64-rdp --lib many_triangles -- --ignored --nocapture`
+    #[test]
+    #[ignore = "it takes long"]
+    fn the_estimate_is_enough_for_many_triangles_at_the_edges() {
+        let count =
+            std::env::var("N64_RDP_TRIANGLES").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000);
+        estimate_against_shader(2, count);
+        println!("{count} triangles");
+    }
+
+    /// Triangles at random, and every second one at the edges: of the picture and of the scissor box, with steps that are very small, very large or 0. Some are empty.
+    fn estimate_against_shader(seed: u64, count: usize) {
+        let mut r = Random(seed);
         let (mut taken_at_all, mut beside) = (0, 0);
-        for _ in 0..6000 {
+        for i in 0..count {
+            let edge_case = i % 2 == 1;
             let wide = r.below(3) == 0;
-            let x = |r: &mut Random| {
-                if wide { r.next() as i32 >> 4 } else { (r.below(1400) - 300) << 15 }
+            let at_edge = |r: &mut Random| {
+                let edge = [0, 1023, 1024, -1, 2047, -2048, 320, 640][r.below(8) as usize];
+                (edge << 15) + r.below(5 << 15) - (2 << 15)
             };
-            let dx = |r: &mut Random| {
-                if wide { r.next() as i32 >> 6 } else { r.below(1 << 16) - (1 << 15) }
+            let x = |r: &mut Random| {
+                if edge_case {
+                    at_edge(r)
+                } else if wide {
+                    r.next() as i32 >> 4
+                } else {
+                    (r.below(1400) - 300) << 15
+                }
+            };
+            let dx = |r: &mut Random| match (edge_case, r.below(6)) {
+                (true, 0) => 0,
+                (true, 1) => r.below(3) - 1,
+                (true, 2) => {
+                    [i32::MAX >> 4, i32::MIN >> 4, 1 << 26, -(1 << 26)][r.below(4) as usize]
+                }
+                _ if wide => r.next() as i32 >> 6,
+                _ => r.below(1 << 16) - (1 << 15),
             };
             let mut y = [0; 3].map(|_| r.below(4800) - 300);
             if r.below(4) != 0 {
@@ -1274,6 +1322,10 @@ mod tests {
                 tile: 0,
             };
             let mut scissor = [0; 4].map(|_| r.below(4096) as u32);
+            if edge_case && r.below(2) == 0 {
+                scissor =
+                    [0, 0, 1024 * 4, 1024 * 4].map(|v: u32| v.saturating_sub(r.below(8) as u32));
+            }
             if r.below(4) != 0 {
                 scissor = [
                     scissor[0].min(scissor[2]),
@@ -1299,7 +1351,7 @@ mod tests {
             beside += usize::from(taken != 0 && reach.0.max(reach.1) < scissor[0] as i32 >> 2);
         }
         assert!(
-            taken_at_all > 1000 && beside > 50,
+            taken_at_all > count / 6 && beside > count / 120,
             "this hardly tested anything: {taken_at_all}, {beside}"
         );
     }
