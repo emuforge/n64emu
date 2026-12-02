@@ -15,3 +15,7 @@ workspace = true
 [dependencies]
 forge-state.workspace = true
 n64-fpu.workspace = true
+
+[features]
+# The test rig and random programs, for the tests of other crates, such as the recompiler's.
+testkit = []

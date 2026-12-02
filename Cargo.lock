@@ -1435,6 +1435,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "n64-vr4300-jit"
+version = "0.1.0"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-native",
+ "forge-state",
+ "n64-vr4300",
+ "region",
+]
+
+[[package]]
 name = "n64emu"
 version = "0.1.0"
 dependencies = [
@@ -1455,6 +1467,7 @@ dependencies = [
  "n64-rdp",
  "n64-rsp",
  "n64-vr4300",
+ "n64-vr4300-jit",
 ]
 
 [[package]]

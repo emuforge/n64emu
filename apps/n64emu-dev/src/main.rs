@@ -115,7 +115,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers\n  --frames N  --seconds S  --gpu NAME  --hashes  --shader-list PATH  --scale 1|2|4  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --jit  --jit-lockstep\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -183,6 +183,8 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--rsp-counts" => run.rsp_counts = true,
             "--each-rsp-step" => run.each_rsp_step = true,
             "--exact-waits" => run.exact_waits = true,
+            "--jit" => run.options.recompiler = n64emu_core::Recompiler::On,
+            "--jit-lockstep" => run.options.recompiler = n64emu_core::Recompiler::Lockstep,
             "--quantum" => run.quantum = number(&value(&mut at, argument)?)?,
             "--no-lead" => run.no_lead = true,
             "--trace" => {
@@ -765,6 +767,24 @@ fn main() -> ExitCode {
     println!(
         "waits branches_back {branches_back} compared {compared} rounds_run {rounds_run} cycles_run {cycles_run} rounds_passed {rounds_passed} cycles_passed {cycles_passed}"
     );
+    if let Some(jit) = console.recompiler_counts() {
+        // "counter" so that the comparisons of hashes leave it out.
+        println!(
+            "counter jit compiled {} compile_ms {:.1} dropped {} runs {} block_steps {} outside_kseg0 {} elsewhere {} compared {} chained {} rechecked {} not_yet {} code_bytes {}",
+            jit.compiled,
+            jit.compile_nanos as f64 / 1e6,
+            jit.dropped,
+            jit.runs,
+            jit.block_steps,
+            jit.outside_kseg0,
+            jit.elsewhere,
+            jit.compared,
+            jit.chained,
+            jit.rechecked,
+            jit.not_yet,
+            jit.code_bytes
+        );
+    }
     let rdp = console.rdp_counts();
     println!(
         "rdp commands {} words {} pending_ranges {} most_pending_ranges {} pictures {} writes {} bytes {} ninth_writes {} rsp_register_reads {} sends {}",

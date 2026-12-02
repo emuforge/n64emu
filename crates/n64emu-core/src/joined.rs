@@ -284,6 +284,59 @@ pub(crate) struct Cpu {
     /// notes it in `arrived`. It is in no state.
     pub(crate) stop_at: Vec<u32>,
     pub(crate) arrived: bool,
+    /// The recompiler, if it is on. It is in no state.
+    pub(crate) recompiler: Recompiling,
+}
+
+/// The processor's recompiler, if it is on. **It is no state:** a copy has a new one without blocks, and all are equal.
+#[derive(Default)]
+pub(crate) struct Recompiling {
+    mode: crate::console::Recompiler,
+    jit: Option<Box<n64_vr4300_jit::Jit>>,
+}
+
+impl Recompiling {
+    /// Turns it on or off.
+    pub(crate) fn set(&mut self, mode: crate::console::Recompiler) {
+        self.mode = mode;
+        self.jit = None;
+    }
+
+    /// **For developers:** what it did.
+    pub(crate) fn counts(&self) -> Option<n64_vr4300_jit::Counts> {
+        self.jit.as_ref().map(|jit| jit.counts())
+    }
+
+    /// Runs the processor, with it if it is on.
+    fn run<B: n64_vr4300::Bus>(&mut self, processor: &mut Vr4300, bus: &mut B, until: u64) {
+        use crate::console::Recompiler;
+        if self.mode == Recompiler::Off {
+            processor.run(bus, until);
+            return;
+        }
+        let lockstep = self.mode == Recompiler::Lockstep;
+        self.jit
+            .get_or_insert_with(|| Box::new(n64_vr4300_jit::Jit::new(lockstep)))
+            .run(processor, bus, until);
+    }
+}
+
+impl Clone for Recompiling {
+    fn clone(&self) -> Self {
+        Self { mode: self.mode, jit: None }
+    }
+}
+
+impl PartialEq for Recompiling {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Recompiling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recompiling").field("mode", &self.mode).finish_non_exhaustive()
+    }
 }
 
 impl Default for Cpu {
@@ -295,6 +348,7 @@ impl Default for Cpu {
             statuses: Vec::new(),
             stop_at: Vec::new(),
             arrived: false,
+            recompiler: Recompiling::default(),
         }
     }
 }
@@ -468,7 +522,7 @@ impl<P: Parts> Processor<P> for Cpu {
         if self.watch.is_some() || !self.stop_at.is_empty() {
             self.run_watched(bus);
         } else {
-            self.processor.run(bus, u64::MAX);
+            self.recompiler.run(&mut self.processor, bus, u64::MAX);
         }
     }
 
@@ -492,7 +546,7 @@ impl<P: Parts> Processor<P> for Cpu {
             stop <= bus.stop_at()
                 && Processor::<P>::waits_until(self).is_some_and(|until| stop < until)
         );
-        self.processor.run(&mut Waiting { bus, pins, stop }, u64::MAX);
+        self.recompiler.run(&mut self.processor, &mut Waiting { bus, pins, stop }, u64::MAX);
     }
 
     /// It is never before the stop, unless it is frozen. How far past it it can be depends on its last access, which can

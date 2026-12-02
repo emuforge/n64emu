@@ -45,6 +45,21 @@ pub struct Options {
     /// **For developers, and never a setting for players:** parts of our own start with other values, by their names
     /// ([`n64_pif::boot::OwnStart::try_value`]), to find what the boot code of other chips leaves.
     pub own_start_tries: Vec<(String, u64)>,
+    /// **Experimental, for developers:** the processor's recompiler (`n64-vr4300-jit`). It changes nothing that comes out, only the speed.
+    /// Off by default.
+    pub recompiler: Recompiler,
+}
+
+/// Whether the processor runs with its recompiler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Recompiler {
+    /// Only the interpreter.
+    #[default]
+    Off,
+    /// Blocks where it can.
+    On,
+    /// Blocks, each compared with the interpreter, which ends the process with what differs. It is slow.
+    Lockstep,
 }
 
 impl Default for Options {
@@ -60,6 +75,7 @@ impl Default for Options {
             guesses: Guesses::default(),
             own_start_wait: None,
             own_start_tries: Vec::new(),
+            recompiler: Recompiler::Off,
         }
     }
 }
@@ -222,6 +238,7 @@ impl Console {
         let joined::Start { set, cic, by, kept, header, own } = joined::start(game, options)?;
         let mut machine = Machine::new(set);
         machine.bus.guesses = options.guesses;
+        machine.processor.recompiler.set(options.recompiler);
         machine.bus.rcp.memory.ninth_bits = options.guesses.ninth_bits;
         let paks = options.paks.clone();
         let mut new =
@@ -495,6 +512,12 @@ impl Console {
     pub fn pass_waits(&mut self, passes: bool) {
         self.machine.processor.processor.pass_waits(passes);
         self.machine.bus.parks = passes;
+    }
+
+    /// **For developers:** what the processor's recompiler did, if it is on and has run.
+    #[must_use]
+    pub fn recompiler_counts(&self) -> Option<crate::RecompilerCounts> {
+        self.machine.processor.recompiler.counts()
     }
 
     /// **For developers:** how much the processor waited in loops, and how much of that was passed, since the console was made.
