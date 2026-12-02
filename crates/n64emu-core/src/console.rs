@@ -656,10 +656,17 @@ impl Console {
     /// ([`n64_jit::HotList::join`]). **No recompiler is on yet,** so it gives back the lists that it was given.
     #[must_use]
     pub fn hot_code(&self) -> Vec<u8> {
+        // The processor's list is its recompiler's, in the place of the one it was given, or after the others.
         let processor = n64_vr4300_jit::NAME;
-        let mut lists: Vec<n64_jit::HotList> =
-            self.hot.iter().filter(|list| list.front_end != processor).cloned().collect();
-        lists.extend(self.machine.processor.recompiler.hot_list());
+        let mut own = self.machine.processor.recompiler.hot_list();
+        let mut lists: Vec<n64_jit::HotList> = self
+            .hot
+            .iter()
+            .filter_map(
+                |list| if list.front_end == processor { own.take() } else { Some(list.clone()) },
+            )
+            .collect();
+        lists.extend(own);
         n64_jit::HotList::join(&lists)
     }
 
