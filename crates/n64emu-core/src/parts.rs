@@ -144,8 +144,8 @@ pub(crate) trait Rsp<P: Parts>: Kept {
     fn fits(read: &Self::Read, at: u64) -> bool;
     /// It runs no program.
     fn halted(&self) -> bool;
-    /// **The RDP's registers changed otherwise than [`RspBus::dpc_steady_until`] foresaw,** as the processor wrote one. It has been run up to then,
-    /// and its signal is looked at again after this.
+    /// **The RDP's registers changed otherwise than [`RspBus::dpc_steady_until`] foresaw,** as the processor wrote one, or a state was loaded.
+    /// It has been run up to then, and its signal is looked at again after this.
     fn dpc_changed(&mut self) {}
 }
 

@@ -232,7 +232,10 @@ fn an_rsp_that_waits_for_dpc_current_sees_the_processor_s_write_as_one_that_stop
         let [clock, current] = [0xF00, 0xF04].map(|at| dmem(&mut late, DMEM | at));
         // The RSP saw the transfer move, and went on
         assert!(current > 0x10_0000 && clock > delay, "{delay} {clock} {current:x}");
-        assert!(late.bus.rcp.pif.boot_ended());
+        // The handler kept Count
+        assert!(late.bus.rcp.pif.boot_ended() && sums(&mut late).0 > 0);
+        let rsp = |console: &Machine<Joined>| console.stops()[0].count;
+        eprintln!("{delay}: {} stops, {} with each event", rsp(&late), rsp(&exact));
     }
 }
 

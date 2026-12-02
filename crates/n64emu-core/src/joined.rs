@@ -632,6 +632,9 @@ impl<P: Parts> Rsp<P> for RealRsp {
     fn halted(&self) -> bool {
         self.status() & 1 != 0
     }
+    fn dpc_changed(&mut self) {
+        Self::dpc_changed(self);
+    }
 }
 
 impl<P: Parts> n64_rsp::Bus for Rcp<P> {

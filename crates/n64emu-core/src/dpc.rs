@@ -470,6 +470,16 @@ impl Dpc {
         }
     }
 
+    /// Whether a write of this register takes anything from DMEM: DPC_END while XBUS is set, and DPC_STATUS when it sets XBUS
+    /// ([`Dpc::write`]). Otherwise `dmem` is not looked at.
+    pub(crate) fn takes_dmem(&self, register: u8, value: u32) -> bool {
+        match register & 7 {
+            1 => self.modes & XBUS != 0,
+            3 => value & 3 == 2 && self.modes & XBUS == 0,
+            _ => false,
+        }
+    }
+
     /// Reads a register. It has been run up to now.
     pub(crate) fn read(&self, now: u64, register: u8) -> u32 {
         match register & 7 {
