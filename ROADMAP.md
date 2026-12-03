@@ -8,7 +8,7 @@ Where n64emu is going. `docs/status.md` says where it is.
    Mario 64 was played on 2026-12-01.
 3. **More games**, with the hardware in the order in which they use it, and measurements from a console for what no document says.
    *Started:* two measurement programs ran on a console. Next: the games with the 6105 chip that stop (Perfect Dark, Banjo-Tooie, Donkey
-   Kong 64, Conker's Bad Fur Day), and the 6105's challenge, from clean sources only.
+   Kong 64, Conker's Bad Fur Day). The 6105's challenge is answered by a port of X-Scale's algorithm.
 4. **Recompilers** for the processor and the RSP, where a profile shows the need. They match the interpreters exactly. *Started:* the
    framework (`n64-jit`, on Cranelift) and the RSP's recompiler are in, and on by default. The processor's first recompiler was never faster
    than its interpreter and was taken out. A new one starts from a written design. Then the 64DD, after a survey of its own.

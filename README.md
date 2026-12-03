@@ -3,8 +3,9 @@
 </p>
 
 A Nintendo 64 emulator core in Rust, part of [emuforge](https://emuforge.org). It is our own
-implementation, written from scratch from public documentation and tests, with two parts that are
-ported and credited: the RDP, from paraLLEl-RDP, and the RSP, from ares (`ATTRIBUTION.md`). **A game
+implementation, written from scratch from public documentation and tests, with three parts that are
+ported and credited: the RDP, from paraLLEl-RDP, the RSP, from ares, and the 6105's answer to a challenge, from X-Scale's
+algorithm (`ATTRIBUTION.md`). **A game
 is all you need:** n64emu never requires a BIOS, boot ROM or firmware. It is new, and
 `docs/status.md` says what works.
 

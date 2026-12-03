@@ -122,10 +122,11 @@ fn asking_for_events_late_gives_the_same_ones_as_asking_at_each_time() {
 }
 
 #[test]
-fn a_challenge_is_turned_around_and_one_to_a_6105_is_left_alone_and_counted() {
+fn a_challenge_is_turned_around_and_one_to_a_6105_gets_its_answer_in_place() {
     let mut question = [0; 64];
     (0x30..0x3F).for_each(|n| question[n] = n as u8);
     question[0x3F] = 2;
+    let challenge: [u8; n64_cic_6105::LEN] = question[0x30..0x3F].try_into().unwrap();
     for cic in [Cic::C6101, Cic::C6102, Cic::C7102, Cic::C6103, Cic::C6105, Cic::C6106] {
         let mut pif = Pif::new();
         pif.power_on(PowerOn { cic, ..PowerOn::default() });
@@ -133,13 +134,14 @@ fn a_challenge_is_turned_around_and_one_to_a_6105_is_left_alone_and_counted() {
         pif.write_block(0, RAM, &question);
         let data = pif.read_block(0, RAM, &mut NoPads).data;
         assert_eq!((&data[..0x30], data[0x3F]), (&[0; 0x30][..], 0));
-        let known = cic != Cic::C6105;
-        let want: Vec<u8> = (0x30..0x3F).map(|n| if known { !n } else { n }).collect();
+        let is_6105 = cic == Cic::C6105;
+        let want =
+            if is_6105 { n64_cic_6105::answer(&challenge) } else { challenge.map(|byte| !byte) };
         assert_eq!(data[0x30..0x3F], want);
         let counts = pif.counts();
         assert_eq!(
-            (counts.unanswered_challenges == 0, counts.other_challenges == 1),
-            (known, known)
+            (counts.challenges_6105, counts.other_challenges),
+            if is_6105 { (1, 0) } else { (0, 1) }
         );
     }
 }

@@ -5,7 +5,7 @@ n64emu plays Nintendo 64 games from `.z64`, `.n64` and `.v64` files, also in ZIP
 
 ## Where it comes from
 
-n64emu is our own implementation, written from scratch from public documentation and tests, **with two parts that are
+n64emu is our own implementation, written from scratch from public documentation and tests, **with three parts that are
 ported,** each in a crate of its own:
 
 - **The RDP and the VI's filters,** which draw the picture on the GPU, are a port of
@@ -14,6 +14,9 @@ ported,** each in a crate of its own:
   [ares](https://github.com/ares-emulator/ares), under the ISC license. Its history names **Near,** who wrote the first version,
   **Giovanni Bajo,** who corrected most of the instructions' corner cases, the registers and the DMA, and **invertego,** who wrote its
   timing, with others.
+- **The answer of the 6105 security chip to a challenge,** which some games ask for while they run, is a port of
+  **X-Scale's** algorithm (2011), under a BSD license. X-Scale found it from recorded challenges and answers alone, which **Azimer and
+  Tooie** had found in Jet Force Gemini and Banjo-Tooie.
 
 Everything else is ours: the main processor and its floating point unit, the memory and its timing, the console's interfaces, cartridges
 and their saves, the PIF, controllers and paks, and how a game starts. Our code is MPL-2.0. [How it was made](how-it-was-made.md) says
@@ -30,7 +33,7 @@ and it could not be there without them. Thank you:
   of its RDRAM chips, which the memory's times come from.
 - **Giovanni Bajo and thekovic,** for libdragon's own boot code, under the Unlicense. Its source and documentation told us what a
   game's boot code finds at its start.
-- **Themaister,** for paraLLEl-RDP, and **Near, Giovanni Bajo, invertego** and the other authors of ares, for its RSP, as above.
+- **Themaister,** for paraLLEl-RDP, and **Near, Giovanni Bajo, invertego** and the other authors of ares, for its RSP, and **X-Scale,** for the 6105's answer, as above.
 - **The makers of SummerCart64,** whose flashcart and its documentation let our own measurement programs run on a console and send their
   results back.
 
@@ -38,12 +41,11 @@ If somebody is missing or something is wrong, please say so: that comes first.
 
 ## What we added
 
-It has no base but for the two ported parts, so most of it is ours. Some of what it does:
+It has no base but for the three ported parts, so most of it is ours. Some of what it does:
 
 - **No file of the console maker is needed.** Games run their own boot code from the state in which the console's boot program would leave
   them. **Games with the 6105 chip need that program in the RSP's memory,** so n64emu does itself what their boot code would leave. That was
-  found by comparing with what the other chips' boot code leaves ([our own start](hw/controllers-and-pif.md#our-own-start)). The 6105's answer
-  to a challenge is not there yet.
+  found by comparing with what the other chips' boot code leaves ([our own start](hw/controllers-and-pif.md#our-own-start)).
 - **Measurements on a console.** Two small programs of ours ran on a console, through a flashcart with USB. They confirmed the floating
   point unit's default NaN and seven of its rules and corrected one, and gave the time of RDRAM's reads, the time of DMAs, the byte lanes of
   the bus and the ninth bits of RDRAM. n64emu was changed to fit them, and the pages say where it still does not

@@ -100,8 +100,8 @@ pub struct Counts {
     pub commands_before_boot_ended: u64,
     /// Reads of 64 bytes then, which do not run the joybus. It is the same guess, and shows the same.
     pub reads_before_boot_ended: u64,
-    /// **Challenges to a 6105 or 7105.** The answer is not known, so the bytes stay as they are.
-    pub unanswered_challenges: u64,
+    /// Challenges to a 6105 or 7105, which `n64-cic-6105` answers.
+    pub challenges_6105: u64,
     /// Challenges to another chip, which gives back all bits turned around.
     pub other_challenges: u64,
     /// Presses of the reset button that did nothing, as the game had not ended the boot yet.
@@ -331,16 +331,17 @@ impl Pif {
     }
 
     /// The 15 bytes from 30h on go to the security chip, and its answer comes back in their place (n64brew, PIF-NUS and
-    /// CIC-NUS). **The answer of a 6105 or 7105 is not known:** the pages only link to the chip's program, which is
-    /// not used here. All others give back each bit turned around. That it is there at once is a guess.
+    /// CIC-NUS). A 6105 or 7105 answers with its own calculation, which is `n64-cic-6105`'s, ported from X-Scale's
+    /// algorithm. All others give back each bit turned around. **That the answer is there at once is a guess.**
     fn challenge(&mut self) {
+        let question: &mut [u8; n64_cic_6105::LEN] =
+            (&mut self.ram[0x30..0x3F]).try_into().expect("30h to 3Eh are 15 bytes");
         if self.cic == boot::Cic::C6105 {
-            self.counts.unanswered_challenges += 1;
-            return;
-        }
-        self.counts.other_challenges += 1;
-        for byte in &mut self.ram[0x30..0x3F] {
-            *byte = !*byte;
+            self.counts.challenges_6105 += 1;
+            *question = n64_cic_6105::answer(question);
+        } else {
+            self.counts.other_challenges += 1;
+            question.iter_mut().for_each(|byte| *byte = !*byte);
         }
     }
 

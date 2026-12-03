@@ -1,7 +1,7 @@
 # n64emu
 
 A Nintendo 64 emulator core in Rust, part of [emuforge](https://emuforge.org). It is our own implementation, written from
-public documentation and tests, with two parts that are ported. These pages are for people who play with it, build it and work
+public documentation and tests, with three parts that are ported. These pages are for people who play with it, build it and work
 on it, and for anyone who wants to know how the Nintendo 64 works.
 
 - [Status](status.md): what works today, and what does not

@@ -23,6 +23,8 @@ forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "613a05fc1
 n64-cart = { path = "crates/n64-cart" }
 n64-fpu = { path = "crates/n64-fpu" }
 n64-pif = { path = "crates/n64-pif" }
+# The 6105's answer to a challenge, ported from X-Scale's algorithm (BSD-2-Clause).
+n64-cic-6105 = { path = "crates/n64-cic-6105" }
 n64-vr4300 = { path = "crates/n64-vr4300" }
 n64-rsp = { path = "crates/n64-rsp" }
 n64-rsp-jit = { path = "crates/n64-rsp-jit" }

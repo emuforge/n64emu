@@ -223,10 +223,14 @@ same.** From n64brew's PIF-NUS and CIC-NUS pages:
 **The checksum is never calculated here,** as the pages only link to a program for it. The table is complete, but nothing uses these checksums.
 The PIF and the CIC also check each other all the time. Here that always works, so nothing of it is emulated.
 
-**With command 02h, a game sends a challenge of 15 bytes, which are at 30h in the RAM.** A 6105 or 7105 answers with a secret
-calculation. The pages only link to programs for it, so **it is not answered: the bytes stay as they are, and
-`Counts` counts it.** A game that checks the answer will notice. The other chips turn around each bit, and here that answer is there
-at once (a guess). The pages know of no program that uses it.
+**With command 02h, a game sends a challenge of 15 bytes, which are at 30h in the RAM.** The PIF gives them to the chip as 30 nibbles, and
+its answer of 30 nibbles comes back in their place (CIC-NUS). A 6105 or 7105 answers with a secret calculation, which the pages only link to
+programs for. **Here it is [`n64-cic-6105`](../../crates/n64-cic-6105/ATTRIBUTION.md), a port of X-Scale's algorithm,** as an owner decided:
+X-Scale states that it was found only from recorded challenges and answers. **Two guesses
+are ours,** as neither n64brew nor X-Scale's files give them: the bytes go to the chip from 30h on, and the high nibble of each byte before its
+low one, in both directions. The other chips turn around each bit. **Both
+answers are there at once (a guess),** and `Counts` counts the challenges of each kind. The pages know of no program that uses the other
+chips' answer.
 
 ### How n64emu finds the chip
 
@@ -419,7 +423,7 @@ that was then tried with `--own-start-try NAME=VALUE`: a guess stayed when the d
 | **everything else** | as the 6102's boot code leaves it | nothing: it is the same family of chips |
 | the RSP at boot | **nothing of it is done:** IMEM has 0, DMEM 0 from 40h, and the RSP is halted | CIC-NUS says only that the 6105 "involves the RSP at boot" |
 | how long it takes | as for the 6102 | not known |
-| the challenge (02h) | **not answered** | X-Scale's algorithm is not approved; nothing else gives it |
+| the challenge (02h) | answered by `n64-cic-6105` | X-Scale's algorithm, ported ([the security chip](#the-security-chip)) |
 
 **The setting `own_start`,** for developers only (`n64emu-dev --own_start`), and not in the app's menu: `off` runs every game's own boot code,
 `6105` (the default, and always in the app) uses our start for 6105 games, and `always` for every game. **A 6105 game is found by its behaviour:** in the trials, a boot code that reads a word of IMEM before
@@ -432,7 +436,6 @@ list or a hash.** The boot code that needs IPL2 is the 6105's.
 
 - **The registers s0, s1, s2, s8 and ra at a game's entry,** which the 6105's boot code leaves and our start leaves as at the boot code's
   start. `n64emu-dev --registers` shows when a game's path depends on them.
-- **The 6105's answer to a challenge.** The PIF does not answer one, and what a game does then is not known.
 
 ### The region
 
@@ -484,7 +487,6 @@ console, they began a little earlier.
 ## What is missing
 
 - **Games with a 6105 or 7105 begin with [our own start](#our-own-start),** as their boot code needs IPL2 in IMEM. What only the 6105 does is a guess.
-- **A challenge to a 6105 or 7105** is not answered.
 - **The gaps at the start of the boot code** above. Which of them games use is known only for the stack pointer and t3, and Perfect Dark needs
   what the 6105's boot code leaves in some registers.
 - **Paks with banks,** and the other paks and controllers listed above.

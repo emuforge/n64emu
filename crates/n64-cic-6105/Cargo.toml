@@ -1,0 +1,13 @@
+[package]
+name = "n64-cic-6105"
+description = "The answer of the Nintendo 64's security chip CIC-NUS-6105 (and 7105) to a challenge. A port of X-Scale's algorithm."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0 AND BSD-2-Clause"
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

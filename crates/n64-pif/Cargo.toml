@@ -14,3 +14,4 @@ workspace = true
 
 [dependencies]
 forge-state.workspace = true
+n64-cic-6105.workspace = true

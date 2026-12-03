@@ -1438,6 +1438,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "n64-cic-6105"
+version = "0.1.0"
+
+[[package]]
 name = "n64-fpu"
 version = "0.1.0"
 
@@ -1456,6 +1460,7 @@ name = "n64-pif"
 version = "0.1.0"
 dependencies = [
  "forge-state",
+ "n64-cic-6105",
 ]
 
 [[package]]

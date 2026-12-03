@@ -890,7 +890,7 @@ impl Pif for n64_pif::Pif {
                 frames_changed,
                 commands_before_boot_ended,
                 reads_before_boot_ended,
-                unanswered_challenges,
+                challenges_6105,
                 other_challenges,
                 resets_too_early,
             }

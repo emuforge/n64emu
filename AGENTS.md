@@ -17,11 +17,12 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 
 - `docs/status.md` says what works, `docs/features.md` which features there are,
   and `ROADMAP.md` what comes next. Keep them true.
-- **n64emu is written from scratch,** from public documentation and tests, and is MPL-2.0. **Two parts are ported,**
-  as an owner decided, each in a crate of its own: `n64-rdp` (from paraLLEl-RDP, MIT) and `n64-rsp` (from ares, ISC).
+- **n64emu is written from scratch,** from public documentation and tests, and is MPL-2.0. **Three parts are ported,**
+  as an owner decided, each in a crate of its own: `n64-rdp` (from paraLLEl-RDP, MIT), `n64-rsp` (from ares, ISC) and
+  `n64-cic-6105` (from X-Scale's algorithm for the 6105's answer, BSD-2-Clause).
   No other emulator's source is read. `ATTRIBUTION.md` names what everything rests on. Nothing is ported before
   it is there, and the bases' projects are not contacted.
-- **Those who port one of these two crates write nothing else, and those who write the rest do not open the crates' source,**
+- **Those who port one of these crates write nothing else, and those who write the rest do not open the crates' source,**
   but for their public interface, their README and `ATTRIBUTION.md`. Nobody changes sides.
 - **Nothing under the GPL or LGPL is used or ported.**
 - **No BIOS, boot ROM or firmware is needed, shipped or used in a test.** What the PIF does when the console starts is our own

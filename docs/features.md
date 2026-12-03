@@ -36,7 +36,7 @@ that every emuforge core has, and emulates the Nintendo 64's hardware. **State**
 | Files in each byte order (`.z64`, `.n64`, `.v64`), found by their first bytes, and in a `.zip` | done ([cartridges](hw/cartridges.md#files)) |
 | NTSC, PAL and MPAL | done, chosen by a letter of the header. Nothing was compared with a PAL or MPAL console |
 | The security chips: 6101, 6102 and 7101, 7102, 6103 and 7103, 6106 and 7106 | done, found by trial with the game's own boot code ([the PIF](hw/controllers-and-pif.md#the-security-chip)) |
-| The 6105 and 7105 | started: [our own start](hw/controllers-and-pif.md#our-own-start) in place of their boot code. Their challenge is not answered |
+| The 6105 and 7105 | started: [our own start](hw/controllers-and-pif.md#our-own-start) in place of their boot code. Their answer to a challenge is done, ported from X-Scale's algorithm ([the PIF](hw/controllers-and-pif.md#the-security-chip)) |
 | The Expansion Pak (8 MB) | done, and in every game by default. `n64emu-dev --memory 4mb` takes it out |
 | EEPROM of 4 Kbit and 16 Kbit, and the clock on the joybus | done ([the PIF](hw/controllers-and-pif.md#the-cartridges-channel)) |
 | SRAM of 32 KB, and FlashRAM | done ([cartridges](hw/cartridges.md)) |
