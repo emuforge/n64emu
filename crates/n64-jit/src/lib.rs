@@ -47,7 +47,8 @@
 //! - **No state:** a recompiler is in no saved state. After a state is loaded, [`Jit::forget`] drops what may not fit; units stay, as they are
 //!   kept by their words.
 //! - No threads and no files: the app reads and writes the [`HotList`]'s bytes ([`HotList::to_bytes`], [`HotList::from_bytes`]).
-//! - The host has to be x86-64 (see `heap.rs`), and little-endian.
+//! - The host has to be one that forge's `forge-jit-memory` knows (Linux and Android on x86-64 and AArch64, macOS on AArch64; see
+//!   `heap.rs`), and little-endian. Elsewhere [`Engine::new`] fails, and the interpreters run alone.
 
 mod cache;
 mod calls;

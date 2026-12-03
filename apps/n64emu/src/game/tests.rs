@@ -33,7 +33,8 @@ fn the_stick_is_the_n64_s_at_its_edges_and_centre_and_a_key_pushes_it_to_80() {
     assert_eq!([i16::MAX, -i16::MAX, 0].map(stick), [127, -127, 0]);
     assert_eq!([255, -255, 256, -256].map(stick), [0, 0, 1, -1]);
     assert_eq!([KEYS_PUSH, -KEYS_PUSH].map(stick), [80, -80]);
-    let input = Input { buttons: 0b10_0000_0001, axes: [KEYS_PUSH, -i16::MAX, 5, 6] };
+    let input =
+        Input { buttons: 0b10_0000_0001, axes: [KEYS_PUSH, -i16::MAX, 5, 6], ..Input::default() };
     assert_eq!(pad(&input), Pad { buttons: 0b10_0000_0001, x: 80, y: -127 });
 }
 
@@ -122,7 +123,7 @@ fn hot_code_is_read_from_the_game_s_file_and_written_back_when_it_changed() {
         return;
     }
     let folder = std::env::temp_dir().join(format!("n64emu-hot-test-{}", std::process::id()));
-    let path = hot_path(&folder, "abc");
+    let path = hot_path(&folder.join(HOT), "abc");
     assert_eq!(path, folder.join("hot").join("abc.hot"));
     // No file: nothing is read, and an empty list is written at the end
     let mut first = game();
@@ -151,7 +152,7 @@ fn the_shader_list_is_kept_per_game_and_a_shorter_one_never_replaces_it() {
         return;
     }
     let folder = std::env::temp_dir().join(format!("n64emu-shaders-test-{}", std::process::id()));
-    let path = shaders_path(&folder, "abc");
+    let path = shaders_path(&folder.join(SHADERS), "abc");
     assert_eq!(path, folder.join("shaders").join("abc.shaders"));
     // A list that is longer than what this run makes (and no real one: the RDP ignores it) stays as it is
     let long = vec![0x5a; 4096];

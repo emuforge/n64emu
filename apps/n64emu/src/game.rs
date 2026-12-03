@@ -10,10 +10,10 @@
 //!   draws with, the RDP writes each picture into a buffer that OpenGL reads, and weaves the fields there. Otherwise it is read back into
 //!   memory once, woven ([`Weaver`]) and written where forge-app gives it.
 //! - **The render scale** ([`crate::SCALE`]) is an extra: the RDP draws a second, larger copy beside the exact picture. Nothing exact changes.
-//! - **The recompilers' hot code** ([`Console::hot_code`]) is kept in one file for each game, `hot/<game id>.hot` in forge-app's default
-//!   data folder for n64emu ([`default_data_dir`]). It is read before the first frame, and written when the game is closed if it changed. A
-//!   file that cannot be read or written is only logged: it changes no result, only how soon code runs compiled. **A data folder given to
-//!   forge-app with `--data-dir` is not seen here,** as forge-app does not give it to the emulator; the default is used then too.
+//! - **The recompilers' hot code** ([`Console::hot_code`]) is kept in one file for each game, `hot/<game id>.hot` in the app's data folder
+//!   ([`Start::folder`], which `--data-dir` moves, and which is the app's own folder on Android). It is read before the first frame, and
+//!   written when the game is closed if it changed. A file that cannot be read or written is only logged: it changes no result, only how
+//!   soon code runs compiled.
 //! - **The RDP's shaders** ([`Console::shader_list`]) are kept the same way, in `shaders/<game id>.shaders`, and compiled on threads of their
 //!   own before the first frame ([`Console::compile_ahead`]), so that a shader that the game used before costs nothing when it is first
 //!   used again. As the list may have only the shaders that this run used, it is written only when it is not shorter than the one read,
@@ -22,7 +22,7 @@
 use forge_app::clock::local_time;
 use std::path::{Path, PathBuf};
 
-use forge_app::files::{default_data_dir, game_id, replace};
+use forge_app::files::{game_id, replace};
 use forge_app::screen::Screen;
 #[cfg(unix)]
 use forge_app::screen::{SharedBuffer, SharedPicture};
@@ -168,9 +168,13 @@ impl Game {
         let mut game = Self::with(file, data, options, start)?;
         let scale = start.settings().get(SCALE).copied().unwrap_or(0);
         game.set_scale(scale);
-        if let Some(folder) = default_data_dir(crate::NAME) {
-            game.read_hot(hot_path(&folder, &id));
-            game.read_shaders(shaders_path(&folder, &id));
+        match start.folder(HOT) {
+            Ok(folder) => game.read_hot(hot_path(&folder, &id)),
+            Err(why) => log::warn!(target: "core", "the hot code is not kept: {why}"),
+        }
+        match start.folder(SHADERS) {
+            Ok(folder) => game.read_shaders(shaders_path(&folder, &id)),
+            Err(why) => log::warn!(target: "core", "the shaders are not kept: {why}"),
         }
         Ok(game)
     }
@@ -413,14 +417,20 @@ impl Game {
     }
 }
 
-/// **Where a game's list of the RDP's shaders is kept** in a data folder: `shaders/<game id>.shaders`.
-pub(crate) fn shaders_path(data_dir: &Path, id: &str) -> PathBuf {
-    data_dir.join("shaders").join(format!("{id}.shaders"))
+/// The folder of the data folder that has the lists of the RDP's shaders ([`Start::folder`]).
+pub(crate) const SHADERS: &str = "shaders";
+
+/// The folder of the data folder that has the hot code ([`Start::folder`]).
+pub(crate) const HOT: &str = "hot";
+
+/// **Where a game's list of the RDP's shaders is kept** in its folder ([`SHADERS`]): `<game id>.shaders`.
+pub(crate) fn shaders_path(folder: &Path, id: &str) -> PathBuf {
+    folder.join(format!("{id}.shaders"))
 }
 
-/// **Where a game's hot code is kept** in a data folder: `hot/<game id>.hot`.
-pub(crate) fn hot_path(data_dir: &Path, id: &str) -> PathBuf {
-    data_dir.join("hot").join(format!("{id}.hot"))
+/// **Where a game's hot code is kept** in its folder ([`HOT`]): `<game id>.hot`.
+pub(crate) fn hot_path(folder: &Path, id: &str) -> PathBuf {
+    folder.join(format!("{id}.hot"))
 }
 
 impl Drop for Game {

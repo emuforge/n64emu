@@ -17,5 +17,6 @@ workspace = true
 cranelift-codegen = "0.128.4"
 cranelift-frontend = "0.128.4"
 cranelift-native = "0.128.4"
-# Memory for compiled code that can be run (MIT).
-region = "3.0.2"
+# Memory for compiled code that can be run (MPL-2.0): written at one address and run at another, with
+# the caches synced over new code.
+forge-jit-memory.workspace = true

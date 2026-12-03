@@ -17,7 +17,9 @@ publish = false
 
 [workspace.dependencies]
 # How all state is saved.
-forge-state = { git = "https://github.com/emuforge/forge", rev = "5f44f1f37906c436791e582ad9e5f08df612eaa6" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "37b5f872a78da4f2f21d5372d1b53b46cd9b310f" }
+# Memory that the recompilers' code is written to and run from.
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "37b5f872a78da4f2f21d5372d1b53b46cd9b310f" }
 n64-cart = { path = "crates/n64-cart" }
 n64-fpu = { path = "crates/n64-fpu" }
 n64-pif = { path = "crates/n64-pif" }
@@ -43,4 +45,3 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
-

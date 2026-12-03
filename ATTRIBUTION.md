@@ -61,7 +61,6 @@ credits.
 
 | Crate | By | License | Used for |
 |---|---|---|---|
-| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-sweep`, `forge-state`) | emuforge | MPL-2.0 | the app, the lab, and how state is saved |
+| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-sweep`, `forge-state`, `forge-jit-memory`) | emuforge | MPL-2.0 | the app, the lab, how state is saved, and the memory that the recompiler's code runs from |
 | [Cranelift](https://github.com/bytecodealliance/wasmtime) (`cranelift-codegen`, `cranelift-frontend`, `cranelift-native`), 0.128.4 | the Cranelift Project Developers, of the Bytecode Alliance | Apache-2.0 WITH LLVM-exception | machine code for the RSP's recompiler, in `n64-jit` |
-| [region](https://github.com/darfink/region-rs) | Elliott Linder | MIT | memory that the recompiler's code can run from, in `n64-jit` |
 | [ash](https://github.com/ash-rs/ash) | Maik Klein, Benjamin Saunders, Marijn Suijten and others | MIT or Apache-2.0 | Vulkan, for the RDP |

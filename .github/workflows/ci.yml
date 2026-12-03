@@ -8,7 +8,7 @@ permissions:
 jobs:
   emulator:
     uses: emuforge/forge/.github/workflows/emulator.yml@main
-  # The Linux packages, published as a pre-release for each commit to main.
+  # The Linux packages and the Android app, published as a pre-release for each commit to main.
   release:
     needs: emulator
     permissions:
@@ -16,3 +16,5 @@ jobs:
       id-token: write
       attestations: write
     uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+    # emuforge's key for the Android app, used only for a push to main.
+    secrets: inherit

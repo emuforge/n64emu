@@ -43,8 +43,8 @@ guess. **What games do is in [the compatibility database](https://emuforge.org/e
 
 ## The app
 
-`apps/n64emu` is forge's standalone app (`forge-app`, at a pinned commit) with a thin layer of ours. **It builds only for x86-64 for now,** and was built and
-tried on Linux only: the recompilers' code heap refuses other processors ([development](development.md)).
+`apps/n64emu` is forge's standalone app (`forge-app`, at a pinned commit) with a thin layer of ours. **It builds for Linux on x86-64 and for Android on AArch64,**
+and was tried on Linux: on Android, only that it starts was seen ([development](development.md)).
 
 - **The controller:** the stick is the gamepad's left stick and W A S D. A key pushes it 80 of the 127 of each way, which is a guess. The C buttons
   are the right stick and I J K L, and the D-pad is the gamepad's and the arrows. All can be changed in Controls.
@@ -72,7 +72,6 @@ What is still open in it:
 | A `controls.txt` of an earlier build | it had the stick as four buttons with other names. Those names are now the stick's directions, so such a file makes the stick the D-pad. Choose the defaults in Controls, or delete the file |
 | A Controller Pak that a state takes out | the core then gives the pak that the port had when the game started, or none, so forge keeps that, and copies the one from before the state beside it |
 | The stick's edge on the keyboard | 80 is a guess, to be measured on a console |
-| `--data-dir` | forge-app does not give it to the emulator, so the hot code and the shader lists always go to the default data folder |
 | Pictures with no copy | used in the app on an Intel Arc A750, and checked there with a second Vulkan device in OpenGL's place. Where OpenGL is on another GPU or cannot share, the picture goes through memory |
 
 `apps/n64emu-lab` is forge's lab of stepped consoles (`forge-sweep`). **Its list of games is empty,** so a sweep runs nothing until the list is made.

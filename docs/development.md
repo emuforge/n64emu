@@ -1,7 +1,8 @@
 # Development
 
-You need the Rust toolchain that `rust-toolchain.toml` names. **n64emu builds only for x86-64 for now,** and is built and tested on
-Linux: the code heap of the recompilers (`n64-jit`) refuses to compile for other processors, as it does not flush their instruction caches.
+You need the Rust toolchain that `rust-toolchain.toml` names. **n64emu builds for Linux on x86-64 and for Android on AArch64,** and is
+built and tested on Linux. The recompilers' code heap (`n64-jit`) is forge's `forge-jit-memory`, which also knows macOS on AArch64; on a
+host that it does not know, the recompilers are off and the interpreters run alone.
 
 ```
 cargo build --release
@@ -48,8 +49,8 @@ target/release/n64emu GAME.z64
 A game is a `.z64`, `.n64` or `.v64` file, or a `.zip` with one. `--help` has the keys and the options, which are forge's for every app. Saves,
 states, screenshots, `settings.txt` and `controls.txt` are in `~/.local/share/n64emu`, or in `--data-dir`. Controller Paks are the player's own, in
 `cards/`, one for each port. **The first start of a game can take some seconds** while its security chip is found out. It is then kept in the game's save.
-Each game's hot code for the RSP's recompiler (`hot/`) and its list of the RDP's shaders (`shaders/`) are kept in `~/.local/share/n64emu`, also
-with `--data-dir`, as forge-app does not give that folder to the emulator. They are compiled before the first frame.
+Each game's hot code for the RSP's recompiler (`hot/`) and its list of the RDP's shaders (`shaders/`) are kept there too. They are compiled
+before the first frame.
 
 The app and the lab take forge from its repository, at the commit that `Cargo.toml` pins.
 
@@ -115,6 +116,17 @@ target/release/n64emu-lab sweep GAME|FOLDER... --jobs N --out DIR
 It is forge's lab of stepped consoles, and `help` lists what it does. It runs only the releases in `apps/n64emu-lab/games.tsv`, each in a process of
 its own. `identify` gives the line's first field: the SHA-1 of the game's data in the console's byte order. Its RDP runs on a Vulkan device of the
 CPU type, so set `MESA_SHADER_CACHE_DIR` as for the tests.
+
+## The Android app
+
+The app is a library (`apps/n64emu/src/lib.rs`), which forge's activity runs on Android, and which a front end with several cores links (`CORE`, without the `activity` feature). Every pre-release has the APK (`n64emu-<commit>-arm64-android.apk`), signed with emuforge's key for apps installed by hand. To build it, with the Android SDK, its NDK, the `aarch64-linux-android` target and `cargo-ndk`:
+
+```sh
+../forge/tools/android-apk.sh n64emu org.emuforge.n64emu n64emu target/android/n64emu.apk
+adb install -r target/android/n64emu.apk
+```
+
+Started from its icon, it asks for a game with the system's file picker, and reads only that file. `adb shell am start -n org.emuforge.n64emu/org.emuforge.app.ForgeActivity --esa args '<game>,--log,debug'` starts it with a game in its own folder on the phone (`/sdcard/Android/data/org.emuforge.n64emu/files`, where `log.txt` is too). The icon is `packaging/android`, which `../forge/tools/android-icon.sh assets/logo/n64emu-icon.svg` makes from the logo.
 
 ## This documentation
 

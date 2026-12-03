@@ -32,6 +32,9 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 
 - Every crate has `#![forbid(unsafe_code)]`. A crate that cannot is named here,
   with the reason, and each `unsafe` block says why it is sound.
+  - `crates/n64-jit` runs the code that Cranelift writes, and calls it.
+  - `apps/n64emu` has `#![deny(unsafe_code)]` with one exception: `android_main`
+    is `#[unsafe(no_mangle)]`, as Android's activity finds the app by that name.
 - `crates/n64emu-core` is a core that others build on, through emuforge's own
   interface. It has no code for libretro or any other front end. Its settings are
   data. A game can be unloaded and another loaded, and several cores can run at

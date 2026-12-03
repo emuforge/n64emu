@@ -14,9 +14,15 @@ workspace = true
 
 [dependencies]
 # The same commit as forge-state's in the workspace.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "5f44f1f37906c436791e582ad9e5f08df612eaa6" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "37b5f872a78da4f2f21d5372d1b53b46cd9b310f" }
 forge-state.workspace = true
 # forge-app's own, for its log.
 log = "0.4.29"
 n64-cart.workspace = true
 n64emu-core = { path = "../../crates/n64emu-core" }
+
+[features]
+default = ["activity"]
+# Android's entry point (`android_main`). A front end that links several cores into one library turns it off
+# (`default-features = false`), as each of them would have one, and starts the core from `core()`.
+activity = []

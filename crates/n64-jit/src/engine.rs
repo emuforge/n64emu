@@ -219,6 +219,12 @@ impl Engine {
             .context
             .compile(&*self.isa, &mut ControlPlane::default())
             .map_err(|why| Error::Ir(format!("{:?}", why.inner)))?;
+        // The code is copied as it is, and runs at another address than Cranelift's: it may not need to be told where it is
+        if !compiled.buffer.relocs().is_empty() {
+            return Err(Error::Ir(
+                "the code needs relocations, which the heap does not make".into(),
+            ));
+        }
         let code = self.heap.add(compiled.code_buffer()).ok_or(Error::Full)?;
         let bytes = u32::try_from(compiled.code_buffer().len()).unwrap_or(u32::MAX);
         let made_for = (size_of::<F::State>(), F::REGIONS, F::CALL_COUNT);
