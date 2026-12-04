@@ -1,6 +1,6 @@
 # Nintendo 64 games
 
-n64emu plays Nintendo 64 games from `.z64`, `.n64` and `.v64` files, also in ZIPs. It needs no BIOS, boot ROM or other file.
+n64emu plays Nintendo 64 games from `.z64`, `.n64` and `.v64` files, also in ZIPs.
 **It is new.** [Status](status.md) says what works, and what does not.
 
 ## In a libretro front end
@@ -59,9 +59,6 @@ If somebody is missing or something is wrong, please say so: that comes first.
 
 It has no base but for the three ported parts, so most of it is ours. Some of what it does:
 
-- **No file of the console maker is needed.** Games run their own boot code from the state in which the console's boot program would leave
-  them. **Games with the 6105 chip need that program in the RSP's memory,** so n64emu does itself what their boot code would leave. That was
-  found by comparing with what the other chips' boot code leaves ([our own start](hw/controllers-and-pif.md#our-own-start)).
 - **Measurements on a console.** Two small programs of ours ran on a console, through a flashcart with USB. They confirmed the floating
   point unit's default NaN and seven of its rules and corrected one, and gave the time of RDRAM's reads, the time of DMAs, the byte lanes of
   the bus and the ninth bits of RDRAM. n64emu was changed to fit them, and the pages say where it still does not
