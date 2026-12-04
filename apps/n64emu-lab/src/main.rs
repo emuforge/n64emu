@@ -12,6 +12,8 @@
 //! - **The RDP runs on the machine's GPU:** a discrete one first, then an integrated one, and a device of the CPU type (llvmpipe) only
 //!   when there is neither, as a sweep on the CPU takes many times as long. Whoever runs it sets `MESA_SHADER_CACHE_DIR`, so that
 //!   Mesa's cache is the lab's own.
+//! - **Pictures are 4:3,** as a television shows them: the core's field of 240 rows (288 on PAL) is made 480 rows high.
+//! - **Pictures are 4:3,** as a television shows them: the core's field of 240 rows (288 on PAL) is made 480 rows high.
 //! - Directions are the stick, pushed as far as the app pushes it, and the D-pad, together.
 #![forbid(unsafe_code)]
 
@@ -68,6 +70,18 @@ fn gpu() -> Option<String> {
         .map(|device| device.name.clone())
 }
 
+/// The picture at the shape that a television shows, 4:3, by repeating or leaving out rows. The core gives one field: 640 dots by 240 rows
+/// (288 on PAL), so as it is, it would be half as high as it should be.
+fn four_by_three(width: usize, height: usize, rgb: &[u8]) -> Picture {
+    let rows = width * 3 / 4;
+    if width == 0 || height == 0 || rows == height {
+        return Picture { width, height, rgb: rgb.to_vec() };
+    }
+    let row = width * 3;
+    let rgb = (0..rows).flat_map(|y| &rgb[y * height / rows * row..][..row]).copied().collect();
+    Picture { width, height: rows, rgb }
+}
+
 /// The console. **Its picture needs `&mut`,** and forge-sweep asks for it with `&self`.
 struct Console(RefCell<N64>);
 
@@ -113,11 +127,10 @@ impl Machine for Console {
     fn picture(&self) -> Picture {
         let mut rgba = Vec::new();
         let Ok(picture) = self.0.borrow_mut().picture(&mut rgba) else { return Picture::default() };
-        Picture {
-            width: picture.width as usize,
-            height: picture.height as usize,
-            rgb: rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect(),
-        }
+        let (width, height) = (picture.width as usize, picture.height as usize);
+        let rgb: Vec<u8> =
+            rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+        four_by_three(width, height, &rgb)
     }
 
     /// When the GPU has failed there is none, and the next frame says why.
@@ -143,6 +156,19 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_field_of_240_rows_becomes_a_picture_of_480_and_each_row_is_shown_twice() {
+        let (width, height) = (640, 240);
+        let rgb: Vec<u8> = (0..width * height * 3).map(|n| (n / (width * 3)) as u8).collect();
+        let picture = four_by_three(width, height, &rgb);
+        assert_eq!((picture.width, picture.height), (640, 480));
+        assert_eq!(picture.rgb.len(), 640 * 480 * 3);
+        for y in 0..480 {
+            assert_eq!(picture.rgb[y * 640 * 3], (y / 2) as u8);
+        }
+        assert_eq!(four_by_three(640, 480, &vec![7; 640 * 480 * 3]).rgb, vec![7; 640 * 480 * 3]);
+    }
 
     #[test]
     fn the_list_of_games_is_as_it_should_be() {
@@ -190,7 +216,7 @@ mod tests {
             let mut console = start(&plain).unwrap_or_else(|_| panic!("it does not start"));
             console.run_frame(Buttons { start: true, ..Buttons::default() }).unwrap();
             let picture = console.picture();
-            assert_eq!((picture.width, picture.height), (640, 240));
+            assert_eq!((picture.width, picture.height), (640, 480));
             assert_eq!(picture.rgb.len(), picture.width * picture.height * 3);
             let state = console.save_state();
             console.run_frame(Buttons::default()).unwrap();
