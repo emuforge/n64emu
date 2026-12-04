@@ -1,4 +1,903 @@
 # The releases that the lab runs (forge-sweep's games.rs has the format). What identifies a
 # cartridge is the SHA-1 of its data in the console's byte order, whatever the file's order was
 # (`n64emu-lab identify FILE`). Retail games only (the harness's guides/rules.md). It has no game data.
-# It is empty until the list is made from the owner's files.
+# Made from the owner's files with No-Intro's names: prototypes, betas, demos, kiosk, debug and
+# LodgeNet cartridges, later re-releases (Wii Virtual Console, GameCube, Switch Online, Limited Run
+# Games and other aftermarket ones), unlicensed and pirate copies, test programs and development
+# kits are left out.
+7fde668850a7e1a8402ab94bb09538a537a7e38b	007-the-world-is-not-enough	europe-7fde6688	007 - The World Is Not Enough			
+d347159808f0374a93cf44cfb6135d8f56279f7b	007-the-world-is-not-enough	usa-d3471598	007 - The World Is Not Enough			
+637d92b08dbfe7c2f9d5e338835b1fce5f4a87d0	1080-snowboarding	europe-637d92b0	1080 Snowboarding			
+79cd1166c365e5809dec9b62e6d40d6032d5db3a	1080-snowboarding	japan-usa-79cd1166	1080 Snowboarding			
+35f7e37c62ae36eb29aad0d9da0ae83d57f6d8bd	64-de-hakken-tamagotchi-minna-de-tamagotchi-world	japan-35f7e37c	64 de Hakken!! Tamagotchi - Minna de Tamagotchi World			
+36d1b4ef15cda8139face7e118cb34727c30bf29	64-hanafuda-tenshi-no-yakusoku	japan-36d1b4ef	64 Hanafuda - Tenshi no Yakusoku			
+e77fe9f2c32870eb7acbcf6a13d26dd022bafe5d	64-oozumou	japan-e77fe9f2	64 Oozumou			
+6d524e0d0dd610dfb0c3bccaa88ef1e7aeceab98	64-oozumou-2	japan-6d524e0d	64 Oozumou 2			
+b5cf2c98d60ad8e6fad450681f9cefd63f4e5939	64-trump-collection-alice-no-wakuwaku-trump-world	japan-b5cf2c98	64 Trump Collection - Alice no Wakuwaku Trump World			
+2922c2281faa4106295830c617289292df4c377a	a-bug-s-life	europe-2922c228	A Bug's Life			
+4970ecc65e8de25990a241b0d2ffbe274cb1619a	a-bug-s-life	france-4970ecc6	A Bug's Life			
+daa7114a8d16c3e636b2808d4f256e07954f05dd	a-bug-s-life	germany-daa7114a	A Bug's Life			
+46f9c5d7eb822b19be6910b992949def27e46887	a-bug-s-life	italy-46f9c5d7	A Bug's Life			
+697c1e895fc840826fcb6a6f37411a2af6d6f47c	a-bug-s-life	usa-697c1e89	A Bug's Life			
+f1057a278a06dcfbc7eb8b6b7679ab879255f977	aerofighters-assault	europe-f1057a27	AeroFighters Assault			
+6742f67d7d2639072e186d240237be1c662cb25a	aerofighters-assault	usa-6742f67d	AeroFighters Assault			
+38aadd684ad7662b02bbc29edddade9c9e16a3c0	aerogauge	europe-38aadd68	AeroGauge			
+f7c2d4b0e77cc02deafe2e5fd95152b7e8bf86cf	aerogauge	japan-rev-1-f7c2d4b0	AeroGauge			
+77626171c35fb1a4dfebb0927280897f362225ed	aerogauge	usa-77626171	AeroGauge			
+8d87d888e8916c4c148dad32ee0519dd297d1fa6	ai-shougi-3	japan-8d87d888	AI Shougi 3			
+e3a1e26f4c10a6767612d1a8462689e86d09dc0b	aidyn-chronicles-the-first-mage	europe-e3a1e26f	Aidyn Chronicles - The First Mage			
+47ae795a2b12783a13e2b8d03439ce9a39fc826c	aidyn-chronicles-the-first-mage	usa-47ae795a	Aidyn Chronicles - The First Mage			
+f80e135e7e962308f51bb9f7600b25213549c688	aidyn-chronicles-the-first-mage	usa-rev-1-f80e135e	Aidyn Chronicles - The First Mage			
+4a70c9ca027ecc8d05337993204e1ef76f5f0ac9	air-boarder-64	japan-4a70c9ca	Air Boarder 64			
+2171fe2c0a9253cba56828f24a5e6153726c1516	airboarder-64	europe-2171fe2c	Airboarder 64			
+50439acb5784bea3a4bbba5188c2aeaa1442099d	akumajou-dracula-mokushiroku-gaiden-legend-of-cornell	japan-50439acb	Akumajou Dracula Mokushiroku Gaiden - Legend of Cornell			
+aa70348968589e6ba6e7091ca115fb505099cd97	akumajou-dracula-mokushiroku-real-action-adventure	japan-aa703489	Akumajou Dracula Mokushiroku - Real Action Adventure			
+c8f41a27b9509da422b7ecf32f64df3e213194ea	all-star-baseball-2000	europe-c8f41a27	All-Star Baseball 2000			
+4256a23902e22e6e8291f1931f8de4b2716fe480	all-star-baseball-2000	usa-4256a239	All-Star Baseball 2000			
+4f1b8635322190bb3d0c6fc7d3ba844941f05574	all-star-baseball-2001	usa-4f1b8635	All-Star Baseball 2001			
+3ac0d13f2260797dabf99cfedabf7e3676c5b2e2	all-star-baseball-99	europe-3ac0d13f	All-Star Baseball 99			
+aa576624f2a66034cb0d6e621ba16a0d3beaca3a	all-star-baseball-99	usa-aa576624	All-Star Baseball 99			
+09ddbd45f4962735def65399b5792e3bb5bd7d3c	all-star-tennis-99	europe-09ddbd45	All Star Tennis 99		All Star Tennis '99	
+3a6446409d63dcac0d5c860a3e2888a378474887	all-star-tennis-99	usa-3a644640	All Star Tennis 99		All Star Tennis '99	
+66f2b431d2275b2563692bfd053d4c0118e0e0c2	armorines-project-s-w-a-r-m	europe-66f2b431	Armorines - Project S.W.A.R.M.			
+68f9dda2863f7625a36f115419956dd9f249afe6	armorines-project-s-w-a-r-m	germany-68f9dda2	Armorines - Project S.W.A.R.M.			
+d9f55acf77a54eeb7f62577aa5711769ebeadde3	armorines-project-s-w-a-r-m	usa-d9f55acf	Armorines - Project S.W.A.R.M.			
+eb9bacb12eb6665be9936a3e1dfd6d57b2eaabdb	army-men-air-combat	usa-eb9bacb1	Army Men - Air Combat			
+00e594fa64da61c2ad3138a31a22b9854bb3fafa	army-men-sarge-s-heroes	europe-00e594fa	Army Men - Sarge's Heroes			
+1824380911579424e50042d45aef4851f7ab25a7	army-men-sarge-s-heroes	usa-18243809	Army Men - Sarge's Heroes			
+f32b6de2f87928378f26ca17b68b27d87fdefce1	army-men-sarge-s-heroes-2	usa-f32b6de2	Army Men - Sarge's Heroes 2			
+329f4d560b0ba7da622edd9b84523e86e265fffe	asteroids-hyper-64	usa-329f4d56	Asteroids Hyper 64			
+513c9511539bf2361ff20ee1f19dc03f618b5214	automobili-lamborghini	europe-513c9511	Automobili Lamborghini			
+78b36b48040426478011caef5e11884af2e80375	automobili-lamborghini	usa-78b36b48	Automobili Lamborghini			
+4813b147d552f72fdb0b306469bf9aa0f820fd5b	baku-bomberman	japan-4813b147	Baku Bomberman			
+179cab7426755f14bd3f4999f3789eb6d7af64c4	baku-bomberman-2	japan-179cab74	Baku Bomberman 2			
+2dbfe78f97b8d6e1a33b73d244be831d18b0491e	bakuretsu-muteki-bangaioh	japan-2dbfe78f	Bakuretsu Muteki Bangaioh			
+28e6d11f6f48c86a9b7c112c672109e1c2d7e5d0	bakushou-jinsei-64-mezase-resort-ou	japan-28e6d11f	Bakushou Jinsei 64 - Mezase! Resort Ou			
+bb359a75941df74bf7290212c89fbc6e2c5601fe	banjo-kazooie	europe-bb359a75	Banjo-Kazooie			
+1fe1632098865f639e22c11b9a81ee8f29c75d7a	banjo-kazooie	usa-1fe16320	Banjo-Kazooie			
+ded6ee166e740ad1bc810fd678a84b48e245ab80	banjo-kazooie	usa-rev-1-ded6ee16	Banjo-Kazooie			
+90726d7e7cd5bf6cdfd38f45c9acbf4d45bd9fd8	banjo-to-kazooie-no-daibouken	japan-90726d7e	Banjo to Kazooie no Daibouken			
+5a5172383037d171f121790959962703be1f373c	banjo-to-kazooie-no-daibouken-2	japan-5a517238	Banjo to Kazooie no Daibouken 2			
+4ca2d332f6e6b018777afc6a8b7880b38b6dfb79	banjo-tooie	australia-4ca2d332	Banjo-Tooie			
+93bf2fac1387320ad07251cb4b64fd36bac1d7a6	banjo-tooie	europe-93bf2fac	Banjo-Tooie			
+af1a89e12b638b8d82cc4c085c8e01d4cba03fb3	banjo-tooie	usa-af1a89e1	Banjo-Tooie			
+1718c9048cb7849a59d48138a058b20bf191ebf6	bass-rush-ecogear-powerworm-championship	japan-1718c904	Bass Rush - ECOGEAR PowerWorm Championship			
+946b3e08a1a4de4f917ad547bb24f533b737f712	bassmasters-2000	usa-946b3e08	Bassmasters 2000			
+f7382358250965e9757ba9a89fe42d033dbe7fe8	batman-beyond-return-of-the-joker	usa-f7382358	Batman Beyond - Return of the Joker			
+3954131395f98e605072bea11cc85842da58f754	batman-of-the-future-return-of-the-joker	europe-39541313	Batman of the Future - Return of the Joker			
+535860d941738ac1210c20a9b80114fea0e0ff17	battletanx	usa-535860d9	BattleTanx			
+aefade7a37a4716ddc82a6b67ba085cbf7c27259	battletanx-global-assault	europe-aefade7a	BattleTanx - Global Assault			
+805248fb0a0ee694cad8d7dc927b631d860dd8cf	battletanx-global-assault	usa-805248fb	BattleTanx - Global Assault			
+85b4febbe6fbd1ecfc883905e43e68e7188c44f9	battlezone-rise-of-the-black-dogs	usa-85b4febb	Battlezone - Rise of the Black Dogs			
+85b3b95d587d2646f781b04cf5239804d105685a	beetle-adventure-racing	europe-85b3b95d	Beetle Adventure Racing!			
+d6e943a8733d3c09795f4be24b75c7fb0c30a27d	beetle-adventure-racing	japan-d6e943a8	Beetle Adventure Racing!			
+e5ab4d226c08d22f68a2edcc48870203e67454b8	beetle-adventure-racing	usa-e5ab4d22	Beetle Adventure Racing!			
+e28f3ebfb7bc706cce639fc1874243e1d4995d1d	big-mountain-2000	usa-e28f3ebf	Big Mountain 2000			
+8a85ec7d68954a36569f28f6a26981d6f283fd6d	bio-f-r-e-a-k-s	europe-8a85ec7d	Bio F.R.E.A.K.S.			
+e20e9124480b559aa7148412c8993804501e180d	bio-f-r-e-a-k-s	usa-e20e9124	Bio F.R.E.A.K.S.			
+7492139f237c547ef32955c7cc6b9a5e6dcaa55d	biohazard-2	japan-7492139f	Biohazard 2			
+460212600f8b9f0da95219c4c7330f2e626d9a7e	blast-corps	europe-46021260	Blast Corps			
+185a6ef7ba1adb243278062c81a7d4e119bda58c	blast-corps	usa-185a6ef7	Blast Corps			
+483f7161aea39de8b45c9fbc70a2c3883c4dea8c	blast-corps	usa-rev-1-483f7161	Blast Corps			
+b147fdbeb661c89107c440b00dc4810508f58636	blastdozer	japan-b147fdbe	Blastdozer			
+d641afca71a7d83587f9d7105d5e6dffdeaa8016	blues-brothers-2000	europe-d641afca	Blues Brothers 2000			
+ed0fe7c9a2e8015bdf8262d35065f53c6fcea60f	blues-brothers-2000	usa-ed0fe7c9	Blues Brothers 2000			
+67750e2e7ab46fedf65a271ab7f4c7aad92ae355	body-harvest	europe-67750e2e	Body Harvest			
+bbb6666f5014a473747ee4145f036d9fb25d7348	body-harvest	usa-bbb6666f	Body Harvest			
+e41d15c394b5fefd4016add3883a794c48e7e232	bokujou-monogatari-2	japan-e41d15c3	Bokujou Monogatari 2			
+211313fe7ca7a4e0bf376afcf7c83c51e5c7f1a0	bokujou-monogatari-2	japan-rev-1-211313fe	Bokujou Monogatari 2			
+74c5fd9647b702e889a5f2094d4bc4001bd6f68b	bokujou-monogatari-2	japan-rev-2-74c5fd96	Bokujou Monogatari 2			
+01e50f41733994bf229bee3b3d8aa9fd46441175	bomberman-64	europe-01e50f41	Bomberman 64			
+62f091b8b951238a7fb98459257ecc8a9095f6e9	bomberman-64	japan-62f091b8	Bomberman 64			
+8a7648d8105ac4fc1ad942291b2ef89aeca921c9	bomberman-64	usa-8a7648d8	Bomberman 64			
+66b1fd763793ecc6e03aa6c5d023df8de5351b9e	bomberman-64-the-second-attack	usa-66b1fd76	Bomberman 64 - The Second Attack!			
+ba1e6a4cc323a83d7c14573c9128ab9f9b60e5f2	bomberman-hero	europe-ba1e6a4c	Bomberman Hero			
+a36364b7e59351f7551ab351cb3b41ebc4be285b	bomberman-hero	usa-a36364b7	Bomberman Hero			
+ae3f4f7c31ddbd14843d9beb932fc5aa21746211	bomberman-hero-mirian-oujo-o-sukue	japan-ae3f4f7c	Bomberman Hero - Mirian Oujo o Sukue!			
+4ee0e3768b9f23112e4e5ef0c81a2b29ae22eab2	bottom-of-the-9th	usa-4ee0e376	Bottom of the 9th			
+91f6f7843a7413126a7b4026104526615f979134	brunswick-circuit-pro-bowling	usa-91f6f784	Brunswick Circuit Pro Bowling			
+1123bfac4ec3730a54900ca83e196065cbb4b6e2	buck-bumble	europe-1123bfac	Buck Bumble			
+38007f846a454ad09d2090f0ef86e9762a46ccf7	buck-bumble	japan-38007f84	Buck Bumble			
+01d9497ea0e1f68ae285b8c7a57439b42b7d9a56	buck-bumble	usa-01d9497e	Buck Bumble			
+f92a1b19c522ba6cf20a9d7883321e6e283da32f	bust-a-move-2-arcade-edition	europe-f92a1b19	Bust-A-Move 2 - Arcade Edition			
+8f1aad51e733958d1a9a7a0cb7516fc7a293ca7b	bust-a-move-2-arcade-edition	usa-8f1aad51	Bust-A-Move 2 - Arcade Edition			
+2bd376c3db3080d0a2328ef4052e59c3df71797e	bust-a-move-3-dx	europe-2bd376c3	Bust-A-Move 3 DX			
+8d874677cfbfa88c5e52bc13327d518be3b756ba	bust-a-move-99	usa-8d874677	Bust-A-Move '99			
+bd4c070a71ef58499587cb811fb7490b88dd7c0b	california-speed	usa-bd4c070a	California Speed			
+2ab7ea2a9bc05ecf3cac026e2aff7acc9d3202e5	carmageddon-64	europe-2ab7ea2a	Carmageddon 64			
+a26831c07ecc57dbf5846db847a30d9f735297c2	carmageddon-64	europe-a26831c0	Carmageddon 64			
+dc7495093fb9a668b0c851b87c037a4cdf2ddc65	carmageddon-64	usa-dc749509	Carmageddon 64			
+e0da571cddcb8d069b36c2df254334f7c532133e	castlevania	europe-e0da571c	Castlevania			
+989a28782ed6b0bc489a1bbbd7bec355d8f2707e	castlevania	usa-989a2878	Castlevania			
+349a031320c1fe16a99801c1bab48a7aa8deac8e	castlevania	usa-rev-1-349a0313	Castlevania			
+ba23d0fb480b9885f0d847f7f3d67b249177c8c4	castlevania	usa-rev-2-ba23d0fb	Castlevania			
+0c6817082dd322477c63f3c91a99c1f34af0065c	castlevania-legacy-of-darkness	europe-0c681708	Castlevania - Legacy of Darkness			
+879ead98f197fd05edda867655da5b1ce25aa5b8	castlevania-legacy-of-darkness	usa-879ead98	Castlevania - Legacy of Darkness			
+c6f1251b4b7841220f670d8a0af844b34c5cfada	centre-court-tennis	europe-c6f1251b	Centre Court Tennis			
+197556f41756c82edb6ba7767f0d181290c1b2c2	chameleon-twist	europe-197556f4	Chameleon Twist			
+a1faf5c4ca961ab2c029c84ecfa556755e7f70c8	chameleon-twist	japan-a1faf5c4	Chameleon Twist			
+173875d2a98161228efb56841484e12446a43156	chameleon-twist	usa-173875d2	Chameleon Twist			
+4ca6d563131b4809fe1748335182816a024999d4	chameleon-twist	usa-rev-1-4ca6d563	Chameleon Twist			
+bbca485ee38e07da78f44e5de653311b8edc18f2	chameleon-twist-2	europe-bbca485e	Chameleon Twist 2			
+b60d0347e7b765195fb27c3ee50a806ea9977dca	chameleon-twist-2	japan-b60d0347	Chameleon Twist 2			
+9fa379d66b218228da3cbf386c91d857c677f489	chameleon-twist-2	usa-9fa379d6	Chameleon Twist 2			
+9a0eb87ba72c1ef4dcb8b80029f29cdeea91fe49	charlie-blast-s-territory	europe-9a0eb87b	Charlie Blast's Territory			
+30cd3d202ae7f79a1e775c701d84370e2aff498a	charlie-blast-s-territory	usa-30cd3d20	Charlie Blast's Territory			
+9688c388384edea0141fc66b20d6d0e5fe2d668f	chopper-attack	europe-9688c388	Chopper Attack			
+1e3f1c94c806b2699c4e0e941190d468435b9f60	chopper-attack	usa-1e3f1c94	Chopper Attack			
+288cdbabe30349b70ddd68931e697af03e0d2ee8	choro-q-64	japan-288cdbab	Choro Q 64			
+4532621d98b25d07e2f19aa106ff4db547104160	choro-q-64-2-hacha-mecha-grand-prix-race	japan-4532621d	Choro Q 64 2 - Hacha Mecha Grand Prix Race			
+a08dd769f3b885dc27f4cd14022613d1baa52b84	chou-kuukan-nighter-pro-yakyuu-king	japan-a08dd769	Chou Kuukan Nighter Pro Yakyuu King			
+b8c62befe0a2bd7bcd6efb5f78b34b923b325aac	chou-kuukan-nighter-pro-yakyuu-king-2	japan-b8c62bef	Chou Kuukan Nighter Pro Yakyuu King 2			
+a411b2fc46d6953b32897f99ffc5146f385dfd5b	chou-snobo-kids	japan-a411b2fc	Chou Snobo Kids			
+2b543707f5bdba52a49d71755615d6cf38e23e76	city-tour-gp-zen-nihon-gt-senshuken	japan-2b543707	City-Tour GP - Zen-Nihon GT Senshuken			
+fec40ef7d8b973c5937ade10423d0cf1b5a18e3c	clay-fighter-63-1-3	europe-fec40ef7	Clay Fighter 63 1-3			
+036873ab0d3107b2d9b3225a180f67daf0899365	clay-fighter-63-1-3	usa-036873ab	Clay Fighter 63 1-3			
+28697fba130ded056bf7c497deaa3e154cce8022	clay-fighter-sculptor-s-cut	usa-28697fba	Clay Fighter - Sculptor's Cut			
+0d5211e211e7fc063c63c3e8235b62bc288ce305	command-conquer	europe-0d5211e2	Command & Conquer			
+725083ece68d5deb9724d3fa3f2a65f0291b2d5d	command-conquer	germany-725083ec	Command & Conquer			
+b559e86d98de598b1d25583ca082faa4b7c62641	command-conquer	usa-b559e86d	Command & Conquer			
+ee7bc6656fd1e1d9ffb3d19add759f28b88df710	conker-s-bad-fur-day	europe-ee7bc665	Conker's Bad Fur Day			
+4cbadd3c4e0729dec46af64ad018050eada4f47a	conker-s-bad-fur-day	usa-4cbadd3c	Conker's Bad Fur Day			
+428f53a060103fd88ebfbdcc032a99caea901e17	cruis-n-exotica	usa-428f53a0	Cruis'n Exotica			
+404ab549cd148ea07f40d66c0b896a343741bbf6	cruis-n-usa	europe-404ab549	Cruis'n USA			
+aefe77a5518fe74519908b6cbc97cb81b8570897	cruis-n-usa	usa-aefe77a5	Cruis'n USA			
+71bb3d8850b6a4a294aeca2abad1f936e4f85f0f	cruis-n-usa	usa-rev-1-71bb3d88	Cruis'n USA			
+54a875ee0b482036fa401a6bc2b242699f0259f7	cruis-n-usa	usa-rev-2-54a875ee	Cruis'n USA			
+ee508f14c936265d101c9699b5ae1a722b3e7d9e	cruis-n-world	europe-ee508f14	Cruis'n World			
+362078633d549d3270b3b3b6b0e0d0243321d9ae	cruis-n-world	europe-rev-1-36207863	Cruis'n World			
+6da1a6a2bda687d50e798d80c342948ad1738202	cruis-n-world	usa-6da1a6a2	Cruis'n World			
+49de08f08400a477485c4798d6cd81d95842c806	custom-robo	japan-49de08f0	Custom Robo			
+f9515c2482af8df791339536f60260509c424f6a	custom-robo-v2	japan-f9515c24	Custom Robo V2			
+ae220ac1cd6d892098937dc639c925f9ef158759	cybertiger	europe-ae220ac1	CyberTiger			
+14e0635ccc2a80c77fd0a888a2e7977c55c6e129	cybertiger	usa-14e0635c	CyberTiger			
+5499b5284c04cee98186e68198d6bfe73fee0cdb	daffy-duck-starring-as-duck-dodgers	europe-5499b528	Daffy Duck Starring as Duck Dodgers			
+9ada4f62d209fb35c52103f2253ddcc137f90c5d	dance-dance-revolution-disney-dancing-museum	japan-9ada4f62	Dance Dance Revolution - Disney Dancing Museum			
+18b02fc18411acd770bf3f25b2707669dac2ec5d	dark-rift	europe-18b02fc1	Dark Rift			
+3254442626ca2f2ac74400dc1c6a306f5d1b6ceb	dark-rift	usa-32544426	Dark Rift			
+aa8566669575e3fea05daf5688d4fe05df735cd9	deadly-arts	usa-aa856666	Deadly Arts			
+e5c79cf80ae1c19d2cb7136600ec8bd2cceae934	defi-au-tetris-magique	france-e5c79cf8	Defi au Tetris Magique			
+5b99d3af55dfd04a5acc11b9d25a3330c1e45708	densha-de-go-64	japan-5b99d3af	Densha de Go! 64			
+9a2b7dfa38fbf9cd07ff676c0e484d7b97db606b	derby-stallion-64	japan-9a2b7dfa	Derby Stallion 64			
+eed379520c7fc7d08ebe5a076683bd56f3a0a04f	destruction-derby-64	europe-eed37952	Destruction Derby 64			
+a2c0799e13566d1b723299592cfcac9387f25fa7	destruction-derby-64	usa-a2c0799e	Destruction Derby 64			
+1c10a85a2b6a782e6302b19c2387e2d58983a8d4	dezaemon-3d	japan-1c10a85a	Dezaemon 3D			
+dd5d64dd140cb7aa28404fa35abdcaba33c29260	diddy-kong-racing	europe-dd5d64dd	Diddy Kong Racing			
+b7f628073237b3d211d40406aa0884ff8fdd70d5	diddy-kong-racing	europe-rev-1-b7f62807	Diddy Kong Racing			
+23ba3d302025153d111416e751027cef11213a19	diddy-kong-racing	japan-23ba3d30	Diddy Kong Racing			
+0cb115d8716dbbc2922fda38e533b9fe63bb9670	diddy-kong-racing	usa-0cb115d8	Diddy Kong Racing			
+6d96743d46f8c0cd0edb0ec5600b003c89b93755	diddy-kong-racing	usa-rev-1-6d96743d	Diddy Kong Racing			
+f992a60c6e28ba818900e008faab01739715ae74	donald-duck-goin-quackers	usa-f992a60c	Donald Duck - Goin' Quackers			
+7d95bc1c2e07adcec437a389e31c884adb6a8fd2	donald-duck-quack-attack	europe-7d95bc1c	Donald Duck - Quack Attack			
+f96af883845308106600d84e0618c1a066dc6676	donkey-kong-64	europe-f96af883	Donkey Kong 64			
+f0ad2b2bbf04d574ed7afbb1bb6a4f0511dcd87d	donkey-kong-64	japan-f0ad2b2b	Donkey Kong 64			
+cf806ff2603640a748fca5026ded28802f1f4a50	donkey-kong-64	usa-cf806ff2	Donkey Kong 64			
+b63060f69bb4e1547da1d762e740d19393977055	doom-64	europe-b63060f6	Doom 64			
+6b0d65e62626a92aa59ee4bff3f02715f6247692	doom-64	japan-6b0d65e6	Doom 64			
+799a588d73da3fcce8031026a8187da92b91c817	doom-64	usa-799a588d	Doom 64			
+6fb0ce9c75bbe54b6e1ede337652b0221e5f2aad	doom-64	usa-rev-1-6fb0ce9c	Doom 64			
+4b187360e1999556662c28b65dd179432ec61f9a	doraemon-2-nobita-to-hikari-no-shinden	japan-4b187360	Doraemon 2 - Nobita to Hikari no Shinden			
+dd9ba0f6cfc10c3b78401cc55d06ad534f39d5b1	doraemon-3-nobita-no-machi-sos	japan-dd9ba0f6	Doraemon 3 - Nobita no Machi SOS!			
+bbeb7b7a92a68b17ca72dcb9d7fb16f7b771c4f6	doraemon-nobita-to-3tsu-no-seireiseki	japan-bbeb7b7a	Doraemon - Nobita to 3tsu no Seireiseki			
+e106dff7146f72415337c96deb14f630e1580efb	doubutsu-no-mori	japan-e106dff7	Doubutsu no Mori			
+a130d3622ce40e0158db2da4247101f6e92206fc	dr-mario-64	usa-a130d362	Dr. Mario 64			
+061b7956c3aadddc6fdc11aab885f95a71b7f463	dual-heroes	europe-061b7956	Dual Heroes			
+cfd5992bcc3e0d90966d8a6fc6e0813e75473b14	dual-heroes	japan-cfd5992b	Dual Heroes			
+8fd879ce53e211d33a689015a78cff3fdd39db09	dual-heroes	usa-8fd879ce	Dual Heroes			
+2c840e2991d6a2af63c4efe830240fc49d93fc9a	duck-dodgers-starring-daffy-duck	usa-2c840e29	Duck Dodgers Starring Daffy Duck			
+6cc06f6097f90228bd7d7784fa7d20ba17e82eef	duke-nukem-64	europe-6cc06f60	Duke Nukem 64			
+2c48706c4280a51e52691331543606e4170a19a9	duke-nukem-64	france-2c48706c	Duke Nukem 64			
+98d6778004becc672eba0a5e887f6e3f3d1b5c15	duke-nukem-64	usa-98d67780	Duke Nukem 64			
+c18ad90fb889f95773fef48c204ce06cff9e6be3	duke-nukem-zero-hour	europe-c18ad90f	Duke Nukem - Zero Hour			
+e69a4dda8cca88d4c149f2b00640da0ff04fa9c8	duke-nukem-zero-hour	france-e69a4dda	Duke Nukem - Zero Hour			
+de4db292cc6cf5dd1dd1d3c9700cf8e5c3078410	duke-nukem-zero-hour	usa-de4db292	Duke Nukem - Zero Hour			
+f02c1afd18c1cbe309472cbe5b3b3f04b22db7ee	earthworm-jim-3d	europe-f02c1afd	Earthworm Jim 3D			
+eab14f23640cd6148d4888902cdcc00dd6111bf9	earthworm-jim-3d	usa-eab14f23	Earthworm Jim 3D			
+226cad0c48e9e0d1dc928298518ca8b2d6eae5ed	ecw-hardcore-revolution	europe-226cad0c	ECW Hardcore Revolution			
+cdabb42be0755d186ad6cae6427fb7c0a12b2e7b	ecw-hardcore-revolution	germany-cdabb42b	ECW Hardcore Revolution			
+d460dc1eb24ef3e1e27c6b125c8c8d8324a64125	ecw-hardcore-revolution	usa-d460dc1e	ECW Hardcore Revolution			
+5686b49ac9a60ebfc1d1abf6214f7bc06849abf4	eikou-no-saint-andrews	japan-5686b49a	Eikou no Saint Andrews			
+4161b5c100ec82b0241b20ca8f81366e23564ccb	eltale-monsters	japan-4161b5c1	Eltale Monsters			
+5abfb6024f935ef5fe0067f39fd594c50697c749	excitebike-64	europe-5abfb602	Excitebike 64			
+e2c8d01fc66c0a575e79cb338678f1fd065226d6	excitebike-64	japan-e2c8d01f	Excitebike 64			
+a847dd011e98204ad198cadeb6c80dda10d9a40e	excitebike-64	usa-a847dd01	Excitebike 64			
+c2fac422af135409c1b38569b309f9d452c81c35	excitebike-64	usa-rev-1-c2fac422	Excitebike 64			
+e7120856ecc9a7f29c21f45130eca0eca8a7bfec	extreme-g	europe-e7120856	Extreme-G			
+d9d6f7cc456b530fd3233ef2d8d6b9f845cee043	extreme-g	japan-d9d6f7cc	Extreme-G			
+eb9b273431970a6124319a8fd125f0b2cacd8966	extreme-g	usa-eb9b2734	Extreme-G			
+ca6db450d29a6cc0d4a6fbb3468a1ed725cef51e	extreme-g-xg2	europe-ca6db450	Extreme-G XG2			
+94efb5d7247a075a9cc782d39b5e8af56d5f434f	extreme-g-xg2	japan-94efb5d7	Extreme-G XG2			
+ed0a50086ef9a89f5b445c20ab6f365165959630	extreme-g-xg2	usa-ed0a5008	Extreme-G XG2			
+d812098662c4f8f73deb06d140e46a7754ce3b42	f-1-world-grand-prix	europe-d8120986	F-1 World Grand Prix			
+dd68b3624f2f8a0f821a391b690ecc5bb4fef2fd	f-1-world-grand-prix	france-dd68b362	F-1 World Grand Prix			
+2ae85db9d6e9f3b85e4478577d5eb049ec4040c9	f-1-world-grand-prix	germany-2ae85db9	F-1 World Grand Prix			
+595bfa62ec34f7884ff46137c92771cde4d8d6fe	f-1-world-grand-prix	japan-595bfa62	F-1 World Grand Prix			
+dd17545adc8fe2af2a713ab48c5f71801222edaf	f-1-world-grand-prix	usa-dd17545a	F-1 World Grand Prix			
+53ed343a757b8a14814732393d02b3d780bccab5	f-1-world-grand-prix-ii	europe-53ed343a	F-1 World Grand Prix II			
+af9038bcb543a2b4faaab876dbdab4663859e092	f-zero-x	europe-af9038bc	F-Zero X			
+a418b0151521b76691fa03f8658c8b567c69498b	f-zero-x	japan-a418b015	F-Zero X			
+5f658e88ffa9de23cba6986a8fd3d3a90d7b4340	f-zero-x	usa-5f658e88	F-Zero X			
+685feb2e8615d5d50944093eb0552858d3e12583	f1-pole-position-64	europe-685feb2e	F1 Pole Position 64			
+6e6bdaefc9980f066cd2abc5fa7f29f2353ca8b1	f1-pole-position-64	usa-6e6bdaef	F1 Pole Position 64			
+4c95cee963c9f8b477c41c03afccb3362a14e7ce	f1-racing-championship	brazil-4c95cee9	F1 Racing Championship			
+3bce20f58ef9f377299858b7f2dabd0a02d2e9b9	f1-racing-championship	europe-3bce20f5	F1 Racing Championship			
+f4acb365c8a0dffdf2e93a726fd5e805ab857c56	famista-64	japan-f4acb365	Famista 64			
+eacdf23e27ec1e0639042bf03804222851e4f151	fifa-64	europe-eacdf23e	FIFA 64			
+07400c53aef501887f73ef6a45ce04fe2f170fb0	fifa-99	europe-07400c53	FIFA 99			
+735062e593715f128d3aad435de0e7a899aed127	fifa-99	usa-735062e5	FIFA 99			
+676b4d14ad74ccc92ee4b19aa9130ddce42e0e9c	fifa-road-to-world-cup-98	europe-676b4d14	FIFA - Road to World Cup 98			
+148d6424d2135afefecde74092701c491027c23e	fifa-road-to-world-cup-98	usa-148d6424	FIFA - Road to World Cup 98			
+d8a0c9ef8ff258d061a639e7572d0d9e3038a895	fifa-road-to-world-cup-98-world-cup-e-no-michi	japan-d8a0c9ef	FIFA - Road to World Cup 98 - World Cup e no Michi			
+603c5bf64497dca86c4eb802f97f1c32e75a68a8	fifa-soccer-64	usa-603c5bf6	FIFA Soccer 64			
+1dc12cfd908f56debcad6cf582bfdfc23a3ad725	fighter-destiny-2	usa-1dc12cfd	Fighter Destiny 2			
+2763731085a9d86d357d8fef775c2d21d3c9f2b4	fighters-destiny	europe-27637310	Fighters Destiny			
+f183f2b7e8d8fbea7ed239fc8ea6c902234bba41	fighters-destiny	france-f183f2b7	Fighters Destiny			
+aef7792324c262c956e91ee01f57bed0c36bd825	fighters-destiny	germany-aef77923	Fighters Destiny			
+f87e1677602e38bac962424042e289ec58ec37b2	fighters-destiny	usa-f87e1677	Fighters Destiny			
+011bdbaa1bc6d6a5540a749cf1a90bf6a35fd94b	fighting-cup	japan-011bdbaa	Fighting Cup			
+705d2b553fab526c908e46c048be3a3338ae2a86	fighting-force-64	europe-705d2b55	Fighting Force 64			
+6b4e78201ad5c5d0bd932652f233d9732316cdc2	fighting-force-64	usa-6b4e7820	Fighting Force 64			
+3f4462d85d5b5ddc6edaeef45b682eeff7f4b144	flying-dragon	europe-3f4462d8	Flying Dragon			
+5472fe1dcaaacaecba8d1bed8eab4a2146e58665	flying-dragon	usa-5472fe1d	Flying Dragon			
+ac24c6e48fcd03c32aef484188ba842b619ff613	forsaken	europe-ac24c6e4	Forsaken			
+f1be08780d117c44fc10a0dba792d6c5be7d4093	forsaken	germany-f1be0878	Forsaken			
+7c670b224acfa960df902c866febb679806cb3fb	forsaken-64	usa-7c670b22	Forsaken 64			
+a8ce01a7d6d01be19ffb87cb54cc069494efb596	fox-sports-college-hoops-99	usa-a8ce01a7	Fox Sports College Hoops '99			
+f97b070a1fa6ab3d190b36d6b68a2ef182d35233	fushigi-no-dungeon-fuurai-no-shiren-2-oni-shuurai-shiren-jou	japan-f97b070a	Fushigi no Dungeon - Fuurai no Shiren 2 - Oni Shuurai! Shiren Jou!			
+b069f2c0b6ab4fbd486861c4d3aaf8a149ab4529	g-a-s-p-fighters-nextream	europe-b069f2c0	G.A.S.P!! Fighters' NEXTream			
+86693e6c1623708438ebf23ab0e78dd6ea8c8fa7	g-a-s-p-fighters-nextream	japan-86693e6c	G.A.S.P!! Fighters' NEXTream			
+2ab71b71665a688d40832e16d897548ece9f0dd4	ganbare-goemon-dero-dero-douchuu-obake-tenkomori	japan-2ab71b71	Ganbare Goemon - Dero Dero Douchuu Obake Tenkomori			
+9843ee979b5f6c80f5eda85df0baed9ae7c4e73b	ganbare-goemon-neo-momoyama-bakufu-no-odori	japan-9843ee97	Ganbare Goemon - Neo Momoyama Bakufu no Odori			
+f683446894a704df016b90cc3409ecdb70cba0aa	ganbare-nippon-olympics-2000	japan-f6834468	Ganbare! Nippon! Olympics 2000			
+29f19e0405dca66c7383fb94104a22758a9d06dd	gauntlet-legends	europe-29f19e04	Gauntlet Legends			
+8389b01e5872053f1f39bc586db9fa012d46c5fa	gauntlet-legends	japan-8389b01e	Gauntlet Legends			
+0489dcce749c6a5102681d288ed0616a4b94e99d	gauntlet-legends	usa-0489dcce	Gauntlet Legends			
+942d161abf00b612486388eee98a2c51fc990147	getter-love-cho-renai-party-game-tanjou	japan-942d161a	Getter Love!! - Cho Renai Party Game Tanjou			
+4bcd958526d9145acf4e3ee7ee484e62dc1bb4ba	gex-3-deep-cover-gecko	europe-4bcd9585	Gex 3 - Deep Cover Gecko			
+54653ba26a12521ccd886212fffdf2f6427c2fea	gex-3-deep-cover-gecko	europe-54653ba2	Gex 3 - Deep Cover Gecko			
+467bc88942e02d542e1a4705dcab98ab7281819f	gex-3-deep-cover-gecko	usa-467bc889	Gex 3 - Deep Cover Gecko			
+c5318e2660fed61782bb170e780b89305aa8c3dc	gex-64-enter-the-gecko	europe-c5318e26	Gex 64 - Enter the Gecko			
+16042cd0dfa5439ca436f1bf05ebfb7e9f730cda	gex-64-enter-the-gecko	usa-16042cd0	Gex 64 - Enter the Gecko			
+a5209925761c4ef08e5d446a55bc957505308a31	glover	europe-a5209925	Glover			
+270be17b3c8da9b88a7b99c2a545b0bce16837f4	glover	usa-270be17b	Glover			
+accc27a72e9bd8bcac011009a08df7f7aae3b2fe	goemon-mononoke-sugoroku	japan-accc27a7	Goemon - Mononoke Sugoroku			
+9f9e860816f9e2a68bb5f4f56086e0c7450c64d7	goemon-s-great-adventure	usa-9f9e8608	Goemon's Great Adventure			
+1c0b0e11804585a17fe1f8776cf5744963d5e2d7	golden-nugget-64	usa-1c0b0e11	Golden Nugget 64			
+167c3c433dec1f1eb921736f7d53fac8cb45ee31	goldeneye-007	europe-167c3c43	GoldenEye 007			
+2a5dade32f7fad6c73c659d2026994632c1b3174	goldeneye-007	japan-2a5dade3	GoldenEye 007			
+abe01e4aeb033b6c0836819f549c791b26cfde83	goldeneye-007	usa-abe01e4a	GoldenEye 007			
+a4d0d694f521cef69f64acaee3eb420a64f28e4d	gt-64-championship-edition	europe-a4d0d694	GT 64 - Championship Edition			
+b941246af78748f4e081f496dac0a9e2056d3d8d	gt-64-championship-edition	usa-b941246a	GT 64 - Championship Edition			
+436627174830fb9941bd4f25efa6fa1024498a97	hamster-monogatari-64	japan-43662717	Hamster Monogatari 64			
+08af498bca98c79e3fa18c9c860091d5eb952e6e	harukanaru-augusta-masters-98	japan-08af498b	Harukanaru Augusta - Masters '98			
+90631460f1876a14849df0541d534012b410a34c	harvest-moon-64	usa-90631460	Harvest Moon 64			
+d48a484febaac3bd146130434921861890503b29	heiwa-pachinko-world-64	japan-d48a484f	Heiwa Pachinko World 64			
+d2e26f4aecf488f87e1ab36395280385b060d229	hercules-the-legendary-journeys	europe-d2e26f4a	Hercules - The Legendary Journeys			
+5c3c4345be505763fc51a9e3713f5787e4044646	hercules-the-legendary-journeys	usa-5c3c4345	Hercules - The Legendary Journeys			
+1a929ae2a7930cf4b762fa28a9d20338c5fed847	hexen	europe-1a929ae2	Hexen			
+476d3b340ba2a1b1acc1d0cc97ac6e25a5136ca2	hexen	france-476d3b34	Hexen			
+8d10ca2860d72c3c1adb409485936c4ba3f18396	hexen	germany-8d10ca28	Hexen			
+3e3e2b012bbb873338b0573f6e11426e38f8b5cd	hexen	japan-3e3e2b01	Hexen			
+a602839132f6cca71f175fb72039897705ba4661	hexen	usa-a6028391	Hexen			
+da1a1e47a86720f9d54fb2d2d247480041bda824	hey-you-pikachu	usa-da1a1e47	Hey You, Pikachu!			
+c7a76b061c383600378e52a39dada8d2be58325b	hiryuu-no-ken-twin	japan-c7a76b06	Hiryuu no Ken Twin			
+139607eba03326fbe9d899663c56e64042d51e84	holy-magic-century	europe-139607eb	Holy Magic Century			
+610bf1f4a5cbeb2d6dc3ae1dafc5b3b818f69c26	holy-magic-century	france-610bf1f4	Holy Magic Century			
+ac5457fff3fcc8d6acffb60fa9a99846d36facf8	holy-magic-century	germany-ac5457ff	Holy Magic Century			
+b9882992907a102bd33373585acc90b9c7eb1ba4	hoshi-no-kirby-64	japan-b9882992	Hoshi no Kirby 64			
+2502ceb1afba83c90f3e7f98b283f667b85d4150	hoshi-no-kirby-64	japan-rev-1-2502ceb1	Hoshi no Kirby 64			
+c177f4e37eff98ef2d18fb1e94cd253fd366a218	hoshi-no-kirby-64	japan-rev-2-c177f4e3	Hoshi no Kirby 64			
+03257c820b7705400c32bde1bcc3161c55814605	hoshi-no-kirby-64	japan-rev-3-03257c82	Hoshi no Kirby 64			
+fbcfd6d466931e5cb71fe880c52ea692c3f84d75	hot-wheels-turbo-racing	europe-fbcfd6d4	Hot Wheels - Turbo Racing			
+94913a07e49005ffd43dfdfa16ff5862bdb93748	hot-wheels-turbo-racing	usa-94913a07	Hot Wheels - Turbo Racing			
+8a9cdc2a7d98c354ba4b31cea644dbd5153880ae	hsv-adventure-racing	australia-8a9cdc2a	HSV Adventure Racing!			
+b8dfe78c7abf1e33edad0b5ecec1c9f1f3c8b576	human-grand-prix-the-new-generation	japan-b8dfe78c	Human Grand Prix - The New Generation			
+d2210d492bad952b055a4269e45fd89631c32d25	hybrid-heaven	europe-d2210d49	Hybrid Heaven			
+09f4d3200b0bd4b984a80248af07de3c40b5cc26	hybrid-heaven	japan-09f4d320	Hybrid Heaven			
+16dbc21620b52deab5c5abf8a309ac60adfbee85	hybrid-heaven	usa-16dbc216	Hybrid Heaven			
+0661b1b0e47bc02d9b0d87d1688fd466793c074b	hydro-thunder	europe-0661b1b0	Hydro Thunder			
+03fa91aec0819654f1ad0d12bb81ce3f5d7d08ae	hydro-thunder	france-03fa91ae	Hydro Thunder			
+f5d5054f97da0d68857f9824130147ec38ee7a76	hydro-thunder	usa-f5d5054f	Hydro Thunder			
+3d0f36371f99c8abc8e835dae4e0913757ee4827	hyper-olympics-in-nagano-64	japan-3d0f3637	Hyper Olympics in Nagano 64			
+26e3210f45c78d72eae61cb066d08d6e00c0ea87	ide-yosuke-no-mahjong-juku	japan-26e3210f	Ide Yosuke no Mahjong Juku			
+ebb8c0c99d000a366d2dba0d8d184ec18aa82d43	iggy-kun-no-bura-bura-poyon	japan-ebb8c0c9	Iggy-kun no Bura Bura Poyon			
+da3c5ba5849e104383ea4c3df1fbdb8253f184c9	iggy-s-reckin-balls	europe-da3c5ba5	Iggy's Reckin' Balls			
+1a32230e0ef147b3c8c07ece5aec96458286b4af	iggy-s-reckin-balls	usa-1a32230e	Iggy's Reckin' Balls			
+d36374be227e972b1c0b6f2cfbb8fdd724aa1074	in-fisherman-bass-hunter-64	europe-d36374be	In-Fisherman - Bass Hunter 64			
+4aa373e23876c89a549c98036f456b564d779217	in-fisherman-bass-hunter-64	usa-4aa373e2	In-Fisherman - Bass Hunter 64			
+93300d63412d6c7432109b5ad2e4a8b9348e9538	indiana-jones-and-the-infernal-machine	usa-93300d63	Indiana Jones and the Infernal Machine			
+015bf0e0bc700a80a2606d3578e4a9b7645e99ec	indy-racing-2000	usa-015bf0e0	Indy Racing 2000			
+b0505e13ba0f029ea735378c50b224fd618be302	international-superstar-soccer-2000	europe-b0505e13	International Superstar Soccer 2000			
+e7078e5f1e899382b1cc145df43ee8cfaa924297	international-superstar-soccer-2000	europe-e7078e5f	International Superstar Soccer 2000			
+e7bd36c410ce881d8b8dc853cb4b7b7961bf6a62	international-superstar-soccer-2000	usa-e7bd36c4	International Superstar Soccer 2000			
+47a993fe1316dfd9e208603370d3dddae05f1d1b	international-superstar-soccer-2000	usa-rev-1-47a993fe	International Superstar Soccer 2000			
+3b53fd76bb37b923b0fe61e50057ae773a25170a	international-superstar-soccer-64	europe-3b53fd76	International Superstar Soccer 64			
+d2c258ee3844be77049e4af5208f8f2bb073a86e	international-superstar-soccer-64	usa-d2c258ee	International Superstar Soccer 64			
+ccaffee3a793a0c3a5e7c48fbc4a4759ef29153f	international-superstar-soccer-98	europe-ccaffee3	International Superstar Soccer '98			
+053735184d414e0a1bbd888f3c931252ea1b92fd	international-superstar-soccer-98	usa-05373518	International Superstar Soccer '98			
+61d7958e61b50fd933faf5d3ae70807fa53818fb	international-track-field-2000	usa-61d7958e	International Track & Field 2000			
+b3d5a2128813bd077dd3e161978e3c1717e278e0	international-track-field-summer-games	europe-b3d5a212	International Track & Field - Summer Games			
+c722ba7fd7c44fee474233db3fd251177a83a9ab	itoi-shigesato-no-bass-tsuri-no-1-kettei-ban	japan-c722ba7f	Itoi Shigesato no Bass Tsuri No. 1 Kettei Ban!			
+b5618ffde759bcef12a19b336cf940df24f52209	j-league-dynamite-soccer-64	japan-b5618ffd	J.League Dynamite Soccer 64			
+0403902145ced0c42252981bc6c8fef2f76ccc08	j-league-eleven-beat-1997	japan-04039021	J.League Eleven Beat 1997			
+447e573eb019bf4acd48b926c89701e09198ee36	j-league-live-64	japan-447e573e	J.League Live 64			
+853cecc41c00f1bbc9972dffb94b78bdb0dfa274	j-league-tactics-soccer	japan-853cecc4	J.League Tactics Soccer			
+9a47293d82c161f1cb146673ac6ad96c1730c624	j-league-tactics-soccer	japan-rev-1-9a47293d	J.League Tactics Soccer			
+f2f96b00709ac81ba8228bb38a8396824c29ce51	jangou-simulation-mahjong-dou-64	japan-f2f96b00	Jangou Simulation Mahjong Dou 64			
+c5bcf3eff6bcdd9e7846ce5fd5db3095db9c58ed	jeopardy	usa-c5bcf3ef	Jeopardy!			
+7804a688c9f7ed39d9c1a33c0339f4317d3918dc	jeremy-mcgrath-supercross-2000	europe-7804a688	Jeremy McGrath Supercross 2000			
+278ad55333b7b75970812ecb9e691111ca3cfc46	jeremy-mcgrath-supercross-2000	usa-278ad553	Jeremy McGrath Supercross 2000			
+50651c4e0c46332f7f0b45870263f0a8b9a49602	jet-force-gemini	europe-50651c4e	Jet Force Gemini			
+493ced9008dbe932d6e91179b68e8630cf23a023	jet-force-gemini	usa-493ced90	Jet Force Gemini			
+eb7b24bac29df362cab562662ae9a5de7d5fb0c3	jikkyou-g1-stable	japan-eb7b24ba	Jikkyou G1 Stable			
+ad0ebbb4b2ea4dffbfd99c77f9be530a479ef7e1	jikkyou-g1-stable	japan-rev-1-ad0ebbb4	Jikkyou G1 Stable			
+2967b60aa29954fc684fdf28a0e2c335759695fe	jikkyou-j-league-1999-perfect-striker-2	japan-2967b60a	Jikkyou J.League 1999 - Perfect Striker 2			
+65a69b9e8a0c5c49e1badec27bf65c426ea0cc16	jikkyou-j-league-1999-perfect-striker-2	japan-rev-1-65a69b9e	Jikkyou J.League 1999 - Perfect Striker 2			
+e1185922648a6b9dec1c820f43a292e480e396cc	jikkyou-j-league-perfect-striker	japan-e1185922	Jikkyou J.League Perfect Striker			
+365d6efa2665b816a5e0e2233c890ddcd524c05d	jikkyou-powerful-pro-yakyuu-2000	japan-365d6efa	Jikkyou Powerful Pro Yakyuu 2000			
+2b9425be9c6f76eb6594d414299c24e19cf12992	jikkyou-powerful-pro-yakyuu-2000	japan-rev-1-2b9425be	Jikkyou Powerful Pro Yakyuu 2000			
+7e27a27bad4f98500d7a68ec43ab7bffe5de03e1	jikkyou-powerful-pro-yakyuu-4	japan-7e27a27b	Jikkyou Powerful Pro Yakyuu 4			
+d11b2860925c3784cbd4ad163111414537c5378a	jikkyou-powerful-pro-yakyuu-4	japan-rev-1-d11b2860	Jikkyou Powerful Pro Yakyuu 4			
+f1bc8d2a6b03ffab7355c4e7b5fa1c393421e9f9	jikkyou-powerful-pro-yakyuu-5	japan-f1bc8d2a	Jikkyou Powerful Pro Yakyuu 5			
+a830e30c8272220c5481f294aa5cb5014df05499	jikkyou-powerful-pro-yakyuu-5	japan-rev-1-a830e30c	Jikkyou Powerful Pro Yakyuu 5			
+a504c2978d8cfffccbb815cc00d96dc0b7bece3b	jikkyou-powerful-pro-yakyuu-5	japan-rev-2-a504c297	Jikkyou Powerful Pro Yakyuu 5			
+02924d963d214102cb723b0e54c901968aa51a1f	jikkyou-powerful-pro-yakyuu-6	japan-02924d96	Jikkyou Powerful Pro Yakyuu 6			
+828002c3f34eb357458a9a9c4fa989ba82927fe9	jikkyou-powerful-pro-yakyuu-6	japan-rev-1-828002c3	Jikkyou Powerful Pro Yakyuu 6			
+2763b83846165221c8b80bc4430f5b55779622e3	jikkyou-powerful-pro-yakyuu-6	japan-rev-2-2763b838	Jikkyou Powerful Pro Yakyuu 6			
+b24170ed95734dd12084ca3c82b678fabcbd4279	jikkyou-powerful-pro-yakyuu-basic-ban-2001	japan-b24170ed	Jikkyou Powerful Pro Yakyuu - Basic Ban 2001			
+8fc693bc19c362716cfbaa7d1ef513685bec99e0	jikkyou-powerful-pro-yakyuu-basic-ban-2001	japan-rev-1-8fc693bc	Jikkyou Powerful Pro Yakyuu - Basic Ban 2001			
+a06528ce7a1c007f3e8dfae199b6e65b3dbc034d	jikkyou-world-soccer-3	japan-a06528ce	Jikkyou World Soccer 3			
+bb1c7a8634ba6078843532264a8676f80d5b79fc	jikkyou-world-soccer-world-cup-france-98	japan-bb1c7a86	Jikkyou World Soccer - World Cup France '98			
+e9ed8a0ed5b7b20b80f0e140cc4b7261a89143bb	jikkyou-world-soccer-world-cup-france-98	japan-rev-1-e9ed8a0e	Jikkyou World Soccer - World Cup France '98			
+8ea26072dd7da07c567ebca7c25071739ec563fb	jikkyou-world-soccer-world-cup-france-98	japan-rev-2-8ea26072	Jikkyou World Soccer - World Cup France '98			
+726baefd703eb2ca72ec22b4aab8844662f32845	jikuu-senshi-turok	japan-726baefd	Jikuu Senshi Turok			
+8759a3fc272c3f6259bbe2433eb34411705d8634	jinsei-game-64	japan-8759a3fc	Jinsei Game 64			
+0278c3f9b2780890c4c2a3ee8a10c550a1eda346	john-romero-s-daikatana	europe-0278c3f9	John Romero's Daikatana			
+4ed2ec28997865e301c5693639c2ec717c79a5bc	john-romero-s-daikatana	japan-4ed2ec28	John Romero's Daikatana			
+08709013d512f3a2bed65b98ab451ec8b839d3b4	john-romero-s-daikatana	usa-08709013	John Romero's Daikatana			
+f88f541d5913c99a9eac5ca4162e65b8a3828725	kakutou-denshou-f-cup-maniax	japan-f88f541d	Kakutou Denshou - F-Cup Maniax			
+ec33cd4d44bba163f89e435c2aefbf7313d8cece	ken-griffey-jr-s-slugfest	usa-ec33cd4d	Ken Griffey Jr.'s Slugfest			
+e0ed97c7310b012a5cf81c6f6678a75b8601b47e	killer-instinct-gold	europe-e0ed97c7	Killer Instinct Gold			
+ba52e91b44450c548467044b26951353dc491e04	killer-instinct-gold	usa-ba52e91b	Killer Instinct Gold			
+bcc599ed0f0b8b75a8068269958a2230ec7cb34c	killer-instinct-gold	usa-rev-1-bcc599ed	Killer Instinct Gold			
+aaeb492b1e538af65a3544a97240675ef438a04f	killer-instinct-gold	usa-rev-2-aaeb492b	Killer Instinct Gold			
+10924ab3c8909b18dae64fede304af2a08d7ffe1	king-hill-64-extreme-snowboarding	japan-10924ab3	King Hill 64 - Extreme Snowboarding			
+5340930ee4a26d8897c8734ee812e769c162be0f	kiratto-kaiketsu-64-tanteidan	japan-5340930e	Kiratto Kaiketsu! 64 Tanteidan			
+52e8382252ec9b629662153eae6f87ae3675b700	kirby-64-the-crystal-shards	europe-52e83822	Kirby 64 - The Crystal Shards			
+6cea2d46b929a3bb347b060a77fccc83526fb855	kirby-64-the-crystal-shards	usa-6cea2d46	Kirby 64 - The Crystal Shards			
+5359c747e91c9119fde3a7920333a9d0c04d251d	knife-edge-nose-gunner	europe-5359c747	Knife Edge - Nose Gunner			
+b3242226237a401436d9d7a8d533296333e64240	knife-edge-nose-gunner	japan-b3242226	Knife Edge - Nose Gunner			
+b247167e37e7f62924be6b0d2362a091fd2352ac	knife-edge-nose-gunner	usa-b247167e	Knife Edge - Nose Gunner			
+181d220efaa3e06ac5a7baac4b6a351b762ec384	knockout-kings-2000	europe-181d220e	Knockout Kings 2000			
+ae7229676da9acb39becb03246969693585b7728	knockout-kings-2000	usa-ae722967	Knockout Kings 2000			
+6390dc1cd4600ca57069d92f39f108a4cc1b62f1	kobe-bryant-in-nba-courtside	europe-6390dc1c	Kobe Bryant in NBA Courtside			
+49346b3124750c14dddf56b9bb2fe38b618f28f2	kobe-bryant-in-nba-courtside	usa-49346b31	Kobe Bryant in NBA Courtside			
+dfdf852d0939466ad1f1627f4de29b7288a77589	last-legion-ux	japan-dfdf852d	Last Legion UX			
+6e9c4b097628f0147e9e79393dba6d7b4e59986f	lego-racers	europe-6e9c4b09	LEGO Racers			
+8decc41869926e20da2eb3da526e6395aa33cece	lego-racers	usa-8decc418	LEGO Racers			
+69c06b2d31bc6bc66cd028705d81024f21a7654c	les-razmoket-la-chasse-aux-tresors	france-69c06b2d	Les Razmoket - La Chasse aux Tresors			
+6fda28a79cec30b6c52c3dbc96b513da16bfa4d0	let-s-smash	japan-6fda28a7	Let's Smash			
+3b198c0117da808b25fbc4e543d282228bb4780a	lode-runner-3-d	europe-3b198c01	Lode Runner 3-D			
+a115c19e1dea438861437a326124c0e7a482de3b	lode-runner-3-d	japan-a115c19e	Lode Runner 3-D			
+d3a13c0cfdff835fdf87d5dc7c5149fba564877f	lode-runner-3-d	usa-d3a13c0c	Lode Runner 3-D			
+47a8ccc11450f9044ca2292b9fc3c58949b9caac	lylat-wars	australia-47a8ccc1	Lylat Wars			
+05b307b8804f992af1a1e2fbafbd588501fdf799	lylatwars	europe-05b307b8	Lylatwars			
+19fc1fe13a3c50a5d03d44d2e93440967c7f3618	mace-the-dark-age	europe-19fc1fe1	Mace - The Dark Age			
+05d82a2c73ac536180b68137dbb9972a9e8e883e	mace-the-dark-age	usa-05d82a2c	Mace - The Dark Age			
+acf22b715b11609f42df24abac143bc0221d12f4	madden-football-64	europe-acf22b71	Madden Football 64			
+b0de34b759f18ad86d39a4c68c9840d35ce25809	madden-football-64	usa-b0de34b7	Madden Football 64			
+ec01de96960ea23a9ee997f4456c5c8ee7baf7e4	madden-nfl-2000	usa-ec01de96	Madden NFL 2000			
+93f5ba646098e1aa45ecec6312604a0932edd24b	madden-nfl-2001	usa-93f5ba64	Madden NFL 2001			
+de51147a238158adc059d0cc75fd39bbb08dcfc6	madden-nfl-2002	usa-de51147a	Madden NFL 2002			
+7c55ba6741dcf96208432507b8191b3c15f666df	madden-nfl-99	europe-7c55ba67	Madden NFL 99			
+2e8595c6ea0267a0344c0e203b4b08f00a42b13a	madden-nfl-99	usa-2e8595c6	Madden NFL 99			
+68c0c53489b790568acb1d863b74b89975db4a62	madden-nfl-99	usa-rev-1-68c0c534	Madden NFL 99			
+ecc73f8a0a530ee42a56b46611da6f74b728fe7d	magical-tetris-challenge	europe-ecc73f8a	Magical Tetris Challenge			
+ace81319209d50d074418934554cbfb261d27288	magical-tetris-challenge	germany-ace81319	Magical Tetris Challenge			
+ca3fbd17406031a88e04bb79959d851550b641d0	magical-tetris-challenge	usa-ca3fbd17	Magical Tetris Challenge			
+fe7c8fa25ea09280f94d08623bb8838d88eec2e3	magical-tetris-challenge-featuring-mickey	japan-fe7c8fa2	Magical Tetris Challenge featuring Mickey			
+41c73c372ff316322593b791d09934b37c461f9f	mahjong-64	japan-41c73c37	Mahjong 64			
+405e6bcb6ad4a1452fe50aac1278a3f411c378c0	mahjong-hourouki-classic	japan-405e6bcb	Mahjong Hourouki Classic			
+556dd6dbbec02680e47362552d2babd4f8720050	mahjong-master	japan-556dd6db	Mahjong Master			
+e300e8acb110d72bc5bfee4fc4981e09b881300e	major-league-baseball-featuring-ken-griffey-jr	australia-e300e8ac	Major League Baseball Featuring Ken Griffey Jr.			
+54b8c97523089d92754c2582a7b7a43246947122	major-league-baseball-featuring-ken-griffey-jr	usa-54b8c975	Major League Baseball Featuring Ken Griffey Jr.			
+a3f057212e134c411258837271db8a08a6a7921e	mario-golf	europe-a3f05721	Mario Golf			
+e2c4e7a905b29529b49a1619a401fe699224829b	mario-golf	usa-e2c4e7a9	Mario Golf			
+1e2c5b63298cd3e8ee5e5f1ebba93c3d6fcb27df	mario-golf-64	japan-1e2c5b63	Mario Golf 64			
+ef0984fe1b9f925b31d74bb8fe65b6660095ed4e	mario-golf-64	japan-rev-1-ef0984fe	Mario Golf 64			
+a729039453210b84f17019dda3f248d5888f7690	mario-kart-64	europe-a7290394	Mario Kart 64			
+f6b5f519dd57ea59e9f013cc64816e9d273b2329	mario-kart-64	europe-rev-1-f6b5f519	Mario Kart 64			
+afeeec65b9a03f0cb8ec92f9ba7a9f0122e8bd0e	mario-kart-64	japan-afeeec65	Mario Kart 64			
+9f439457585146a4e1da7e1dd9104f7f94381688	mario-kart-64	japan-rev-1-9f439457	Mario Kart 64			
+579c48e211ae952530ffc8738709f078d5dd215e	mario-kart-64	usa-579c48e2	Mario Kart 64			
+3d591ea869696f067913308886edea544b77ed3f	mario-no-photopie	japan-3d591ea8	Mario no Photopie			
+d7ba071c220a71f5e4503e55c98c91ff8f027848	mario-party	europe-d7ba071c	Mario Party			
+37fd6d27f55c468dc36efb92a255f7ab04ffc0a8	mario-party	japan-37fd6d27	Mario Party			
+1159bd56730094bfc71be30113e1cfc8bacf34f3	mario-party	usa-1159bd56	Mario Party			
+fa5d1426488b298a1c5c383360a78f1a3de18dc7	mario-party-2	europe-fa5d1426	Mario Party 2			
+26f4637167aaaa0e420bb4fdb26a965fd34f8d19	mario-party-2	japan-26f46371	Mario Party 2			
+166eda1c05670d337e2c3f15a5db528ae1e5d6e3	mario-party-2	usa-166eda1c	Mario Party 2			
+9e1ddfe872c6d43ae51010a9e8a6fe2d2e634b50	mario-party-3	europe-9e1ddfe8	Mario Party 3			
+43cf5eb8bd68ef57ba1c9b4cae7bd18f1826e543	mario-party-3	japan-43cf5eb8	Mario Party 3			
+6beb80ff822b96bcf85dcdb512e8b2b7969d8259	mario-party-3	usa-6beb80ff	Mario Party 3			
+b9cca3ff260b9ff427d981626b82f96de73586d3	mario-story	japan-b9cca3ff	Mario Story			
+b5e4aa1abf8fc8022fc47f30cd6d4ac6a6b21684	mario-tennis	europe-b5e4aa1a	Mario Tennis			
+999047f07cec931ffbdcc7b33b8502ef602807ee	mario-tennis	usa-999047f0	Mario Tennis			
+8aa424795bbe87c659f777d0843e236340b12e16	mario-tennis-64	japan-8aa42479	Mario Tennis 64			
+f24fe0aff01aec018e2dd558ec4f076cf328129f	mega-man-64	usa-f24fe0af	Mega Man 64			
+62ce9d1c1f4cf7beaa1ef7c456c155f63f13f057	mia-hamm-soccer-64	usa-62ce9d1c	Mia Hamm Soccer 64			
+f629a56ed36fb3889841a047d7c4cd2b9731eb43	michael-owen-s-wls-2000	europe-f629a56e	Michael Owen's WLS 2000			
+5b4f7bad6591de2199c095352a811a2eb7fc6f53	mickey-no-racing-challenge-usa	japan-5b4f7bad	Mickey no Racing Challenge USA			
+c583ed998a6b422a22ffd3f8376c3cef0c3710d9	mickey-s-speedway-usa	europe-c583ed99	Mickey's Speedway USA			
+507341c0a40ca3e9a7cee969b396ee53facfb548	mickey-s-speedway-usa	usa-507341c0	Mickey's Speedway USA			
+e5e2d6169af2663e5519795b28bec018934e86ee	micro-machines-64-turbo	europe-e5e2d616	Micro Machines 64 Turbo			
+9672fa010a06adf01074c9720ee46031f5d9e101	micro-machines-64-turbo	usa-9672fa01	Micro Machines 64 Turbo			
+e24c61aaa5cf15112258052ec78d24ad047ba5ae	midway-s-greatest-arcade-hits-volume-1	usa-e24c61aa	Midway's Greatest Arcade Hits - Volume 1			
+09c90701261e345c0023c55b61b37e6aaf809e57	mike-piazza-s-strike-zone	usa-09c90701	Mike Piazza's Strike Zone			
+77da41c16cd8989291a82159a15ce98d155916a6	milo-s-astro-lanes	europe-77da41c1	Milo's Astro Lanes			
+7a0246e367ff84b46c0bec9a6b760d3b67b13041	milo-s-astro-lanes	usa-7a0246e3	Milo's Astro Lanes			
+e5405aad683959edab641b5da05b8159cac93e63	mischief-makers	europe-e5405aad	Mischief Makers			
+5eb5a9d6f413a379fe297fe1542d21f728393a27	mischief-makers	usa-5eb5a9d6	Mischief Makers			
+811709c6473f74cbf283aa61f056e1de3046ec73	mischief-makers	usa-rev-1-811709c6	Mischief Makers			
+1a406d19f527d1e394fa140290fde04d81d3e639	mission-impossible	europe-1a406d19	Mission - Impossible			
+ea934f931124db891f12e92726faae5edde39c45	mission-impossible	france-ea934f93	Mission - Impossible			
+906ffab2f8e8eece17e0846ffbd9ea32370206da	mission-impossible	germany-906ffab2	Mission - Impossible			
+9ee0e754b7afaf751df281b9411ec1d8f30a894d	mission-impossible	italy-9ee0e754	Mission - Impossible			
+d79c313b8581b558dbeca29f797d91a8b3122841	mission-impossible	spain-d79c313b	Mission - Impossible			
+e195bde1941f16f5bc693dcc4e47d63e770b18eb	mission-impossible	spain-rev-1-e195bde1	Mission - Impossible			
+7546d5df1fc93fed8205a066f1333fd7dd50c1e1	mission-impossible	usa-7546d5df	Mission - Impossible			
+477f945dc38f930336e0d05cfdcba2c4c30f6a31	monaco-grand-prix	usa-477f945d	Monaco Grand Prix			
+39a7f5515dd822a32c0fc8d9e01a72f0c8b2a1f7	monaco-grand-prix-racing-simulation-2	europe-39a7f551	Monaco Grand Prix - Racing Simulation 2			
+fd724bdc323aa81d4873768acf789529cc1c08e5	monopoly	usa-fd724bdc	Monopoly			
+a702b0616030bfc5feb78feaf365eab74f1a8b6e	monster-truck-madness-64	europe-a702b061	Monster Truck Madness 64			
+f8c7ae14df7341881346b1ceaf838d2219291279	monster-truck-madness-64	usa-f8c7ae14	Monster Truck Madness 64			
+d079ae0f578032347541b7eae8935907c8ab79e3	morita-shougi-64	japan-d079ae0f	Morita Shougi 64			
+34a25cc52f0d2b5ff3a65552f9d43d8714a8e10c	mortal-kombat-4	europe-34a25cc5	Mortal Kombat 4			
+f47d05bbd1bcadddff2ec7a21bc2e795cbef9f9b	mortal-kombat-4	usa-f47d05bb	Mortal Kombat 4			
+e674e0f08d7218136f31ca99a9c5323f0d2bb4d4	mortal-kombat-mythologies-sub-zero	europe-e674e0f0	Mortal Kombat Mythologies - Sub-Zero			
+ef3df4e1496260d44c44ab7dd145751141f11c60	mortal-kombat-mythologies-sub-zero	usa-ef3df4e1	Mortal Kombat Mythologies - Sub-Zero			
+5796aaf21bfa0e8532ef225ba4be3b39eef1be63	mortal-kombat-trilogy	europe-5796aaf2	Mortal Kombat Trilogy			
+39b3cb20417c503f1c047d5037df814d1ccf90dd	mortal-kombat-trilogy	usa-39b3cb20	Mortal Kombat Trilogy			
+2a10cb20332beaa067d61e5923cd18bedd6436d7	mortal-kombat-trilogy	usa-rev-1-2a10cb20	Mortal Kombat Trilogy			
+11f2488b21f9f7185c25905dd02c2955c35ad5c1	mortal-kombat-trilogy	usa-rev-2-11f2488b	Mortal Kombat Trilogy			
+6d8600a1326c39b4b80bb1d4a6500c3f0c6202a1	mrc-multi-racing-championship	europe-6d8600a1	MRC - Multi-Racing Championship			
+b0992a8029622df74d3165814aa40df19a14b4a4	mrc-multi-racing-championship	japan-b0992a80	MRC - Multi-Racing Championship			
+8bea68833d63b2f17daad4477a572c274a9468be	mrc-multi-racing-championship	usa-8bea6883	MRC - Multi-Racing Championship			
+99028c738b5ac5ff99d73698b50d14f5e58ddea7	ms-pac-man-maze-madness	usa-99028c73	Ms. Pac-Man - Maze Madness			
+aadd1d7e943cbfa5496a370158b5f8fe17b06415	mystical-ninja-2-starring-goemon	europe-aadd1d7e	Mystical Ninja 2 Starring Goemon			
+f7304934ba4e8d98a71500c249bacb168bca5af0	mystical-ninja-starring-goemon	europe-f7304934	Mystical Ninja Starring Goemon			
+df8083a54296b8c151917c5333e1c85f014a2a66	mystical-ninja-starring-goemon	usa-df8083a5	Mystical Ninja Starring Goemon			
+8faca645020857b87ed3842bd26cccbdf31bec39	nagano-winter-olympics-98	europe-8faca645	Nagano Winter Olympics '98			
+eaf543e195731031a84f4136b506449209e3a8f5	nagano-winter-olympics-98	usa-eaf543e1	Nagano Winter Olympics '98			
+a934e08f80778111d1bc03caf0a170a2d8c4e6a7	namco-museum-64	usa-a934e08f	Namco Museum 64			
+36cd848be9196c9e04eb3a9b0371a04afc8baea3	nascar-2000	usa-36cd848b	NASCAR 2000			
+cb43ee3d86a7b85befec8d068d72192fa8174eb0	nascar-99	europe-cb43ee3d	NASCAR 99			
+0fbbaeb4c286d45d27c977d5722e38415efd1a74	nascar-99	usa-0fbbaeb4	NASCAR 99			
+8c27333189fc19570bc494bc3ed9e3879d6e54be	nba-courtside-2-featuring-kobe-bryant	usa-8c273331	NBA Courtside 2 featuring Kobe Bryant			
+2bcbdd92ccb4c72757739d32557098f4eec36312	nba-hangtime	europe-2bcbdd92	NBA Hangtime			
+3c96741db636938f140e9592ad34e93ac25c7762	nba-hangtime	usa-3c96741d	NBA Hangtime			
+a7685c8833256ecd1033862ea077e75147f9c49a	nba-in-the-zone-2	japan-a7685c88	NBA in the Zone 2			
+255aadf60e9de652247bb1f7c63b50415d6c4354	nba-in-the-zone-2000	europe-255aadf6	NBA in the Zone 2000			
+7e838c203f29336cbdaba77051ebe48d9eae798d	nba-in-the-zone-2000	usa-7e838c20	NBA in the Zone 2000			
+c4dc9049094100d48a010d39f2901e1ab164a8fa	nba-in-the-zone-98	japan-c4dc9049	NBA in the Zone '98			
+a306d80f483f8bb5891a543919c53fac61d9348f	nba-in-the-zone-98	usa-a306d80f	NBA in the Zone '98			
+6964baec49592e64c34782b55e234c7bd32c8a99	nba-in-the-zone-99	usa-6964baec	NBA in the Zone '99			
+a91c52ac8af8de6172411c5bf8e57f5795be7f78	nba-jam-2000	europe-a91c52ac	NBA Jam 2000			
+94139439d6c234a560fc5d0e5d9c0aa4508fc7b6	nba-jam-2000	usa-94139439	NBA Jam 2000			
+cf6c46785b75f9bc1d5b1fd08dafb72dd595f68a	nba-jam-99	europe-cf6c4678	NBA Jam 99			
+2e306d2123ad4220e672d8a07874ca7b515d57e0	nba-jam-99	usa-2e306d21	NBA Jam 99			
+d4cb60eb3645ae803a1efc234ceffd8f424dc8f7	nba-live-2000	europe-d4cb60eb	NBA Live 2000			
+4ba671a132125bcaa6552542b7fc2c7f6dc56a0e	nba-live-2000	usa-4ba671a1	NBA Live 2000			
+530ef95c12f0ca73bc4e178a397ce677a57ad858	nba-live-99	europe-530ef95c	NBA Live 99			
+89e47ffac3eae25b37e1a20ce66ca24e343912dd	nba-live-99	usa-89e47ffa	NBA Live 99			
+94416270d83a87e360bac5059cc5f7365ca120ac	nba-pro-98	europe-94416270	NBA Pro 98			
+5decf930d859e8b834a5f897955880556ca6aadf	nba-pro-99	europe-5decf930	NBA Pro 99			
+702d6d55fc23c56b8a57d7348d159098fff98650	nba-showtime-nba-on-nbc	usa-702d6d55	NBA Showtime - NBA on NBC			
+a9ba0a4afeed48080f54aa237850f3676b3d9980	neon-genesis-evangelion	japan-a9ba0a4a	Neon Genesis Evangelion			
+2853afd9e38d63d913c8484f546804708c8ad712	nfl-blitz	usa-2853afd9	NFL Blitz			
+36e124746a842a2e1f72480f122dfe9188fc5575	nfl-blitz-2000	usa-36e12474	NFL Blitz 2000			
+3754c8fdf5cdce5de62685ce9be73e06ba5e3577	nfl-blitz-2000	usa-rev-1-3754c8fd	NFL Blitz 2000			
+279bc9ed596663610265a618a1656dbb8ea4237a	nfl-blitz-2001	usa-279bc9ed	NFL Blitz 2001			
+a109f44bbb3270205205755ba9a889bafc6ff5ab	nfl-blitz-special-edition	usa-a109f44b	NFL Blitz - Special Edition			
+c81421bb204270ef5ddd8f60dda51cdf73482fe2	nfl-qb-club-2001	usa-c81421bb	NFL QB Club 2001			
+cd97aece871f0ae5d29af9f92142a470a34273b9	nfl-quarterback-club-2000	europe-cd97aece	NFL Quarterback Club 2000			
+390fea44c8df84f601b20a3e506fdd611ab34a8b	nfl-quarterback-club-2000	usa-390fea44	NFL Quarterback Club 2000			
+1f00635179fb741fbbcf31ffaff399469da16ecf	nfl-quarterback-club-98	europe-1f006351	NFL Quarterback Club 98			
+8e53de9eb6dcecb3b0bb3e707ef01690de7efab2	nfl-quarterback-club-98	usa-8e53de9e	NFL Quarterback Club 98			
+1ee4ebaf6b0c189164397ea257f17b45eedf0767	nfl-quarterback-club-99	europe-1ee4ebaf	NFL Quarterback Club 99			
+8dba75859d21219b3638e337991851db31b4d70e	nfl-quarterback-club-99	usa-8dba7585	NFL Quarterback Club 99			
+87cd5ecff93d5b34c246cb96a6249b78b5b90126	nhl-99	europe-87cd5ecf	NHL 99			
+d730540d8c447420de4aa81f6a2776c2e310d12a	nhl-99	usa-d730540d	NHL 99			
+c55e9771b1548cfe4297646adcfcafe85712da5e	nhl-blades-of-steel-99	usa-c55e9771	NHL Blades of Steel '99			
+6d6631fe93b7c70ae28960f4141ac7656b333aa4	nhl-breakaway-98	europe-6d6631fe	NHL Breakaway 98			
+2658334bf4091d0d3ed2de3327592d04fc0b6849	nhl-breakaway-98	usa-2658334b	NHL Breakaway 98			
+46147db00bd9d80f0d22e8eb1b00603106de2692	nhl-breakaway-99	europe-46147db0	NHL Breakaway 99			
+65c0f8bf81d8dec3e5d719b167a61a73b2436e84	nhl-breakaway-99	usa-65c0f8bf	NHL Breakaway 99			
+4ff557ccd19982699b3aa82d4c44f436d1d87f93	nhl-pro-99	europe-4ff557cc	NHL Pro 99			
+bea6c21b3ef5950bdf8cdb255955da6c4746eea8	nightmare-creatures	usa-bea6c21b	Nightmare Creatures			
+1bf5217924c5fb00f8e8829e9ebf3fbceb89b9cd	nintama-rantarou-64-game-gallery	japan-1bf52179	Nintama Rantarou 64 Game Gallery			
+4b71f0e01878696733eefa9c80d11c147ecb4984	nintendo-all-star-dairantou-smash-brothers	japan-4b71f0e0	Nintendo All-Star! Dairantou Smash Brothers			
+34a23cfa247de4e8ecdb8d72431af93d35c69753	nuclear-strike-64	europe-34a23cfa	Nuclear Strike 64			
+141aafb638f782809943fff526ddb2e542e6df52	nuclear-strike-64	germany-141aafb6	Nuclear Strike 64			
+6a8b0b450e87fbfbadeee3854ada0731deb6e8b5	nuclear-strike-64	usa-6a8b0b45	Nuclear Strike 64			
+5f20d41669458e1c981292f17cd8b29032406287	nushi-zuri-64	japan-5f20d416	Nushi Zuri 64			
+a33d47bf0007467c7380c9a37d9a0c30abc67df5	nushi-zuri-64	japan-rev-1-a33d47bf	Nushi Zuri 64			
+85d8b412e3045c7a06062d3e155fef9ea918e800	nushi-zuri-64-shiokaze-ni-notte	japan-85d8b412	Nushi Zuri 64 - Shiokaze ni Notte			
+3476e0eb4048c76107bd2b404d19a136bfc15ad9	off-road-challenge	europe-3476e0eb	Off Road Challenge			
+9e754ca37d69424e9f82a421d5e69d4ad73046c1	off-road-challenge	usa-9e754ca3	Off Road Challenge			
+244a92df46863964ec507c78b72c226f48754967	ogre-battle-64-person-of-lordly-caliber	japan-rev-1-244a92df	Ogre Battle 64 - Person of Lordly Caliber			
+9cd0cfb50b883edb068e0c30d213193b9cf89895	ogre-battle-64-person-of-lordly-caliber	usa-9cd0cfb5	Ogre Battle 64 - Person of Lordly Caliber			
+d26b14bee422a09581ce438d45ba9fec9783fbb8	ogre-battle-64-person-of-lordly-caliber	usa-rev-1-d26b14be	Ogre Battle 64 - Person of Lordly Caliber			
+e01404fac7e9afc02d48bf889aba51f843165b7c	olympic-hockey-98	europe-e01404fa	Olympic Hockey 98			
+a5359e35839b40c414eae498ca633b28176629aa	olympic-hockey-98	japan-a5359e35	Olympic Hockey 98			
+02310067defd4c7eac235dff5e71ef0566ce916c	olympic-hockey-98	usa-02310067	Olympic Hockey 98			
+7592f4c16b8e040539b5dcc201fab2965a5e8c8d	onegai-monsters	japan-7592f4c1	Onegai Monsters			
+133f17162b2734286f9e94f64acb1538b11506b2	operation-winback	europe-133f1716	Operation WinBack			
+b8f29e8efcf51ee9a6a16e2a1e60442b4f304950	pachinko-365-nichi	japan-b8f29e8e	Pachinko 365 Nichi			
+1273275142b79f7443f55bd35679a19670adfe3a	paper-mario	europe-12732751	Paper Mario			
+3837f44cda784b466c9a2d99df70d77c322b97a0	paper-mario	usa-3837f44c	Paper Mario			
+7db4808042b9651b47592e814ac4c125b51d4d2f	paperboy	europe-7db48080	Paperboy			
+b043c47b9758fa6bb289ca7dba2068bda6cafa3a	paperboy	usa-b043c47b	Paperboy			
+2e4e9d9087cee014cd9d3d048ae50fb22c6d50f1	parlor-pro-64-pachinko-jikki-simulation-game	japan-2e4e9d90	Parlor! Pro 64 - Pachinko Jikki Simulation Game			
+16783d9de1ff772e215f47441612d6805aa98c67	pd-ultraman-battle-collection-64	japan-16783d9d	PD Ultraman Battle Collection 64			
+9848cc288b388d23e0ae026ef58da8fc936d7605	penny-racers	europe-9848cc28	Penny Racers			
+1d4fce8ad6b1f0072d89aeb4c3187bc853b750a0	penny-racers	usa-1d4fce8a	Penny Racers			
+a663d3f4eee0b198471132db92e9639a9edd1985	perfect-dark	europe-a663d3f4	Perfect Dark			
+99bcaaa4841b09c845e1094006df8f637862f02e	perfect-dark	japan-99bcaaa4	Perfect Dark			
+60dfe17923c03875b499b3cd3200f05cb538b7ad	perfect-dark	usa-60dfe179	Perfect Dark			
+af8788ac4d1a57260eae9c53ffe851fcf2a3319b	perfect-dark	usa-rev-1-af8788ac	Perfect Dark			
+6e8dfccfe93318a597e99c9186d5e8cdca3be987	pga-european-tour	usa-6e8dfccf	PGA European Tour			
+f9e838cf5cfd0fa493d5e5f7a7d450a80787c814	pga-european-tour-golf	europe-f9e838cf	PGA European Tour Golf			
+a28c689e58f58b4a2a672d3d010436661d247476	pikachuu-genki-de-chuu	japan-a28c689e	Pikachuu Genki de Chuu			
+fa4e0a1941eea83e09ca00197569e2464d70ecb0	pilotwings-64	europe-fa4e0a19	Pilotwings 64			
+892a5472d9a6811b881d093020de81f72baeeec9	pilotwings-64	japan-892a5472	Pilotwings 64			
+ec771aedf54ee1b214c25404fb4ec51cfd43191a	pilotwings-64	usa-ec771aed	Pilotwings 64			
+184f0cac8fdfad47590c515fc637076d2ded58d7	pokemon-puzzle-league	europe-184f0cac	Pokemon Puzzle League			
+72760a2d87ed3e70756a4aa689b9b26786669a52	pokemon-puzzle-league	france-72760a2d	Pokemon Puzzle League			
+dbc9d0de131f3604a9115b58368e9050f1a6303f	pokemon-puzzle-league	germany-dbc9d0de	Pokemon Puzzle League			
+8173866fc8c7652abd44c48efcab85441c6806a1	pokemon-puzzle-league	usa-8173866f	Pokemon Puzzle League			
+eb388731bb7530f60e3ad4a1652f79296b5063ec	pokemon-snap	australia-eb388731	Pokemon Snap			
+d575b393812a0a59fbb52f3ce55ce4d7bc5f3225	pokemon-snap	europe-d575b393	Pokemon Snap			
+9ee1ed91ad6e00cc50e1a1513a256ccceb9a41df	pokemon-snap	france-9ee1ed91	Pokemon Snap			
+f1fe20e26c3803c0e4ea33711be5e0edf8e9c4be	pokemon-snap	germany-f1fe20e2	Pokemon Snap			
+a4dae7f86e463fe5351b3e74a1d044a95f3cbf41	pokemon-snap	italy-a4dae7f8	Pokemon Snap			
+5d7b3b8d4bb64da5b7ae5e1f132b26a282c33909	pokemon-snap	japan-5d7b3b8d	Pokemon Snap			
+24da787140662d1fb40d8e17199ce6412d72dedc	pokemon-snap	spain-24da7871	Pokemon Snap			
+edc7c49cc568c045fe48be0d18011c30f393cbaf	pokemon-snap	usa-edc7c49c	Pokemon Snap			
+6f26e3c8b35c3232058375e30d19665facb23123	pokemon-stadium	europe-6f26e3c8	Pokemon Stadium			
+9470f899ad0107677b7dfd24e1dd567723a5f84f	pokemon-stadium	europe-rev-1-9470f899	Pokemon Stadium			
+4f7267ccaba4a8a9b0ae2cb89e191bc69b153ddc	pokemon-stadium	france-4f7267cc	Pokemon Stadium			
+6a25903e733f071e7d6ea54529b7fd60b760cda3	pokemon-stadium	germany-6a25903e	Pokemon Stadium			
+db5f2797c377fa8957b97465fc5738d6999ff240	pokemon-stadium	italy-db5f2797	Pokemon Stadium			
+8bc8d2ff7df25b26bd0c353d2adfe83e4e3a7a87	pokemon-stadium	japan-8bc8d2ff	Pokemon Stadium			
+f39911ad0bedccc3e44d4338507c73bfa97856bf	pokemon-stadium	spain-f39911ad	Pokemon Stadium			
+ed7bef5a306f88c0a6e96b15e71fee2ef32058f3	pokemon-stadium	usa-ed7bef5a	Pokemon Stadium			
+488bb6d112427823d77fcecdd9297fd86875263d	pokemon-stadium	usa-rev-1-488bb6d1	Pokemon Stadium			
+0d3b1d740c6ee6da6923550bf24ad827262fd8c0	pokemon-stadium	usa-rev-2-0d3b1d74	Pokemon Stadium			
+f6a7e8146433a48bf101722e30bf86311a641f7b	pokemon-stadium-2	europe-f6a7e814	Pokemon Stadium 2			
+d7e13535b671024a92822db01507e87bd42f68ec	pokemon-stadium-2	france-d7e13535	Pokemon Stadium 2			
+6de05180d77e73dcf32d57af7c8c1529c7acda59	pokemon-stadium-2	germany-6de05180	Pokemon Stadium 2			
+4926db649c76521f61ae51c13e452a2c8001354c	pokemon-stadium-2	italy-4926db64	Pokemon Stadium 2			
+074582744c71d7f0569ce960964a7bbe947efd3c	pokemon-stadium-2	japan-07458274	Pokemon Stadium 2			
+ab1cdf753bed70487923ea3129278e45d6325773	pokemon-stadium-2	spain-ab1cdf75	Pokemon Stadium 2			
+d8343e69a7dc63b869cf6361d87cde64444281d3	pokemon-stadium-2	usa-d8343e69	Pokemon Stadium 2			
+05682e60b13479ca1c54656e5a5b1ee6d099c1a4	pokemon-stadium-kin-gin	japan-05682e60	Pokemon Stadium Kin Gin			
+cb56812d41fb96d722774b845100ef421fbc318d	polaris-snocross	usa-cb56812d	Polaris SnoCross			
+1e0d939c8e278de21c42fa33495e446ed03c027e	power-league-64	japan-1e0d939c	Power League 64			
+c7fec2a9d57f656b8d0b4404c8797c46136fd971	power-rangers-lightspeed-rescue	europe-c7fec2a9	Power Rangers - Lightspeed Rescue			
+9c0b970dfa344a8cdea9b775d7f95acec2ccf79f	power-rangers-lightspeed-rescue	usa-9c0b970d	Power Rangers - Lightspeed Rescue			
+6affb5b00b1862e233e4d909dc6e4201f9945579	premier-manager-64	europe-6affb5b0	Premier Manager 64			
+b5be6c3b49ad37c0dd1d6e7dacbcbe03653859d9	pro-mahjong-kiwame-64	japan-b5be6c3b	Pro Mahjong Kiwame 64			
+2e0f0ae69eb98a079baab365f99af7ae56099edc	pro-mahjong-kiwame-64	japan-rev-1-2e0f0ae6	Pro Mahjong Kiwame 64			
+25bc862bfabdc972459e8ec2f4173bd5d638eff3	pro-mahjong-tsuwamono-64-jansou-battle-ni-chousen	japan-25bc862b	Pro Mahjong Tsuwamono 64 - Jansou Battle ni Chousen			
+cf79ec32e7e78b2cad15b5b7dd763f578648b6c6	puyo-puyo-sun-64	japan-cf79ec32	Puyo Puyo Sun 64			
+d5553182ecda2eba6076e7b04b900ef78b700fc5	puyo-puyoon-party	japan-d5553182	Puyo Puyoon Party			
+9a4cdde04e6c42cf7957bf578a0b15ca90203280	puzzle-bobble-64	japan-9a4cdde0	Puzzle Bobble 64			
+c1b4fc22a1699be0bc8cea170ac4f8b6bf8f41d1	quake	europe-c1b4fc22	Quake			
+25a7fe0342490d3c23328040bb34f8748995537a	quake	usa-25a7fe03	Quake			
+f99cc966965e8fa0beb9fd768c646e6686e19916	quake-ii	europe-f99cc966	Quake II			
+2edb00e602e7c2813a5d6a04dfec80487627237a	quake-ii	usa-2edb00e6	Quake II			
+91b96e938c6d91699057fad91d726ee5a23ce33a	quest-64	usa-91b96e93	Quest 64			
+08bc64cb8c64db9b048fc1522fd5e808ff63ce1a	racing-simulation-2	germany-08bc64cb	Racing Simulation 2			
+a2846cb316dc980dd0040ca95c20abfc8ccce212	rakugakids	europe-a2846cb3	Rakugakids			
+43596236cc1a4a4b671d0586fb42518a009427a5	rakugakids	japan-43596236	Rakugakids			
+1419653ad8cf5e9f5fa5cb8166760c3fd4c1b149	rally-99	japan-1419653a	Rally '99			
+d42fd8de45755cd70a4d4c252cc1873410db9f3e	rally-challenge-2000	usa-d42fd8de	Rally Challenge 2000			
+0c18a10807a5f910ce7337812770b4fe18994a60	rampage-2-universal-tour	europe-0c18a108	Rampage 2 - Universal Tour			
+36d1b741f6ea896b05ab7ceeac8b78684cbdac6b	rampage-2-universal-tour	usa-36d1b741	Rampage 2 - Universal Tour			
+c8db2a3669b08050f42af47bae9fd5146b8c87bb	rampage-world-tour	europe-c8db2a36	Rampage - World Tour			
+7a6c8758e67fd3da99e3420983c0d6df83e41c6b	rampage-world-tour	usa-7a6c8758	Rampage - World Tour			
+b27e328f7600b7a2e175e4a36d8c85073eaf4d0e	rat-attack	europe-b27e328f	Rat Attack!		Rat Attack	
+0682b6745832984f43652c0589e4ecf37f937790	rat-attack	usa-0682b674	Rat Attack!		Rat Attack	
+619ab27ea1645399439ad324566361d3e7ff020e	rayman-2-the-great-escape	europe-619ab27e	Rayman 2 - The Great Escape			
+50558356b059ad3fbaf5fe95380512b9dceaaf52	rayman-2-the-great-escape	usa-50558356	Rayman 2 - The Great Escape			
+d107e8d28a262a60ba50de4c227343ebc3587784	razor-freestyle-scooter	usa-d107e8d2	Razor Freestyle Scooter			
+5ed3cd3888fec080d44ffe345dd50d75e471ff8f	re-volt	europe-5ed3cd38	Re-Volt			
+667fdc39112599bd904f5e7d8d692973e554bd88	re-volt	usa-667fdc39	Re-Volt			
+e18477d858c623a834f24dc2717d0ef340e63364	ready-2-rumble-boxing	europe-e18477d8	Ready 2 Rumble Boxing			
+e60fedd535a72fda5c424b846421bbdad17c6caa	ready-2-rumble-boxing	usa-e60fedd5	Ready 2 Rumble Boxing			
+42ad558c20dda72e9383323960cd1fd591122052	ready-2-rumble-boxing-round-2	usa-42ad558c	Ready 2 Rumble Boxing - Round 2			
+d54561791bc41f1b743f8abe769a6e8cbf435326	resident-evil-2	europe-d5456179	Resident Evil 2			
+93187c4145cad272a255c17657cd9a1011b3fb3a	resident-evil-2	usa-93187c41	Resident Evil 2			
+62ec19bead748c12d38f6c5a7ab0831edbd3d44b	resident-evil-2	usa-rev-1-62ec19be	Resident Evil 2			
+816824cb5dc62ee54dc52c0ebb9b2564ecb88133	road-rash-64	europe-816824cb	Road Rash 64			
+87727a298f583ec8325f5655088ff21e37b335b2	road-rash-64	usa-87727a29	Road Rash 64			
+2ad3bccd29dc879a873c926af03002e36582525a	roadsters	europe-2ad3bccd	Roadsters			
+d896ffcba44696bdb7e2048841f287ea5951ad2a	roadsters	usa-d896ffcb	Roadsters			
+9bc6130916d8a1d8bcec5f38fbbff066444838cd	robot-poncots-64-7tsu-no-umi-no-caramel	japan-9bc61309	Robot Poncots 64 - 7tsu no Umi no Caramel			
+d86a7ed2f203ba9df0ce5b18d9e4e2e2d9b62a3f	robotron-64	europe-d86a7ed2	Robotron 64			
+285c720f642649790faaaa02c33636cf1b33d7db	robotron-64	usa-285c720f	Robotron 64			
+a1aa086f0826bee4be71c16bc67468b8d8a49065	rocket-robot-on-wheels	europe-a1aa086f	Rocket - Robot on Wheels			
+622d71a44da0b81ea68092cac9198c66154a4f4a	rocket-robot-on-wheels	usa-622d71a4	Rocket - Robot on Wheels			
+e807ed78db0b3440f76b445bf989a943bc05e0ad	rockman-dash-hagane-no-boukenshin	japan-e807ed78	Rockman Dash - Hagane no Boukenshin			
+faa21c8e0282d21eac2d1b35b020f40381e18fc4	rr64-ridge-racer-64	europe-faa21c8e	RR64 - Ridge Racer 64			
+5f079cd9827b24d12af4961482a0fcc679e53042	rr64-ridge-racer-64	usa-5f079cd9	RR64 - Ridge Racer 64			
+a68294e47c82639c9bcdae1b7306ac2a2e2f47b5	rtl-world-league-soccer-2000	germany-a68294e4	RTL World League Soccer 2000			
+32caba1042cabbf366852d629d3fee1a5186bce3	rugrats-die-grosse-schatzsuche	germany-32caba10	Rugrats - Die grosse Schatzsuche			
+fdda27e7c418728391a5ec53f62fdb5e1b21a0df	rugrats-in-paris-the-movie	europe-fdda27e7	Rugrats in Paris - The Movie			
+7a80199973c42b08490da1f6255b5f17569ba15e	rugrats-in-paris-the-movie	usa-7a801999	Rugrats in Paris - The Movie			
+fb2a62f1625630d6f0beb5fd00a32e12155d50e8	rugrats-scavenger-hunt	usa-fb2a62f1	Rugrats - Scavenger Hunt			
+5ff0b82077559dd4c206a7a7d13eabeabc82e9c4	rugrats-treasure-hunt	europe-5ff0b820	Rugrats - Treasure Hunt			
+090a027612140e90ffbbd7c48dec77005f7b0a69	rush-2-extreme-racing-usa	europe-090a0276	Rush 2 - Extreme Racing USA			
+01b0a31b1accc18061e8c85f6c5edf0dbd79f097	rush-2-extreme-racing-usa	usa-01b0a31b	Rush 2 - Extreme Racing USA			
+8b4ebad8b7f50381ba2e16d0c475332837bb5780	s-c-a-r-s	europe-8b4ebad8	S.C.A.R.S.			
+1e87e7bc5b7bc877abc790ebff122ed6e2be828e	s-c-a-r-s	usa-1e87e7bc	S.C.A.R.S.			
+b7c977fcd8224595e84714c3fa84221374e1838e	saikyou-habu-shougi	japan-b7c977fc	Saikyou Habu Shougi			
+61373d4758eca3fa831beac27b4d4c250845f80c	san-francisco-rush-2049	europe-61373d47	San Francisco Rush 2049			
+3f99351d7bb61656614bdb2aa1a90cfe55d1922c	san-francisco-rush-2049	usa-3f99351d	San Francisco Rush 2049			
+bc8d37e3a3b9edb4c8465ed7e477c6434c31b47d	san-francisco-rush-extreme-racing	europe-bc8d37e3	San Francisco Rush - Extreme Racing			
+cc62539cb30b180c3c7e0aa927786ed061d8d9ab	san-francisco-rush-extreme-racing	usa-cc62539c	San Francisco Rush - Extreme Racing			
+8ac2dc63afde2da90811ce1a3a951b8c0b19a0e7	san-francisco-rush-extreme-racing	usa-rev-1-8ac2dc63	San Francisco Rush - Extreme Racing			
+fa2d39392750e160f2c41733777c64d8df1127af	scooby-doo-classic-creep-capers	europe-fa2d3939	Scooby-Doo! - Classic Creep Capers			
+fa22bd1216094124c84987414dde1b50af90d928	scooby-doo-classic-creep-capers	usa-fa22bd12	Scooby-Doo! - Classic Creep Capers			
+44dc4f2a148e56fe8088805cb5a860dbc3a638e2	scooby-doo-classic-creep-capers	usa-rev-1-44dc4f2a	Scooby-Doo! - Classic Creep Capers			
+79cfb5a29b2cbd4f35966f209385b389233cf8cf	sd-hiryuu-no-ken-densetsu	japan-79cfb5a2	SD Hiryuu no Ken Densetsu			
+97777ca06f4e8aff8f1e95033cc8d3833be40f76	sesame-street-elmo-s-letter-adventure	usa-97777ca0	Sesame Street - Elmo's Letter Adventure			
+7195ea96d9fe5de065af61f70d55c92c8ee905e6	sesame-street-elmo-s-number-journey	usa-7195ea96	Sesame Street - Elmo's Number Journey			
+93b2f3423c0af3510e36785622a6dde425dd136c	shadow-man	brazil-93b2f342	Shadow Man			
+39ece3f37c1f54af4274a9733419eb693eac1740	shadow-man	europe-39ece3f3	Shadow Man			
+1f0b03c80c6449de78ee8403cfa84fe8cf759341	shadow-man	france-1f0b03c8	Shadow Man			
+8768f0ec0b7a0b4f5ff0da6f4d790edef5e3fe9c	shadow-man	germany-8768f0ec	Shadow Man			
+cfb99dd949fdb2b2a0002ef595ab1813fe865b2c	shadow-man	usa-cfb99dd9	Shadow Man			
+31de2e29dce21341e1958b32a7d8b1b03fc56e3b	shadowgate-64-trials-of-the-four-towers	europe-31de2e29	Shadowgate 64 - Trials of the Four Towers			
+9f1a413f686032dda73be3312f452991a4e29ec9	shadowgate-64-trials-of-the-four-towers	europe-9f1a413f	Shadowgate 64 - Trials of the Four Towers			
+f2844b3421779a997c96231d25275da4e2d1018b	shadowgate-64-trials-of-the-four-towers	europe-f2844b34	Shadowgate 64 - Trials of the Four Towers			
+706524aff9bd84972d4e095afd0317d5bacc525f	shadowgate-64-trials-of-the-four-towers	japan-706524af	Shadowgate 64 - Trials of the Four Towers			
+4397729f8143ea9a39f319e1f31f2e0b84335a24	shadowgate-64-trials-of-the-four-towers	usa-4397729f	Shadowgate 64 - Trials of the Four Towers			
+bdfa3c47264196bd91d0487d3c9b3531bdace8ea	shin-nihon-pro-wrestling-toukon-road-2-the-next-generation	japan-bdfa3c47	Shin Nihon Pro Wrestling Toukon Road 2 - The Next Generation			
+8e87dd6baf0d8d27e60c3257b145ef439b17b7a0	shin-nihon-pro-wrestling-toukon-road-brave-spirits	japan-8e87dd6b	Shin Nihon Pro Wrestling Toukon Road - Brave Spirits			
+f728bd9990b9674533a04cd2fe275236b5cab32f	simcity-2000	japan-f728bd99	SimCity 2000			
+96480c8fa7285d9e850f6ba002e56bcb7ada9796	snobo-kids	japan-96480c8f	Snobo Kids			
+0e7df6a6f053f37a168ec33af8ce5240cb18f0ee	snow-speeder	japan-0e7df6a6	Snow Speeder			
+b26802748f4cc15f44492bcc6941a487e75bbca6	snowboard-kids	europe-australia-b2680274	Snowboard Kids			
+1583bacc9046a360df8ea4d536942155247e154c	snowboard-kids	usa-1583bacc	Snowboard Kids			
+e807f0fa1d6fde619a83f0926b2294123f34501c	snowboard-kids-2	australia-e807f0fa	Snowboard Kids 2			
+5ce896fd64276948bc2b8cccd8cd51c25a9f32aa	snowboard-kids-2	usa-5ce896fd	Snowboard Kids 2			
+978936613096d1ebe49fec3ef50e3c870ce165b6	sonic-wings-assault	japan-97893661	Sonic Wings Assault			
+26623418f8c6f271ba36b68eaecb18db19563b2b	south-park	brazil-26623418	South Park			
+c70c9fd6ebf1ae9f79155f9384ab1c4b29dc6882	south-park	europe-c70c9fd6	South Park			
+3260db8fbc90370603fc07ab2e48e02c029573fb	south-park	germany-3260db8f	South Park			
+42d7350d1f9040c5546f481c4d650b99a23aadbc	south-park	usa-42d7350d	South Park			
+5aeec40c04ae9f7bc286f38e5250712c5fead191	south-park-chef-s-luv-shack	europe-5aeec40c	South Park - Chef's Luv Shack			
+0344b569e8410a860cd54165bc33130e80760896	south-park-chef-s-luv-shack	usa-0344b569	South Park - Chef's Luv Shack			
+e16b5b16e41c66fefb3bc82bd6a82f9ef4d709fd	south-park-rally	europe-e16b5b16	South Park Rally			
+e0b9e2358b09d430a100a14a6cb19e30b55faea2	south-park-rally	usa-e0b9e235	South Park Rally			
+def172a1b2d17a6ebbbc0551172de4ae46b88e48	space-dynamites	japan-def172a1	Space Dynamites			
+6850205eace572ae1aa31100320ad8df1b8db37e	space-invaders	usa-6850205e	Space Invaders			
+23710541bb3394072740b0f0236a7cb1a7d41531	spacestation-silicon-valley	europe-23710541	SpaceStation Silicon Valley			
+e5e09205aa743a9e5043a42df72adc379c746b0b	spacestation-silicon-valley	usa-e5e09205	SpaceStation Silicon Valley			
+c968bba6a90db9ecbd957e910684a80726b0497d	spacestation-silicon-valley	usa-rev-1-c968bba6	SpaceStation Silicon Valley			
+382c9c5d4e416444c4f6f9f4f6a5914d679fedf1	spider-man	usa-382c9c5d	Spider-Man			
+9bd71afbecf4d0a43146e4e7a893395e19bf3220	star-fox-64	japan-9bd71afb	Star Fox 64			
+d8b1088520f7c5f81433292a9258c1184afa1457	star-fox-64	usa-d8b10885	Star Fox 64			
+09f0d105f476b00efa5303a3ebc42e60a7753b7a	star-fox-64	usa-rev-1-09f0d105	Star Fox 64			
+0b34bddd00c49530e0ef47330a05dc70ebe5f8b7	star-soldier-vanishing-earth	japan-0b34bddd	Star Soldier - Vanishing Earth			
+14dfd0172567b47c819b3e61d1ce13281e0ffed6	star-soldier-vanishing-earth	usa-14dfd017	Star Soldier - Vanishing Earth			
+15099233760b36e7afad7da36b9464da1512c4b1	star-twins	japan-15099233	Star Twins			
+c949856a6cb0b59a2d171c8ad2e8d913cca23022	star-wars-episode-i-battle-for-naboo	europe-c949856a	Star Wars Episode I - Battle for Naboo			
+e4441a6eeb67861408c2e009baae8aad4df34021	star-wars-episode-i-battle-for-naboo	usa-e4441a6e	Star Wars Episode I - Battle for Naboo			
+899a8245da017289c88e97327fdcd6694b770a25	star-wars-episode-i-racer	europe-899a8245	Star Wars Episode I - Racer			
+9577ccd2d069d0e7e306cf21ddb0e4765a308072	star-wars-episode-i-racer	japan-9577ccd2	Star Wars Episode I - Racer			
+3542d5597c8a56ea8f5c63bceae97a24c4c08d58	star-wars-episode-i-racer	usa-3542d559	Star Wars Episode I - Racer			
+da91a86f1f566dc66a2ae1292aa581bfc4f9cdfd	star-wars-rogue-squadron	europe-da91a86f	Star Wars - Rogue Squadron			
+66a70566d267532272b15abc0be20e2a1074ae45	star-wars-rogue-squadron	europe-rev-1-66a70566	Star Wars - Rogue Squadron			
+ed42eed1ee2db646ff7ef94ba8c5421d164a4f0d	star-wars-rogue-squadron	usa-ed42eed1	Star Wars - Rogue Squadron			
+c12e1c6fb47a67da463c50b705ec682ec24ae80d	star-wars-rogue-squadron	usa-rev-1-c12e1c6f	Star Wars - Rogue Squadron			
+e014f60bea29bbc7fbd7f3ba4fcc6bdd228c8fe5	star-wars-shadows-of-the-empire	europe-e014f60b	Star Wars - Shadows of the Empire			
+271c285f6e5069133ab27a2a8324d4651591e35d	star-wars-shadows-of-the-empire	usa-271c285f	Star Wars - Shadows of the Empire			
+ded8f972d1e1d662614b1ec79822d649a8ce5430	star-wars-shadows-of-the-empire	usa-rev-1-ded8f972	Star Wars - Shadows of the Empire			
+9ab85626c27372ee614b7c5301c2c4eb187fd9f6	star-wars-shadows-of-the-empire	usa-rev-2-9ab85626	Star Wars - Shadows of the Empire			
+d8bddb9727264c14bf3bc20b2fe983fb86eada32	star-wars-shutsugeki-rogue-chuutai	japan-d8bddb97	Star Wars - Shutsugeki! Rogue Chuutai			
+93ed6f1497ede2239f9d75b4a39204b6c9dd9ffd	star-wars-teikoku-no-kage	japan-93ed6f14	Star Wars - Teikoku no Kage			
+bd8ab8994be02368c844234006e5c11509ce2894	starcraft-64	australia-bd8ab899	StarCraft 64			
+a36d91b5aac7bb95df0d7de5f9814f5270e25c2b	starcraft-64	usa-a36d91b5	StarCraft 64			
+b92818c5ff6be02bec77edcbe278d06785d00c78	starshot-space-circus-fever	europe-b92818c5	Starshot - Space Circus Fever			
+7def46651f55745d5bbd633c9002bdbffc53a5e0	starshot-space-circus-fever	usa-7def4665	Starshot - Space Circus Fever			
+8570fa1f3e4cf7e62dc49da181353e4f301503b7	stunt-racer-64	usa-8570fa1f	Stunt Racer 64			
+d443fb2e2e3980fcb90e5bba4138922477ea9037	super-b-daman-battle-phoenix-64	japan-d443fb2e	Super B-Daman - Battle Phoenix 64			
+faa5ffdffec1fa56125130becb6e150032c6923e	super-bowling	japan-faa5ffdf	Super Bowling			
+56937a9e9536af55ebed06480413265848c4a04a	super-bowling	usa-56937a9e	Super Bowling			
+4ac5721683d0e0b6bbb561b58a71740845dceea9	super-mario-64	europe-4ac57216	Super Mario 64			
+8a20a5c83d6ceb0f0506cfc9fa20d8f438cafe51	super-mario-64	japan-8a20a5c8	Super Mario 64			
+3f319ae697533a255a1003d09202379d78d5a2e0	super-mario-64	japan-rev-3-shindou-edition-3f319ae6	Super Mario 64			
+9bef1128717f958171a4afac3ed78ee2bb4e86ce	super-mario-64	usa-9bef1128	Super Mario 64			
+3bf62a1a48716708a5831ce47fb8c1a41dc365e6	super-robot-spirits	japan-3bf62a1a	Super Robot Spirits			
+9883aef6e20a46e110560c505999f3e21a1897de	super-robot-taisen-64	japan-9883aef6	Super Robot Taisen 64			
+a9bf83fe73361e8d042c33ed48b3851d7d46712c	super-smash-bros	australia-a9bf83fe	Super Smash Bros.			
+6ee8a41fef66280ce3e3f0984d00b96079442fb9	super-smash-bros	europe-6ee8a41f	Super Smash Bros.			
+e2929e10fccc0aa84e5776227e798abc07cedabf	super-smash-bros	usa-e2929e10	Super Smash Bros.			
+e0a49ff953b882f9f135b583ef9e09a664d24288	super-speed-race-64	japan-e0a49ff9	Super Speed Race 64			
+3fa3f859048a65e1e810ed7be98ada0a0b4e49ad	supercross-2000	europe-3fa3f859	Supercross 2000			
+8d726c2ef6bc74b0d516067ffd92da00efa07993	supercross-2000	usa-8d726c2e	Supercross 2000			
+326378f4c05ca48b69d29ca1c72ab8e19b6ee10d	superman	europe-326378f4	Superman			
+c271db752610c9581e1ba1e9125ea8ecdb56f74f	superman-the-new-superman-aventures	usa-c271db75	Superman - The New Superman Aventures			
+fb905ac5887de6c3670f73f9c92efbacd55b6816	susume-taisen-puzzle-dama-toukon-marutama-chou	japan-fb905ac5	Susume! Taisen Puzzle Dama - Toukon! Marutama Chou			
+7623aceecd244f4352a7d9346a607ac183b32cd6	tarzan	europe-7623acee	Tarzan			
+1cf1f0f8217ba4e1691427f97ef62b15dc02a1c3	tarzan	france-1cf1f0f8	Tarzan			
+4fc7ded9601a78db964ed5b1a585bb716f6d636c	tarzan	germany-4fc7ded9	Tarzan			
+44c63a89e1e8f9eeee0aa4b45442822feb3cc579	tarzan	usa-44c63a89	Tarzan			
+e1d8121986652ed180505af21456c180c8b29fab	taz-express	europe-e1d81219	Taz Express			
+ffc1f3271929b0e7d6467fdcbed9e0ccf2eba0a5	telefoot-soccer-2000	france-ffc1f327	Telefoot Soccer 2000			
+ea9a3ba1384e15e0af996b43fe3e56db889002de	tetris-64	japan-ea9a3ba1	Tetris 64			
+a730d8dd3b00c22f8fa4c6e74299e5cc2bbb8207	tetrisphere	europe-a730d8dd	Tetrisphere			
+32adaa274ceed246aeee9f53592d642a121f3bdb	tetrisphere	usa-32adaa27	Tetrisphere			
+46907a7bd1ceb65f48c39d9d60b56dbc75a7a2c3	tg-rally-2	europe-46907a7b	TG Rally 2			
+c04599cdafee1c84a7af9a71df68f139179ada84	the-legend-of-zelda-majora-s-mask	europe-c04599cd	The Legend of Zelda - Majora's Mask			
+bb4e4757d10727c7584c59c1f2e5f44196e9c293	the-legend-of-zelda-majora-s-mask	europe-rev-1-bb4e4757	The Legend of Zelda - Majora's Mask			
+d6133ace5afaa0882cf214cf88daba39e266c078	the-legend-of-zelda-majora-s-mask	usa-d6133ace	The Legend of Zelda - Majora's Mask			
+328a1f1beba30ce5e178f031662019eb32c5f3b5	the-legend-of-zelda-ocarina-of-time	europe-328a1f1b	The Legend of Zelda - Ocarina of Time			
+cfbb98d392e4a9d39da8285d10cbef3974c2f012	the-legend-of-zelda-ocarina-of-time	europe-rev-1-cfbb98d3	The Legend of Zelda - Ocarina of Time			
+ad69c91157f6705e8ab06c79fe08aad47bb57ba7	the-legend-of-zelda-ocarina-of-time	usa-ad69c911	The Legend of Zelda - Ocarina of Time			
+d3ecb253776cd847a5aa63d859d8c89a2f37b364	the-legend-of-zelda-ocarina-of-time	usa-rev-1-d3ecb253	The Legend of Zelda - Ocarina of Time			
+41b3bdc48d98c48529219919015a1af22f5057c2	the-legend-of-zelda-ocarina-of-time	usa-rev-2-41b3bdc4	The Legend of Zelda - Ocarina of Time			
+2392f403b0993f838912cefa83aefd35d34a05a0	the-new-tetris	europe-2392f403	The New Tetris			
+83fff25e82181a6993f28c91b9eeb8430396838b	the-new-tetris	usa-83fff25e	The New Tetris			
+88e2032997cb884af31a7380fabac0d0a5360892	the-powerpuff-girls-chemical-x-traction	usa-88e20329	The Powerpuff Girls - Chemical X-Traction			
+53944f6c63b2e971abf756efeccab24fa0b96e78	tigger-s-honey-hunt	europe-53944f6c	Tigger's Honey Hunt			
+98db3a0f9025893107e9fb1bb8d0b6bc0ef3e280	tigger-s-honey-hunt	usa-98db3a0f	Tigger's Honey Hunt			
+96c874c4556b4872269e41339a1cbac53cc5b052	tom-and-jerry-in-fists-of-furry	europe-96c874c4	Tom and Jerry in Fists of Furry			
+d8980a34ece4a8933d439d0378e0cff8f03994a7	tom-and-jerry-in-fists-of-furry	usa-d8980a34	Tom and Jerry in Fists of Furry			
+64105f5c17ba7e2e0350f20e18addcc0a4766bd8	tom-clancy-s-rainbow-six	europe-64105f5c	Tom Clancy's Rainbow Six			
+ec38196491aeee7ad2fb4a0a7f139c0839e864c6	tom-clancy-s-rainbow-six	france-ec381964	Tom Clancy's Rainbow Six			
+e41c7b71284976ea5d51b42593973a1d3ce58508	tom-clancy-s-rainbow-six	germany-e41c7b71	Tom Clancy's Rainbow Six			
+f785674c670c01e31c77b3034525d43fd6703b9a	tom-clancy-s-rainbow-six	usa-f785674c	Tom Clancy's Rainbow Six			
+81909104362baeb7ae3793c08c3d138e96105bbf	tonic-trouble	europe-81909104	Tonic Trouble			
+38f9837159d6aa69ca656d8005eccf099c129537	tonic-trouble	usa-rev-1-38f98371	Tonic Trouble			
+fc1b4dec85e6874fa7321edc24f5a1e78600d9d0	tony-hawk-s-pro-skater	usa-fc1b4dec	Tony Hawk's Pro Skater			
+4900b6c92fb8df1765e91e891dccc525bb102fe1	tony-hawk-s-pro-skater	usa-rev-1-4900b6c9	Tony Hawk's Pro Skater			
+803672c1ffa7860536d8b35dca8b59f637f4165e	tony-hawk-s-pro-skater-2	europe-803672c1	Tony Hawk's Pro Skater 2			
+458ac754cd8e08c46f4c5c9204192ecde84a179d	tony-hawk-s-pro-skater-2	usa-458ac754	Tony Hawk's Pro Skater 2			
+7b9438120c67214afaea09f4b106c54ef8f366c5	tony-hawk-s-pro-skater-3	usa-7b943812	Tony Hawk's Pro Skater 3			
+c321cd05eec58765467878ac8015784535280e3c	tony-hawk-s-skateboarding	europe-c321cd05	Tony Hawk's Skateboarding			
+ff4eb866c48700fa978a5e663cda1499c8eac0b4	top-gear-hyper-bike	europe-ff4eb866	Top Gear Hyper-Bike		Top Gear Hyper Bike	
+7db7337260af8f153b6291b13e655f192b59ec01	top-gear-hyper-bike	japan-7db73372	Top Gear Hyper-Bike		Top Gear Hyper Bike	
+c7593b3d0d793cf03616df02501735221624ac04	top-gear-hyper-bike	usa-c7593b3d	Top Gear Hyper-Bike		Top Gear Hyper Bike	
+bad781b7a3fe73a0127223cd807fafbc4007dccf	top-gear-overdrive	europe-bad781b7	Top Gear Overdrive			
+be62d75c7ac1067111cd213365a9583550f897f3	top-gear-overdrive	japan-be62d75c	Top Gear Overdrive			
+75ebbe451906ce68b0dd43eef9ee44416452a4f1	top-gear-overdrive	usa-75ebbe45	Top Gear Overdrive			
+7e36a98f6fafe3ff7e72d14e0fae16418458da47	top-gear-rally	asia-7e36a98f	Top Gear Rally			
+9fae5d98fe3464f00d59034690df90118646eb95	top-gear-rally	europe-9fae5d98	Top Gear Rally			
+e0415b87c5a5b69ac581e79137406bdaa79b354a	top-gear-rally	japan-e0415b87	Top Gear Rally			
+bfc51f086ebdb78904dc24ad0c3a2d946e26d022	top-gear-rally	usa-bfc51f08	Top Gear Rally			
+cc140d2a8bab74109d34fda97f4da21f8c3cd083	top-gear-rally-2	europe-cc140d2a	Top Gear Rally 2			
+d78df79985bfdc7c77f7ed0338e86e852bb3f45a	top-gear-rally-2	japan-d78df799	Top Gear Rally 2			
+fed36b2202b28fc7ff6446ecba541413660d0630	top-gear-rally-2	usa-fed36b22	Top Gear Rally 2			
+a9f97e22391313095d2c2fbaf81fb33bfa2ba7c6	toy-story-2-buzz-l-eclair-a-la-rescousse	france-a9f97e22	Toy Story 2 - Buzz l'Eclair a la Rescousse!			
+92015e5254cbbad1bc668ecb13a4b568e5f55052	toy-story-2-buzz-lightyear-to-the-rescue	europe-92015e52	Toy Story 2 - Buzz Lightyear to the Rescue!			
+982ad2e1e44c6662c88a77367bc5df91c51531bf	toy-story-2-buzz-lightyear-to-the-rescue	usa-982ad2e1	Toy Story 2 - Buzz Lightyear to the Rescue!			
+486dbb2e6068065a7b354a21089e889de0970ec8	toy-story-2-buzz-lightyear-to-the-rescue	usa-rev-1-486dbb2e	Toy Story 2 - Buzz Lightyear to the Rescue!			
+f8fbb100227015be8629243f53d70f29a2a14315	toy-story-2-captain-buzz-lightyear-auf-rettungsmission	germany-f8fbb100	Toy Story 2 - Captain Buzz Lightyear auf Rettungsmission!			
+eae83c07e2e777d8e71a5be6120aed03d7e67782	toy-story-2-captain-buzz-lightyear-auf-rettungsmission	germany-rev-1-eae83c07	Toy Story 2 - Captain Buzz Lightyear auf Rettungsmission!			
+a292c7aab0092f39f1292434f3059782715863db	transformers-beast-wars-metals-64	japan-a292c7aa	Transformers - Beast Wars Metals 64			
+8d074a0e74e69a45a57a48470383bd5268521cde	transformers-beast-wars-transmetals	usa-8d074a0e	Transformers - Beast Wars Transmetals			
+03619f14149d5a2716dffbe02e21c2a0f5ee24f5	triple-play-2000	usa-03619f14	Triple Play 2000			
+581297b9d5c3a4c33169ae0aae218c742cd9cbcf	tsumi-to-batsu-hoshi-no-keishousha	japan-581297b9	Tsumi to Batsu - Hoshi no Keishousha			
+1a0b36d9fd95db483c846d0d604d2549d6ce4cc3	turok-2-seeds-of-evil	europe-1a0b36d9	Turok 2 - Seeds of Evil			
+fb20f8e540c01d321bf805922b05e7a448521e1e	turok-2-seeds-of-evil	europe-fb20f8e5	Turok 2 - Seeds of Evil			
+d09353c551f5309f29b6ff964b583a54e3d63c5f	turok-2-seeds-of-evil	germany-d09353c5	Turok 2 - Seeds of Evil			
+fb0400f21e3f043939ab56500c7b12a3231006f1	turok-2-seeds-of-evil	usa-fb0400f2	Turok 2 - Seeds of Evil			
+a86af6c2ac9f6d837181f07c0a27f7ee59e7df68	turok-2-seeds-of-evil	usa-rev-1-a86af6c2	Turok 2 - Seeds of Evil			
+f3fdc0b58d0ae8111f033c5f61c364e6a9425f91	turok-3-shadow-of-oblivion	europe-f3fdc0b5	Turok 3 - Shadow of Oblivion			
+a2e0a28dc0d3a48c7c02cb9e4c4b38fe04b2d436	turok-3-shadow-of-oblivion	usa-a2e0a28d	Turok 3 - Shadow of Oblivion			
+88916d5d2e2470f395ad8f4245d34138ef2d156a	turok-dinosaur-hunter	europe-88916d5d	Turok - Dinosaur Hunter			
+90809f3d30bf085f5eacbd12136672216aa7b88b	turok-dinosaur-hunter	europe-rev-1-90809f3d	Turok - Dinosaur Hunter			
+0b3cd4fcb03c704e1f8eb3bbd109c82f4be50075	turok-dinosaur-hunter	europe-rev-2-0b3cd4fc	Turok - Dinosaur Hunter			
+698760178edfbb8293a536d4960aa9566f1a1871	turok-dinosaur-hunter	germany-69876017	Turok - Dinosaur Hunter			
+803bbc3cb2663aa24a88ec277d93c8ddd4ec34e3	turok-dinosaur-hunter	germany-rev-1-803bbc3c	Turok - Dinosaur Hunter			
+0ad61791fb8fb1e0a3bd2a286f32e1967dc79309	turok-dinosaur-hunter	germany-rev-2-0ad61791	Turok - Dinosaur Hunter			
+40fb0250c095740031278fb1f82b9937a3895e01	turok-dinosaur-hunter	usa-40fb0250	Turok - Dinosaur Hunter			
+6e67dcb49f700f01b18b7b4fd9aeb6bd911f1850	turok-dinosaur-hunter	usa-rev-1-6e67dcb4	Turok - Dinosaur Hunter			
+c7ed00dee20f4235823bcf50d32fa5d6862d6fce	turok-dinosaur-hunter	usa-rev-2-c7ed00de	Turok - Dinosaur Hunter			
+a6daacbd0e7f77c73208cf494aefc24703060b17	turok-legenden-des-verlorenen-landes	germany-a6daacbd	Turok - Legenden des Verlorenen Landes			
+0b54615930a55675955eef8d8a22f1dfc34d2b44	turok-rage-wars	europe-0b546159	Turok - Rage Wars			
+46b474fac79a4b21535bb6c78ce3039a2c202359	turok-rage-wars	europe-46b474fa	Turok - Rage Wars			
+9f8cb190831945f6f707aa8c2b20e04fa4276795	turok-rage-wars	usa-9f8cb190	Turok - Rage Wars			
+037fb397cee2669048ed6b762a64698de4a4d88a	turok-rage-wars	usa-rev-1-037fb397	Turok - Rage Wars			
+8888228ad423df143c2c820130fb0658df64c930	twisted-edge-extreme-snowboarding	usa-8888228a	Twisted Edge - Extreme Snowboarding			
+de12629f2538f80e25901decafc7ccc18c7d481c	twisted-edge-snowboarding	europe-de12629f	Twisted Edge - Snowboarding			
+557d2dadebea77fbc7342a881311fca5c5b35b39	utchan-nanchan-no-hono-no-challenger-denryuu-ira-ira-bou	japan-557d2dad	Utchan Nanchan no Hono no Challenger - Denryuu Ira Ira Bou			
+da3f262dfb86cff1376c9a1aa081212e5a7aad64	v-rally-edition-99	europe-da3f262d	V-Rally Edition 99			
+b23adb839ac7bb51cc080ff531e42ab0bc86dd13	v-rally-edition-99	japan-b23adb83	V-Rally Edition 99			
+891c64c871993c043bf47745fcce16cd7e6aa76f	v-rally-edition-99	usa-891c64c8	V-Rally Edition 99			
+37603e7afba0d0ebebe64782efd135b096d4cadc	vigilante-8	europe-37603e7a	Vigilante 8			
+16688eac55153332d49a62696294f38d6c1afefa	vigilante-8	france-16688eac	Vigilante 8			
+39e4fc6d553d370efc0710de2e99d8bc8a020a7c	vigilante-8	germany-39e4fc6d	Vigilante 8			
+22b7d7b4f1722efd52d3c8beba8cf5d07340569b	vigilante-8	usa-22b7d7b4	Vigilante 8			
+a2841a8b4c29481d05b52227442c0e419c574e2d	vigilante-8-2nd-offense	europe-a2841a8b	Vigilante 8 - 2nd Offense			
+9634247ca456c82a65bb33f552db036ba6f33f79	vigilante-8-2nd-offense	usa-9634247c	Vigilante 8 - 2nd Offense			
+2dd9771030500a4e4512e76209267e358a4a0ae6	violence-killer-turok-new-generation	japan-2dd97710	Violence Killer - Turok New Generation			
+0899017b0a5231ecbb084abff2303d9c25342828	virtual-chess-64	europe-0899017b	Virtual Chess 64			
+b3f84937813eb76f94dfcf1dbea69b11bdbf7e4f	virtual-chess-64	usa-b3f84937	Virtual Chess 64			
+70bd9ece445d6b66ef65afc19b5ea9df5a75dba4	virtual-pool-64	europe-70bd9ece	Virtual Pool 64			
+4fed63f7ee35f4d3941f0d61175057481d91d2e0	virtual-pool-64	usa-4fed63f7	Virtual Pool 64			
+82dd25a044689eab57ab362fe10c0da6388c217a	virtual-pro-wrestling-2-oudou-keishou	japan-82dd25a0	Virtual Pro Wrestling 2 - Oudou Keishou			
+f9e9fa2ed819c3a39db5cb6afeca186f021db5ed	virtual-pro-wrestling-64	japan-f9e9fa2e	Virtual Pro Wrestling 64			
+a06f905f4466637012adb5eb56ccdcbee2e7ac72	waialae-country-club-true-golf-classics	europe-a06f905f	Waialae Country Club - True Golf Classics			
+074d13da1ac91167654a8047eb72d732fbcb5121	waialae-country-club-true-golf-classics	europe-rev-1-074d13da	Waialae Country Club - True Golf Classics			
+f8609f518d60c87cb6a4e257633e8a1be957311c	waialae-country-club-true-golf-classics	usa-f8609f51	Waialae Country Club - True Golf Classics			
+45c9e0ca0d41b47bb59d36cebb1d2a9db7c8278b	waialae-country-club-true-golf-classics	usa-rev-1-45c9e0ca	Waialae Country Club - True Golf Classics			
+c9bdd7e5af853135fc4cbd72e461fc227f7498e3	war-gods	europe-c9bdd7e5	War Gods			
+829c4f0f1caa72a2fbabaee5651e2acc695d3921	war-gods	usa-829c4f0f	War Gods			
+c20aa97dc25aec7a9b9c6889286bbd216fc7caa4	wave-race-64-kawasaki-jet-ski	europe-c20aa97d	Wave Race 64 - Kawasaki Jet Ski			
+05d40e57c9cb29a8992595afdde6653936e16729	wave-race-64-kawasaki-jet-ski	japan-05d40e57	Wave Race 64 - Kawasaki Jet Ski			
+4b6cd84b40dd2f4fbe55c6e10f298f33f9184a9a	wave-race-64-kawasaki-jet-ski	japan-rev-1-4b6cd84b	Wave Race 64 - Kawasaki Jet Ski			
+445ecb4904cc0ab6b81fb415a35072e99f18b545	wave-race-64-kawasaki-jet-ski	japan-rev-2-shindou-edition-445ecb49	Wave Race 64 - Kawasaki Jet Ski			
+887ab588c2ecc64c52fb2065f06b0a1ee4af13dc	wave-race-64-kawasaki-jet-ski	usa-887ab588	Wave Race 64 - Kawasaki Jet Ski			
+508dfc2d4caa42b6f6de5263d0aed5e44ac7966a	wave-race-64-kawasaki-jet-ski	usa-rev-1-508dfc2d	Wave Race 64 - Kawasaki Jet Ski			
+d9a6ba9a6e75a198e995af3c4c81f4cfb3830c64	wayne-gretzky-s-3d-hockey	europe-d9a6ba9a	Wayne Gretzky's 3D Hockey			
+d8edc3b462bf80b48c98fb36032b8aca95164055	wayne-gretzky-s-3d-hockey	japan-d8edc3b4	Wayne Gretzky's 3D Hockey			
+400aa84811f1f2f6c62c756b43b54d534d5a5ec8	wayne-gretzky-s-3d-hockey	usa-400aa848	Wayne Gretzky's 3D Hockey			
+91f33097c5da2c3480e0a9f04f7463cea16b176b	wayne-gretzky-s-3d-hockey	usa-rev-1-91f33097	Wayne Gretzky's 3D Hockey			
+3eb1a78c0480af0cc6f2180f87260790c37367d0	wayne-gretzky-s-3d-hockey-98	europe-3eb1a78c	Wayne Gretzky's 3D Hockey '98			
+1af0be9568f8ace865d5cf76fd241da741154b0f	wayne-gretzky-s-3d-hockey-98	usa-1af0be95	Wayne Gretzky's 3D Hockey '98			
+34f793d55770d5eb112cff0e28cb0a35e0ec7385	wcw-backstage-assault	usa-34f793d5	WCW Backstage Assault			
+594b273ee9d6e174cfd9b33d4fd6aa86cd3e2442	wcw-mayhem	europe-594b273e	WCW Mayhem			
+83382ee31db3dccd598d8af55607e70db1bcbbb6	wcw-mayhem	usa-83382ee3	WCW Mayhem			
+1f3b1a9e348506ae3d2a79216b0bc6e69d04a4f9	wcw-nitro	usa-1f3b1a9e	WCW Nitro			
+c59315a3e7a6e8124495477656a77e4619dac104	wcw-nwo-revenge	europe-c59315a3	WCW-nWo Revenge			
+e1711a2511394b9357b5f1ac8ca5cc17bd674836	wcw-nwo-revenge	usa-e1711a25	WCW-nWo Revenge			
+840b8b6303acaceb49619eb1533cb4221cdec474	wcw-vs-nwo-world-tour	europe-840b8b63	WCW vs. nWo - World Tour			
+5ad2d8359058c8bb71f08e3d3433b7a50d3bb645	wcw-vs-nwo-world-tour	usa-5ad2d835	WCW vs. nWo - World Tour			
+60814fb3ad2dd206badbeee47c07636357dd0d7e	wcw-vs-nwo-world-tour	usa-rev-1-60814fb3	WCW vs. nWo - World Tour			
+4cc1b6e3aa150cd79093f21e3fbe91a72fb86ad6	wetrix	europe-4cc1b6e3	Wetrix			
+1b1635546cb973ebaa0a4a0940a363ec2c074053	wetrix	japan-1b163554	Wetrix			
+6e40312cf88a9182e93b396b9d82457b1aba7cd6	wetrix	usa-6e40312c	Wetrix			
+b51b28660699bf029f862f51c319a5962fe9de9b	wheel-of-fortune	usa-b51b2866	Wheel of Fortune			
+9ed151fce580f875f09cb250d2bb9c18c8d549c0	wild-choppers	japan-9ed151fc	Wild Choppers			
+d6db9e2509b760403f5db330142055af842fb52c	winback	japan-d6db9e25	WinBack			
+660f8778bc816046e1bcc11e1a975fed5db17410	winback	japan-rev-1-660f8778	WinBack			
+fa04477b321a95e1f7a2edcac5c09bfa6ef72041	winback-covert-operations	usa-fa04477b	WinBack - Covert Operations			
+3eef8ec7d0009ee67d604aaca2bb61b7397ba862	wipeout-64	europe-3eef8ec7	Wipeout 64			
+54e4795aba4fc326f79d0703ffdb51a212dd4b5c	wipeout-64	usa-54e4795a	Wipeout 64			
+3a311ec0d77d4e0fc425a99cb6b9416f072e268e	wonder-project-j2-koruro-no-mori-no-jozet	japan-3a311ec0	Wonder Project J2 - Koruro no Mori no Jozet			
+cd92b2cbb253411fc66544649567d9b1c44bb210	world-cup-98	europe-cd92b2cb	World Cup 98			
+b496edee84e5e84ead8da6f57a765936b2af2f9f	world-cup-98	usa-b496edee	World Cup 98			
+7b054d1580cc263429eb6961ad6ed6e0140e1df0	world-driver-championship	europe-7b054d15	World Driver Championship			
+93227776f59b42e9fb1c942eba9d5b465eeb3979	world-driver-championship	usa-93227776	World Driver Championship			
+34042046e3cfa44723c32f6d366052483edb80d7	worms-armageddon	europe-34042046	Worms Armageddon			
+3b17b36ba91737b86aa56ecb1b48a89444b53572	worms-armageddon	usa-3b17b36b	Worms Armageddon			
+880d3aacae0b3792235404decd294afdad51a0a6	wwf-attitude	europe-880d3aac	WWF Attitude			
+40c2c6309589755c4cfdbf3e4e39b3788820b199	wwf-attitude	germany-40c2c630	WWF Attitude			
+259973eb0ba1d01f1a5fbf3039ed511e6b705f26	wwf-attitude	usa-259973eb	WWF Attitude			
+15ad0a48dbb2da32b39601e6bfb5d7b381853529	wwf-no-mercy	europe-15ad0a48	WWF No Mercy			
+cc8b9863c0e96d1b6a611d6ac2238e38b247ea5d	wwf-no-mercy	europe-rev-1-cc8b9863	WWF No Mercy			
+3566d9b5723291937582453ad0453ce517cfc358	wwf-no-mercy	usa-3566d9b5	WWF No Mercy			
+91cee3d096f4a76644d8b35b9aead6448909abd1	wwf-no-mercy	usa-rev-1-91cee3d0	WWF No Mercy			
+808a8997aa8d717aac2a9a0c476b901338ac626e	wwf-war-zone	europe-808a8997	WWF War Zone			
+8700f89cd7cfa873452117f6b2a648d32796111c	wwf-war-zone	usa-8700f89c	WWF War Zone			
+d37c4100d967cb8b71852993b947619467ffcaf7	wwf-wrestlemania-2000	europe-d37c4100	WWF WrestleMania 2000			
+e020c26dede0c349181cf08a3541816dc47f63a8	wwf-wrestlemania-2000	japan-e020c26d	WWF WrestleMania 2000			
+442d417a52ed672ca1a47e7261a5414debb1e27a	wwf-wrestlemania-2000	usa-442d417a	WWF WrestleMania 2000			
+2fa884f36bd370d844ed1e57c4357510584fe3e2	xena-warrior-princess-the-talisman-of-fate	europe-2fa884f3	Xena - Warrior Princess - The Talisman of Fate			
+e3316269b8466fe1fb968ac9338e6acdc0379970	xena-warrior-princess-the-talisman-of-fate	usa-e3316269	Xena - Warrior Princess - The Talisman of Fate			
+09929ca361d47fb9fc0eb4077cf1fb77cb843cef	yakouchuu-ii-satsujin-kouro	japan-09929ca3	Yakouchuu II - Satsujin Kouro			
+5b56ec1da78456f968129baddc1f233e1fb4f4f3	yoshi-s-story	europe-5b56ec1d	Yoshi's Story			
+b13072fef6c6df48c07d8822c01e5bc59036f6da	yoshi-s-story	usa-b13072fe	Yoshi's Story			
+ff320b4122894c773f465a8996e82a00f3116e83	yoshi-story	japan-ff320b41	Yoshi Story			
+039a75636c34d219d489d0a84a671d00dc23e7c4	yuke-yuke-trouble-makers	japan-039a7563	Yuke Yuke!! Trouble Makers			
+5fb2301aacbf85278af30dca3e4194ad48599e36	zelda-no-densetsu-mujura-no-kamen	japan-5fb2301a	Zelda no Densetsu - Mujura no Kamen			
+41fdb879ab422ec158b4eafea69087f255ea8589	zelda-no-densetsu-mujura-no-kamen	japan-rev-1-41fdb879	Zelda no Densetsu - Mujura no Kamen			
+c892bbda3993e66bd0d56a10ecd30b1ee612210f	zelda-no-densetsu-toki-no-ocarina	japan-c892bbda	Zelda no Densetsu - Toki no Ocarina			
+dbfc81f655187dc6fefd93fa6798face770d579d	zelda-no-densetsu-toki-no-ocarina	japan-rev-1-dbfc81f6	Zelda no Densetsu - Toki no Ocarina			
+fa5f5942b27480d60243c2d52c0e93e26b9e6b86	zelda-no-densetsu-toki-no-ocarina	japan-rev-2-fa5f5942	Zelda no Densetsu - Toki no Ocarina			
+2d6efdb155f6726478ad255e76220a95b559be40	zool-majuu-tsukai-densetsu	japan-2d6efdb1	Zool - Majuu Tsukai Densetsu			
