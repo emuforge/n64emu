@@ -716,7 +716,11 @@ fn main() -> ExitCode {
                 imem(&probe);
             }
             if run.accesses_after > 0 {
-                console.probe(Some(Probe { room: run.accesses_after, memory: run.accesses_memory, ..Probe::default() }));
+                console.probe(Some(Probe {
+                    room: run.accesses_after,
+                    memory: run.accesses_memory,
+                    ..Probe::default()
+                }));
             }
             if let Some(exceptions) = console.watch_exceptions(false) {
                 print_exceptions(&exceptions, &console.status_changes());
@@ -1232,7 +1236,7 @@ fn print_chips(console: &Console) {
 /// The accesses to devices and the PIF before the boot ended: never their values.
 fn print_accesses(probe: &Probe, count: usize) {
     let mut lines = String::new();
-    print_accesses_to(&probe, count, &mut lines);
+    print_accesses_to(probe, count, &mut lines);
     print!("{lines}");
 }
 
