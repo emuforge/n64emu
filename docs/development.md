@@ -116,8 +116,9 @@ target/release/n64emu-lab sweep GAME|FOLDER... --jobs N --out DIR
 It is forge's lab of stepped consoles, and `help` lists what it does. It runs only the releases in `apps/n64emu-lab/games.tsv`, each in a process of
 its own. `identify` gives the line's first field: the SHA-1 of the game's data in the console's byte order. **The list is made from a folder of No-Intro's files** by
 `tools/choose-games.py`, from what `identify` prints: it keeps retail releases and leaves out what the harness's rules leave out, by the tags in
-the files' names. Its RDP runs on a Vulkan device of the
-CPU type, so set `MESA_SHADER_CACHE_DIR` as for the tests.
+the files' names. **Its RDP runs on the machine's GPU** (a discrete one,
+else an integrated one), and on a device of the CPU type only when there is none, as a sweep there takes many times as long. Set
+`MESA_SHADER_CACHE_DIR` as for the tests. With one GPU, 8 jobs keep it busy without crowding it.
 
 ## The Android app
 

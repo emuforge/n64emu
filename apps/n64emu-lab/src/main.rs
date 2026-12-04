@@ -9,8 +9,9 @@
 //! - **A game is known by the SHA-1 of its data in the console's byte order,** whatever the order of its file, so a `.z64`, `.v64` and `.n64` of
 //!   the same game are one release. `games.tsv` has the releases that it runs. **It is empty** until it is made from the owner's files.
 //! - Each game runs in its own process, without saves, with 8 MiB, the region that the game says, and the security chip that a trial finds.
-//! - **The RDP runs on a Vulkan device of the CPU type** (llvmpipe), as the core does without a name. Whoever runs it sets
-//!   `MESA_SHADER_CACHE_DIR`, so that Mesa's cache is the lab's own.
+//! - **The RDP runs on the machine's GPU:** a discrete one first, then an integrated one, and a device of the CPU type (llvmpipe) only
+//!   when there is neither, as a sweep on the CPU takes many times as long. Whoever runs it sets `MESA_SHADER_CACHE_DIR`, so that
+//!   Mesa's cache is the lab's own.
 //! - Directions are the stick, pushed as far as the app pushes it, and the D-pad, together.
 #![forbid(unsafe_code)]
 
@@ -51,9 +52,20 @@ fn identify(path: &Path) -> Result<String, String> {
 
 fn start(path: &Path) -> Result<Box<dyn Machine>, NotStarted> {
     let data = data(path).map_err(|_| NotStarted::File)?;
-    let options = Options { game: files::game_id(&data), ..Options::default() };
+    let mut options = Options { game: files::game_id(&data), ..Options::default() };
+    options.graphics.device = gpu();
     let console = N64::new(&data, &options).map_err(|why| NotStarted::Game(why.to_string()))?;
     Ok(Box::new(Console(RefCell::new(console))))
+}
+
+/// The name of the device that the RDP runs on: a discrete GPU, else an integrated one. None means the core's own choice, a device of
+/// the CPU type.
+fn gpu() -> Option<String> {
+    let all = n64emu_core::graphics_devices().ok()?;
+    [2, 1]
+        .iter()
+        .find_map(|kind| all.iter().find(|device| device.kind == *kind))
+        .map(|device| device.name.clone())
 }
 
 /// The console. **Its picture needs `&mut`,** and forge-sweep asks for it with `&self`.
