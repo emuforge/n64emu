@@ -20,6 +20,7 @@
 //! | `--gpu NAME` | the Vulkan device of the RDP, by its name or a part of it that only one device has. Without it, a device of the CPU type (llvmpipe) |
 //! | `--hashes` | prints the hashes of the memory, the sound, the state and the picture, with the picture's size, after each frame |
 //! | `--accesses N` | prints the first N accesses of the processor before the game ends its boot, to devices, the PIF and RDRAM's registers: the time, the address, the size, whether it is a write, and for RDRAM which chip the model chose (`chip 0`, `chip all`, `chip none`). For RDRAM's registers, also which register the model reaches (`register Delay`), and the MI's modes then (`modes repeat+upper`) |
+//! | `--press FRAME:BUTTON` | holds a button (an id of the core's `BUTTONS`, such as `start` or `a`) on the first controller for 5 frames from that frame, for a test program's menus. Each run without it presses nothing |
 //! | `--accesses-after N` | the same for the first N accesses after the boot ended, printed at the end as `after_boot_access` lines, to see where a game waits. With `--accesses-memory`, also those to RDRAM itself |
 //! | `--accesses-memory` | the same list also has the accesses to RDRAM itself |
 //! | `--registers-without-chip zero\|hang` | what a read of an RDRAM chip's register gives that no chip answers. `zero` is the default, from what the pages make likelier |
@@ -114,6 +115,8 @@ struct Run {
     compare_frames: u64,
     entry: bool,
     screenshots: Vec<(u64, String)>,
+    /// `--press`: from which frame, and the bit of the button.
+    presses: Vec<(u64, u16)>,
     shader_list: Option<String>,
     hot: Option<String>,
     scale: u32,
@@ -136,7 +139,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers|program:rdram-steps-08|program:rdram-steps-04|program:rdram-steps-normal\n  --frames N  --seconds S  --gpu NAME  --hashes  --no-rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-after N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --trace FROM-TO\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers|program:rdram-steps-08|program:rdram-steps-04|program:rdram-steps-normal\n  --frames N  --seconds S  --gpu NAME  --hashes  --no-rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH  --press FRAME:BUTTON\n  --accesses N  --accesses-after N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --trace FROM-TO\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -177,6 +180,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         compare_frames: 0,
         entry: false,
         screenshots: Vec::new(),
+        presses: Vec::new(),
         shader_list: None,
         hot: None,
         scale: 1,
@@ -241,6 +245,15 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
                 let given = value(&mut at, argument)?;
                 let (frame, path) = given.split_once(':').ok_or("FRAME:PATH")?;
                 run.screenshots.push((number(frame)?, path.into()));
+            }
+            "--press" => {
+                let given = value(&mut at, argument)?;
+                let (frame, id) = given.split_once(':').ok_or("FRAME:BUTTON")?;
+                let bit = n64emu_core::BUTTONS
+                    .iter()
+                    .position(|button| button.id == id)
+                    .ok_or_else(|| format!("no button {id}"))?;
+                run.presses.push((number(frame)?, 1 << bit));
             }
             "--own-start-try" => {
                 let given = value(&mut at, argument)?;
@@ -702,7 +715,13 @@ fn main() -> ExitCode {
             result = "seconds".into();
             break;
         }
-        if let Err(why) = console.run_frame(NO_PADS, true) {
+        let mut pads = NO_PADS;
+        for &(from, bit) in &run.presses {
+            if (from..from + 5).contains(&(frames + 1)) {
+                pads[0].buttons |= bit;
+            }
+        }
+        if let Err(why) = console.run_frame(pads, true) {
             result = format!("error {why}");
             break;
         }
