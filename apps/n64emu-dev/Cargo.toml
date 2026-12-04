@@ -13,4 +13,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# Games are read as the app and the lab read them, also from a ZIP.
+forge-app = { git = "https://github.com/emuforge/forge", rev = "613a05fc160d1d06a8932618812bde548a8cd57d" }
 n64emu-core = { path = "../../crates/n64emu-core" }

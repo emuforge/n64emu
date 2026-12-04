@@ -228,7 +228,8 @@ its answer of 30 nibbles comes back in their place (CIC-NUS). A 6105 or 7105 ans
 programs for. **Here it is [`n64-cic-6105`](../../crates/n64-cic-6105/ATTRIBUTION.md), a port of X-Scale's algorithm,** as an owner decided:
 X-Scale states that it was found only from recorded challenges and answers. **Two guesses
 are ours,** as neither n64brew nor X-Scale's files give them: the bytes go to the chip from 30h on, and the high nibble of each byte before its
-low one, in both directions. The other chips turn around each bit. **Both
+low one, in both directions. **One game speaks for them:** Banjo-Tooie (USA) sends a challenge in its first 300 frames, and draws with this
+order. With the nibbles of each byte the other way round, or with no answer, it sent the RDP no command in 1,250 frames. The other chips turn around each bit. **Both
 answers are there at once (a guess),** and `Counts` counts the challenges of each kind. The pages know of no program that uses the other
 chips' answer.
 

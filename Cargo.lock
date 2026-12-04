@@ -1523,6 +1523,7 @@ dependencies = [
 name = "n64emu-dev"
 version = "0.1.0"
 dependencies = [
+ "forge-app",
  "n64emu-core",
 ]
 

@@ -4,7 +4,7 @@
 //! n64emu-dev [options] GAME
 //! ```
 //!
-//! `GAME` is a file, `-` for standard input, or `program:NAME` for one of the core's own test programs (`end-boot`, `rsp-rounds`,
+//! `GAME` is a file (`.z64`, `.n64` or `.v64`, also in a ZIP, read as the app reads it), `-` for standard input, or `program:NAME` for one of the core's own test programs (`end-boot`, `rsp-rounds`,
 //! `rdram-registers`, and `rdram-steps-08` and `rdram-steps-04`, the RDRAM page's steps with Delay at 08 or at 04, and `rdram-steps-normal`, the same with Delay at 08
 //! and the writes to all chips in the MI's normal mode).
 //!
@@ -363,7 +363,7 @@ fn read_game(name: &str) -> Result<Vec<u8>, String> {
         "program:rdram-steps-08" => Ok(file(&rdram_steps(0x08))),
         "program:rdram-steps-04" => Ok(file(&rdram_steps(0x04))),
         "program:rdram-steps-normal" => Ok(file(&rdram_steps_normal())),
-        _ => std::fs::read(name).map_err(|why| format!("{name}: {why}")),
+        _ => forge_app::files::read_game(std::path::Path::new(name), &["z64", "n64", "v64"]),
     }
 }
 

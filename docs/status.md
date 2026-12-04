@@ -10,8 +10,8 @@ guess. **What games do is in [the compatibility database](https://emuforge.org/e
 - **Games with the 6105 chip begin with [our own start](hw/controllers-and-pif.md#our-own-start),** as their boot code needs the console's own
   program in the RSP's memory: n64emu does what a boot code leaves, by what the 6102's leaves, with three named guesses for the 6105.
 - **The 6105's challenge is answered** by `n64-cic-6105`, a port of X-Scale's algorithm, as an owner decided (2026-12-03). Two parts of it are
-  guesses, as no document gives them: the bytes go to the chip from 30h on, and each byte's high nibble before its low one
-  ([the PIF](hw/controllers-and-pif.md#the-security-chip)). That the answer is there at once is a guess too.
+  guesses, as no document gives them: the bytes go to the chip from 30h on, and each byte's high nibble before its low one.
+  One game that checks the answer goes on with this order, and with neither the other order nor none ([the PIF](hw/controllers-and-pif.md#the-security-chip)). That the answer is there at once is a guess too.
 - Values that no source gives, and with which games start, are named guesses: the stack pointer and t3 at the start of the boot code, and what
   a 32-bit write in the MI's normal mode puts on the other half of the bus ([memory and the bus](hw/memory-and-bus.md),
   [the PIF](hw/controllers-and-pif.md#what-the-boot-code-finds)).
