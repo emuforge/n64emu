@@ -329,7 +329,8 @@ impl Console {
     /// **One frame later, without waiting:** puts the picture into `rgba` that the GPU made when this was last called, and starts the
     /// picture of the frame that ended last, as [`Console::picture`] would make it now. The GPU had a whole frame for it, so the console
     /// hardly ever waits. It is the same picture as [`Console::picture`] gave then, and changes nothing else. The first call, and a call
-    /// after the VI showed nothing, give a black one.
+    /// after the VI showed nothing, give a black one. **After [`Console::load_state`], it is the state's picture,** as it was when the state
+    /// was saved.
     ///
     /// # Errors
     /// As [`Console::run_frame`].

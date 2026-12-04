@@ -231,6 +231,36 @@ fn a_picture_one_frame_later_is_the_one_that_picture_gave_then_and_changes_nothi
 }
 
 #[test]
+fn after_a_state_the_picture_one_frame_later_is_the_one_that_it_gave_when_the_state_was_saved() {
+    let mut differ = 0;
+    for seed in 1..=6 {
+        for scaled in [false, true] {
+            let mut console = random::<Late>(seed);
+            let mut rgba = Vec::new();
+            let mut next = |console: &mut Machine<_>| {
+                console.run_frame(NO_PADS, true).unwrap();
+                let given = console.previous_picture(&mut rgba, scaled).unwrap();
+                given.map(|picture| (picture, rgba.clone()))
+            };
+            for _ in 0..3 {
+                next(&mut console);
+            }
+            let state = console.save_state().unwrap();
+            let expected = next(&mut console);
+            let mut last = None;
+            for _ in 0..6 {
+                last = next(&mut console);
+            }
+            differ += usize::from(last != expected);
+            console.load_state(&state).unwrap();
+            assert!(next(&mut console) == expected, "{seed} {scaled}");
+        }
+    }
+    // The picture before the state differs from the state's in most, so that the test can fail
+    assert!(differ >= 6, "{differ}");
+}
+
+#[test]
 fn an_rsp_that_runs_late_gives_the_same_as_one_that_stops_the_processor_at_each_of_its_events() {
     let (mut late_stops, mut exact_stops) = (0, 0);
     for seed in 1..=8 {

@@ -364,6 +364,7 @@ impl<P: Parts> Machine<P> {
         match (taken, started) {
             (Ok(picture), Ok(())) => {
                 rcp.memory.picture_started = Some(on);
+                rcp.memory.picture_scaled = scaled;
                 Ok(picture.filter(|picture| picture.width > 0 && picture.height > 0))
             }
             (Err(why), _) | (_, Err(why)) => {
@@ -539,7 +540,14 @@ impl<P: Parts> Machine<P> {
         }
         rcp.memory.replaced(replaced);
         self.bus.loaded();
-        self.check()
+        self.check()?;
+        // The late picture that was started is of the console before the state. The state's own is started in its place, as the call
+        // after the state's frame started it, so that the next call gives what it gave then. It changes nothing exact
+        if self.bus.rcp.memory.picture_started.is_some() {
+            let scaled = self.bus.rcp.memory.picture_scaled;
+            self.previous_picture(&mut Vec::new(), scaled)?;
+        }
+        Ok(())
     }
 
     // For tools

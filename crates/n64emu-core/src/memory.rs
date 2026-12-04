@@ -123,6 +123,8 @@ pub(crate) struct Memory<R> {
     pub(crate) counts: RdpCounts,
     /// Whether a picture was started without waiting, and whether the VI showed something then. It is in no state.
     pub(crate) picture_started: Option<bool>,
+    /// Whether that picture is at the render scale.
+    pub(crate) picture_scaled: bool,
 }
 
 impl<R: Rdp> Memory<R> {
@@ -138,6 +140,7 @@ impl<R: Rdp> Memory<R> {
             user: User::Processor,
             counts: RdpCounts::default(),
             picture_started: None,
+            picture_scaled: false,
         }
     }
 
