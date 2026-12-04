@@ -10,7 +10,7 @@ that every emuforge core has, and emulates the Nintendo 64's hardware. **State**
 
 | Feature | State |
 |---|---|
-| One binary with standard wrapping: standalone, `--core`, C API and libretro | planned. There is only the standalone app |
+| One binary with standard wrapping: standalone, `--core`, C API and libretro | started: `--core` and `--control`, from forge, and libretro, from forge, as a second library beside the program ([using it](overview.md#in-a-libretro-front-end)) |
 | A game from its file on the command line, and the base's options | done, in the app, from forge: `--fullscreen`, `--volume`, `--state`, `--data-dir`, `--log`, `--frames`, `--screenshot-at`, `--screenshot-dir`, `--version` and `--help` |
 | The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | done, in the app |
 | Window and fullscreen, aspect ratio, VSync, frame rate on screen, screenshots | done, in the app, from forge |

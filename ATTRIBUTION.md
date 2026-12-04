@@ -61,6 +61,6 @@ credits.
 
 | Crate | By | License | Used for |
 |---|---|---|---|
-| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-sweep`, `forge-state`, `forge-jit-memory`) | emuforge | MPL-2.0 | the app, the lab, how state is saved, and the memory that the recompiler's code runs from |
+| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-sweep`, `forge-state`, `forge-jit-memory`, `forge-libretro`) | emuforge | MPL-2.0. `forge-libretro` has libretro's types and numbers from `libretro.h` (MIT, the RetroArch team) | the app, the lab, how state is saved, the memory that the recompiler's code runs from, and the libretro core |
 | [Cranelift](https://github.com/bytecodealliance/wasmtime) (`cranelift-codegen`, `cranelift-frontend`, `cranelift-native`), 0.128.4 | the Cranelift Project Developers, of the Bytecode Alliance | Apache-2.0 WITH LLVM-exception | machine code for the RSP's recompiler, in `n64-jit` |
 | [ash](https://github.com/ash-rs/ash) | Maik Klein, Benjamin Saunders, Marijn Suijten and others | MIT or Apache-2.0 | Vulkan, for the RDP |

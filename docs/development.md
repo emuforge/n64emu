@@ -57,6 +57,24 @@ The app and the lab take forge from its repository, at the commit that `Cargo.to
 To run it without a screen, for a test: `xvfb-run -a target/release/n64emu GAME --frames 120 --screenshot-at 100`, with `WAYLAND_DISPLAY` unset so
 that its window opens there.
 
+## The libretro core
+
+```
+cargo build --release -p n64emu -p n64emu-libretro
+target/release/n64emu --install-libretro ~/.config/retroarch/cores
+```
+
+`apps/n64emu-libretro` makes the libretro core, `target/release/libn64emu_libretro.so` on Linux, from forge's adapter and the app's core.
+`--install-libretro DIR` copies it, unchanged, as `n64emu_libretro.so`, with its `.info`, into a front end's folder of cores. forge's
+`forge-libretro-check LIBRARY GAME --frames N --picture FILE.png` plays it without a window, and checks its frames, a state, and loading it again.
+For Android: `cargo ndk -t arm64-v8a -P 30 build --release -p n64emu-libretro`.
+
+**The RDP makes its own Vulkan device there too,** as the core option `n64emu_gpu` says (Automatic by default), and each picture is read back once
+and given to the front end as plain pixels. libretro's interface for drawing on the front end's GPU is not used. What reading the pictures
+back costs was measured with `n64emu-dev --gpu Arc --frames 900` on one game, without pictures and with `--pictures --pictures-late`, in two
+rounds each, on an Intel Arc A750 while the computer was busy with other work: 0.1 and 2.1 ms more of the CPU in a frame. That is within the
+noise of that computer, so it says only that the cost is small.
+
 ## The developer program
 
 ```

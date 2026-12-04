@@ -753,7 +753,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "forge-app"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=613a05fc160d1d06a8932618812bde548a8cd57d#613a05fc160d1d06a8932618812bde548a8cd57d"
+source = "git+https://github.com/emuforge/forge?rev=3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19#3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19"
 dependencies = [
  "android-activity",
  "cpal",
@@ -771,6 +771,7 @@ dependencies = [
  "log",
  "ndk",
  "png",
+ "serde_json",
  "sha1",
  "winit",
  "zip",
@@ -779,7 +780,7 @@ dependencies = [
 [[package]]
 name = "forge-disc"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=613a05fc160d1d06a8932618812bde548a8cd57d#613a05fc160d1d06a8932618812bde548a8cd57d"
+source = "git+https://github.com/emuforge/forge?rev=3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19#3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19"
 dependencies = [
  "chd",
  "crc32fast",
@@ -790,7 +791,7 @@ dependencies = [
 [[package]]
 name = "forge-jit-memory"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=613a05fc160d1d06a8932618812bde548a8cd57d#613a05fc160d1d06a8932618812bde548a8cd57d"
+source = "git+https://github.com/emuforge/forge?rev=3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19#3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19"
 dependencies = [
  "libc",
 ]
@@ -798,7 +799,7 @@ dependencies = [
 [[package]]
 name = "forge-lab"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=613a05fc160d1d06a8932618812bde548a8cd57d#613a05fc160d1d06a8932618812bde548a8cd57d"
+source = "git+https://github.com/emuforge/forge?rev=3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19#3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19"
 dependencies = [
  "serde",
  "serde_json",
@@ -806,14 +807,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-libretro"
+version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19#3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19"
+dependencies = [
+ "forge-app",
+ "forge-disc",
+ "gilrs",
+ "libloading",
+ "log",
+ "png",
+]
+
+[[package]]
 name = "forge-menu"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=613a05fc160d1d06a8932618812bde548a8cd57d#613a05fc160d1d06a8932618812bde548a8cd57d"
+source = "git+https://github.com/emuforge/forge?rev=3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19#3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19"
 
 [[package]]
 name = "forge-pulse"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=613a05fc160d1d06a8932618812bde548a8cd57d#613a05fc160d1d06a8932618812bde548a8cd57d"
+source = "git+https://github.com/emuforge/forge?rev=3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19#3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19"
 dependencies = [
  "log",
  "pulseaudio",
@@ -822,12 +836,12 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=613a05fc160d1d06a8932618812bde548a8cd57d#613a05fc160d1d06a8932618812bde548a8cd57d"
+source = "git+https://github.com/emuforge/forge?rev=3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19#3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19"
 
 [[package]]
 name = "forge-sweep"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=613a05fc160d1d06a8932618812bde548a8cd57d#613a05fc160d1d06a8932618812bde548a8cd57d"
+source = "git+https://github.com/emuforge/forge?rev=3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19#3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19"
 dependencies = [
  "forge-lab",
  "jpeg-encoder",
@@ -1535,6 +1549,14 @@ dependencies = [
  "forge-sweep",
  "n64-cart",
  "n64emu-core",
+]
+
+[[package]]
+name = "n64emu-libretro"
+version = "0.1.0"
+dependencies = [
+ "forge-libretro",
+ "n64emu",
 ]
 
 [[package]]

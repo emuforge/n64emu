@@ -21,6 +21,7 @@ time and draws nothing (`NoRdp`), so that they need no GPU.
 | `crates/n64-pif` | the PIF: the joybus with controllers, paks, EEPROM and the clock, the CIC, and the state in which a game starts | the buttons, and the player's time |
 | `crates/n64emu-core` | the console: time, the bus, RDRAM and its timing, MI, PI, SI, AI, VI, RI, the RDP's command interface, frames, states and saves, and all that joins the parts | a game and the buttons |
 | `apps/n64emu` | the standalone app: forge's `forge-app`, with a thin layer that turns its input, settings, saves and states into the core's | a game's file, a window, sound and gamepads |
+| `apps/n64emu-libretro` | n64emu as a libretro core: one line, which gives forge's adapter the app's core | a libretro front end |
 | `apps/n64emu-lab` | the compatibility lab: forge's `forge-sweep`, with how a game is known and how its buttons are pressed | the games in its list |
 | `apps/n64emu-dev` | runs the core for developers, without a window, and prints numbers: how a game starts, what the RCP does, stops, and hashes of each frame and its picture | a game's file |
 

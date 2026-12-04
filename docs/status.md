@@ -65,12 +65,19 @@ and was tried on Linux: on Android, only that it starts was seen ([development](
   with, the picture is not copied. Otherwise it is read back once.
 - **When the GPU fails,** forge says why, runs no more frames and writes no state, until a state is loaded or the game is reset.
 
+**The libretro core** (`apps/n64emu-libretro`) is the same core with forge's adapter ([using it](overview.md#in-a-libretro-front-end)). forge's
+checker played it without a window, with its frames, a state and loading it again. In RetroArch 1.20.0, on a hidden screen with the keyboard,
+a game started, took Start and A, and went back to a savestate. It builds for Android. **Not tried yet:** sticks, rumble and sound through a
+front end, and the core on Android. Its picture always goes through memory, as libretro gets plain pixels, and the GPU option waits for
+a reset there too. `--core` and `--control` are forge's: `--core` said who it is and loaded and unloaded a game, and `--control` was not tried.
+
 What is still open in it:
 
 | | |
 |---|---|
 | A `controls.txt` of an earlier build | it had the stick as four buttons with other names. Those names are now the stick's directions, so such a file makes the stick the D-pad. Choose the defaults in Controls, or delete the file |
 | A Controller Pak that a state takes out | the core then gives the pak that the port had when the game started, or none, so forge keeps that, and copies the one from before the state beside it |
+| A copy of the save at every state that is loaded | the save has the joybus clock, whose time moves, so each state that is loaded differs from the save and forge copies the save beside itself (`saves/*.before-state-*.sav`), also for games without a clock. Seen with forge's libretro checker and in RetroArch |
 | The stick's edge on the keyboard | 80 is a guess, to be measured on a console |
 | Pictures with no copy | used in the app on an Intel Arc A750, and checked there with a second Vulkan device in OpenGL's place. Where OpenGL is on another GPU or cannot share, the picture goes through memory |
 
@@ -85,7 +92,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 1, 2 | emuforge's interface, the C API, `--core` and libretro, and mapping buttons from a front end. There is only the standalone mode, and no package |
+| 1, 2 | emuforge's interface and the C API in the library, and mapping buttons from a front end. libretro is a second library beside the program (`apps/n64emu-libretro`), and not the same file, and draws on its own Vulkan device |
 | 5 | rewind, and of what the base has for a console that draws in 3D, antialiasing (FXAA) and anisotropic filtering. The render scale is there |
 | 6 | savestates have versions, and each crate has tests of its state |
 | 8 | the standard for its speed, and its measurement in use, in each mode, from the core to the screen |

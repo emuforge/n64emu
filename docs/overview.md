@@ -3,6 +3,22 @@
 n64emu plays Nintendo 64 games from `.z64`, `.n64` and `.v64` files, also in ZIPs. It needs no BIOS, boot ROM or other file.
 **It is new.** [Status](status.md) says what works, and what does not.
 
+## In a libretro front end
+
+n64emu is also a libretro core, for RetroArch and other libretro front ends. It is the library beside the program
+(`libn64emu_libretro.so` on Linux), and this puts it, with its `.info`, in the front end's folder of cores:
+
+```
+n64emu --install-libretro ~/.config/retroarch/cores
+```
+
+There, the front end has the window, sound, gamepads and menu. n64emu's settings are its core options: the GPU, the render scale and the
+Pak. **The RDP draws on a Vulkan device of its own,** which the GPU option chooses, and each picture is read back and given to the front end
+as plain pixels, so a computer without Vulkan cannot run it. On the RetroPad, which is named by position, the left stick is the stick, the
+right stick is the C buttons, the bottom button (B) is A, the left one (Y) is B, L2 is Z, and L, R, Start and the D-pad are the console's.
+A Rumble Pak rumbles through the front end. A game's own saves and Controller Paks are in the front end's save folder, in `n64emu/`, as the app
+keeps them in its own folder, with each game's hot code and list of shaders. Savestates are the front end's.
+
 ## Where it comes from
 
 n64emu is our own implementation, written from scratch from public documentation and tests, **with three parts that are

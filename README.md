@@ -22,5 +22,6 @@ own games. None are here, and please do not ask for any.
 | | |
 |---|---|
 | **The code here** | the Mozilla Public License 2.0 (`COPYING`). It is our own implementation, written from public documentation and tests, but for the parts that are ported. The core and its crates can be used by others under these terms. [forge](https://github.com/emuforge/forge), which the app and the lab also have, is MPL-2.0 too |
-| **The ported parts** | `crates/n64-rdp` also has code under the MIT license, and `crates/n64-rsp` and `crates/n64-rsp-jit` code under the ISC license. Their own `ATTRIBUTION.md` files and license files have the notices |
+| **The ported parts** | `crates/n64-rdp` also has code under the MIT license, `crates/n64-rsp` and `crates/n64-rsp-jit` code under the ISC license, and `crates/n64-cic-6105` code under the BSD-2-Clause license. Their own `ATTRIBUTION.md` files and license files have the notices |
+| **The libretro core** | the same: it is the app's core with forge's adapter, so it is MPL-2.0 with the ported parts' MIT, ISC and BSD-2-Clause code, and forge's copy of `libretro.h`'s types (MIT) |
 | **Other crates that it is built with** | under licenses that allow this, which `deny.toml` lists and `cargo deny check` checks. Among them is Cranelift (Apache-2.0 WITH LLVM-exception), which the RSP's recompiler uses |
