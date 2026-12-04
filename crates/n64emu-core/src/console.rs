@@ -790,6 +790,12 @@ impl Console {
         self.machine.bus.rcp.devices.now / crate::time::PROCESSOR
     }
 
+    /// **For developers:** the virtual address of the processor's next instruction, to see where a game waits. An address, and no value.
+    #[must_use]
+    pub fn processor_place(&self) -> u64 {
+        self.machine.processor.processor.pc()
+    }
+
     /// The game ended its boot, so it runs.
     #[must_use]
     pub fn boot_ended(&self) -> bool {

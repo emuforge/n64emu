@@ -20,6 +20,7 @@
 //! | `--gpu NAME` | the Vulkan device of the RDP, by its name or a part of it that only one device has. Without it, a device of the CPU type (llvmpipe) |
 //! | `--hashes` | prints the hashes of the memory, the sound, the state and the picture, with the picture's size, after each frame |
 //! | `--accesses N` | prints the first N accesses of the processor before the game ends its boot, to devices, the PIF and RDRAM's registers: the time, the address, the size, whether it is a write, and for RDRAM which chip the model chose (`chip 0`, `chip all`, `chip none`). For RDRAM's registers, also which register the model reaches (`register Delay`), and the MI's modes then (`modes repeat+upper`) |
+//! | `--accesses-after N` | the same for the first N accesses after the boot ended, printed at the end as `after_boot_access` lines, to see where a game waits. With `--accesses-memory`, also those to RDRAM itself |
 //! | `--accesses-memory` | the same list also has the accesses to RDRAM itself |
 //! | `--registers-without-chip zero\|hang` | what a read of an RDRAM chip's register gives that no chip answers. `zero` is the default, from what the pages make likelier |
 //! | `--late-writes own\|next` | where a write goes that an RDRAM chip takes late, as its Delay is still that after a reset: to the register at its address (`own`, the default), or to the next one (`next`) |
@@ -66,7 +67,7 @@
 //! words of IMEM and of DMEM below 40h, whose contents at the start are not known, that were read before anything wrote them. On the console,
 //! IMEM has the maker's own boot program (IPL2) then, which n64emu does not have.
 //!
-//! The last line is `result` with why it ended: `frames`, `seconds`, `error` and what it was, or `game`, `save` or `graphics` when it could not start.
+//! At the end, `processor_place` is the address of the processor's next instruction. The last line is `result` with why it ended: `frames`, `seconds`, `error` and what it was, or `game`, `save` or `graphics` when it could not start.
 
 use std::{
     io::Read,
@@ -91,6 +92,8 @@ struct Run {
     seconds: u64,
     hashes: bool,
     accesses: usize,
+    /// How many accesses after the boot `--accesses-after` prints.
+    accesses_after: usize,
     registers: bool,
     rsp_counts: bool,
     calls: bool,
@@ -133,7 +136,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers|program:rdram-steps-08|program:rdram-steps-04|program:rdram-steps-normal\n  --frames N  --seconds S  --gpu NAME  --hashes  --no-rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --trace FROM-TO\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers|program:rdram-steps-08|program:rdram-steps-04|program:rdram-steps-normal\n  --frames N  --seconds S  --gpu NAME  --hashes  --no-rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH\n  --accesses N  --accesses-after N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --trace FROM-TO\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -154,6 +157,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         seconds: 60,
         hashes: false,
         accesses: 0,
+        accesses_after: 0,
         registers: false,
         rsp_counts: false,
         calls: false,
@@ -294,6 +298,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
                 run.options.guesses.register_lines_hang = hang;
             }
             "--accesses" => run.accesses = number(&value(&mut at, argument)?)? as usize,
+            "--accesses-after" => run.accesses_after = number(&value(&mut at, argument)?)? as usize,
             "--unknown-cop0" => {
                 let given = value(&mut at, argument)?;
                 let (register, value) = given.split_once('=').ok_or("N=VALUE")?;
@@ -710,6 +715,9 @@ fn main() -> ExitCode {
                 print_accesses(&probe, run.accesses);
                 imem(&probe);
             }
+            if run.accesses_after > 0 {
+                console.probe(Some(Probe { room: run.accesses_after, memory: run.accesses_memory, ..Probe::default() }));
+            }
             if let Some(exceptions) = console.watch_exceptions(false) {
                 print_exceptions(&exceptions, &console.status_changes());
                 // And those after the boot, at the end
@@ -803,6 +811,16 @@ fn main() -> ExitCode {
             print_chips(&console);
         }
     }
+    if boot_ended
+        && run.accesses_after > 0
+        && let Some(probe) = console.probe(None)
+    {
+        let mut lines = String::new();
+        print_accesses_to(&probe, run.accesses_after, &mut lines);
+        for line in lines.lines() {
+            println!("after_boot_{line}");
+        }
+    }
     if boot_ended && let Some(exceptions) = console.watch_exceptions(false) {
         println!("after_boot");
         print_exceptions(&exceptions, &console.status_changes());
@@ -813,6 +831,7 @@ fn main() -> ExitCode {
         println!("memory_hash start {start:#x} bytes {} hash {:016x}", part.len(), hash(part));
     }
     println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
+    println!("processor_place {:#018x}", console.processor_place());
     for (name, ms, count) in console.rdp_pass_times() {
         println!("gpu_pass {name} {ms:.1} {count}");
     }
@@ -1212,6 +1231,14 @@ fn print_chips(console: &Console) {
 
 /// The accesses to devices and the PIF before the boot ended: never their values.
 fn print_accesses(probe: &Probe, count: usize) {
+    let mut lines = String::new();
+    print_accesses_to(&probe, count, &mut lines);
+    print!("{lines}");
+}
+
+/// The lines of [`print_accesses`], written to `lines`.
+fn print_accesses_to(probe: &Probe, count: usize, lines: &mut String) {
+    use std::fmt::Write as _;
     for access in probe.accesses.iter().take(count) {
         let kind = if access.write { "write" } else { "read" };
         let chip = match access.chip {
@@ -1228,7 +1255,8 @@ fn print_accesses(probe: &Probe, count: usize) {
             .collect();
         let modes =
             if modes.is_empty() { String::new() } else { format!(" modes {}", modes.join("+")) };
-        println!(
+        let _ = writeln!(
+            lines,
             "access cycle {} address {:#010x} bytes {} {kind}{chip}{register}{modes}",
             access.at, access.address, access.bytes
         );
