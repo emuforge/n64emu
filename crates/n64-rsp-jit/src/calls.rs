@@ -9,7 +9,8 @@ use crate::key;
 
 /// A store to DMEM follows at the address `a`, whose lines a mark has not copied ([`n64_rsp::Rsp::store_follows`]).
 pub const STORE: u32 = 0;
-/// The interpreter does the instruction `a`: one that calls no bus and is no branch, with the registers as they are in the state.
+/// The interpreter does the instruction `a` at the address `b`: one that calls no bus and is no branch, with the registers as they are in
+/// the state.
 pub const EXECUTE: u32 = 1;
 /// MFC0 from the RSP's own register `a`; gives its value.
 pub const READ: u32 = 2;
@@ -33,8 +34,8 @@ fn store(call: &mut Call<'_, Front, ()>, address: u64, _: u64) -> u64 {
     0
 }
 
-fn execute(call: &mut Call<'_, Front, ()>, word: u64, _: u64) -> u64 {
-    call.state.execute_alone(word as u32);
+fn execute(call: &mut Call<'_, Front, ()>, word: u64, pc: u64) -> u64 {
+    call.state.execute_alone_at(pc as u16, word as u32);
     0
 }
 

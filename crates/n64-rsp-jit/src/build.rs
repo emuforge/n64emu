@@ -120,6 +120,8 @@ pub(crate) struct Gen<'e, 'a> {
     merge: Variable,
     /// A vector register that two paths make.
     pub(crate) vmerge: Variable,
+    /// The address of the instruction that is being compiled.
+    pc: u16,
 }
 
 impl<'a> Gen<'_, 'a> {
@@ -393,8 +395,8 @@ impl<'a> Gen<'_, 'a> {
 
     /// The interpreter does this instruction, with the registers that it uses already written back; the caller knows what it changes.
     pub(crate) fn interpret_alone(&mut self, word: u32) {
-        let (word, zero) = (self.u64(u64::from(word)), self.u64(0));
-        self.e.call(calls::EXECUTE, word, zero, None);
+        let (word, pc) = (self.u64(u64::from(word)), self.u64(u64::from(self.pc)));
+        self.e.call(calls::EXECUTE, word, pc, None);
     }
 
     // Instructions
@@ -588,8 +590,10 @@ impl<'a> Gen<'_, 'a> {
 
     /// The instructions of a step that is no branch.
     fn step(&mut self, step: &Step) {
+        self.pc = step.pc;
         self.instruction(&step.first);
         if let Some(second) = &step.second {
+            self.pc = (step.pc + 4) & 0xfff;
             self.instruction(second);
         }
         self.c.unseen += step.unseen;
@@ -615,6 +619,7 @@ impl Ending<'_> {
 fn tail(g: &mut Gen<'_, '_>, end: &Ending<'_>, taken: bool, spent: u32, dynamic: Option<Value>) {
     let node = end.node;
     let slot = node.steps[node.steps.len() - 1];
+    g.pc = slot.pc;
     g.instruction(&slot.first);
     g.c.unseen += slot.unseen;
     g.flush();
@@ -723,6 +728,7 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
                 {
                     (taken, dynamic) = g.branch(&instruction, pc);
                 } else {
+                    g.pc = pc;
                     g.instruction(&instruction);
                 }
             }
@@ -794,7 +800,7 @@ pub fn unit(plan: &Plan, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Err
     let target = emit.builder().declare_var(I32);
     let merge = emit.builder().declare_var(I32);
     let vmerge = emit.builder().declare_var(I16X8);
-    let mut g = Gen { e: emit, c: Cache::default(), target, merge, vmerge };
+    let mut g = Gen { e: emit, c: Cache::default(), target, merge, vmerge, pc: 0 };
     for n in 0..plan.nodes.len() {
         node(&mut g, plan, &heads, n);
     }

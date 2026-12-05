@@ -203,6 +203,14 @@ impl Rsp {
         self.execute_word(op, word, at, &mut Nothing);
     }
 
+    /// The same, for an instruction at this address of IMEM: if it is the word there, what it is is found once, until IMEM changes there.
+    pub fn execute_alone_at(&mut self, pc: u16, word: u32) {
+        let fetched = self.fetch(pc & 0xffc);
+        let op = if fetched.word == word { fetched.op } else { decode(word).op };
+        let at = self.clock;
+        self.execute_word(op, word, at, &mut Nothing);
+    }
+
     /// For a recompiler: what the interpreter does after a step with a jump or branch back that was taken, for loops that wait. `limit` is
     /// as for [`Recompiler::run`]. The fields have to be as the interpreter's are at that point: the program counter in the delay slot,
     /// the time at the end of the step. It can move the time on, by rounds of the loop that are passed. It asks the console nothing, as
