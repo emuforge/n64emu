@@ -265,10 +265,33 @@ impl Cache {
         self.keep(imem);
     }
 
-    /// Takes what was found for this content of IMEM before, if it was kept. Whether it was.
+    /// Takes what was found for this content of IMEM before, if it was kept. Whether it was. **A content that differs from a kept one
+    /// only in a few words that change no table** (both before and after: no branch, nothing of the four kinds, and the same scalar
+    /// registers written, which is all that the tables look at) has the same tables, with those words decoded again; it takes that one's
+    /// place. Programs change such words between tasks (data in IMEM).
     fn find_kept(&mut self, imem: &Memory) -> bool {
-        let Some(at) = self.kept.0.iter().position(|found| found.imem[..] == imem[..]) else {
-            return false;
+        let at = match self.kept.0.iter().position(|found| found.imem[..] == imem[..]) {
+            Some(at) => at,
+            None => match self.kept.0.iter().position(|found| neutral_changes(found, imem)) {
+                Some(at) => {
+                    let found = &mut self.kept.0[at];
+                    for (index, (old, new)) in found
+                        .imem
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(imem.as_chunks::<4>().0)
+                        .enumerate()
+                    {
+                        if old != new {
+                            *old = *new;
+                            found.decoded[index] = decode(u32::from_be_bytes(*new));
+                        }
+                    }
+                    at
+                }
+                None => return false,
+            },
         };
         let found = self.kept.0.remove(at);
         *self.decoded = *found.decoded;
@@ -405,6 +428,40 @@ impl Cache {
         }
         quiet
     }
+}
+
+/// The most words in which IMEM can differ from a kept content that is taken with them decoded again.
+const FEW: usize = 8;
+
+/// Whether an instruction changes none of the tables but through the scalar registers that it writes: no branch, jump or BREAK, and none
+/// of the kinds of the tables.
+fn plain(instruction: &Instruction) -> bool {
+    !instruction.has(BRANCH)
+        && !is_seen(instruction)
+        && !is_halt(instruction)
+        && !is_dpc(instruction)
+        && !is_dma(instruction)
+}
+
+/// Whether IMEM differs from a kept content in a few words at most, and each of them is [`plain`] before and after, with the same
+/// [`scalar_writes`]: then all tables are the same.
+fn neutral_changes(found: &Found, imem: &Memory) -> bool {
+    let mut changes = 0;
+    for (index, (old, new)) in
+        found.imem.as_chunks::<4>().0.iter().zip(imem.as_chunks::<4>().0).enumerate()
+    {
+        if old != new {
+            changes += 1;
+            if changes > FEW {
+                return false;
+            }
+            let (before, after) = (&found.decoded[index], decode(u32::from_be_bytes(*new)));
+            if !plain(before) || !plain(&after) || scalar_writes(before) != scalar_writes(&after) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The scalar registers that an instruction may write: RT and RD for all but those that surely write none. More is fine.
@@ -549,5 +606,40 @@ mod tests {
         assert!(cache.jump_writes == fresh.jump_writes);
         assert!(cache.ahead == fresh.ahead);
         assert_eq!(cache.times_found(), 3);
+    }
+
+    /// The tables of two caches are the same.
+    fn same_tables(a: &Cache, b: &Cache) -> bool {
+        a.decoded == b.decoded
+            && a.quiet == b.quiet
+            && a.halt == b.halt
+            && a.dpc == b.dpc
+            && a.dma == b.dma
+            && a.jump == b.jump
+            && a.jump_writes == b.jump_writes
+            && a.ahead == b.ahead
+    }
+
+    #[test]
+    fn imem_that_differs_from_one_seen_before_in_a_few_words_has_what_is_found_for_it_anew() {
+        let a = imem(3);
+        // ADDIU r5, r0, n (no table looks at it but for r5), and ADDIU r6 (another register), and BREAK.
+        let words: [u32; 3] = [0x2405_0000, 0x2406_0000, 0x0000_000d];
+        for word in words {
+            for at in [0x100, 0xec0] {
+                let mut b = a;
+                b[at..at + 4].copy_from_slice(&0x2405_1234u32.to_be_bytes());
+                let mut c = b;
+                c[at..at + 4].copy_from_slice(&(word | 7).to_be_bytes());
+                let mut cache = Cache::default();
+                for imem in [&b, &a, &c] {
+                    cache.forget();
+                    cache.look_ahead(imem);
+                }
+                let mut fresh = Cache::default();
+                fresh.look_ahead(&c);
+                assert!(same_tables(&cache, &fresh), "{word:08x} at {at:x}");
+            }
+        }
     }
 }
