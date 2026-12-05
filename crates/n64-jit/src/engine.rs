@@ -19,7 +19,8 @@ use crate::jit::OnHost;
 /// never what comes out. Read from the command line of `n64emu-dev`, never from the environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
-    /// Cranelift's optimisations (`opt_level` "speed"). Off is `none`.
+    /// Cranelift's optimisations (`opt_level` "speed"). Off is `none`, the default: for the RSP the compiled code itself is a small part of
+    /// the time, and in Super Mario 64 (USA), 1200 frames, the run was as fast without them, with less time spent compiling.
     pub optimise: bool,
     /// Cranelift checks each function's IR before compiling it. Slow; on in tests.
     pub verify: bool,
@@ -29,7 +30,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { optimise: true, verify: cfg!(test), heap_bytes: 256 << 20 }
+        Self { optimise: false, verify: cfg!(test), heap_bytes: 256 << 20 }
     }
 }
 
