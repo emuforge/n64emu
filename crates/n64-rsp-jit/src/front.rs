@@ -120,14 +120,15 @@ impl Front {
             return None;
         }
         let mut family = self.family(state);
+        // Inside a node: also where the key was asked about before the node was made, which made it a place inside.
+        if self.families[family].inside.contains(&key) && !self.lockstep {
+            return None;
+        }
         // A key that was asked about: its code is all in the family's words, which IMEM has (`family` compared them all).
         if self.families[family].asked.contains(&key) {
             return Some(self.families[family].source.clone());
         }
         plan::node(&state.imem, key)?;
-        if self.families[family].inside.contains(&key) && !self.lockstep {
-            return None;
-        }
         let read = plan::unit(&state.imem, &[key]).read();
         if !same(&self.families[family].imem, &state.imem, &read) {
             family = self.found(&state.imem);
