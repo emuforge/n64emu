@@ -88,15 +88,10 @@ impl CodeCache {
 
     /// **All units made from this source,** the earliest first: a unit can be made of pieces, each with entries of its own.
     pub fn all<'a>(&'a self, source: &'a Source) -> impl Iterator<Item = UnitId> + 'a {
-        self.by_bucket
-            .get(&source.bucket())
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter({
-                let mut is_same = self.is_same(source);
-                move |&id| is_same(id)
-            })
+        self.by_bucket.get(&source.bucket()).into_iter().flatten().copied().filter({
+            let mut is_same = self.is_same(source);
+            move |&id| is_same(id)
+        })
     }
 
     /// Adds a unit, with the key of each of its entries in order (entry `n` is `keys[n]`).

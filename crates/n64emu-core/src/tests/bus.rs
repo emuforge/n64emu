@@ -222,6 +222,28 @@ fn a_line_that_is_repeated_repeats_only_its_last_8_bytes() {
     assert_eq!(console.memory()[0x1020], 0);
 }
 
+/// A line of the data cache is written back as one write of 16 bytes, whose whole words find their ninth bits at once. They are those
+/// that writes of 16 bits give, which find them byte by byte.
+#[test]
+fn a_line_that_is_written_back_gives_its_words_the_ninth_bits_of_their_bytes_1_and_3() {
+    let line = [0x0001_0000, 0x0000_0001, 0x0101_0101, 0xFFFE_FFFE];
+    let mut as_line = simple(Script::default());
+    as_line.bus.write_line(10, 0x1000, &line);
+    let mut as_halves = simple(Script::default());
+    for (place, &word) in (0x1000..).step_by(4).zip(&line) {
+        as_halves.bus.write(10, place, Size::Half, u64::from(word >> 16));
+        as_halves.bus.write(10, place + 2, Size::Half, u64::from(word & 0xFFFF));
+    }
+    assert_eq!(as_line.memory()[0x1000..0x1010], as_halves.memory()[0x1000..0x1010]);
+    let ninth = |console: &mut Console| {
+        console.bus.write(20, 0x0430_0000, Size::Word, 1 << 10);
+        (0..4).map(|word| console.bus.read(30, 0x1000 + word * 4, Size::Word).0).collect::<Vec<_>>()
+    };
+    let found = ninth(&mut as_line);
+    assert_eq!(found, [0xC, 0x3, 0xF, 0]);
+    assert_eq!(found, ninth(&mut as_halves));
+}
+
 #[test]
 fn the_ninth_bits_are_read_and_written_in_ebus_mode() {
     let (_, values) = run(&[

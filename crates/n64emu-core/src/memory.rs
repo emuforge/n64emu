@@ -308,7 +308,8 @@ impl<R: Rdp> Memory<R> {
     fn write_ninth(&mut self, first: u32, piece: &[u8]) {
         let end = first + piece.len() as u32;
         let words = first & !3..end.div_ceil(4) * 4;
-        if words.start == first && words.end == end && self.ninth_bits == crate::NinthBits::OddByte {
+        if words.start == first && words.end == end && self.ninth_bits == crate::NinthBits::OddByte
+        {
             // Whole words, the usual case: each one's 4 bits are bit 0 of its bytes 1 and 3, and `write` prepared these bytes already
             for (word, bytes) in (first..end).step_by(4).zip(piece.as_chunks::<4>().0) {
                 let bits = (bytes[1] & 1) * 0b1100 | (bytes[3] & 1) * 0b0011;
