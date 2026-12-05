@@ -54,6 +54,10 @@ pub struct CodeCache {
     /// Each unit's code again, densely, for the dispatcher, which needs only that at each entry.
     pub(crate) codes: Vec<Unit>,
     pub(crate) by_bucket: HashMap<u64, Vec<UnitId>, BuildKeyHasher>,
+    /// **For each unit, the earliest unit with an equal source** (itself if there is none). The pieces of one unit share a source, so
+    /// [`CodeCache::all`] and [`CodeCache::find`] compare the words once for each different source of a bucket, and not once for each
+    /// piece. Equal sources are equal to the same ones, so what is found is the same.
+    same: Vec<u32>,
 }
 
 impl CodeCache {
@@ -62,10 +66,24 @@ impl CodeCache {
     #[must_use]
     pub fn find(&self, source: &Source) -> Option<UnitId> {
         let ids = self.by_bucket.get(&source.bucket())?;
-        ids.iter()
-            .rev()
-            .copied()
-            .find(|id| self.units.get(id.0 as usize).is_some_and(|unit| unit.0 == *source))
+        let mut is_same = self.is_same(source);
+        ids.iter().rev().copied().find(|&id| is_same(id))
+    }
+
+    /// Whether a unit's source is this one, compared word by word once for each earliest unit of an equal source ([`CodeCache::same`]).
+    fn is_same<'a>(&'a self, source: &'a Source) -> impl FnMut(UnitId) -> bool + 'a {
+        let mut compared: Option<(u32, bool)> = None;
+        move |id| {
+            let Some(&same) = self.same.get(id.0 as usize) else { return false };
+            match compared {
+                Some((earlier, equal)) if earlier == same => equal,
+                _ => {
+                    let equal = self.units.get(same as usize).is_some_and(|unit| unit.0 == *source);
+                    compared = Some((same, equal));
+                    equal
+                }
+            }
+        }
     }
 
     /// **All units made from this source,** the earliest first: a unit can be made of pieces, each with entries of its own.
@@ -75,7 +93,10 @@ impl CodeCache {
             .into_iter()
             .flatten()
             .copied()
-            .filter(|id| self.units.get(id.0 as usize).is_some_and(|unit| unit.0 == *source))
+            .filter({
+                let mut is_same = self.is_same(source);
+                move |&id| is_same(id)
+            })
     }
 
     /// Adds a unit, with the key of each of its entries in order (entry `n` is `keys[n]`).
@@ -84,6 +105,8 @@ impl CodeCache {
     /// When there are already `u32::MAX` units, which a heap of any size that a host has cannot hold.
     pub fn add(&mut self, source: Source, unit: Unit, keys: Vec<u64>) -> UnitId {
         let id = UnitId(u32::try_from(self.units.len()).expect("too many units"));
+        let same = self.all(&source).next().map_or(id.0, |earliest| self.same[earliest.0 as usize]);
+        self.same.push(same);
         self.by_bucket.entry(source.bucket()).or_default().push(id);
         self.units.push((source, unit, keys));
         self.codes.push(unit);
