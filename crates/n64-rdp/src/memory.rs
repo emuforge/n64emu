@@ -129,15 +129,21 @@ impl PageSet {
             if bits == 0 && start.is_none() || bits == u64::MAX && start.is_some() {
                 continue;
             }
-            for bit in 0..64 {
-                let page = (i * 64 + bit) as u32;
-                match (bits >> bit & 1 != 0, start) {
-                    (true, None) => start = Some(page),
-                    (false, Some(first)) => {
+            // From one change between set and clear bits to the next.
+            let mut bit = 0;
+            while bit < 64 {
+                let rest = if start.is_none() { bits } else { !bits } >> bit;
+                if rest == 0 {
+                    break;
+                }
+                bit += rest.trailing_zeros();
+                let page = (i * 64) as u32 + bit;
+                match start {
+                    None => start = Some(page),
+                    Some(first) => {
                         out.push(first * PAGE..page * PAGE);
                         start = None;
                     }
-                    _ => {}
                 }
             }
         }
