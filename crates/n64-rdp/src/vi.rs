@@ -190,10 +190,16 @@ impl Frame {
 /// The VI's table for gamma: first for colors of 8 bits, and then for ones with 6 more bits, which dither sets.
 ///
 /// Each entry is twice a whole square root. The base has it as a table (`luts.hpp`), and all of its 16,640 entries are the same.
-fn gamma_table() -> Vec<u8> {
-    let plain = (0..256u32).map(|color| color << 6);
-    plain.chain(0..256 * 64).map(|value| (value.isqrt() * 2) as u8).collect()
-}
+static GAMMA_TABLE: [u8; 256 + 256 * 64] = {
+    let mut table = [0; 256 + 256 * 64];
+    let mut n = 0;
+    while n < table.len() {
+        let value = if n < 256 { (n as u32) << 6 } else { (n - 256) as u32 };
+        table[n] = (value.isqrt() * 2) as u8;
+        n += 1;
+    }
+    table
+};
 
 /// A shader of the VI, with the constants that it was compiled for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -379,7 +385,7 @@ impl Vi {
         };
 
         // The lines, and then the gamma table.
-        let table = gamma_table();
+        let table = &GAMMA_TABLE;
         let mut data = vec![0; ROWS * 32];
         for row in frame.area[1]..frame.area[1] + frame.area[3] {
             let mut line = frame.line;
@@ -390,7 +396,7 @@ impl Vi {
         }
         let start = data.len().next_multiple_of(renderer.gpu().alignment());
         data.resize(start, 0);
-        data.extend(&table);
+        data.extend(table);
         let lines = match &self.lines {
             Some(there) => there.clone(),
             None => self.lines.insert(renderer.gpu().buffer(data.len(), false)?).clone(),
