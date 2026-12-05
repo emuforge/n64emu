@@ -30,30 +30,33 @@ const STAGE_BITS: u32 = 17;
 /// The bits of the program counter.
 pub const PC_MASK: u64 = 0xfff;
 
-/// The vector registers of a stage as two numbers, or `None` if they are not of the kind that one step writes.
+/// The vector registers of a stage as two numbers, or `None` if they are not of the kind that one step writes. (Bits are counted
+/// without `count_ones`, which is slow on hosts without POPCNT.)
 #[inline]
 fn vector_code(mask: u32) -> Option<u64> {
-    match mask.count_ones() {
-        0 => return Some(0),
-        1 => return Some((u64::from(mask.trailing_zeros()) + 1) * 33),
-        2 => {
-            let first = mask.trailing_zeros();
-            let second = (mask & !(1 << first)).trailing_zeros();
-            return Some((u64::from(first) + 1) * 33 + u64::from(second) + 1);
-        }
-        // A group of eight, and one more at the most.
-        8 | 9 => {}
-        _ => return None,
+    if mask == 0 {
+        return Some(0);
     }
+    let rest = mask & (mask - 1);
+    if rest == 0 {
+        return Some((u64::from(mask.trailing_zeros()) + 1) * 33);
+    }
+    if rest & (rest - 1) == 0 {
+        let (first, second) = (mask.trailing_zeros(), rest.trailing_zeros());
+        return Some((u64::from(first) + 1) * 33 + u64::from(second) + 1);
+    }
+    // A group of eight, and one more at the most.
     for group in 0..4u32 {
         let all = 0xffu32 << (8 * group);
         if mask & all == all {
             let rest = mask & !all;
             let code = (33 + u64::from(group)) * 33;
-            return match rest.count_ones() {
-                0 => Some(code),
-                1 => Some(code + u64::from(rest.trailing_zeros()) + 1),
-                _ => None,
+            return if rest == 0 {
+                Some(code)
+            } else if rest & (rest - 1) == 0 {
+                Some(code + u64::from(rest.trailing_zeros()) + 1)
+            } else {
+                None
             };
         }
     }
@@ -87,10 +90,14 @@ static VECTOR_MASKS: [u32; 2048] = {
 /// The bits of a stage.
 #[inline]
 fn stage_code(stage: &Stage) -> Option<u64> {
-    let written = match stage.written.count_ones() {
-        0 => 0,
-        1 if stage.written & 1 == 0 => u64::from(stage.written.trailing_zeros()),
-        _ => return None,
+    let w = stage.written;
+    // None, or one register that is not 0.
+    let written = if w == 0 {
+        0
+    } else if w & (w - 1) == 0 && w != 1 {
+        u64::from(w.trailing_zeros())
+    } else {
+        return None;
     };
     Some(u64::from(stage.load) | written << 1 | vector_code(stage.vector_written)? << 6)
 }
