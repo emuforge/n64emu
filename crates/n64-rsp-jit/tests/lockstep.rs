@@ -296,6 +296,8 @@ fn few_registers(random: &mut Random) -> Vec<u32> {
                 9 => swc2(any >> 16 & 15, a, element, (any >> 20 & 7) as i32, 0),
                 10 if random.below(4) == 0 => bne(a + 1, 0, -(random.below(8) as i32)),
                 10 => j((4 * n as u32 + 4 * random.below(6)) & 0xffc),
+                // A register of zeros (VXOR with itself), for the cases of lanes that are 0.
+                _ if random.below(2) == 0 => vector(0x2c, a, b, b, 0),
                 _ => NOP,
             }
         })

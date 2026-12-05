@@ -26,7 +26,7 @@ use n64_jit::ir::{InstBuilder, IntCC, Type, Value};
 use n64_rsp::decode::Op;
 
 use crate::build::{
-    CARRY, COMPARE, GREATER, Gen, HIGH, I8X16, I16X8, I32, I32X4, LOW, MID, UNEQUAL,
+    CARRY, COMPARE, EXTENSION, GREATER, Gen, HIGH, I8X16, I16X8, I32, I32X4, LOW, MID, UNEQUAL,
 };
 
 /// How the products' halves are taken: with a sign, or without.
@@ -51,6 +51,12 @@ enum Out {
     ClampLow,
     ClampMid,
     ClampUnsigned,
+}
+
+/// A vector of all ones.
+fn self_ones(g: &mut Gen<'_, '_>) -> Value {
+    let constant = g.b().func.dfg.constants.insert(vec![0xffu8; 16].into());
+    g.b().ins().vconst(I16X8, constant)
 }
 
 impl Gen<'_, '_> {
@@ -265,6 +271,81 @@ impl Gen<'_, '_> {
         self.b().ins().snarrow(sums[0], sums[1])
     }
 
+    /// **VCH, VCL and VCR,** as `n64-rsp`'s `vch`, `vcl` and `vcr`, lane by lane in SIMD: the result, with the accumulator's low part and
+    /// the flags set.
+    fn clip(&mut self, op: Op, s: Value, t: Value) -> Value {
+        let zero = self.zero(I16X8);
+        let pick =
+            |g: &mut Self, mask: Value, yes: Value, no: Value| g.b().ins().bitselect(mask, yes, no);
+        let (low, less, greater) = if op == Op::Vcl {
+            let (opposite, unequal) = (self.uget(CARRY), self.uget(UNEQUAL));
+            let (extension, compare, old_greater) =
+                (self.uget(EXTENSION), self.uget(COMPARE), self.uget(GREATER));
+            let sum = self.b().ins().iadd(s, t);
+            let no_carry = self.b().ins().icmp(IntCC::UnsignedGreaterThanOrEqual, sum, s);
+            let is_zero = self.b().ins().icmp(IntCC::Equal, sum, zero);
+            let either = self.b().ins().bor(is_zero, no_carry);
+            let both = self.b().ins().band(is_zero, no_carry);
+            let less = pick(self, extension, either, both);
+            let only_opposite = self.b().ins().band_not(opposite, unequal);
+            let less = pick(self, only_opposite, less, compare);
+            let any = self.b().ins().bor(opposite, unequal);
+            let at_least = self.b().ins().icmp(IntCC::UnsignedGreaterThanOrEqual, s, t);
+            let greater = pick(self, any, old_greater, at_least);
+            let flipped = self.b().ins().bxor(t, opposite);
+            let negated = self.b().ins().isub(flipped, opposite);
+            let chosen = pick(self, opposite, less, greater);
+            let low = pick(self, chosen, negated, s);
+            for field in [CARRY, UNEQUAL, EXTENSION] {
+                self.uset(field, zero);
+            }
+            (low, less, greater)
+        } else {
+            let either_sign = self.b().ins().bxor(s, t);
+            let opposite = self.b().ins().icmp(IntCC::SignedLessThan, either_sign, zero);
+            let negative = self.b().ins().icmp(IntCC::SignedLessThan, t, zero);
+            if op == Op::Vch {
+                let flipped = self.b().ins().bxor(t, opposite);
+                let negated = self.b().ins().isub(flipped, opposite);
+                let difference = self.b().ins().isub(s, negated);
+                let at_most = self.b().ins().icmp(IntCC::SignedLessThanOrEqual, difference, zero);
+                let at_least =
+                    self.b().ins().icmp(IntCC::SignedGreaterThanOrEqual, difference, zero);
+                let less = pick(self, opposite, at_most, negative);
+                let greater = pick(self, opposite, negative, at_least);
+                let all = self_ones(self);
+                let ones = self.b().ins().icmp(IntCC::Equal, difference, all);
+                let extension = self.b().ins().band(ones, opposite);
+                let nonzero = self.b().ins().icmp(IntCC::NotEqual, difference, zero);
+                let unequal = self.b().ins().band_not(nonzero, extension);
+                let chosen = pick(self, opposite, less, greater);
+                let low = pick(self, chosen, negated, s);
+                self.uset(CARRY, opposite);
+                self.uset(UNEQUAL, unequal);
+                self.uset(EXTENSION, extension);
+                (low, less, greater)
+            } else {
+                // The sum is only used where the signs are opposite, where it cannot overflow.
+                let sum = self.b().ins().iadd(s, t);
+                let below = self.b().ins().icmp(IntCC::SignedLessThan, sum, zero);
+                let at_least = self.b().ins().icmp(IntCC::SignedGreaterThanOrEqual, s, t);
+                let less = pick(self, opposite, below, negative);
+                let greater = pick(self, opposite, negative, at_least);
+                let flipped = self.b().ins().bxor(t, opposite);
+                let chosen = pick(self, opposite, less, greater);
+                let low = pick(self, chosen, flipped, s);
+                for field in [CARRY, UNEQUAL, EXTENSION] {
+                    self.uset(field, zero);
+                }
+                (low, less, greater)
+            }
+        };
+        self.uset(LOW, low);
+        self.uset(COMPARE, less);
+        self.uset(GREATER, greater);
+        low
+    }
+
     /// **A calculation of the vector unit as SIMD,** or `false` if it has none here.
     pub(crate) fn vector(&mut self, op: Op, word: u32) -> bool {
         use Accumulate::{Add, Set};
@@ -301,6 +382,10 @@ impl Gen<'_, '_> {
                 | Op::Veq
                 | Op::Vne
                 | Op::Vge
+                | Op::Vabs
+                | Op::Vch
+                | Op::Vcl
+                | Op::Vcr
         );
         if !native {
             return false;
@@ -374,6 +459,18 @@ impl Gen<'_, '_> {
                 self.uset(HIGH, high);
                 self.b().ins().snarrow(sums[0], sums[1])
             }
+            Op::Vabs => {
+                let zero = self.zero(I16X8);
+                let negative = self.b().ins().icmp(IntCC::SignedLessThan, s, zero);
+                let nonzero = self.b().ins().icmp(IntCC::NotEqual, s, zero);
+                let kept = self.b().ins().band(t, nonzero);
+                let flipped = self.b().ins().bxor(kept, negative);
+                // Less -1 where negative: wrapping into the accumulator, and clamped in the result.
+                let low = self.b().ins().isub(flipped, negative);
+                self.uset(LOW, low);
+                self.b().ins().ssub_sat(flipped, negative)
+            }
+            Op::Vch | Op::Vcl | Op::Vcr => self.clip(op, s, t),
             Op::Vadd => self.add_with_carry(s, t, false),
             Op::Vsub => self.add_with_carry(s, t, true),
             Op::Vaddc => {

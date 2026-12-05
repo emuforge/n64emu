@@ -71,6 +71,7 @@ pub(crate) const UNEQUAL: usize = 3;
 pub(crate) const CARRY: usize = 4;
 pub(crate) const GREATER: usize = 5;
 pub(crate) const COMPARE: usize = 6;
+pub(crate) const EXTENSION: usize = 7;
 
 /// Where those fields are in the state.
 const UNIT_OFFSETS: [usize; 8] = {
