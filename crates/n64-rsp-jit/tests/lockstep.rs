@@ -92,8 +92,14 @@ fn program(random: &mut Random, seen: u32) -> Vec<u32> {
 
 /// An RSP with a random program and registers that has just started, at time 10.
 fn start(random: &mut Random, seen: u32) -> (Rsp, Console) {
+    let program = program(random, seen);
+    start_with(random, &program)
+}
+
+/// The same, with this program.
+fn start_with(random: &mut Random, program: &[u32]) -> (Rsp, Console) {
     let (mut rsp, mut console) = (Rsp::new(), Console::default());
-    load(&mut rsp, &mut console, 0, &program(random, seen));
+    load(&mut rsp, &mut console, 0, program);
     for byte in rsp.dmem.iter_mut() {
         *byte = random.next() as u8;
     }
@@ -226,6 +232,52 @@ fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces(
         compiled += reported(&fast, "compiled_cycles");
     }
     assert!(compiled > 50_000, "only {compiled} cycles ran in compiled code");
+}
+
+/// A program of mostly loads and stores of the vector unit, with any base register, offset and element, between moves of a lane, a few
+/// calculations, changes of the base registers and short loops.
+fn transfers(random: &mut Random) -> Vec<u32> {
+    (0..1024)
+        .map(|n| {
+            let any = random.next();
+            let (rs, vt, element) = (any & 31, any >> 5 & 31, any >> 10 & 15);
+            let offset = (any >> 14 & 0x7f) as i32 - 64;
+            match random.below(16) {
+                0..=5 => lwc2(any >> 21 & 15, vt, element, offset, rs),
+                6..=9 => swc2(any >> 21 & 15, vt, element, offset, rs),
+                10 => addiu(rs, rs, offset),
+                11 => move2(any >> 21 & 6, rs, vt, element),
+                12 => vector(
+                    [0x33, 0x32, 0x36, 0x10][random.below(4) as usize],
+                    rs,
+                    vt,
+                    any >> 21 & 31,
+                    element,
+                ),
+                13 if random.below(4) == 0 => bne(rs, 0, -(random.below(8) as i32)),
+                14 => j((4 * n as u32 + 4 * random.below(6)) & 0xffc),
+                _ => NOP,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn loads_and_stores_of_the_vector_unit_at_any_address_leave_the_state_as_the_interpreter_does() {
+    let mut random = Random::new(13);
+    let mut compared = 0;
+    for _ in 0..40 {
+        let program = transfers(&mut random);
+        let (mut rsp, mut console) = start_with(&mut random, &program);
+        rsp.set_recompiler(Some(recompiler(Check::Lockstep)));
+        let mut at = 10;
+        for _ in 0..random.below(8) + 1 {
+            at += u64::from(random.below(400));
+            rsp.run_to(at, &mut console);
+        }
+        compared += reported(&rsp, "compared");
+    }
+    assert!(compared > 5_000, "only {compared} nodes were compared");
 }
 
 #[test]
