@@ -356,6 +356,10 @@ head -c 4096 SIGNED.z64 > SIGNED-4k.z64              # only the boot code, for s
 3. Press reset. Our boot code starts with the game's seed (s5 is 1, s6 91h).
 4. `sc64deployer dump 0x03000000 0x200 FILE`, then `0x02000000 0x800000` and `0x02800000 0x800000`; then `sc64deployer reset`.
 
+It ran on 2026-12-04 with Donkey Kong 64 (USA) as the game: s5 was 1 and s6 91h, and the pair of words at 2FE1C0h, which the game checks
+right after its boot, held its boot code's ROM 750h to 757h, with untouched RAM around it. The entry dump below then found all of it
+([the story](how-it-was-made.md#what-a-6105s-boot-leaves-2026-12-04)).
+
 **The entry dump** ([`tools/console/entry-dump/`](../tools/console/entry-dump/)) is a game of our own, behind a real game's header and
 boot code, so the console runs its whole real boot, the maker's IPL2 and the game's boot code with its RSP program, and then jumps to us.
 `entry.S` saves the processor's registers (also COP0, the FPU and the TLB) and the RCP's, ends the boot, and copies RDRAM twice and DMEM (by

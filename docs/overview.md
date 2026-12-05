@@ -63,7 +63,9 @@ It has no base but for the three ported parts, so most of it is ours. Some of wh
 - **Measurements on a console.** Two small programs of ours ran on a console, through a flashcart with USB. They confirmed the floating
   point unit's default NaN and seven of its rules and corrected one, and gave the time of RDRAM's reads, the time of DMAs, the byte lanes of
   the bus and the ninth bits of RDRAM. n64emu was changed to fit them, and the pages say where it still does not
-  ([how](how-it-was-made.md#measurements-on-a-console)).
+  ([how](how-it-was-made.md#measurements-on-a-console)). Two more measured **what the 6105's boot leaves**, for the games with that chip:
+  one of them is a boot code of ours, signed for the 6105 by brute force on a GPU in four and a half hours, that dumped RAM right after a
+  reset of Donkey Kong 64 ([how](how-it-was-made.md#what-a-6105s-boot-leaves-2026-12-04)).
 - **The security chip and the save chip are found from what the game does,** with no list of games
   ([the PIF](hw/controllers-and-pif.md#how-n64emu-finds-the-chip), [cartridges](hw/cartridges.md#what-a-game-saves-to)).
 - **It does nothing until something could tell.** Parts catch up in one go, and loops that wait are passed with the same result. In three

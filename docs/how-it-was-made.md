@@ -16,6 +16,7 @@ and measurements, none of it would have been possible.
 | **which sources can be used,** and what happens when that is not clear. For example, which pages of n64brew.dev may be used, and which parts of them | read the documents, and wrote facts down in their own words with the page of each. They stopped and asked where the rules did not settle something |
 | to save the pages of n64brew.dev from a browser, as a site's tools are not used for it | worked only from the saved pages |
 | that games with the 6105 chip start with our own replacement of what their boot code does | found what that boot code leaves, from outside, by comparing with the other chips |
+| to measure what a 6105's boot leaves on their own console, rather than learn it from other emulators | wrote a boot code of our own and signed it for the 6105 by brute force on the person's GPU, wrote a second program to run behind a game's own boot code, drove the flashcart over USB, and read the dumps |
 | that recompilers may ship, on Cranelift, when they are exact and faster, and then are the only way for players | built the framework and the RSP's recompiler, and took out the processor's when it was not faster |
 | to switch the console on and off for our measurement programs | wrote the programs, sent them to the console, and decoded their results |
 | which games are there. They are the person's own. They stay where they are, and are only read | ran them without a window, counted what happened, and looked at some pictures |
@@ -143,6 +144,29 @@ Two programs ran on 2026-12-01, and settled about 20 guesses in an hour. The per
 
 **Where n64emu still does not fit, the page says so:** when Count goes up after a write, when AI_LENGTH reads 0, and one time of a miss.
 
+### What a 6105's boot leaves, 2026-12-04
+
+**Right after its boot, Donkey Kong 64 (USA) checks a pair of words at RDRAM 2FE1C0h,** which the developer program showed, and which
+our start never wrote. Nothing allowed said what is there. The person chose to measure it on
+their console. Two more programs of ours did it ([how](development.md#the-reset-dump-and-the-entry-dump)):
+
+- **The reset dump, a boot code of our own, signed for the 6105 by brute force.** To see what the game's boot left, a program has to run
+  right after a reset, before anything clears RAM, and libdragon's boot code clears all of it. So our program is a boot code itself. But
+  after a reset the console starts only a boot code whose checksum fits the chip that the game started it with, the 6105, and a boot code
+  signed for another chip was refused. ipl3hasher-new tried values for the boot code's last two words on the person's Intel Arc, about
+  2·10¹⁰ a second, and found ones that fit in **4 hours 33 minutes**. The rest of the boot code is ours, word for word. Then the run:
+  Donkey Kong 64 was started on the console, our signed 4 KiB was written over its boot code on the cart while it ran, and the reset button
+  was pressed. Our program started with the 6105's seed and copied all of RDRAM to the cart. **The pair of words at 2FE1C0h held 8 bytes of
+  the game's own boot code** (its ROM 750h to 757h), and the RAM around them was untouched: so the game's boot code puts them there.
+- **The entry dump, behind the game's own boot code,** showed everything else that the boot leaves. It runs as the game, behind Donkey Kong
+  64's real first 4 KiB, so the console runs its whole real boot and then jumps to us. It fills RDRAM with a pattern, waits for the reset,
+  and dumps again: whatever lost the pattern was written by the boot. That found 24 such pairs from 2FB1F0h, written by the RSP's DMA, and
+  the rest that [the PIF's page](hw/controllers-and-pif.md#what-a-6105s-boot-leaves) lists.
+
+**Our start for a 6105 does that now,** and takes every byte of boot code that it writes from the game's own ROM. Neither program reads
+IMEM, the PIF's ROM or PIF RAM, and their dumps hold the game's RAM and boot code, so they stay on the person's machine. The signer has no
+license and the check code's tool is GPL, so both are run from outside the repository and are no part of it.
+
 ## Joining the parts, and the first picture
 
 **The developer program came with the first picture,** and it prints only counts, times, addresses, sizes and hashes, never a value that a
@@ -165,7 +189,8 @@ and seeing how far the boot code goes. **n64emu does not have that program, and 
 So the person decided that **these games begin with our own start:** n64emu does itself what their boot code would leave. It was found from
 the other chips' boot code, which runs in n64emu: a game runs twice to its entry, once with its own boot code and once with our start, and
 the developer program prints only **where** the two differ. A guess for each value was then tried, and stayed when the difference went
-away. Games of three other chips were compared this way. What only the 6105 does is a named guess.
+away. Games of three other chips were compared this way. What only the 6105 does was a named guess, until it was
+[measured on a console](#what-a-6105s-boot-leaves-2026-12-04).
 ([The PIF](hw/controllers-and-pif.md#our-own-start) has the details.)
 
 ## Speed
@@ -263,7 +288,7 @@ has a way in which somebody could find out:
 
 | Question | How someone could find out |
 |---|---|
-| What the 6105's boot code leaves | from clean sources only. The boot code's results can be compared from outside, as for the other chips, once a way to run it is allowed |
+| What the 6105's boot code leaves in seven registers, from its checksum of the first megabyte, and how that checksum is made | a clean source for the checksum. The rest of what it leaves [was measured](#what-a-6105s-boot-leaves-2026-12-04) |
 | How the RCP chooses between the processor, the RSP's DMA, the RDP and the VI when they all want RDRAM | a program on a console that times one of them while the others run |
 | How long the RDP takes for anything | RDP-Timing-Tests, or a program of ours, on a console |
 | The serial bus's rate, and how long the PIF takes | a program that times reads of the controllers on a console |
