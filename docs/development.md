@@ -334,7 +334,9 @@ person. What was learnt:
   boots the SD card's menu again.
 
 **The reset dump** ([`tools/console/reset-dump/`](../tools/console/reset-dump/)) is a boot code of our own, run after a reset, so it sees
-what the game and the reset left. `dump.S` saves the registers, ends the boot and copies RDRAM twice, before and after the data cache is
+what the game and the reset left. **It is a debugging tool for any game:** play to the moment that matters, press reset, and the
+computer gets all of RAM and the registers as the game left them, with nothing on the console changed or wired. Only the boot code
+of a game's own chip is started after a reset, so a game with another chip needs a signature for it (the 6102 is most games). `dump.S` saves the registers, ends the boot and copies RDRAM twice, before and after the data cache is
 written back, to SDRAM 02000000h and 02800000h, with its saved words at 03000100h and a marker at 03000000h (`STRT`, `DMP1`, `DONE`).
 
 **Signing it by brute force.** A boot code runs only if its checksum is the one that the chip expects: for the 6105, seed 91h and checksum
