@@ -27,7 +27,7 @@ gamma, is not used: `src/vi.rs` makes the same entries with a formula.
 the upscaled copy of RDRAM in step with the exact one, are n64emu's own.
 
 **Not ported:** its Vulkan backend (from Granite) and its other utilities, its import of the host's memory, its tool that records commands,
-the VI's cropping and scaling of the result for a screen, and its noise.
+the VI's cropping and scaling of the result for a screen, its noise, and the setting of its `Quirks`: they are as its defaults are (`src/batch.rs`).
 
 **n64emu's own:** `src/lib.rs`, `src/rdp.rs` and `src/memory.rs` (the interface, and how RDRAM is shared with the GPU), `src/compile.rs`,
 `src/share.rs`, `src/shaders.rs`, `src/vulkan.rs`, `shaders/upscale_sync.comp`, `shaders/vi_pixels.h`, `shaders/build.sh`, the noise function in

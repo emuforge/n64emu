@@ -22,6 +22,8 @@
 // Ported for n64emu from paraLLEl-RDP's rdp_device.cpp, rdp_renderer.cpp and rdp_data_structures.hpp (388d70f). Changed: it is Rust, the
 // registers are kept as the last command of each kind, each structure is made as 32-bit words, nothing depends on time, a load
 // is checked against all that is drawn before it, and nothing here is upscaled (`renderer.rs` draws a batch a second time for that).
+// Its `Quirks` cannot be set: they are as its defaults are, so texture rectangles are shaded at the native resolution when upscaled,
+// and the level of detail is upscaled.
 
 //! How commands become batches: what the shaders get for each primitive and each load into TMEM. No Vulkan is in here.
 
@@ -50,6 +52,11 @@ const DO_OFFSET: u32 = 1 << 1;
 const SKIP_XFRAC: u32 = 1 << 2;
 const FIELD: u32 = 1 << 3;
 const KEEP_ODD: u32 = 1 << 4;
+/// Shaded at the native resolution when upscaled: each native pixel's colour fills all of its upscaled ones. The base's
+/// quirk `native_resolution_tex_rect`, on as its `Quirks` are by default, gives this to every texture rectangle: games
+/// draw them as one texel to each pixel, and upscaled, the bilinear filter at their edges reads texels that were not
+/// loaded for them, which shows as dark seams where rectangles meet. At the native resolution it changes nothing.
+const NATIVE_UPSCALED: u32 = 1 << 5;
 const FILL_COPY: u32 = 1 << 7;
 
 /// Bits of the static state.
@@ -973,6 +980,7 @@ pub(crate) fn take(
                 Edges { x: [xh, xl, xl], dx: [0; 3], yh, ym: yl, yl, flags: FLIP, tile: 0 };
             if command != 0x36 {
                 edges.tile = bits(first, 24, 3);
+                edges.flags |= NATIVE_UPSCALED;
                 if cycle == 2 {
                     edges.flags |= SKIP_XFRAC;
                 }
@@ -1230,6 +1238,40 @@ mod tests {
         assert_eq!(all(0x2FF0..0x3000), [0xFF0..0x1000]);
         assert_eq!(all(5..5), []);
         assert_eq!(all(8..0x9000), [8..0x1000, 0..8], "everything, once");
+    }
+
+    #[test]
+    fn texture_rectangles_and_only_they_are_shaded_at_the_native_resolution_when_upscaled() {
+        // Each command, with a rectangle or a triangle from (16, 16) to (32, 32).
+        let mut triangle = [0; 12];
+        triangle[..4].copy_from_slice(&[
+            0x80 << 32 | 0x40_0040,
+            0x80 << 48,
+            0x40 << 48,
+            0x40 << 48,
+        ]);
+        let rectangle = [0x0008_0080 << 32 | 0x0004_0040, 0x0400_0400];
+        let commands: [(u64, &[u64]); 5] = [
+            (0x24, &rectangle),
+            (0x25, &rectangle),
+            (0x36, &rectangle[..1]),
+            (0x08, &triangle[..4]),
+            (0x0A, &triangle),
+        ];
+        for (command, words) in commands {
+            let mut words = words.to_vec();
+            words[0] |= command << 56;
+            let (mut registers, mut batch, mut overlaps) =
+                (Registers::default(), Batch::default(), Overlaps::default());
+            take(&words, &mut registers, &mut batch, &mut overlaps, 0x80_0000);
+            assert_eq!(batch.primitives(), 1, "{command:#x} draws");
+            let flags = batch.triangles[7] >> 16 & 0xFF;
+            assert_eq!(
+                flags & NATIVE_UPSCALED != 0,
+                matches!(command, 0x24 | 0x25),
+                "{command:#x}: {flags:#x}"
+            );
+        }
     }
 
     /// Numbers that are the same each time (SplitMix64).
