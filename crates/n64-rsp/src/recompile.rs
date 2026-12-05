@@ -104,7 +104,7 @@ impl core::fmt::Debug for Slot {
 }
 
 /// A console for instructions that call none of it.
-struct Nothing;
+pub(crate) struct Nothing;
 
 impl Bus for Nothing {
     fn dma_time(&mut self, _: u64, _: u32, _: usize, _: bool) -> u32 {

@@ -77,7 +77,12 @@ impl Rsp {
         'run: loop {
             while !self.status.halted && self.clock <= at && self.clock < self.dma.due {
                 let pc = self.scalar.pc;
-                if !self.scalar.delay && pc & 3 == 0 && self.recompiler.is_some() {
+                // Compiled code never runs a step that calls the console, so it is not asked then.
+                if !self.scalar.delay
+                    && pc & 3 == 0
+                    && self.recompiler.is_some()
+                    && !self.step_calls(&mut crate::recompile::Nothing)
+                {
                     let ran = self.run_compiled(at);
                     // The check for loops that wait after a branch that compiled code took, with the console.
                     if core::mem::take(&mut self.wait.deferred) {
