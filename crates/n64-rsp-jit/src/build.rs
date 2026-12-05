@@ -118,6 +118,8 @@ pub(crate) struct Gen<'e, 'a> {
     target: Variable,
     /// A value of 32 bits that two paths make.
     merge: Variable,
+    /// A vector register that two paths make.
+    pub(crate) vmerge: Variable,
 }
 
 impl<'a> Gen<'_, 'a> {
@@ -224,6 +226,33 @@ impl<'a> Gen<'_, 'a> {
         self.c.unit_dirty = 0;
     }
 
+    /// Writes back one scalar register if it changed. Its value stays.
+    pub(crate) fn flush_scalar(&mut self, n: u32) {
+        let n = n & 31;
+        if self.c.scalar_dirty & 1 << n != 0
+            && let Some(value) = self.c.scalar[n as usize]
+        {
+            self.e.store_state(scalar_offset(n), value);
+        }
+        self.c.scalar_dirty &= !(1 << n);
+    }
+
+    /// Writes back one vector register if it changed. Its value stays.
+    pub(crate) fn flush_vector(&mut self, n: u32) {
+        let n = n & 31;
+        if self.c.vector_dirty & 1 << n != 0
+            && let Some(value) = self.c.vector[n as usize]
+        {
+            self.e.store_state(vector_offset(n), value);
+        }
+        self.c.vector_dirty &= !(1 << n);
+    }
+
+    /// A vector register as the state has it now, after a call that wrote it.
+    pub(crate) fn vreload(&mut self, n: u32) -> Value {
+        self.e.load_state(I16X8, vector_offset(n))
+    }
+
     /// Writes back all that changed and holds nothing, before a call that can read and write any register.
     fn forget(&mut self) {
         self.flush();
@@ -253,7 +282,7 @@ impl<'a> Gen<'_, 'a> {
     // DMEM
 
     /// The index of an address in DMEM, for a region.
-    fn index(&mut self, address: Value) -> Value {
+    pub(crate) fn index(&mut self, address: Value) -> Value {
         self.b().ins().uextend(I64, address)
     }
 
@@ -298,7 +327,7 @@ impl<'a> Gen<'_, 'a> {
     }
 
     /// Tells a mark of a store at this address, if its lines were not copied yet (`Rsp::will_store`).
-    fn will_store(&mut self, address: Value) {
+    pub(crate) fn will_store(&mut self, address: Value) {
         let b = self.b();
         let start = b.ins().band_imm(address, 0xff0);
         let first = b.ins().ushr_imm(start, 6);
@@ -359,6 +388,11 @@ impl<'a> Gen<'_, 'a> {
     /// The interpreter does this instruction: all that changed is written back first, and nothing is held after it.
     fn interpret(&mut self, word: u32) {
         self.forget();
+        self.interpret_alone(word);
+    }
+
+    /// The interpreter does this instruction, with the registers that it uses already written back; the caller knows what it changes.
+    pub(crate) fn interpret_alone(&mut self, word: u32) {
         let (word, zero) = (self.u64(u64::from(word)), self.u64(0));
         self.e.call(calls::EXECUTE, word, zero, None);
     }
@@ -492,7 +526,7 @@ impl<'a> Gen<'_, 'a> {
                 }
             }
             op => {
-                if !self.vector(op, word) {
+                if !self.vector(op, word) && !self.transfer(op, word) {
                     self.interpret(word);
                 }
             }
@@ -759,7 +793,8 @@ pub fn unit(plan: &Plan, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Err
     }
     let target = emit.builder().declare_var(I32);
     let merge = emit.builder().declare_var(I32);
-    let mut g = Gen { e: emit, c: Cache::default(), target, merge };
+    let vmerge = emit.builder().declare_var(I16X8);
+    let mut g = Gen { e: emit, c: Cache::default(), target, merge, vmerge };
     for n in 0..plan.nodes.len() {
         node(&mut g, plan, &heads, n);
     }

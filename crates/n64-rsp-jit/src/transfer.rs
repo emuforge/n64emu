@@ -1,0 +1,175 @@
+// What each load and store of the vector unit does here is that of the RSP of ares
+// (https://github.com/ares-emulator/ares), commit 1875ec6ec4942e162b1ac84ed482dc8d960ed69f:
+// ares/n64/rsp/interpreter-vpu.cpp, as n64-rsp ports it, written again as Cranelift's IR.
+//
+// Copyright (c) 2004-2025 ares team, Near et al
+//
+// Permission to use, copy, modify, and/or distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//
+// What emuforge changed is under MPL-2.0 (COPYING): how the code is made, kept and run is our own.
+//! **The vector unit's common loads and stores in compiled code,** with the same results as `n64-rsp`'s `transfer` (the interpreter's,
+//! which is the reference). Where the address is a multiple of the size, DMEM is read or written at once, and the element field (known
+//! when compiling) picks the register's bytes with one shuffle. Elsewhere the interpreter does the instruction
+//! ([`crate::calls::EXECUTE`]). The lockstep tests compare both ways with the interpreter.
+
+use n64_jit::ir::types::I64X2;
+use n64_jit::ir::{InstBuilder, Value};
+use n64_rsp::decode::Op;
+
+use crate::build::{DMEM, Gen, I8, I8X16, I16, I16X8, I32, I32X4, I64};
+
+/// The size of an instruction's access in bytes as a power of two (its offset counts in units of it), and whether it stores.
+fn kind(op: Op) -> Option<(u32, bool)> {
+    Some(match op {
+        Op::Lbv => (0, false),
+        Op::Lsv => (1, false),
+        Op::Llv => (2, false),
+        Op::Ldv | Op::Lpv | Op::Luv => (3, false),
+        Op::Lqv | Op::Lrv => (4, false),
+        Op::Sbv => (0, true),
+        Op::Ssv => (1, true),
+        Op::Slv => (2, true),
+        Op::Sdv => (3, true),
+        Op::Sqv | Op::Srv => (4, true),
+        _ => return None,
+    })
+}
+
+impl Gen<'_, '_> {
+    /// **A load or store of the vector unit,** if it is one that is compiled: `false` for the others, which the caller leaves to the
+    /// interpreter.
+    pub(crate) fn transfer(&mut self, op: Op, word: u32) -> bool {
+        let Some((shift, store)) = kind(op) else { return false };
+        let e = word >> 7 & 15;
+        // LPV and LUV take bytes around the address when the element is not 0.
+        if matches!(op, Op::Lpv | Op::Luv) && e != 0 {
+            return false;
+        }
+        let (rs, rt) = (word >> 21 & 31, word >> 16 & 31);
+        // Seven bits with their sign, in units of the size.
+        let offset = ((word << 25).cast_signed() >> 25) << shift;
+        let s = self.get(rs);
+        let address = self.b().ins().iadd_imm(s, i64::from(offset));
+        if store {
+            self.will_store(address);
+        }
+        // Held from before the two ways, so that it is there after them.
+        let old = self.vget(rt);
+        // The interpreter's way reads these from the state.
+        self.flush_scalar(rs);
+        self.flush_vector(rt);
+        let size = 1u32 << shift;
+        let (fast, slow, join) =
+            (self.b().create_block(), self.b().create_block(), self.b().create_block());
+        if size == 1 {
+            self.b().ins().jump(fast, &[]);
+        } else {
+            let low = self.b().ins().band_imm(address, i64::from(size - 1));
+            self.b().ins().brif(low, slow, &[], fast, &[]);
+        }
+        let merge = self.vmerge;
+
+        self.b().switch_to_block(fast);
+        if store {
+            self.store_aligned(op, old, address, size, e);
+        } else {
+            let value = self.load_aligned(op, old, address, size, e);
+            self.b().def_var(merge, value);
+        }
+        self.b().ins().jump(join, &[]);
+
+        self.b().switch_to_block(slow);
+        self.interpret_alone(word);
+        if !store {
+            let value = self.vreload(rt);
+            self.b().def_var(merge, value);
+        }
+        self.b().ins().jump(join, &[]);
+
+        self.b().switch_to_block(join);
+        if !store {
+            let value = self.b().use_var(merge);
+            self.vset(rt, value);
+        }
+        true
+    }
+
+    /// The register after a load from an address that is a multiple of the size.
+    fn load_aligned(&mut self, op: Op, old: Value, address: Value, size: u32, e: u32) -> Value {
+        let index = self.index(address);
+        match op {
+            // Nothing before an address that is a multiple of 16.
+            Op::Lrv => old,
+            Op::Lpv | Op::Luv => {
+                let bytes = self.e.load_region(DMEM, I64, index);
+                let vector = self.b().ins().scalar_to_vector(I64X2, bytes);
+                let vector = self.cast(I8X16, vector);
+                let lanes = self.b().ins().uwiden_low(vector);
+                let shift = if op == Op::Lpv { 8 } else { 7 };
+                self.b().ins().ishl_imm(lanes, shift)
+            }
+            _ => {
+                let loaded = match size {
+                    16 => self.e.load_region(DMEM, I8X16, index),
+                    _ => {
+                        let (ty, vector) = match size {
+                            // Cranelift has no vector from a byte: it is in a lane of 32 bits.
+                            1 => (I8, I32X4),
+                            2 => (I16, I16X8),
+                            4 => (I32, I32X4),
+                            _ => (I64, I64X2),
+                        };
+                        let mut value = self.e.load_region(DMEM, ty, index);
+                        if ty == I8 {
+                            value = self.b().ins().uextend(I32, value);
+                        }
+                        self.b().ins().scalar_to_vector(vector, value)
+                    }
+                };
+                // Byte q of the host's lanes is byte q ^ 1 in memory order; bytes e to e + size (up to 16) come from DMEM.
+                let end = (e + size).min(16);
+                let mask = core::array::from_fn(|q| {
+                    let p = q as u32 ^ 1;
+                    if (e..end).contains(&p) { (16 + p - e) as u8 } else { q as u8 }
+                });
+                self.shuffle(old, loaded, mask, I16X8)
+            }
+        }
+    }
+
+    /// Stores to an address that is a multiple of the size: `size` bytes of the register in memory order from byte `e` on, which wraps
+    /// after byte 15.
+    fn store_aligned(&mut self, op: Op, value: Value, address: Value, size: u32, e: u32) {
+        // Nothing before an address that is a multiple of 16.
+        if op == Op::Srv {
+            return;
+        }
+        let mask = core::array::from_fn(|n| ((e + n as u32) & 15 ^ 1) as u8);
+        let bytes = self.shuffle(value, value, mask, I8X16);
+        let index = self.index(address);
+        let value = match size {
+            16 => bytes,
+            _ => {
+                let vector = match size {
+                    1 | 4 => I32X4,
+                    2 => I16X8,
+                    _ => I64X2,
+                };
+                let lanes = self.cast(vector, bytes);
+                let value = self.b().ins().extractlane(lanes, 0);
+                if size == 1 { self.b().ins().ireduce(I8, value) } else { value }
+            }
+        };
+        self.e.store_region(DMEM, index, value);
+    }
+}

@@ -61,7 +61,7 @@ impl Gen<'_, '_> {
     }
 
     /// The same bits as another vector type.
-    fn cast(&mut self, ty: Type, value: Value) -> Value {
+    pub(crate) fn cast(&mut self, ty: Type, value: Value) -> Value {
         if self.b().func.dfg.value_type(value) == ty {
             value
         } else {
@@ -70,7 +70,7 @@ impl Gen<'_, '_> {
     }
 
     /// Bytes from two vectors (0 to 15 from the first, 16 to 31 from the second).
-    fn shuffle(&mut self, a: Value, b: Value, bytes: [u8; 16], ty: Type) -> Value {
+    pub(crate) fn shuffle(&mut self, a: Value, b: Value, bytes: [u8; 16], ty: Type) -> Value {
         let a = self.cast(I8X16, a);
         let b = self.cast(I8X16, b);
         let mask = self.b().func.dfg.immediates.push(bytes.to_vec().into());
