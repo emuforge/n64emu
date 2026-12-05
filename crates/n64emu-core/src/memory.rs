@@ -308,6 +308,14 @@ impl<R: Rdp> Memory<R> {
     fn write_ninth(&mut self, first: u32, piece: &[u8]) {
         let end = first + piece.len() as u32;
         let words = first & !3..end.div_ceil(4) * 4;
+        if words.start == first && words.end == end && self.ninth_bits == crate::NinthBits::OddByte {
+            // Whole words, the usual case: each one's 4 bits are bit 0 of its bytes 1 and 3, and `write` prepared these bytes already
+            for (word, bytes) in (first..end).step_by(4).zip(piece.as_chunks::<4>().0) {
+                let bits = (bytes[1] & 1) * 0b1100 | (bytes[3] & 1) * 0b0011;
+                self.change_ninth(word, bits, 0xF);
+            }
+            return;
+        }
         self.prepare(&words, true);
         let lane = |place: u32| piece.get(place.wrapping_sub(first) as usize).copied();
         for word in words.step_by(4) {
@@ -325,14 +333,20 @@ impl<R: Rdp> Memory<R> {
                     bits |= (bit.unwrap_or(0) & 1) << shift;
                 }
             }
-            // Only a change is written, so that the RDP's memory of them is not marked for nothing
             if mask != 0 {
-                let old = self.rdp.ninth(word);
-                if old & mask != bits {
-                    self.counts.ninth_writes += 1;
-                    self.rdp.set_ninth(word, (old & !mask | bits) & 0xF);
-                }
+                self.change_ninth(word, bits, mask);
             }
+        }
+    }
+
+    /// Changes the ninth bits of a word in `mask` to `bits`. Only a change is written, so that the RDP's memory of them is not marked
+    /// for nothing.
+    #[inline]
+    fn change_ninth(&mut self, word: u32, bits: u8, mask: u8) {
+        let old = self.rdp.ninth(word);
+        if old & mask != bits {
+            self.counts.ninth_writes += 1;
+            self.rdp.set_ninth(word, (old & !mask | bits) & 0xF);
         }
     }
 

@@ -1053,6 +1053,13 @@ impl<P: Parts> Bus<P> {
             // Only the last 8 bytes are kept, as the MIPS Interface page says
             let pattern = u64::from(line[2]) << 32 | u64::from(line[3]);
             bytes = self.repeat(address, pattern);
+        } else if !self.rcp.devices.mi.ebus {
+            // One write of the 16 bytes, which is the same as two of 8: nothing happens between them
+            let mut bytes = [0; 16];
+            for (to, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(line) {
+                *to = word.to_be_bytes();
+            }
+            self.rcp.write_memory(address, &bytes);
         } else {
             let pairs = [(line[0], line[1]), (line[2], line[3])];
             for ((first, second), place) in pairs.into_iter().zip([0, 8]) {
