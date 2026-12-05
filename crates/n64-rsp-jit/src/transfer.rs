@@ -22,11 +22,15 @@
 //! when compiling) picks the register's bytes with one shuffle. Elsewhere the interpreter does the instruction
 //! ([`crate::calls::EXECUTE`]). The lockstep tests compare both ways with the interpreter.
 
+use std::mem::offset_of;
+
 use n64_jit::ir::types::I64X2;
 use n64_jit::ir::{InstBuilder, Value};
+use n64_rsp::Rsp;
 use n64_rsp::decode::Op;
+use n64_rsp::vector::Vector;
 
-use crate::build::{DMEM, Gen, I8, I8X16, I16, I16X8, I32, I32X4, I64};
+use crate::build::{DMEM, Gen, I8, I8X16, I16, I16X8, I32, I32X4, I64, LOW};
 
 /// The size of an instruction's access in bytes as a power of two (its offset counts in units of it), and whether it stores.
 fn kind(op: Op) -> Option<(u32, bool)> {
@@ -173,3 +177,59 @@ impl Gen<'_, '_> {
         self.e.store_region(DMEM, index, value);
     }
 }
+
+impl Gen<'_, '_> {
+    /// **Moves of one lane:** MFC2 and MTC2 at an even byte (a whole lane), VMOV and VRCPH (VRSQH), as `n64-rsp`'s `move2`, `vmov` and
+    /// `divide_high` do them. `false` for the others.
+    pub(crate) fn lane_move(&mut self, op: Op, word: u32) -> bool {
+        let (rt, rd, vd) = (word >> 16 & 31, word >> 11 & 31, word >> 6 & 31);
+        match op {
+            Op::Mfc2 | Op::Mtc2 => {
+                let byte = word >> 7 & 15;
+                if byte & 1 != 0 {
+                    return false;
+                }
+                let lane = (byte / 2) as u8;
+                if op == Op::Mfc2 {
+                    let vs = self.vget(rd);
+                    let value = self.b().ins().extractlane(vs, lane);
+                    let value = self.b().ins().sextend(I32, value);
+                    self.set(rt, value);
+                } else {
+                    let t = self.get(rt);
+                    let value = self.b().ins().ireduce(I16, t);
+                    let vs = self.vget(rd);
+                    let vs = self.b().ins().insertlane(vs, value, lane);
+                    self.vset(rd, vs);
+                }
+            }
+            Op::Vmov | Op::Vrcph => {
+                // VS's field is the lane of VD.
+                let lane = (rd & 7) as u8;
+                let element = word >> 21 & 15;
+                let t = self.vget(rt);
+                let selected = self.select(t, element);
+                self.uset(LOW, selected);
+                let value = if op == Op::Vmov {
+                    self.b().ins().extractlane(selected, lane)
+                } else {
+                    let input = self.b().ins().extractlane(t, (element & 7) as u8);
+                    self.e.store_state(DIVIDE_IN, input);
+                    let one = self.b().ins().iconst(I8, 1);
+                    self.e.store_state(DIVIDE_DOUBLE, one);
+                    self.e.load_state(I16, DIVIDE_OUT)
+                };
+                let d = self.vget(vd);
+                let d = self.b().ins().insertlane(d, value, lane);
+                self.vset(vd, d);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Where the division's fields are in the state.
+const DIVIDE_IN: usize = offset_of!(Rsp, vector) + offset_of!(Vector, divide_in);
+const DIVIDE_OUT: usize = offset_of!(Rsp, vector) + offset_of!(Vector, divide_out);
+const DIVIDE_DOUBLE: usize = offset_of!(Rsp, vector) + offset_of!(Vector, divide_double);

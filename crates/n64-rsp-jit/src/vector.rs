@@ -79,7 +79,7 @@ impl Gen<'_, '_> {
     }
 
     /// The lanes that an element field selects (`Lanes::select`).
-    fn select(&mut self, value: Value, element: u32) -> Value {
+    pub(crate) fn select(&mut self, value: Value, element: u32) -> Value {
         let lanes: [u8; 8] = match element & 15 {
             0 | 1 => return value,
             2 => [0, 0, 2, 2, 4, 4, 6, 6],

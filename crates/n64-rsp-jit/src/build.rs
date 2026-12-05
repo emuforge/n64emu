@@ -526,7 +526,7 @@ impl<'a> Gen<'_, 'a> {
                 }
             }
             op => {
-                if !self.vector(op, word) && !self.transfer(op, word) {
+                if !self.vector(op, word) && !self.transfer(op, word) && !self.lane_move(op, word) {
                     self.interpret(word);
                 }
             }
