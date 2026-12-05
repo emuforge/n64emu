@@ -146,15 +146,29 @@ say where they are from. They are not used.
 
 ## What a game saves to
 
-The console does not know this, as the chips are simply there. A file has only the ROM. **n64emu has no list of games.** It looks at
-what the game does, and the player can always choose.
+The console does not know this, as the chips are simply there. A file has only the ROM. **For commercial games, n64emu has a list of what
+they save to;** for the others it looks at what the game does. A developer can always choose (`n64emu-dev --save`): the app does not show
+the setting.
 
 ### Who decides
 
 1. **The player's choice** wins, and is kept with the save.
 2. Then it is what a homebrew game declares.
-3. Then it is what was found before, and kept with the save.
-4. Otherwise it is found out while the game runs. **This only adds chips, and never takes one away.**
+3. **Then it is the list** ([below](#the-list)).
+4. Then it is what was found before, and kept with the save.
+5. Otherwise it is found out while the game runs. **This only adds chips, and never takes one away.**
+
+### The list
+
+[`crates/n64-cart/data/save-types.tsv`](../../crates/n64-cart/data/save-types.tsv) says what 111 commercial games save to: EEPROM of 4K or
+16K, SRAM or FlashRAM. It is keyed by the first three letters of the game code in the header (3Bh to 3Dh), so that each region of a game gets
+the same. **It comes from the public list "N64 save methods" by Aaron Wilcott** (2014, updated 2020), which credits Elitendo for much of it.
+The owner gave it on 2026-12-04. `tools/save-types/headers.py` reads the game codes of the owner's No-Intro files (only their headers), and
+`match.py` matches the list's names to theirs; nine were matched by hand, and the first Japanese Pokémon Stadium (CPS), which No-Intro names
+like the later one, has the list's "Pocket Monsters Stadium (JPN)". The list's own text is not in this repository.
+
+**Why it is needed:** a game that asks what is on the joybus before it used it learns only what n64emu answers, and found out as below, an
+EEPROM answers as one of 4K until a block above 63 is used. A game with one of 16K can take that for a missing chip.
 
 `setup` puts these together when the console is turned on. **Its result is an input, like the buttons,** so a movie or a
 test has to fix it.

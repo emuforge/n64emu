@@ -542,6 +542,59 @@ const fn spread_current(current: u32) -> u32 {
         | (current >> 5 & 1) << 23
 }
 
+/// **What the 6105's boot code leaves at the game's entry, as a console showed it** (`tools/console/entry-dump`, run on 2026-12-04 on the
+/// owner's NTSC console with the Expansion Pak, after a power-on and after a reset, with Donkey Kong 64's boot code). Every word that it wrote
+/// to RDRAM was found by filling RDRAM with a pattern before the reset. **What is copied comes from the game's own ROM, and nothing is
+/// built in.** Registers that depend on the checksum of the game's first megabyte (a1, a2, t2, t4, t6, t8 and t9) stay as they are, and HI
+/// and LO are not set: their values are not known without the boot code's checksum.
+fn after_6105(
+    rom: &[u8],
+    registers: &mut [u64; 32],
+    dmem: &mut [u8; 4096],
+    words: &mut Vec<(u32, u32)>,
+) {
+    // RDRAM 4h to 337h: the boot code's bytes from 554h to 887h of the ROM (300h to 318h are then the flags, which the caller writes)
+    for at in (4..0x338).step_by(4) {
+        words.push((at, rom_word(rom, at as usize + 0x550)));
+    }
+    // 24 pairs of words from 2FB1F0h, FF0h apart: the boot code's bytes from 738h to 7F7h, 8 at a time (the RSP's DMA wrote them)
+    for pair in 0..24 {
+        let (at, from) = (0x2F_B1F0 + pair * 0xFF0, 0x738 + pair as usize * 8);
+        words.push((at, rom_word(rom, from)));
+        words.push((at + 4, rom_word(rom, from + 4)));
+    }
+    // DMEM has A4002000h in every word
+    for word in dmem.as_chunks_mut::<4>().0 {
+        *word = 0xA400_2000_u32.to_be_bytes();
+    }
+    let sign = |word: u32| i64::from(word as i32) as u64;
+    for (number, value) in [
+        (1, sign(0xA460_0000)),
+        (2, 0),
+        (3, 0),
+        (4, 0),
+        // a3: the first half of the header's check code, at 10h
+        (7, sign(rom_word(rom, 0x10))),
+        (8, sign(0xA400_2000)),
+        // t1: the game's entry (80000400h in the measurement)
+        (9, sign(rom_word(rom, 8))),
+        (11, sign(0xB000_0000)),
+        (13, 0x20),
+        (15, sign(0xA000_02FF)),
+        (16, 0x400),
+        (17, sign(0xA3F0_8000)),
+        (18, 0x78_0000),
+        (22, sign(0xA000_0200)),
+        (27, 1),
+        (28, 8),
+        (29, sign(0xA400_1FF0)),
+        (30, sign(0xA400_1F90)),
+        (31, sign(0xA400_2000)),
+    ] {
+        registers[number] = value;
+    }
+}
+
 /// Our own start, for this chip, region and memory. `rom` is the game's data. `reset` is after the NMI.
 #[must_use]
 pub fn own_start(
@@ -553,8 +606,8 @@ pub fn own_start(
     unknown: &Unknown,
 ) -> OwnStart {
     // **Each value below was a guess that was tried against the boot code of the 6102, 6103 and 6106 in n64emu, by names and hashes only**
-    // (docs/hw/controllers-and-pif.md, "Our own start"). Where it rests on more than that, the comment says so. For the 6105, all of it but
-    // the seed and the place of the memory's size is the 6102's, which is a guess.
+    // (docs/hw/controllers-and-pif.md, "Our own start"). Where it rests on more than that, the comment says so. For the 6105, what a console's
+    // boot leaves is added on top (`after_6105`, measured), and the rest is the 6102's.
     let mut begin = begin(cic, region, reset, rom, unknown);
     // The registers stay as at the boot code's start: sp, s3 to s7 and Status were the same at the entry. DMEM has zeros from 40h on
     begin.dmem[0x40..].fill(0);
@@ -566,27 +619,43 @@ pub fn own_start(
     // boot code leaves it set with 8 MiB and clear with 4 MiB, as it turns refresh on at another time
     let chips = (1 << (memory >> 21).min(16)) - 1;
     let refresh = 0x6_3634 | chips << 19 | u32::from(large) << 16;
+    let mut registers = begin.registers;
+    let mut dmem = begin.dmem;
+    let mut words = Vec::new();
+    if cic == Cic::C6105 {
+        // **Measured on a console** for the 6105 (tools/console/entry-dump): what the real boot leaves at the game's entry
+        after_6105(rom, &mut registers, &mut dmem, &mut words);
+    }
+    // The TV type, s3, the cartridge's address through KSEG1 (Memory map), the reset, and s7. 31Ch is not written
+    words.extend([
+        (0x300, begin.registers[20] as u32),
+        (0x304, begin.registers[19] as u32),
+        (0x308, 0xB000_0000),
+        (0x30C, begin.registers[21] as u32),
+        (0x314, begin.registers[23] as u32),
+        // n64brew's RDRAM page: the boot code keeps the memory's size at 318h, and the 6105's also at 3F0h (measured: after a power-on
+        // only; after a reset, it copies 3F0h to 318h, which is the same here, as our start wrote 3F0h before)
+        (0x318, memory),
+    ]);
+    if cic == Cic::C6105 {
+        // Measured: the chip's number, 6105
+        words.push((0x310, 6105));
+        if !reset {
+            words.push((0x3F0, memory));
+        }
+    }
     OwnStart {
         entry,
         copy_from: 0x1000,
         copy_to,
         copy_length: 0x10_0000,
-        registers: begin.registers,
+        registers,
         cop0: begin.cop0,
-        dmem: begin.dmem,
+        dmem,
         imem: begin.imem,
         pi: begin.pi,
         pif_ram: begin.pif_ram,
-        words: vec![
-            // The TV type, s3, the cartridge's address through KSEG1 (Memory map), the reset, and s7. 310h and 31Ch are not written
-            (0x300, begin.registers[20] as u32),
-            (0x304, begin.registers[19] as u32),
-            (0x308, 0xB000_0000),
-            (0x30C, begin.registers[21] as u32),
-            (0x314, begin.registers[23] as u32),
-            // n64brew's RDRAM page: the 6105's boot code keeps the memory's size at 3F0h, and the others at 318h
-            (if cic == Cic::C6105 { 0x3F0 } else { 0x318 }, memory),
-        ],
+        words,
         rdram: Rdram {
             // n64brew's RDRAM page, steps 5b and 6a
             delay: 0x2838_1808,

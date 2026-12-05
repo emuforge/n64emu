@@ -14,8 +14,8 @@ build = "build.rs"
 workspace = true
 
 [dependencies]
-forge-app = { git = "https://github.com/emuforge/forge", rev = "3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "4a04991be029018ead0fa836b299a27f3cc986e5" }
 # The whole lab of a stepped console.
-forge-sweep = { git = "https://github.com/emuforge/forge", rev = "3af44a19d0e9f79a5c3cc09176e9b1f9855e1f19" }
+forge-sweep = { git = "https://github.com/emuforge/forge", rev = "4a04991be029018ead0fa836b299a27f3cc986e5" }
 n64-cart.workspace = true
 n64emu-core = { path = "../../crates/n64emu-core" }

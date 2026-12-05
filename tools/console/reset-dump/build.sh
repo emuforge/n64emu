@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Builds the reset dump (dump.S) into a ROM whose boot code it is, with tools that need no N64 toolchain: clang and
+# ld.lld (LLVM 19) for MIPS III, big-endian, and python3.
+#
+#   tools/console/reset-dump/build.sh      writes target/console/reset-dump-unsigned.z64
+#
+# The ROM is 1 MiB: 80371240h, the name N64EMU RESET DUMP at 20h, and our boot code at 40h. It is **not signed:** the
+# console runs it only once its last two words (FF8h and FFCh) make the checksum of the chip that started the console,
+# and no tool for that is in this repository (docs/development.md says how it was done).
+#
+# Exit status: 0 built, 4 a tool is missing, 1 anything else.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+out=${N64_MEASURE_OUT:-$root/target/console}
+clang=${CLANG:-clang-19}
+lld=${LD_LLD:-ld.lld-19}
+objcopy=${LLVM_OBJCOPY:-llvm-objcopy-19}
+
+for tool in "$clang" "$lld" "$objcopy" python3; do
+  command -v "$tool" >/dev/null || { echo "build: missing tool: $tool (clang, lld and llvm 19, and python3)" >&2; exit 4; }
+done
+mkdir -p "$out"
+"$clang" --target=mips-unknown-none-elf -march=mips3 -mabi=32 -EB -mno-abicalls -fno-pic -G0 -c "$here/dump.S" -o "$out/reset-dump.o"
+"$lld" -EB -T "$here/ipl3.ld" --no-check-sections "$out/reset-dump.o" -o "$out/reset-dump.elf"
+"$objcopy" -O binary "$out/reset-dump.elf" "$out/reset-dump.bin"
+python3 - "$out/reset-dump.bin" "$out/reset-dump-unsigned.z64" <<'PY'
+import sys
+code = open(sys.argv[1], "rb").read()
+# The boot code ends before the saved words at E00h and the two words that signing changes
+assert len(code) <= 0xE00 - 0x40, f"the boot code is {len(code):#x} bytes"
+rom = bytearray(1 << 20)
+rom[0:4] = bytes.fromhex("80371240")
+rom[0x20:0x34] = b"N64EMU RESET DUMP   "
+rom[0x40 : 0x40 + len(code)] = code
+open(sys.argv[2], "wb").write(rom)
+PY
+echo "build: $out/reset-dump-unsigned.z64"

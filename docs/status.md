@@ -8,7 +8,11 @@ guess. **What games do is in [the compatibility database](https://emuforge.org/e
 ## Starting games
 
 - **Games with the 6105 chip begin with [our own start](hw/controllers-and-pif.md#our-own-start),** as their boot code needs the console's own
-  program in the RSP's memory: n64emu does what a boot code leaves, by what the 6102's leaves, with three named guesses for the 6105.
+  program in the RSP's memory. **What it leaves was measured on a console** ([what a 6105's boot leaves](hw/controllers-and-pif.md#what-a-6105s-boot-leaves)),
+  and taken from each game's own ROM. Not set yet: the RSP's semaphore and PC, HI and LO, and seven registers that hold what is left of the boot
+  code's checksum. **Open:** a game with the 6105 stops for good in its opening scenes, right after it read one word of its boot code (ROM
+  A5Ch) from the cartridge 13 times; what it compares that word with is not known yet.
+- **What commercial games save to comes from a public list** ([the list](hw/cartridges.md#the-list)), by game code.
 - **The 6105's challenge is answered** by `n64-cic-6105`, a port of X-Scale's algorithm, as an owner decided (2026-12-03). Two parts of it are
   guesses, as no document gives them: the bytes go to the chip from 30h on, and each byte's high nibble before its low one.
   One game that checks the answer goes on with this order, and with neither the other order nor none ([the PIF](hw/controllers-and-pif.md#the-security-chip)). That the answer is there at once is a guess too.

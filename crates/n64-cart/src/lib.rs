@@ -25,7 +25,7 @@ use forge_state::{StateIo, Stateful};
 use flash::Flash;
 pub use flash::FlashChip;
 pub use rom::{Homebrew, Order, Rom, RomError};
-pub use save::{Chip, EepromFound, EepromSetup, Parallel, SaveKind, Setup, setup};
+pub use save::{Chip, EepromFound, EepromSetup, Parallel, SaveKind, Setup, listed, setup};
 
 /// Where saves are on the bus, and where ROM starts (n64brew, `Memory_map` and `Parallel_Interface`).
 const SAVES: u32 = 0x0800_0000;

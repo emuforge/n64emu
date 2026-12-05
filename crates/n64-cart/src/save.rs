@@ -132,7 +132,7 @@ pub struct Setup {
 #[must_use]
 pub fn setup(cart: &Cart, eeprom: EepromFound) -> Setup {
     let declared = || cart.rom().homebrew().and_then(|h| h.save);
-    if let Some(kind) = cart.choice().or_else(declared) {
+    if let Some(kind) = cart.choice().or_else(declared).or_else(|| listed(cart.rom())) {
         return match kind {
             SaveKind::Nothing => {
                 Setup { parallel: Parallel::Nothing, eeprom: EepromSetup::Nothing }
@@ -163,4 +163,25 @@ pub fn setup(cart: &Cart, eeprom: EepromFound) -> Setup {
             EepromSetup::Auto
         },
     }
+}
+
+/// The list of what cartridges save to (`data/save-types.tsv`, with its source).
+const LISTED: &str = include_str!("../data/save-types.tsv");
+
+/// **What a commercial cartridge saves to, from a public list,** by the first three letters of its game code, or `None` when it is not
+/// in the list. The player's choice and a homebrew game's own header come first.
+#[must_use]
+pub fn listed(rom: &crate::Rom) -> Option<SaveKind> {
+    let code = rom.data().get(0x3B..0x3E)?;
+    LISTED.lines().filter(|line| !line.starts_with('#')).find_map(|line| {
+        let (game, kind) = line.split_once('\t')?;
+        (game.as_bytes() == code).then_some(())?;
+        match kind {
+            "eeprom4k" => Some(SaveKind::Eeprom4k),
+            "eeprom16k" => Some(SaveKind::Eeprom16k),
+            "sram" => Some(SaveKind::Sram),
+            "flash" => Some(SaveKind::Flash),
+            _ => None,
+        }
+    })
 }

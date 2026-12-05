@@ -51,7 +51,8 @@ and it could not be there without them. Thank you:
   game's boot code finds at its start.
 - **Themaister,** for paraLLEl-RDP, and **Near, Giovanni Bajo, invertego** and the other authors of ares, for its RSP, and **X-Scale,** for the 6105's answer, as above.
 - **The makers of SummerCart64,** whose flashcart and its documentation let our own measurement programs run on a console and send their
-  results back.
+  results back. That is how what a 6105's boot leaves was measured.
+- **Aaron Wilcott, and Elitendo,** for their public list of what each game saves to, which tells n64emu which chip a commercial game has.
 
 If somebody is missing or something is wrong, please say so: that comes first.
 

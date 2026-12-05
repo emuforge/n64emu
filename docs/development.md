@@ -103,6 +103,8 @@ the core's own test programs, and `-` reads the game from standard input. The op
 | `--registers`, `--accesses N`, `--exceptions`, `--chips`, `--unknown-*`, and the options for RDRAM's guesses | finding what a boot code needs, by addresses, times and hashes only |
 | `--compare`, `--compare-frames`, `--own-start-wait`, `--own-start-try` | [comparing two starts](#comparing-two-starts) |
 | `--isviewer` | IS-Viewer 64, for our test programs only, never for games |
+| `--state FILE`, `--save-state FRAME:PATH` | start from a savestate (an app slot's `.state` file, or one that `--save-state` wrote), and write the core's state after a frame: to get to a hang in seconds |
+| `--rcp-status` | at the end, the status bits of the RSP, the RDP and the MI, which show whether a task is stuck; never game data |
 
 ### Comparing two starts
 
@@ -305,6 +307,77 @@ a time limit:
 | 8 | One SD and one LD on VI_X_SCALE and VI_Y_SCALE | 64-bit accesses to RCP registers are not described |
 
 The screen shows the record 16 lines at a time, and the next 16 every four seconds.
+
+### The reset dump and the entry dump
+
+Two programs of ours measured what a 6105's boot leaves, on the owner's NTSC console with the Expansion Pak, on 2026-12-04. What they found
+is in [`hw/controllers-and-pif.md`](hw/controllers-and-pif.md#what-a-6105s-boot-leaves), and it is what our start does for 6105 games. Both
+copy RDRAM to the SummerCart64's SDRAM with the PI's DMA, so the processor never reads RDRAM, and **neither reads IMEM, the PIF's ROM or PIF
+RAM**: IMEM holds the maker's IPL2 during a boot. They write only the PIF RAM command byte that ends the boot. **Their results hold the game's
+RAM and boot code: they stay on the owner's machine, and are never committed.**
+
+**Working the SummerCart64.** Everything goes through `sc64deployer` (v2.20.2) over USB; only the console's power and reset buttons need a
+person. What was learnt:
+
+- `sc64deployer upload --direct FILE` puts a file at the start of the cart's SDRAM and boots it with the console's own boot, which checks the
+  boot code (`--direct` skips the cart's bootloader). **It writes only the file's length,** so a 4 KiB file changes only the boot code and
+  leaves a game behind it as it was (checked with `sc64deployer dump` against the game's file). It also sets the save type (`-t`).
+- **The chip's seed:** without `--cic-seed`, the deployer compares the boot code with the chips' known checksums and sets the seed of the one
+  that fits; a boot code that fits none gets the 6102's. So it also tells whether a signature is right: our signed reset dump got 91h, the
+  6105's, which our program read back from s6. `sc64deployer info` shows `CIC seed: Auto` in both cases: that line is the bootloader's
+  setting, and `--direct` does not use it.
+- **After a reset, the console keeps the seed of the power-on.** A boot code signed for another chip is refused then: the cart shows the last
+  PI read at `10000FFCh` and its CIC in "Command wait".
+- Our programs unlock the cart's registers (KEY at `1FFF0010h`: 0, `5F554E4Ch`, `4F434B5Fh`), turn on writes to its ROM space with
+  CONFIG_SET (`'C'`, config 1), and copy to PI `10000000h` and on, which is SDRAM 0 and on (its docs 01, 02 and 04). `sc64deployer dump ADDRESS
+  LENGTH FILE` reads SDRAM back, 16 MiB in under a second. `sc64deployer reset` puts the cart's settings back as after power-up, so that it
+  boots the SD card's menu again.
+
+**The reset dump** ([`tools/console/reset-dump/`](../tools/console/reset-dump/)) is a boot code of our own, run after a reset, so it sees
+what the game and the reset left. `dump.S` saves the registers, ends the boot and copies RDRAM twice, before and after the data cache is
+written back, to SDRAM 02000000h and 02800000h, with its saved words at 03000100h and a marker at 03000000h (`STRT`, `DMP1`, `DONE`).
+
+**Signing it by brute force.** A boot code runs only if its checksum is the one that the chip expects: for the 6105, seed 91h and checksum
+8618A45BC2D3 (n64brew's PIF-NUS table). `build.sh` leaves the boot code's last two words, FF8h and FFCh, free.
+[ipl3hasher-new](https://github.com/Polprzewodnikowy/ipl3hasher-new) (commit `c3e90848`) tried values for those two words on a GPU until
+the checksum matched, and wrote them in: 4 h 33 min on one Intel Arc, about 2·10¹⁰ tries a second. **It has no license, so it is run from
+outside this repository and is never part of it.** Signing changes only those 8 bytes; nothing of the maker's is in the ROM, and none of the
+maker's code was read or run to make it. n64emu cannot check a signature, as it does not calculate the checksum (no allowed source says how);
+the deployer and the console did.
+
+```
+tools/console/reset-dump/build.sh                    # target/console/reset-dump-unsigned.z64
+ipl3hasher-new -c 6105 -s COPY_OF_THE_ROM            # signs it in place (hours on a GPU)
+head -c 4096 SIGNED.z64 > SIGNED-4k.z64              # only the boot code, for step 2
+```
+
+1. Console off: `sc64deployer upload --direct -t SAVE GAME.z64`, with the game's own save type.
+2. Power on. While the game runs: `sc64deployer upload --direct -t SAVE SIGNED-4k.z64`.
+3. Press reset. Our boot code starts with the game's seed (s5 is 1, s6 91h).
+4. `sc64deployer dump 0x03000000 0x200 FILE`, then `0x02000000 0x800000` and `0x02800000 0x800000`; then `sc64deployer reset`.
+
+**The entry dump** ([`tools/console/entry-dump/`](../tools/console/entry-dump/)) is a game of our own, behind a real game's header and
+boot code, so the console runs its whole real boot, the maker's IPL2 and the game's boot code with its RSP program, and then jumps to us.
+`entry.S` saves the processor's registers (also COP0, the FPU and the TLB) and the RCP's, ends the boot, and copies RDRAM twice and DMEM (by
+the RSP's DMA). After a power-on (s5 is 0), it then fills RDRAM, all but its own megabyte, with `C0000000h` + each word's address, and waits
+for the reset; after the reset it dumps again, elsewhere. **What no longer has the pattern was written by the boot.** No signing is needed, as
+the boot code is the game's own; but the header's check code at 10h has to fit our megabyte, or the boot code stops.
+
+**The check code.** n64brew's ROM_Header page says that the boot code checks a 64-bit check code of ROM 1000h to 100FFFh, and points to
+rasky's chksum64 for the algorithm, which knows only the 6101 and 6102. Its README points to `n64crc` (Parasyte, GPL-2.0 or later), from
+n64dev.org's `n64crc.html`, which knows the 6105. It reads the image, and writes the 8 bytes at 10h. **Like the signer, it is run from outside
+this repository and is never part of it,** and it was read in full before it was run. It was right: the console started our program.
+
+```
+tools/console/entry-dump/build.sh GAME.z64           # target/console/entry-dump-nocheck.z64, private
+cp target/console/entry-dump-nocheck.z64 IMAGE.z64
+n64crc IMAGE.z64                                     # 6105, "Bad, fixed" twice
+```
+
+1. `sc64deployer upload --direct IMAGE.z64`. The deployer finds the 6105's seed from the game's boot code.
+2. Power on. When the marker at SDRAM 03000000h is `FILL`, press reset.
+3. `sc64deployer dump` of 03000000h (power-on: words at +100h, DMEM at +2000h) and 03010000h (reset: the same), and of RDRAM at 02000000h and
+   02800000h (power-on) and 01000000h and 01800000h (reset). Then power off, and `sc64deployer reset`.
 
 ### What the owner installs
 

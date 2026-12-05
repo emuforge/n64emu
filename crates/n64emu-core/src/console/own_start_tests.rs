@@ -44,7 +44,7 @@ fn a_boot_code_that_reads_imem_before_writing_it_is_a_6105s_and_the_game_starts_
     assert!(console.own_start());
     assert!(boots(&mut console));
     // The game found the memory's size and the TV type where our start leaves them for a 6105
-    assert_eq!(dmem_word(&mut console, DMEM_RESULTS), 0);
+    assert_eq!(dmem_word(&mut console, DMEM_RESULTS), 8 << 20);
     assert_eq!(dmem_word(&mut console, DMEM_RESULTS + 4), 1);
     assert_eq!(dmem_word(&mut console, DMEM_RESULTS + 8), 8 << 20);
     // And what was found is kept, so that the next start needs no trial
@@ -103,9 +103,13 @@ fn our_own_start_leaves_the_megabyte_the_words_the_memory_and_the_rcp_as_found_a
     assert_eq!(rdram.len(), 4 << 20);
     assert!(rdram[0x400..0x400 + 0xF_F000] == game[0x1000..]);
     let word = |at: usize| u32::from_be_bytes(rdram[at..at + 4].try_into().unwrap());
-    // A 6105, so the memory's size is at 3F0h
-    assert_eq!([word(0x300), word(0x308), word(0x318), word(0x3F0)], [0, 0xB000_0000, 0, 4 << 20]);
-    assert!(memory("dmem")[0x40..].iter().all(|&byte| byte == 0));
+    // A 6105, so the memory's size is at 318h and at 3F0h
+    assert_eq!(
+        [word(0x300), word(0x308), word(0x318), word(0x3F0)],
+        [0, 0xB000_0000, 4 << 20, 4 << 20]
+    );
+    // As a console's 6105 boot left DMEM: A4002000h in every word
+    assert!(memory("dmem").as_chunks::<4>().0.iter().all(|word| *word == [0xA4, 0x00, 0x20, 0x00]));
     for (name, value) in [
         ("RI_MODE", 0x0E),
         ("RI_CONFIG", 0x40),

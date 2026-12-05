@@ -132,7 +132,7 @@ pub fn reads_imem() -> Vec<u32> {
 }
 
 /// **The game of our own test ROM for our own start** ([`file_with_game`] with [`reads_imem`]): it ends the boot, and then keeps in DMEM's
-/// F00h, F04h and F08h the words of RDRAM at 318h, 300h and 3F0h, where our start leaves the memory's size (at 3F0h for a 6105) and the TV
+/// F00h, F04h and F08h the words of RDRAM at 318h, 300h and 3F0h, where our start leaves the memory's size (also at 3F0h for a 6105) and the TV
 /// type.
 pub fn own_start_game() -> Vec<u32> {
     let keep = |from: u32, to: u32| -> Vec<u32> {

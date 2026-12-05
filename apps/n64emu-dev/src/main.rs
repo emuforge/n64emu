@@ -39,6 +39,9 @@
 //! | `--no-rsp-jit` | runs the RSP's interpreter alone. **The RSP's recompiler (`n64-rsp-jit`) is on by default,** and at the end the lines `rsp_jit` (its counters) and `rsp_accesses` (what the program accessed of the RSP's and the RDP's registers, and the RSP's cycles between its calls of the rest of the console) are printed; only the speed may differ. `--rsp-jit` is still taken, and changes nothing |
 //! | `--rsp-jit-lockstep` | the same, and each block of compiled code is compared with the interpreter (much slower). A difference ends the run with `result rsp-jit-differs`, and a fault of the recompiler (such as a full code heap) with `result rsp-jit-failed` |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
+//! | `--state FILE` | starts from a savestate of the app (a slot's `.state` file), after the console was made with the other options. Frames and presses count from there |
+//! | `--save-state FRAME:PATH` | after that frame, writes the core's state (not the app's file) to PATH, for `--state` |
+//! | `--rcp-status` | at the end, the status bits of the RSP, the RDP and the MI: SP_STATUS, SP_SEMAPHORE, SP_DMA_BUSY, DPC_STATUS, MI_INTR and MI_INTR_MASK |
 //! | `--isviewer` | IS-Viewer 64 in the cartridge's space (`docs/development.md`): what a program gives it is printed as lines that start with `isviewer `, with `?` for each byte that is not printable ASCII. **It prints what the program wrote: only for our test programs, never for games** |
 //! | `--exceptions` | prints each exception that the processor takes before the boot ends: its cycle, its kind (Cause's ExcCode and its name), the vector, EPC (ErrorEPC for an NMI), BadVAddr for the exceptions of addresses and the TLB, whether it was in a delay slot, Cause's interrupt pins, and Status's IE, EXL, ERL and BEV, Cause's CE and Status's CU bits; and before them each change of Status (up to a thousand): its cycle, the address of the instruction and the new value. After a line `after_boot`, the same for the rest of the run, up to a thousand of each. The processor runs one instruction at a time then, which is slower and changes nothing else |
 //! | `--compare ID=VALUE` | runs the game twice to where its boot code jumps to the game (the first instruction outside of the RSP's memories), once as the other options say and once with that setting changed (such as `own_start=always`), and prints only where the two differ: `differs NAME` for a register, `differs NAME START+LENGTH hash A B` for a range of a memory, a count for each memory, and in ranges of up to 64 bytes the addresses of the words that differ. **It never prints a value** of a register or a memory. Each run's line `entry` says whether it got there, at which cycle, and which chips' rule for the entry gives that address (`docs/hw/controllers-and-pif.md`) |
@@ -110,6 +113,9 @@ struct Run {
     chips: bool,
     exceptions: bool,
     isviewer: bool,
+    state: Option<String>,
+    rcp_status: bool,
+    save_states: Vec<(u64, String)>,
     memory_hashes: Vec<(usize, usize)>,
     compare: Option<(usize, usize)>,
     compare_frames: u64,
@@ -175,6 +181,9 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         chips: false,
         exceptions: false,
         isviewer: false,
+        state: None,
+        rcp_status: false,
+        save_states: Vec::new(),
         memory_hashes: Vec::new(),
         compare: None,
         compare_frames: 0,
@@ -239,8 +248,15 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--chips" => run.chips = true,
             "--exceptions" => run.exceptions = true,
             "--isviewer" => run.isviewer = true,
+            "--rcp-status" => run.rcp_status = true,
+            "--state" => run.state = Some(value(&mut at, argument)?.to_string()),
             "--entry" => run.entry = true,
             "--compare-frames" => run.compare_frames = number(&value(&mut at, argument)?)?,
+            "--save-state" => {
+                let given = value(&mut at, argument)?;
+                let (frame, path) = given.split_once(':').ok_or("FRAME:PATH")?;
+                run.save_states.push((number(frame)?, path.into()));
+            }
             "--screenshot" => {
                 let given = value(&mut at, argument)?;
                 let (frame, path) = given.split_once(':').ok_or("FRAME:PATH")?;
@@ -652,6 +668,29 @@ fn main() -> ExitCode {
     let Some(mut console) = start(&game, &run.options, false) else {
         return ExitCode::from(1);
     };
+    if let Some(path) = &run.state {
+        // The app's file has the state behind a header with the emulator and the game; the game's id is the name of its folder
+        let game_id = std::path::Path::new(path)
+            .parent()
+            .and_then(|folder| folder.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let loaded = std::fs::read(path).map_err(|error| error.to_string()).and_then(|file| {
+            let state = if file.starts_with(b"EMUFORG") {
+                forge_state::unpack(&file, "n64emu", &game_id)?.to_vec()
+            } else {
+                file
+            };
+            console.load_state(&state).map(|_| ())
+        });
+        match loaded {
+            Ok(()) => println!("state loaded {path}"),
+            Err(why) => {
+                println!("result state {why}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     if let Some(path) = &run.shader_list
         && let Ok(list) = std::fs::read(path)
     {
@@ -748,6 +787,15 @@ fn main() -> ExitCode {
             }
             if run.chips {
                 print_chips(&console);
+            }
+        }
+        for (_, path) in run.save_states.iter().filter(|(frame, _)| *frame == frames) {
+            match console
+                .save_state()
+                .and_then(|state| std::fs::write(path, state).map_err(|why| why.to_string()))
+            {
+                Ok(()) => println!("state saved frame {frames} {path}"),
+                Err(why) => println!("state frame {frames} failed {why}"),
             }
         }
         for (_, path) in run.screenshots.iter().filter(|(frame, _)| *frame == frames) {
@@ -855,6 +903,17 @@ fn main() -> ExitCode {
     }
     println!("frames {frames} seconds {seconds:.3} cycle {}", console.cycle());
     println!("processor_place {:#018x}", console.processor_place());
+    if run.rcp_status {
+        // Status bits of the hardware only, and never the game's data
+        let snapshot = console.snapshot();
+        for (name, value) in &snapshot.registers {
+            if ["SP_STATUS", "SP_SEMAPHORE", "SP_DMA_BUSY", "DPC_STATUS", "MI_INTR", "MI_INTR_MASK"]
+                .contains(&name.as_str())
+            {
+                println!("rcp_status {name} {value:#010x}");
+            }
+        }
+    }
     for (name, ms, count) in console.rdp_pass_times() {
         println!("gpu_pass {name} {ms:.1} {count}");
     }
