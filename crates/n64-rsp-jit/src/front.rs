@@ -315,6 +315,8 @@ impl FrontEnd for Front {
     const REGIONS: usize = 1;
     const CALL_COUNT: usize = calls::COUNT;
     const NAME: [u8; 4] = *b"RSP ";
+    /// Exits give keys that [`key::encode`] made, and [`FrontEnd::place`] puts the RSP where [`key::of`] gives them again.
+    const EXIT_IS_KEY: bool = true;
 
     fn key(state: &Rsp) -> u64 {
         key::of(state).unwrap_or(key::NONE)
