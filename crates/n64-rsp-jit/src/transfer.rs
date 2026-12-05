@@ -69,13 +69,15 @@ impl Gen<'_, '_> {
         }
         // Held from before the two ways, so that it is there after them.
         let old = self.vget(rt);
-        // Loads that are compiled at any address, too.
-        let anywhere = op == Op::Ldv || matches!(op, Op::Lqv | Op::Lrv) && e == 0;
-        if !anywhere {
-            // The interpreter's way reads these from the state.
-            self.flush_scalar(rs);
-            self.flush_vector(rt);
+        // Loads of bytes from the address on are compiled in one way for any address.
+        if matches!(op, Op::Lbv | Op::Lsv | Op::Llv | Op::Ldv | Op::Lqv | Op::Lrv) {
+            let value = self.load_anywhere(op, old, address, 1 << shift, e);
+            self.vset(rt, value);
+            return true;
         }
+        // The interpreter's way reads these from the state.
+        self.flush_scalar(rs);
+        self.flush_vector(rt);
         let size = 1u32 << shift;
         let (fast, slow, join) =
             (self.b().create_block(), self.b().create_block(), self.b().create_block());
@@ -91,19 +93,14 @@ impl Gen<'_, '_> {
         if store {
             self.store_aligned(op, old, address, size, e);
         } else {
-            let value = self.load_aligned(op, old, address, size, e);
+            let value = self.load_aligned(op, address);
             self.b().def_var(merge, value);
         }
         self.b().ins().jump(join, &[]);
 
         self.b().switch_to_block(slow);
-        if anywhere {
-            let value = self.load_anywhere(op, old, address, e);
-            self.b().def_var(merge, value);
-        } else {
-            self.interpret_alone(word);
-        }
-        if !store && !anywhere {
+        self.interpret_alone(word);
+        if !store {
             let value = self.vreload(rt);
             self.b().def_var(merge, value);
         }
@@ -117,73 +114,44 @@ impl Gen<'_, '_> {
         true
     }
 
-    /// The register after a load from an address that is a multiple of the size.
-    fn load_aligned(&mut self, op: Op, old: Value, address: Value, size: u32, e: u32) -> Value {
+    /// The register after LPV or LUV of element 0 from an address that is a multiple of 8.
+    fn load_aligned(&mut self, op: Op, address: Value) -> Value {
         let index = self.index(address);
-        match op {
-            // Nothing before an address that is a multiple of 16.
-            Op::Lrv => old,
-            Op::Lpv | Op::Luv => {
-                let bytes = self.e.load_region(DMEM, I64, index);
-                let vector = self.b().ins().scalar_to_vector(I64X2, bytes);
-                let vector = self.cast(I8X16, vector);
-                let lanes = self.b().ins().uwiden_low(vector);
-                let shift = if op == Op::Lpv { 8 } else { 7 };
-                self.b().ins().ishl_imm(lanes, shift)
-            }
-            _ => {
-                let loaded = match size {
-                    16 => self.e.load_region(DMEM, I8X16, index),
-                    _ => {
-                        let (ty, vector) = match size {
-                            // Cranelift has no vector from a byte: it is in a lane of 32 bits.
-                            1 => (I8, I32X4),
-                            2 => (I16, I16X8),
-                            4 => (I32, I32X4),
-                            _ => (I64, I64X2),
-                        };
-                        let mut value = self.e.load_region(DMEM, ty, index);
-                        if ty == I8 {
-                            value = self.b().ins().uextend(I32, value);
-                        }
-                        self.b().ins().scalar_to_vector(vector, value)
-                    }
-                };
-                // Byte q of the host's lanes is byte q ^ 1 in memory order; bytes e to e + size (up to 16) come from DMEM.
-                let end = (e + size).min(16);
-                let mask = core::array::from_fn(|q| {
-                    let p = q as u32 ^ 1;
-                    if (e..end).contains(&p) { (16 + p - e) as u8 } else { q as u8 }
-                });
-                self.shuffle(old, loaded, mask, I16X8)
-            }
-        }
+        let bytes = self.e.load_region(DMEM, I64, index);
+        let vector = self.b().ins().scalar_to_vector(I64X2, bytes);
+        let vector = self.cast(I8X16, vector);
+        let lanes = self.b().ins().uwiden_low(vector);
+        let shift = if op == Op::Lpv { 8 } else { 7 };
+        self.b().ins().ishl_imm(lanes, shift)
     }
 
-    /// **LDV at any address, and LQV and LRV with element 0,** from the 16 bytes of DMEM that the address is in (and the next 16 for LDV,
-    /// after which DMEM wraps): the bytes are picked with the address's lowest four bits, known only when running. A byte whose index is 16
-    /// or more is 0 in a swizzle.
-    fn load_anywhere(&mut self, op: Op, old: Value, address: Value, e: u32) -> Value {
+    /// **LBV, LSV, LLV, LDV, LQV and LRV at any address,** from the 16 bytes of DMEM that the address is in, and the next 16 (after which
+    /// DMEM wraps) for those of up to 8 bytes: the bytes are picked with the address's lowest four bits, known only when running. A byte
+    /// whose index is 16 or more is 0 in a swizzle.
+    fn load_anywhere(&mut self, op: Op, old: Value, address: Value, size: u32, e: u32) -> Value {
         let index = self.index(address);
         let block = self.e.load_region(DMEM, I8X16, index);
         let low = self.b().ins().band_imm(address, 15);
         let low = self.b().ins().ireduce(I8, low);
         let low = self.b().ins().splat(I8X16, low);
-        // Byte p of the register in memory order comes from byte `low + base[p]` of the bytes from the 16 that the address is in.
-        let base: [u8; 16] = match op {
-            // Bytes e to e + 8 (up to 16) of the register; 0x80 never comes below 16.
-            Op::Ldv => core::array::from_fn(|p| {
-                let p = p as u32;
-                if (e..(e + 8).min(16)).contains(&p) { (p - e) as u8 } else { 0x80 }
-            }),
-            Op::Lqv => core::array::from_fn(|p| p as u8),
-            // The bytes before the address, which are 16 before those of LQV.
-            _ => core::array::from_fn(|p| (p as u8).wrapping_sub(16)),
-        };
+        // Byte p of the register in memory order comes from byte `low + base[p]` of the bytes from the 16 that the address is in, where
+        // that is below 16 (and for up to 8 bytes, from the next 16 where it is 16 or more).
+        let base: [u8; 16] = core::array::from_fn(|p| {
+            let p = p as u32;
+            match op {
+                // Bytes e to e + size (up to 16) of the register; 0x80 never comes below 16 or 32.
+                Op::Lqv | Op::Lrv if p < e => 0x80,
+                Op::Lqv => (p - e) as u8,
+                // The bytes before the address, which are 16 before those of LQV.
+                Op::Lrv => (p - e).wrapping_sub(16) as u8,
+                _ if (e..(e + size).min(16)).contains(&p) => (p - e) as u8,
+                _ => 0x80,
+            }
+        });
         let base = self.bytes(base);
         let at = self.b().ins().iadd(low, base);
         let swapped: [u8; 16] = core::array::from_fn(|q| q as u8 ^ 1);
-        if op == Op::Ldv {
+        if size <= 8 {
             let first = self.b().ins().swizzle(block, at);
             let next = self.b().ins().iadd_imm(address, 16);
             let next = self.index(next);
@@ -192,13 +160,14 @@ impl Gen<'_, '_> {
             let at = self.b().ins().iadd(at, back);
             let second = self.b().ins().swizzle(next, at);
             let loaded = self.b().ins().bor(first, second);
-            let end = (e + 8).min(16);
+            let end = (e + size).min(16);
             let mask = core::array::from_fn(|q| {
                 let p = q as u32 ^ 1;
                 if (e..end).contains(&p) { (16 + p) as u8 } else { q as u8 }
             });
             self.shuffle(old, loaded, mask, I16X8)
         } else {
+            // LQV ends before the next multiple of 16, and LRV starts at it.
             let loaded = self.b().ins().swizzle(block, at);
             let sixteen = self.bytes([16; 16]);
             let from_memory =
