@@ -280,6 +280,46 @@ fn loads_and_stores_of_the_vector_unit_at_any_address_leave_the_state_as_the_int
     assert!(compared > 5_000, "only {compared} nodes were compared");
 }
 
+/// A program of the vector unit's instructions and moves on only four vector and four scalar registers, so that each instruction uses what
+/// the ones just before it wrote, with additions and short loops.
+fn few_registers(random: &mut Random) -> Vec<u32> {
+    (0..1024)
+        .map(|n| {
+            let any = random.next();
+            let (a, b, c) = (any & 3, any >> 2 & 3, any >> 4 & 3);
+            let element = any >> 6 & 15;
+            match random.below(12) {
+                0..=5 => vector(any >> 10 & 63, a, b, c, element),
+                6 => move2([0, 2, 4, 6][random.below(4) as usize], a + 1, b, element),
+                7 => addiu(a + 1, b + 1, (any >> 16 & 0xff) as i32 - 128),
+                8 => lwc2(any >> 16 & 15, a, element, (any >> 20 & 7) as i32, 0),
+                9 => swc2(any >> 16 & 15, a, element, (any >> 20 & 7) as i32, 0),
+                10 if random.below(4) == 0 => bne(a + 1, 0, -(random.below(8) as i32)),
+                10 => j((4 * n as u32 + 4 * random.below(6)) & 0xffc),
+                _ => NOP,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn instructions_that_use_what_the_ones_before_them_wrote_leave_the_state_as_the_interpreter_does() {
+    let mut random = Random::new(14);
+    let mut compared = 0;
+    for _ in 0..40 {
+        let program = few_registers(&mut random);
+        let (mut rsp, mut console) = start_with(&mut random, &program);
+        rsp.set_recompiler(Some(recompiler(Check::Lockstep)));
+        let mut at = 10;
+        for _ in 0..random.below(8) + 1 {
+            at += u64::from(random.below(400));
+            rsp.run_to(at, &mut console);
+        }
+        compared += reported(&rsp, "compared");
+    }
+    assert!(compared > 5_000, "only {compared} nodes were compared");
+}
+
 #[test]
 fn a_microcode_that_comes_back_finds_its_unit_again() {
     let (mut rsp, mut console) = (Rsp::new(), Console::default());
