@@ -33,7 +33,8 @@
 //!   ([`Emit::end_block`]) with the node's cycles, known when compiling: it goes on in the next node of the unit, or leaves with the key of
 //!   where the program goes on. **The program counter and pipeline are not written:** the key has them, and `n64-jit` gives it to the
 //!   front end after the exit (`FrontEnd::place`), which puts them into their fields.
-//! - **A branch back that is taken** calls the interpreter's check for loops that wait first ([`calls::ARRIVE`]).
+//! - **A branch back that is taken** calls the interpreter's check for loops that wait first ([`calls::ARRIVE`]), or notes the place for
+//!   it where that is all that the check would do.
 //! - **A jump to an address in a register** goes on in a node of the unit that starts there with the same pipeline, through a table, or
 //!   leaves.
 
@@ -677,19 +678,60 @@ fn jump_key(g: &mut Gen<'_, '_>, target: Value, even: u64, odd: u64) -> Value {
     b.ins().bor(target, rest)
 }
 
-/// **The call for loops that wait,** after a branch back that was taken: all is written back first.
-fn arrive(g: &mut Gen<'_, '_>, end: &Ending<'_>, target: Value) {
+/// **After a branch back that was taken,** the check for loops that wait, and then the end of the node. All is written back first. Where
+/// the check would only note this place ([`Rsp::arrive_compiled`] says when), the code does that itself; otherwise it calls the
+/// interpreter's check ([`calls::ARRIVE`]), which spends the node's cycles up to the end of the step.
+fn back(g: &mut Gen<'_, '_>, end: &Ending<'_>, target: Value, dynamic: Option<Value>) {
     let node = end.node;
     let branch = node.steps[node.steps.len() - 2];
     let slot = node.steps[node.steps.len() - 1];
     g.flush();
     g.sync_unseen();
-    let Some(key) = key::encode(slot.pc, &branch.after) else { return };
+    let Some(key) = key::encode(slot.pc, &branch.after) else {
+        tail(g, end, true, node.before_last(), dynamic);
+        return;
+    };
+    let o = Rsp::offsets();
+    let read = g.e.load_state(I8, o.dpc_read);
+    let known = g.e.load_state(I8, o.wait_known);
+    let pc = g.e.load_state(I16, o.wait_pc);
+    let next = g.e.load_state(I16, o.wait_next_pc);
+    let count = g.e.load_state(I32, o.wait_count);
+    let unseen = g.e.load_state(I32, o.unseen);
+    let b = g.b();
+    let target16 = b.ins().ireduce(I16, target);
+    let same_pc = b.ins().icmp_imm(IntCC::Equal, pc, i64::from(slot.pc));
+    let same_next = b.ins().icmp(IntCC::Equal, next, target16);
+    let same_count = b.ins().icmp(IntCC::Equal, count, unseen);
+    let known = b.ins().icmp_imm(IntCC::NotEqual, known, 0);
+    let read = b.ins().icmp_imm(IntCC::NotEqual, read, 0);
+    let same = b.ins().band(known, same_pc);
+    let same_too = b.ins().band(same_next, same_count);
+    let same = b.ins().band(same, same_too);
+    let check = b.ins().bor(same, read);
+    let (call, note) = (b.create_block(), b.create_block());
+    b.ins().brif(check, call, &[], note, &[]);
+    let saved = g.c;
+
+    g.b().switch_to_block(call);
     let key = g.u64(key);
     let pending = g.u64(u64::from(node.before_last()) << 16);
-    let target = g.b().ins().uextend(I64, target);
-    let packed = g.b().ins().bor(target, pending);
+    let wide = g.b().ins().uextend(I64, target);
+    let packed = g.b().ins().bor(wide, pending);
     g.e.call(calls::ARRIVE, key, packed, Some(key::NONE));
+    tail(g, end, true, node.before_last(), dynamic);
+    g.c = saved;
+
+    g.b().switch_to_block(note);
+    let (yes, no) = (g.b().ins().iconst(I8, 1), g.b().ins().iconst(I8, 0));
+    let slot_pc = g.b().ins().iconst(I16, i64::from(slot.pc));
+    g.e.store_state(o.wait_known, yes);
+    g.e.store_state(o.wait_pc, slot_pc);
+    g.e.store_state(o.wait_next_pc, target16);
+    g.e.store_state(o.wait_count, unseen);
+    g.e.store_state(o.wait_copied, no);
+    g.e.store_state(o.wait_proven, no);
+    tail(g, end, true, 0, dynamic);
 }
 
 /// **One node,** at its head.
@@ -751,18 +793,16 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             match (target, dynamic) {
                 (Target::Known(to), _) if to < slot.pc => {
                     let to = g.u32(u32::from(to));
-                    arrive(g, &end, to);
-                    tail(g, &end, true, node.before_last(), None);
+                    back(g, &end, to, None);
                 }
                 (Target::Known(_), _) => tail(g, &end, true, 0, None),
                 (Target::Register, Some(to)) => {
-                    let back =
+                    let backwards =
                         g.b().ins().icmp_imm(IntCC::UnsignedLessThan, to, i64::from(slot.pc));
                     let (call, plain) = (g.b().create_block(), g.b().create_block());
-                    g.b().ins().brif(back, call, &[], plain, &[]);
+                    g.b().ins().brif(backwards, call, &[], plain, &[]);
                     g.b().switch_to_block(call);
-                    arrive(g, &end, to);
-                    tail(g, &end, true, node.before_last(), Some(to));
+                    back(g, &end, to, Some(to));
                     g.c = saved;
                     g.b().switch_to_block(plain);
                     tail(g, &end, true, 0, Some(to));

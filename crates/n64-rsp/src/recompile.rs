@@ -164,6 +164,20 @@ pub struct Offsets {
     /// The lines of DMEM that a mark has copied, one bit for each 64 bytes (`u64`): before a store to a line whose bit is not set,
     /// [`Rsp::store_follows`] has to be called.
     pub copied: usize,
+    /// What the check for loops that wait keeps of the last branch back ([`Rsp::arrive_compiled`]): whether it is known (`bool`).
+    pub wait_known: usize,
+    /// Its delay slot's address (`u16`).
+    pub wait_pc: usize,
+    /// Its target (`u16`).
+    pub wait_next_pc: usize,
+    /// The count of [`Offsets::unseen`] then (`u32`).
+    pub wait_count: usize,
+    /// Whether the state was copied there (`bool`).
+    pub wait_copied: usize,
+    /// Whether the loop is known to wait (`bool`).
+    pub wait_proven: usize,
+    /// The RDP's registers that were read since the last branch back, one bit for each (`u8`).
+    pub dpc_read: usize,
 }
 
 impl Rsp {
@@ -212,7 +226,10 @@ impl Rsp {
     }
 
     /// For a recompiler: what the interpreter does after a step with a jump or branch back that was taken, for loops that wait. `limit` is
-    /// as for [`Recompiler::run`]. The fields have to be as the interpreter's are at that point: the program counter in the delay slot,
+    /// as for [`Recompiler::run`]. **Where no RDP's register was read since the last branch back** ([`Offsets::dpc_read`] is 0) **and that
+    /// one was elsewhere** (not known, at another delay slot or target, or with another count of [`Offsets::unseen`]), all that it does is
+    /// note this one: known, the delay slot, the target and the count, and the two flags cleared. It moves no time then, so compiled code
+    /// may do that itself. The fields have to be as the interpreter's are at that point: the program counter in the delay slot,
     /// the time at the end of the step. It can move the time on, by rounds of the loop that are passed. It asks the console nothing, as
     /// [`Rsp::run_to_call`] does not: a round that read the RDP's registers is then not passed.
     pub fn arrive_compiled(&mut self, limit: u64) {
@@ -266,11 +283,19 @@ impl Rsp {
     /// Where fields that are not public are, for compiled code.
     #[must_use]
     pub const fn offsets() -> Offsets {
+        use crate::wait::Wait;
+        use core::mem::offset_of;
+        let wait = offset_of!(Rsp, wait);
         Offsets {
-            unseen: core::mem::offset_of!(Rsp, wait)
-                + core::mem::offset_of!(crate::wait::Wait, unseen),
-            copied: core::mem::offset_of!(Rsp, mark)
-                + core::mem::offset_of!(crate::mark::Mark, copied),
+            unseen: wait + offset_of!(Wait, unseen),
+            copied: offset_of!(Rsp, mark) + offset_of!(crate::mark::Mark, copied),
+            wait_known: wait + offset_of!(Wait, known),
+            wait_pc: wait + offset_of!(Wait, pc),
+            wait_next_pc: wait + offset_of!(Wait, next_pc),
+            wait_count: wait + offset_of!(Wait, count),
+            wait_copied: wait + offset_of!(Wait, copied),
+            wait_proven: wait + offset_of!(Wait, proven),
+            dpc_read: wait + offset_of!(Wait, dpc_read),
         }
     }
 

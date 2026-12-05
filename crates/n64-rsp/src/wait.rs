@@ -47,16 +47,16 @@ pub(crate) struct Wait {
     /// How many instructions with [`UNSEEN`](crate::decode::UNSEEN) have run. It wraps.
     pub(crate) unseen: u32,
     /// Whether the fields below are about the last branch back, and nothing else has changed since.
-    known: bool,
+    pub(crate) known: bool,
     /// Where the program was after that branch, and where it went.
-    pc: u16,
-    next_pc: u16,
+    pub(crate) pc: u16,
+    pub(crate) next_pc: u16,
     /// `unseen` then.
-    count: u32,
+    pub(crate) count: u32,
     /// When it was there.
     clock: u64,
     /// Whether the state below was copied there.
-    copied: bool,
+    pub(crate) copied: bool,
     scalar: Scalar,
     pipeline: Pipeline,
     status: Status,
@@ -71,7 +71,7 @@ pub(crate) struct Wait {
     pub(crate) rounds: u64,
     pub(crate) cycles: u64,
     /// The RDP's registers that were read since the last branch back, and the time of the last read.
-    dpc_read: u8,
+    pub(crate) dpc_read: u8,
     dpc_last: u64,
     /// The last answer of [`Bus::dpc_steady_until`](crate::Bus::dpc_steady_until): from the time that it was asked for, the registers in
     /// `dpc_mask` read the same until `dpc_until`. It stays true until [`Wait::forget_dpc`].
