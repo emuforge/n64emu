@@ -345,14 +345,19 @@ outside this repository and is never part of it.** Signing changes only those 8 
 maker's code was read or run to make it. n64emu cannot check a signature, as it does not calculate the checksum (no allowed source says how);
 the deployer and the console did.
 
+**The signature is kept,** so this is done once for each version of `dump.S`: `build.sh` writes the two words that were found into
+`target/console/reset-dump-6105.z64` and its first 4 KiB, `reset-dump-6105-4k.z64`, when the unsigned ROM is the one that was signed, and
+says so when it is not. Those are the files that ran on the console. **A change to `dump.S` needs a new signature,** for the 6105 or for the
+chip of the game that is dumped, and then its words go into `build.sh`:
+
 ```
-tools/console/reset-dump/build.sh                    # target/console/reset-dump-unsigned.z64
-ipl3hasher-new -c 6105 -s COPY_OF_THE_ROM            # signs it in place (hours on a GPU)
+tools/console/reset-dump/build.sh                    # target/console/reset-dump-unsigned.z64, and signed for the 6105 if it is unchanged
+ipl3hasher-new -c 6105 -s COPY_OF_THE_ROM            # only after a change: signs it in place (hours on a GPU)
 head -c 4096 SIGNED.z64 > SIGNED-4k.z64              # only the boot code, for step 2
 ```
 
 1. Console off: `sc64deployer upload --direct -t SAVE GAME.z64`, with the game's own save type.
-2. Power on. While the game runs: `sc64deployer upload --direct -t SAVE SIGNED-4k.z64`.
+2. Power on. While the game runs: `sc64deployer upload --direct -t SAVE reset-dump-6105-4k.z64`.
 3. Press reset. Our boot code starts with the game's seed (s5 is 1, s6 91h).
 4. `sc64deployer dump 0x03000000 0x200 FILE`, then `0x02000000 0x800000` and `0x02800000 0x800000`; then `sc64deployer reset`.
 
