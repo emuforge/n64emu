@@ -10,6 +10,36 @@ const COUNT: usize = 1024;
 /// For instructions from which nothing outside is ever reached.
 const NEVER: u16 = u16::MAX;
 
+/// How many contents of IMEM [`Cache::look_ahead`] keeps what it found for.
+const KEPT: usize = 16;
+
+/// What [`Cache::look_ahead`] found for one content of IMEM.
+#[derive(Clone)]
+struct Found {
+    imem: Box<Memory>,
+    decoded: Box<[Instruction; COUNT]>,
+    quiet: Box<[u16; COUNT]>,
+    halt: Box<[u16; COUNT]>,
+    dpc: Box<[u16; COUNT]>,
+    dma: Box<[u16; COUNT]>,
+    jump: Box<[u16; COUNT]>,
+    jump_writes: Box<[u32; COUNT]>,
+    ahead: Box<[Ahead; COUNT]>,
+    /// The slack that `ahead` was found with.
+    slack: (u64, u64),
+}
+
+/// The last contents of IMEM that were found, the latest first. Programs change between a few microcodes, so most are found again
+/// here. A copy has none.
+#[derive(Default)]
+struct Kept(Vec<Found>);
+
+impl Clone for Kept {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// What is known of IMEM. All of it can be forgotten at any time.
 #[derive(Clone)]
 pub(crate) struct Cache {
@@ -37,6 +67,8 @@ pub(crate) struct Cache {
     stale: bool,
     /// How often `quiet` was found.
     found: u64,
+    /// What was found for other contents of IMEM.
+    kept: Kept,
 }
 
 impl Default for Cache {
@@ -54,6 +86,7 @@ impl Default for Cache {
             dma_slack: 0,
             stale: true,
             found: 0,
+            kept: Kept::default(),
         }
     }
 }
@@ -79,7 +112,7 @@ fn word(imem: &Memory, index: usize) -> u32 {
 
 /// For one instruction: at least how many cycles come before a signal, with the slack ([`Rsp::next_signal`](crate::Rsp::next_signal)),
 /// and what is needed to follow a jump to an address in a register from it.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Ahead {
     /// The cycles, as the tables say. `u32::MAX` is never.
     cycles: u32,
@@ -205,6 +238,9 @@ impl Cache {
         }
         self.stale = false;
         self.found += 1;
+        if self.find_kept(imem) {
+            return;
+        }
         for index in 0..COUNT {
             self.fetch(imem, (index * 4) as u16);
         }
@@ -226,6 +262,64 @@ impl Cache {
             self.jump_writes[index] = writes;
         }
         self.find_ahead();
+        self.keep(imem);
+    }
+
+    /// Takes what was found for this content of IMEM before, if it was kept. Whether it was.
+    fn find_kept(&mut self, imem: &Memory) -> bool {
+        let Some(at) = self.kept.0.iter().position(|found| found.imem[..] == imem[..]) else {
+            return false;
+        };
+        let found = self.kept.0.remove(at);
+        *self.decoded = *found.decoded;
+        *self.quiet = *found.quiet;
+        *self.halt = *found.halt;
+        *self.dpc = *found.dpc;
+        *self.dma = *found.dma;
+        *self.jump = *found.jump;
+        *self.jump_writes = *found.jump_writes;
+        if found.slack == (self.dpc_slack, self.dma_slack) {
+            *self.ahead = *found.ahead;
+        } else {
+            self.find_ahead();
+        }
+        self.kept.0.insert(0, found);
+        true
+    }
+
+    /// Keeps what was found for this content of IMEM, in place of the one that was used longest ago.
+    fn keep(&mut self, imem: &Memory) {
+        let slack = (self.dpc_slack, self.dma_slack);
+        if self.kept.0.len() < KEPT {
+            self.kept.0.insert(
+                0,
+                Found {
+                    imem: Box::new(*imem),
+                    decoded: self.decoded.clone(),
+                    quiet: self.quiet.clone(),
+                    halt: self.halt.clone(),
+                    dpc: self.dpc.clone(),
+                    dma: self.dma.clone(),
+                    jump: self.jump.clone(),
+                    jump_writes: self.jump_writes.clone(),
+                    ahead: self.ahead.clone(),
+                    slack,
+                },
+            );
+            return;
+        }
+        let Some(mut found) = self.kept.0.pop() else { return };
+        *found.imem = *imem;
+        *found.decoded = *self.decoded;
+        *found.quiet = *self.quiet;
+        *found.halt = *self.halt;
+        *found.dpc = *self.dpc;
+        *found.dma = *self.dma;
+        *found.jump = *self.jump;
+        *found.jump_writes = *self.jump_writes;
+        *found.ahead = *self.ahead;
+        found.slack = slack;
+        self.kept.0.insert(0, found);
     }
 
     /// Sets the slack, and finds [`Cache::ahead`] again if it changed.
@@ -401,5 +495,59 @@ fn distances(
             reach(usize::from(slot));
             slot = more[usize::from(slot)];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// IMEM with words from a simple generator, with some branches, jumps, BREAK and MTC0 among them.
+    fn imem(seed: u32) -> Memory {
+        let mut imem = [0; 4096];
+        let mut x = seed;
+        for word in imem.as_chunks_mut::<4>().0 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let value = match x >> 28 {
+                0 => 0x1000_0000 | (x >> 8 & 0x3ff_ffff) & 0x03ff_00ff,
+                1 => 0x0800_0000 | (x >> 4 & 0x3ff),
+                2 => 0x0000_000d,
+                3 => 0x4080_0000 | (x >> 4 & 0x001f_7800),
+                4 => 0x0000_0008 | (x >> 4 & 0x03e0_0000),
+                _ => x >> 4 & 0x03ff_ffff,
+            };
+            *word = value.to_be_bytes();
+        }
+        imem
+    }
+
+    #[test]
+    fn what_is_found_again_for_imem_that_was_seen_before_is_what_is_found_for_it_anew() {
+        let (a, b) = (imem(1), imem(2));
+        let mut cache = Cache::default();
+        cache.set_slack(3, 5);
+        for imem in [&a, &b] {
+            cache.forget();
+            cache.look_ahead(imem);
+        }
+        cache.set_slack(4, 6);
+        cache.forget();
+        cache.look_ahead(&a);
+        let mut fresh = Cache::default();
+        fresh.set_slack(4, 6);
+        fresh.look_ahead(&a);
+        assert!(cache.decoded == fresh.decoded);
+        for (kept, new) in [
+            (&cache.quiet, &fresh.quiet),
+            (&cache.halt, &fresh.halt),
+            (&cache.dpc, &fresh.dpc),
+            (&cache.dma, &fresh.dma),
+            (&cache.jump, &fresh.jump),
+        ] {
+            assert!(kept == new);
+        }
+        assert!(cache.jump_writes == fresh.jump_writes);
+        assert!(cache.ahead == fresh.ahead);
+        assert_eq!(cache.times_found(), 3);
     }
 }
