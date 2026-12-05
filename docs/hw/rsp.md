@@ -166,8 +166,15 @@ own). Per piece of work in Super Mario 64, at 4.7 GHz:
 | a step of the interpreter inside a run | about 19 ns |
 | a step or block that uses the console, run by `n64-rsp` | about 335 ns, 1.7 million in 900 frames |
 
-So at a call of a few hundred RSP cycles that ends at an access of the console, the RSP would cost about 40% of the interpreter's time; what limits it
-is first the calls into Rust for the vector unit's loads and stores, then the steps that use the console, then the start's compiling as whole units.
+So at a call of a few hundred RSP cycles that ends at an access of the console, the RSP would cost about 40% of the interpreter's time.
+
+**Since build `3ac9524`, the vector unit's loads and stores at any address are compiled,** and so are VMOV, VRCPH, VABS, VCH, VCL, VCR, and MFC2 and
+MTC2 of whole lanes; a key that is a place inside a node no longer gets a piece of its own; and the interpreter keeps what it found ahead for the last
+16 contents of IMEM. In Super Mario 64 (USA), 1200 frames of `n64emu-dev --gpu Arc --pictures` (Ryzen 9 5950X), 228 units are compiled in play
+against 1,762, and the whole run takes 103.6G instructions against 151.5G at build `079fc30` (about 8.9 s against
+12.2 s), with the same hashes of memory, sound, state and picture in every frame, and in 900 frames each of F-Zero X, The Legend of Zelda: Ocarina
+of Time and GoldenEye 007 (USA). **What limits it now is the dispatcher:** units still leave about 17.5 million times in those frames, mostly at
+targets of JR that are not in the unit and at branches into another piece.
 
 ## How it was checked
 
