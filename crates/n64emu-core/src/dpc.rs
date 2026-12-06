@@ -9,6 +9,8 @@
 //! the RSP's data memory are copied when DPC_END is written. So what is written there later does not change them, which is
 //! a guess. Programs that look at DPC_CURRENT first do not depend on it.
 
+use std::cell::RefCell;
+
 use forge_state::{StateIo, Stateful, state_struct};
 
 use crate::{
@@ -34,6 +36,106 @@ const FLUSH: u32 = 4;
 // Only its test uses it: the slack that it was for is off, as Mario Kart 64 differed with it (not found why)
 #[cfg(test)]
 pub(crate) const SYNC_AFTER_WRITE: u64 = 1 + COMMAND_WORD + SYNC_FULL;
+
+/// **How long the commands in the buffer take,** in sums from the first on, so that [`Dpc::next_sync`] need not work them out each time.
+/// A command's time depends only on its words and on what the commands before it set, so it is the same until it starts:
+/// [`Dpc::start_command`] takes it out then, and words that are fetched only come after it. **It is no state:** loading one forgets it,
+/// and it is equal to any other.
+///
+/// Commands are numbered from the first one that was put in here. One has at least a word, so the buffer has at most
+/// [`COMMAND_BUFFER`] of them.
+#[derive(Clone, Debug)]
+struct Timeline {
+    /// For each command, at its number's place: its words.
+    length: [u8; COMMAND_BUFFER],
+    /// The cycles of all commands up to this one, from a start that only matters in differences.
+    sum: [u64; COMMAND_BUFFER],
+    /// Whether it is a full sync.
+    sync: [bool; COMMAND_BUFFER],
+    /// The number of the buffer's first command, and of the one after the last that is known.
+    first: u64,
+    end: u64,
+    /// The cycles of all commands before the first.
+    before: u64,
+    /// The words of the known commands.
+    words: usize,
+    /// The first full sync among them.
+    first_sync: Option<u64>,
+    /// What is drawn to after the last of them.
+    drawing: Drawing,
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Self {
+            length: [0; COMMAND_BUFFER],
+            sum: [0; COMMAND_BUFFER],
+            sync: [false; COMMAND_BUFFER],
+            first: 0,
+            end: 0,
+            before: 0,
+            words: 0,
+            first_sync: None,
+            drawing: Drawing::default(),
+        }
+    }
+}
+
+/// A command's place in a [`Timeline`].
+fn place(number: u64) -> usize {
+    (number % COMMAND_BUFFER as u64) as usize
+}
+
+impl Timeline {
+    /// The cycles of the commands from the first up to this one.
+    fn through(&self, number: u64) -> u64 {
+        self.sum[place(number)] - self.before
+    }
+
+    /// Adds the next command.
+    fn push(&mut self, length: usize, cycles: u64, sync: bool) {
+        let at = place(self.end);
+        let before =
+            if self.end == self.first { self.before } else { self.sum[place(self.end - 1)] };
+        (self.length[at], self.sum[at], self.sync[at]) = (length as u8, before + cycles, sync);
+        if sync && self.first_sync.is_none() {
+            self.first_sync = Some(self.end);
+        }
+        self.words += length;
+        self.end += 1;
+    }
+
+    /// The first command started.
+    fn pop(&mut self, length: usize, cycles: u64) {
+        if self.first == self.end {
+            return;
+        }
+        let at = place(self.first);
+        debug_assert_eq!(
+            (usize::from(self.length[at]), self.through(self.first)),
+            (length, cycles),
+            "the timeline is not that of the buffer"
+        );
+        self.before = self.sum[at];
+        self.words -= length;
+        self.first += 1;
+        if self.first_sync == Some(self.first - 1) {
+            self.first_sync = (self.first..self.end).find(|&number| self.sync[place(number)]);
+        }
+    }
+}
+
+/// The [`Timeline`] behind a [`RefCell`], as finding the next full sync does not change the interface.
+#[derive(Clone, Debug, Default)]
+struct Known(RefCell<Option<Box<Timeline>>>);
+
+impl PartialEq for Known {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Known {}
 
 /// What [`Dpc::run_to`] needs of the console.
 pub(crate) trait Fetch {
@@ -214,6 +316,7 @@ pub(crate) struct Dpc {
     dmem: Box<[u64; DMEM]>,
     /// When [`Dpc::run_to`] next has something to do. It follows from the rest.
     next: u64,
+    timeline: Known,
 }
 
 impl Default for Dpc {
@@ -243,6 +346,7 @@ impl Default for Dpc {
             pipe_since: None,
             dmem: Box::new([0; DMEM]),
             next: NEVER,
+            timeline: Known::default(),
         }
     }
 }
@@ -274,7 +378,9 @@ impl Stateful for Dpc {
             pipe_since,
             dmem,
             next: _,
+            timeline,
         } = self;
+        *timeline = Known::default();
         start.state(io);
         end.state(io);
         start_pending.state(io);
@@ -370,7 +476,79 @@ impl Dpc {
 
     /// **When a full sync could be done next.** It is not before all commands in the buffer are, if none of them is
     /// one, as what is fetched later comes after them.
+    #[inline(never)]
     pub(crate) fn next_sync<F: Fetch>(&self) -> u64 {
+        // With a batch or less, most words have just come, and going through them costs less than the timeline does
+        if self.count <= COMMAND_BATCH {
+            return self.sync_by_commands::<F>();
+        }
+        let sync = self.sync_by_timeline::<F>();
+        debug_assert_eq!(
+            sync,
+            self.sync_by_commands::<F>(),
+            "the timeline gives another full sync"
+        );
+        sync
+    }
+
+    /// [`Dpc::next_sync`] by the [`Timeline`]. After the first command, one starts when the one before it is done, which is after
+    /// `thawed` too, so that the sums are the times, but for the commands that have words that came last and wait for them.
+    #[inline(never)]
+    fn sync_by_timeline<F: Fetch>(&self) -> u64 {
+        if self.syncing {
+            return self.done;
+        }
+        let Some((next, _)) = self.step::<F>() else { return NEVER };
+        if self.frozen() {
+            return NEVER;
+        }
+        let mut known = self.timeline.0.borrow_mut();
+        let timeline = &mut **known.get_or_insert_with(Box::default);
+        if timeline.first == timeline.end {
+            (timeline.words, timeline.drawing) = (0, self.drawing);
+        }
+        // The commands that are all there now
+        let mut words = [0; LONGEST];
+        while let Some((length, _)) = self.command::<F>(timeline.words, 0) {
+            let words = &mut words[..length];
+            for (word, place) in words.iter_mut().zip(timeline.words..) {
+                *word = self.word(place);
+            }
+            let cycles = timeline.drawing.time(words).0;
+            timeline.push(length, cycles, bits(words[0], 56, 6) == i64::from(SYNC));
+        }
+        let last = timeline.first_sync.unwrap_or(timeline.end);
+        // The first command with words that came last, and where it begins
+        let (mut fresh, mut at) = (timeline.end, timeline.words);
+        while fresh > timeline.first {
+            let length = usize::from(timeline.length[place(fresh - 1)]);
+            if at > self.count - self.fresh {
+                (fresh, at) = (fresh - 1, at - length);
+            } else {
+                break;
+            }
+        }
+        let mut done = if fresh == timeline.first {
+            self.done
+        } else {
+            self.done.max(self.thawed) + timeline.through(fresh.min(last + 1) - 1)
+        };
+        let mut number = fresh;
+        while number < timeline.end.min(last + 1) {
+            let (length, start) =
+                self.command::<F>(at, done).expect("a command that is known is there");
+            done = start + timeline.through(number)
+                - if number == timeline.first { 0 } else { timeline.through(number - 1) };
+            (number, at) = (number + 1, at + length);
+        }
+        if timeline.first_sync.is_some() {
+            return done;
+        }
+        if self.fetching() { next.max(done) } else { NEVER }
+    }
+
+    /// The same, by going through all commands in the buffer. It is what the timeline is checked with.
+    fn sync_by_commands<F: Fetch>(&self) -> u64 {
         if self.syncing {
             return self.done;
         }
@@ -395,6 +573,7 @@ impl Dpc {
     }
 
     /// Does all that happens up to this time.
+    #[inline(never)]
     pub(crate) fn run_to<F: Fetch>(&mut self, time: u64, bus: &mut F) {
         while self.next <= time {
             let Some((at, step)) = self.step::<F>() else { break };
@@ -420,6 +599,9 @@ impl Dpc {
             *word = self.word(place);
         }
         let (cycles, loading) = self.drawing.time(words);
+        if let Some(timeline) = self.timeline.0.get_mut() {
+            timeline.pop(length, cycles);
+        }
         let room = COMMAND_BUFFER - self.count >= COMMAND_BATCH;
         self.first = (self.first + length) % COMMAND_BUFFER;
         self.count -= length;
