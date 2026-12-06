@@ -26,7 +26,9 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
   but for their public interface, their README and `ATTRIBUTION.md`. Nobody changes sides.
 - **Nothing under the GPL or LGPL is used or ported.**
 - **No BIOS, boot ROM or firmware is needed, shipped or used in a test.** What the PIF does when the console starts is our own
-  code. A cartridge's own boot code (IPL3) is part of the game, and runs as it is.
+  code. A cartridge's own boot code (IPL3) is part of the game, and runs as it is. The PIF's own program can be watched, never
+  read ([how](https://github.com/emuforge/harness/blob/main/guides/firmware.md)): from a dump of a developer's own console, behind a `firmware` feature of the developer program with
+  forge's `forge-firmware`, which `n64emu-dev` does not have yet.
 - **Exact means checked.** A value that no document or measurement gives is a named guess in the code and in `docs/status.md`.
 
 ## Code
