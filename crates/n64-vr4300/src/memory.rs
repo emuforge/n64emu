@@ -93,6 +93,28 @@ impl Vr4300 {
         }
     }
 
+    /// The same for an instruction fetch, which can use what loads and stores remember: a page that the TLB had, and that is valid.
+    fn find_fetched_page(&mut self, address: u64) -> Option<Page> {
+        let key = (address >> 12) + 1;
+        let known = *self.remembered(address);
+        if known.page == key {
+            let Remembered { physical, cached, dirty, .. } = known;
+            return Some(Page {
+                physical: physical | address as u32 & 0xFFF,
+                cached,
+                valid: true,
+                dirty,
+            });
+        }
+        let page = self.find_page(address)?;
+        if page.valid && !self.scratch.careful {
+            let Page { physical, cached, dirty, .. } = page;
+            *self.remembered(address) =
+                Remembered { page: key, physical: physical & !0xFFF, cached, dirty };
+        }
+        Some(page)
+    }
+
     /// Translates an address of a load, a store or CACHE (figure 5-19): the physical one, and whether it is cached.
     fn translate(&mut self, address: u64, cause: Cause) -> Outcome<(u32, bool)> {
         match self.scratch.space.segment(address) {
@@ -665,6 +687,23 @@ impl Vr4300 {
             self.scratch.fetch_line = address >> 5;
             return Some(self.code.word(address));
         }
+        // Another line of the user's segment, in the page that the micro-TLB used last, that the cache has: the same, as finding the
+        // first entry of the micro-TLB changes nothing.
+        if address >> 31 == 0
+            && self.scratch.fetches_user
+            && self.pipe.fault == Fault::None
+            && address & 3 == 0
+        {
+            let micro = self.tlb.micro[0];
+            let physical = micro.physical | address as u32 & 0xFFF;
+            if micro.page == (address >> 12) + 1
+                && micro.cached
+                && self.code.has(InstructionCache::line(address), physical)
+            {
+                self.scratch.fetch_line = address >> 5;
+                return Some(self.code.word(address));
+            }
+        }
         self.fetch_slow(bus, address, 1)
     }
 
@@ -703,7 +742,7 @@ impl Vr4300 {
                 Some(found) => found,
                 None if is_killed(self) => return self.keep_fault(Fault::Unfetched, ahead),
                 None => {
-                    let Some(page) = self.find_page(address) else {
+                    let Some(page) = self.find_fetched_page(address) else {
                         return self.keep_fault(Fault::Miss, ahead);
                     };
                     if !page.valid {

@@ -266,6 +266,8 @@ pub struct Scratch {
     pub direct: u64,
     /// The same for instruction fetches.
     pub fetch_direct: u64,
+    /// Whether an instruction fetch from the user's segment can use the micro-TLB's first entry without looking at anything else.
+    pub fetches_user: bool,
     /// Where ERET goes.
     pub target: u64,
     /// How many cycles of its EX the current instruction has had already.
@@ -314,6 +316,7 @@ impl Default for Scratch {
             fetch_line: u64::MAX,
             direct: 0,
             fetch_direct: 0,
+            fetches_user: false,
             target: 0,
             ahead: 0,
             wide: true,
@@ -596,6 +599,8 @@ impl Vr4300 {
             && !self.scratch.careful
             && self.cop0.status & status::ITS == 0;
         self.scratch.fetch_direct = if fetches_direct { SEGMENT } else { 0 };
+        // The user's segment is mapped in every mode, but with ERL (5.2.4).
+        self.scratch.fetches_user = self.cop0.status & status::ERL == 0 && self.can_remember_line();
         self.scratch.fetch_line = u64::MAX;
         self.scratch.limit = 0;
     }
