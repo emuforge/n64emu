@@ -311,10 +311,7 @@ impl<R: Rdp> Memory<R> {
         if words.start == first && words.end == end && self.ninth_bits == crate::NinthBits::OddByte
         {
             // Whole words, the usual case: each one's 4 bits are bit 0 of its bytes 1 and 3, and `write` prepared these bytes already
-            for (word, bytes) in (first..end).step_by(4).zip(piece.as_chunks::<4>().0) {
-                let bits = ((bytes[1] & 1) * 0b1100) | ((bytes[3] & 1) * 0b0011);
-                self.change_ninth(word, bits, 0xF);
-            }
+            self.counts.ninth_writes += self.rdp.write_ninth_odd_words(first, piece);
             return;
         }
         self.prepare(&words, true);

@@ -269,6 +269,19 @@ pub(crate) trait Rdp: Kept {
     /// The ninth bits of the 4 bytes at this address, which is a multiple of 4. The first byte's is bit 3.
     fn ninth(&mut self, address: u32) -> u8;
     fn set_ninth(&mut self, address: u32, bits: u8);
+    /// Updates the ninth bits of whole 4-byte words starting at `first` (a multiple of 4) using [`crate::NinthBits::OddByte`]
+    /// rules (bit 0 of bytes 1 and 3 of each word), returning how many words changed.
+    fn write_ninth_odd_words(&mut self, first: u32, piece: &[u8]) -> u64 {
+        let mut changed = 0;
+        for (word, bytes) in (first..).step_by(4).zip(piece.as_chunks::<4>().0) {
+            let bits = ((bytes[1] & 1) * 0b1100) | ((bytes[3] & 1) * 0b0011);
+            if self.ninth(word) != bits {
+                changed += 1;
+                self.set_ninth(word, bits);
+            }
+        }
+        changed
+    }
     /// Whole commands.
     ///
     /// # Errors

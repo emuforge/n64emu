@@ -213,6 +213,89 @@ impl parts::Rdp for RealRdp {
         }
     }
 
+    fn write_ninth_odd_words(&mut self, first: u32, piece: &[u8]) -> u64 {
+        /// Computes one ninth-bits byte for two consecutive 4-byte words (`first` is 8-byte aligned):
+        /// upper nibble = word 0 (bytes 1, 3), lower nibble = word 1 (bytes 5, 7).
+        #[inline(always)]
+        const fn pack_pair(c: &[u8; 8]) -> u8 {
+            ((c[1] & 1) * 0b1100_0000)
+                | ((c[3] & 1) * 0b0011_0000)
+                | ((c[5] & 1) * 0b0000_1100)
+                | ((c[7] & 1) * 0b0000_0011)
+        }
+        #[inline(always)]
+        const fn diff_nibbles(diff: u8) -> u64 {
+            ((diff & 0xF0 != 0) as u64) + ((diff & 0x0F != 0) as u64)
+        }
+        // Fast path: 8-byte aligned writes (16-byte cache lines and nearly all DMAs).
+        if first & 7 == 0 && piece.len() & 7 == 0 {
+            let start = (first / 8) as usize;
+            let pairs = piece.as_chunks::<8>().0;
+            let ninth = self.rdram.ninth();
+            if start + pairs.len() <= ninth.len() {
+                // Most frequent case: a 16-byte cache line (2 ninth bytes).
+                if let [p0, p1] = pairs {
+                    let (b0, b1) = (pack_pair(p0), pack_pair(p1));
+                    let (d0, d1) = (ninth[start] ^ b0, ninth[start + 1] ^ b1);
+                    if d0 | d1 == 0 {
+                        return 0;
+                    }
+                    let lo = start + usize::from(d0 == 0);
+                    let hi = start + 2 - usize::from(d1 == 0);
+                    let dst = self.rdram.write_ninth(lo as u32..hi as u32);
+                    if d0 != 0 {
+                        dst[0] = b0;
+                        if d1 != 0 {
+                            dst[1] = b1;
+                        }
+                    } else {
+                        dst[0] = b1;
+                    }
+                    return diff_nibbles(d0) + diff_nibbles(d1);
+                }
+                // General 8-byte-aligned write (DMAs): process in 64-byte (512-byte RDRAM) chunks on the stack in a single pass.
+                let mut changed = 0u64;
+                let mut offset = 0usize;
+                let mut buf = [0u8; 64];
+                while offset < pairs.len() {
+                    let count = (pairs.len() - offset).min(buf.len());
+                    let cur = &self.rdram.ninth()[start + offset..start + offset + count];
+                    let (mut min_i, mut max_i) = (usize::MAX, 0usize);
+                    for i in 0..count {
+                        let b = pack_pair(&pairs[offset + i]);
+                        buf[i] = b;
+                        let diff = cur[i] ^ b;
+                        if diff != 0 {
+                            changed += diff_nibbles(diff);
+                            if min_i == usize::MAX {
+                                min_i = i;
+                            }
+                            max_i = i + 1;
+                        }
+                    }
+                    if min_i != usize::MAX {
+                        let lo = (start + offset + min_i) as u32;
+                        let hi = (start + offset + max_i) as u32;
+                        let dst = self.rdram.write_ninth(lo..hi);
+                        dst.copy_from_slice(&buf[min_i..max_i]);
+                    }
+                    offset += count;
+                }
+                return changed;
+            }
+        }
+        // Fallback for 4-byte aligned (non-8-byte-aligned) writes.
+        let mut changed = 0;
+        for (word, bytes) in (first..).step_by(4).zip(piece.as_chunks::<4>().0) {
+            let bits = ((bytes[1] & 1) * 0b1100) | ((bytes[3] & 1) * 0b0011);
+            if self.ninth(word) != bits {
+                changed += 1;
+                self.set_ninth(word, bits);
+            }
+        }
+        changed
+    }
+
     fn commands(&mut self, words: &[u64]) -> Result<(), String> {
         self.failed()?;
         let done = self.rdp.commands(words, &mut self.rdram);
