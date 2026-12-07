@@ -149,6 +149,7 @@ pub fn core() -> Core {
             files: &["z64", "n64", "v64"],
             buttons: &BUTTONS,
             settings: settings(&devices).leak(),
+            own_screen: false,
             help: HELP,
             load: |game, start| Ok(Box::new(game::Game::load(game, start)?)),
         };

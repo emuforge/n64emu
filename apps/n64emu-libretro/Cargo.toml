@@ -20,4 +20,4 @@ crate-type = ["cdylib"]
 [dependencies]
 # Without Android's entry point, which is the app's own.
 n64emu = { path = "../n64emu", default-features = false }
-forge-libretro = { git = "https://github.com/emuforge/forge", rev = "4a04991be029018ead0fa836b299a27f3cc986e5" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "8c1998b10bc6e4eabb60a777db7bc96dd63ce177" }
