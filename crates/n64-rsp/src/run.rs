@@ -81,7 +81,7 @@ impl Rsp {
                 if !self.scalar.delay
                     && pc & 3 == 0
                     && self.recompiler.is_some()
-                    && !self.step_calls(&mut crate::recompile::Nothing)
+                    && !self.jit_must_skip()
                 {
                     let ran = self.run_compiled(at);
                     // The check for loops that wait after a branch that compiled code took, with the console.
@@ -93,6 +93,7 @@ impl Rsp {
                     }
                 }
                 if !(self.blocks.plain
+                    || self.recompiler.is_some()
                     || pc & 3 != 0
                     || self.scalar.delay && !self.blocks.resumes(pc))
                 {
@@ -145,6 +146,38 @@ impl Rsp {
         self.blocks.leave();
         self.recompiler.set(recompiler);
         ran
+    }
+
+    /// Whether the next step must be run by the interpreter rather than the recompiler: it calls
+    /// the [`Bus`] itself, or it is a branch with a pending RDP read whose delay slot calls the bus.
+    #[inline]
+    fn jit_must_skip(&mut self) -> bool {
+        let first = self.fetch(self.scalar.pc);
+        if self.calls(first.op, first.word) {
+            return true;
+        }
+        let (has_branch, slot_pc) = if first.has(BRANCH) {
+            (true, self.scalar.pc.wrapping_add(4))
+        } else if !self.pipeline.single {
+            let second = self.fetch(self.scalar.pc.wrapping_add(4));
+            if first.pairs_with(&second) {
+                if self.calls(second.op, second.word) {
+                    return true;
+                }
+                (second.has(BRANCH), self.scalar.pc.wrapping_add(8))
+            } else {
+                (false, 0)
+            }
+        } else {
+            (false, 0)
+        };
+        if has_branch && self.wait.dpc_read_pending() {
+            let slot = self.fetch(slot_pc);
+            if self.calls(slot.op, slot.word) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether the step that comes next would call the [`Bus`]: it is decided at its start, as all that it does is.

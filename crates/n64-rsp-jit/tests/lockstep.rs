@@ -451,3 +451,31 @@ fn a_non_wait_backward_branch_after_an_rdp_read_does_not_exit_with_contact() {
     assert_eq!(reported(&fast, "contact"), 0, "unexpected contact exits:\n{report}");
     assert!(reported(&fast, "compiled_cycles") > 500, "{report}");
 }
+
+#[test]
+fn steps_after_a_bus_contact_return_to_compiled_code_instead_of_overshooting() {
+    let (mut plain, mut console) = (Rsp::new(), Console::default());
+    // Bus-contact write to DPC_END followed by a long straight run of scalar instructions and a loop.
+    // Without returning to the JIT right after the contact step, the block interpreter would interpret all
+    // 20 ADDIU steps after each MTC0 instead of running them in compiled code.
+    let mut program = vec![mtc0(1, 9)];
+    for _ in 0..20 {
+        program.push(addiu(2, 2, 1));
+    }
+    program.push(addiu(3, 3, -1));
+    program.push(bne(3, 0, -22));
+    program.push(NOP);
+    program.push(BREAK);
+    load(&mut plain, &mut console, 0, &program);
+    plain.scalar.r[3] = 80;
+    plain.write(0, STATUS, 1, &mut console);
+    let (mut fast, mut other) = (plain.clone(), console.clone());
+    fast.set_recompiler(Some(recompiler(Check::Off)));
+    plain.run_to(50_000, &mut console);
+    fast.run_to(50_000, &mut other);
+    assert!(plain == fast, "{:?}", n64_rsp_jit::difference(&plain, &fast));
+    assert_eq!(console, other);
+    let report = fast.recompiler_report().unwrap_or_default();
+    assert!(reported(&fast, "compiled_cycles") > 1000, "{report}");
+    assert!(reported(&fast, "interpreted_outside") < 300, "{report}");
+}
