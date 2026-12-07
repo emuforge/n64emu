@@ -231,3 +231,12 @@ fn isviewer_gives_what_a_program_wrote_and_only_while_it_is_on() {
     assert_eq!(run(true), b"hi\n");
     assert_eq!(run(false), b"");
 }
+
+#[test]
+fn loading_a_state_keeps_the_rsp_recompiler() {
+    let mut console = Console::new(&file(&end_boot()), &options()).unwrap();
+    assert!(console.rsp_recompiler_report().is_some());
+    let state = console.save_state().unwrap();
+    let _ = console.load_state(&state).unwrap();
+    assert!(console.rsp_recompiler_report().is_some());
+}

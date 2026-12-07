@@ -947,14 +947,18 @@ impl<P: Parts> RspBus for Rcp<P> {
     fn dma_read(&mut self, at: u64, address: u32, data: &mut [u8]) {
         self.rsp_calls(at, RspCall::DmaRead);
         self.dma_from_memory(User::RspDma, address, data);
-        let sum = data.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte));
-        self.traced(at, "dma_read", u64::from(address), sum);
+        if self.trace.is_some() {
+            let sum = data.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte));
+            self.traced(at, "dma_read", u64::from(address), sum);
+        }
     }
 
     fn dma_write(&mut self, at: u64, address: u32, data: &[u8]) {
         self.rsp_calls(at, RspCall::DmaWrite);
-        let sum = data.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte));
-        self.traced(at, "dma_write", u64::from(address), sum);
+        if self.trace.is_some() {
+            let sum = data.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte));
+            self.traced(at, "dma_write", u64::from(address), sum);
+        }
         self.dma_to_memory(User::RspDma, address, data);
     }
 

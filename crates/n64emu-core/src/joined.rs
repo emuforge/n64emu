@@ -37,7 +37,7 @@ pub(crate) struct Real<D>(PhantomData<D>);
 
 impl<D: Rdp> Parts for Real<D> {
     type Processor = Cpu;
-    type Rsp = RealRsp;
+    type Rsp = KeptRsp;
     type Rdp = D;
     type Cartridge = Cart;
     type Pif = n64_pif::Pif;
@@ -589,7 +589,44 @@ impl<P: Parts> n64_vr4300::Bus for Waiting<'_, P> {
 
 // The RSP
 
-impl<P: Parts> Rsp<P> for RealRsp {
+/// The real RSP, keeping its attached recompiler across [`Kept::replace`]. Cloning [`RealRsp`] drops the recompiler, so
+/// replacing it directly in `load_state` would turn the RSP recompiler off for the rest of the run.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct KeptRsp(pub(crate) RealRsp);
+
+impl std::ops::Deref for KeptRsp {
+    type Target = RealRsp;
+    fn deref(&self) -> &RealRsp {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KeptRsp {
+    fn deref_mut(&mut self) -> &mut RealRsp {
+        &mut self.0
+    }
+}
+
+impl parts::Kept for KeptRsp {
+    type Read = RealRsp;
+    fn save(&mut self, io: &mut StateIo) {
+        self.0.state(io);
+    }
+    fn read_state(&self, io: &mut StateIo) -> RealRsp {
+        let mut copy = self.0.clone();
+        copy.state(io);
+        copy
+    }
+    fn replace(&mut self, mut read: RealRsp) -> Result<(), String> {
+        let mut save = StateIo::save();
+        read.state(&mut save);
+        let mut load = StateIo::load(save.into_bytes());
+        self.0.state(&mut load);
+        load.failed().map_or(Ok(()), |why| Err(why.into()))
+    }
+}
+
+impl<P: Parts> Rsp<P> for KeptRsp {
     fn place(&self) -> Option<(u16, u64, bool, u64)> {
         if self.status.halted {
             return None;
@@ -603,36 +640,36 @@ impl<P: Parts> Rsp<P> for RealRsp {
         Some((self.scalar.pc, registers, self.dma.is_busy(), self.clock))
     }
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
-        Self::run_to(self, at, bus);
+        self.0.run_to(at, bus);
     }
     fn clock(&self) -> u64 {
-        self.clock
+        self.0.clock
     }
     fn far_event(&mut self) -> Option<u64> {
-        Self::far_event(self)
+        self.0.far_event()
     }
     fn run_to_signal(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
-        Self::run_to_signal(self, at, bus)
+        self.0.run_to_signal(at, bus)
     }
     fn run_to_call(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
-        Self::run_to_call(self, at, bus)
+        self.0.run_to_call(at, bus)
     }
     fn mark(&mut self) -> bool {
-        Self::mark(self);
+        self.0.mark();
         true
     }
     fn rewind(&mut self) -> bool {
-        Self::rewind(self)
+        self.0.rewind()
     }
     fn next_event(&self) -> Option<u64> {
-        Self::next_event(self)
+        self.0.next_event()
     }
     fn next_signal(&self) -> Option<u64> {
-        Self::next_signal(self)
+        self.0.next_signal()
     }
     fn run_to_counted(&mut self, at: u64, bus: &mut Rcp<P>, counts: &mut RspCounts) {
         let mut theirs = n64_rsp::Counts::default();
-        Self::run_to_counted(self, at, bus, &mut theirs);
+        self.0.run_to_counted(at, bus, &mut theirs);
         let n64_rsp::Counts { cycles, near_stops, far_stops, signal_stops, found } = theirs;
         counts.cycles += cycles;
         counts.near_stops += near_stops;
@@ -641,10 +678,10 @@ impl<P: Parts> Rsp<P> for RealRsp {
         counts.found += found;
     }
     fn read(&mut self, at: u64, address: u32, bus: &mut Rcp<P>) -> u32 {
-        Self::read(self, at, address, bus)
+        self.0.read(at, address, bus)
     }
     fn write(&mut self, at: u64, address: u32, value: u32, bus: &mut Rcp<P>) {
-        Self::write(self, at, address, value, bus);
+        self.0.write(at, address, value, bus);
     }
     /// It is read as the processor would, as the console only uses the RSP's functions. Reading DMEM changes nothing.
     fn dmem(&mut self, at: u64, bus: &mut Rcp<P>) -> [u8; 4096] {
@@ -652,19 +689,19 @@ impl<P: Parts> Rsp<P> for RealRsp {
         for (bytes, address) in
             dmem.as_chunks_mut::<4>().0.iter_mut().zip((0x0400_0000..).step_by(4))
         {
-            *bytes = Self::read(self, at, address, bus).to_be_bytes();
+            *bytes = self.0.read(at, address, bus).to_be_bytes();
         }
         dmem
     }
-    fn fits(read: &Self, at: u64) -> bool {
-        Self::fits(read, at)
+    fn fits(read: &RealRsp, at: u64) -> bool {
+        RealRsp::fits(read, at)
     }
     /// Bit 0 of SP_STATUS (n64brew, Reality Signal Processor/Interface).
     fn halted(&self) -> bool {
-        self.status() & 1 != 0
+        self.0.status() & 1 != 0
     }
     fn dpc_changed(&mut self) {
-        Self::dpc_changed(self);
+        self.0.dpc_changed();
     }
 }
 
@@ -900,8 +937,8 @@ impl Pif for n64_pif::Pif {
 
 /// The RSP at power-on. Its recompiler is put in by [`crate::Console::use_rsp_recompiler`], which [`crate::Console::new`] calls unless
 /// [`crate::Options::rsp_recompiler`] is off.
-fn new_rsp() -> RealRsp {
-    RealRsp::new()
+fn new_rsp() -> KeptRsp {
+    KeptRsp(RealRsp::new())
 }
 
 #[cfg(test)]

@@ -999,7 +999,9 @@ impl<P: Parts> Bus<P> {
     /// Only the memory answers this, and its registers by the guess in [`crate::Guesses`].
     pub(crate) fn read_line(&mut self, at: u64, address: u32, line: &mut [u32]) -> u32 {
         let cycles = self.read_line_inner(at, address, line);
-        self.traced(at, "read_line", address, fold(line), cycles);
+        if self.rcp.trace.is_some() {
+            self.traced(at, "read_line", address, fold(line), cycles);
+        }
         if self.probe.is_some() {
             let seen = self.seen(address, false);
             if let Some(probe) = &mut self.probe {
@@ -1037,7 +1039,9 @@ impl<P: Parts> Bus<P> {
 
     /// Writes back a line of the data cache. **Outside of the memory, it is lost,** as other writes that nothing answers.
     pub(crate) fn write_line(&mut self, at: u64, address: u32, line: &[u32; 4]) -> u32 {
-        self.traced(at, "write_line", address, fold(line), 0);
+        if self.rcp.trace.is_some() {
+            self.traced(at, "write_line", address, fold(line), 0);
+        }
         if self.probe.is_some() {
             let seen = self.seen(address, true);
             if let Some(probe) = &mut self.probe {

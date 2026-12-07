@@ -21,7 +21,7 @@ fn console(program: &[u32]) -> Scratch {
     let state = joined::boot(&begin);
     let mut console = Scratch::new(Set {
         processor: Cpu::default(),
-        rsp: n64_rsp::Rsp::new(),
+        rsp: joined::KeptRsp(n64_rsp::Rsp::new()),
         rdp: NoRdp::new(SIZE),
         cartridge,
         pif: n64_pif::Pif::for_trial(CIC, &begin),
