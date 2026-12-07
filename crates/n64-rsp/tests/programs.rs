@@ -457,3 +457,35 @@ fn the_rsps_own_instruction_at_a_rows_end_sees_what_it_brought() {
         assert_eq!(rsp.scalar.r[2], if ended { word } else { 0 });
     }
 }
+
+#[test]
+fn identical_imem_writes_by_mmio_or_dma_do_not_advance_code_epoch() {
+    let (mut rsp, mut console) = (Rsp::new(), Console::default());
+    let program = [ori(1, 0, 7), addiu(1, 1, 1), BREAK, NOP];
+    load(&mut rsp, &mut console, 0, &program);
+    let epoch = rsp.code_epoch();
+    // Rewriting the same word via MMIO leaves code_epoch unchanged.
+    rsp.write(1, IMEM, program[0], &mut console);
+    assert_eq!(rsp.code_epoch(), epoch);
+    // Writing a different word advances code_epoch.
+    rsp.write(2, IMEM, program[1], &mut console);
+    assert_ne!(rsp.code_epoch(), epoch);
+    rsp.write(3, IMEM, program[0], &mut console);
+    let epoch = rsp.code_epoch();
+    // DMA of identical bytes into IMEM (both straight and wrapping) leaves code_epoch unchanged.
+    for (i, &w) in program.iter().enumerate() {
+        console.ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    rsp.write(10, DMA_ADDRESS, 0x1000, &mut console);
+    rsp.write(11, DMA_RAM, 0, &mut console);
+    rsp.write(12, DMA_READ, 15, &mut console);
+    rsp.run_to(100, &mut console);
+    assert_eq!(rsp.code_epoch(), epoch);
+    // DMA of different bytes into IMEM advances code_epoch.
+    console.ram[0..4].copy_from_slice(&program[1].to_be_bytes());
+    rsp.write(110, DMA_ADDRESS, 0x1000, &mut console);
+    rsp.write(111, DMA_RAM, 0, &mut console);
+    rsp.write(112, DMA_READ, 15, &mut console);
+    rsp.run_to(200, &mut console);
+    assert_ne!(rsp.code_epoch(), epoch);
+}

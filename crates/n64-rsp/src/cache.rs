@@ -11,12 +11,42 @@ const COUNT: usize = 1024;
 const NEVER: u16 = u16::MAX;
 
 /// How many contents of IMEM [`Cache::look_ahead`] keeps what it found for.
-const KEPT: usize = 16;
+const KEPT: usize = 128;
+/// Size of the open-addressed hash index for [`Kept`]; power of two >= 2 * [`KEPT`].
+const INDEX_SIZE: usize = 256;
+/// Empty slot marker in the hash index.
+const EMPTY: u16 = u16::MAX;
+
+/// Deterministic 64-bit hash of IMEM's 4 KB contents.
+fn hash_imem(imem: &Memory) -> u64 {
+    const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K2: u64 = 0x94d0_49bb_1331_11eb;
+    const K3: u64 = 0x517c_c1b7_2722_0a95;
+    let (mut h0, mut h1, mut h2, mut h3) = (K0, K1, K2, K3);
+    for chunk in imem.as_chunks::<32>().0 {
+        let a = u64::from_ne_bytes(chunk[0..8].try_into().unwrap());
+        let b = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
+        let c = u64::from_ne_bytes(chunk[16..24].try_into().unwrap());
+        let d = u64::from_ne_bytes(chunk[24..32].try_into().unwrap());
+        h0 = (h0 ^ a).wrapping_mul(K0).rotate_left(27);
+        h1 = (h1 ^ b).wrapping_mul(K1).rotate_left(31);
+        h2 = (h2 ^ c).wrapping_mul(K2).rotate_left(29);
+        h3 = (h3 ^ d).wrapping_mul(K3).rotate_left(23);
+    }
+    let mut h = h0 ^ h1.rotate_left(13) ^ h2.rotate_left(29) ^ h3.rotate_left(47);
+    h ^= h >> 30;
+    h = h.wrapping_mul(K1);
+    h ^= h >> 27;
+    h = h.wrapping_mul(K2);
+    h ^ (h >> 31)
+}
 
 /// What [`Cache::look_ahead`] found for one content of IMEM.
 #[derive(Clone)]
 struct Found {
     imem: Box<Memory>,
+    hash: u64,
     decoded: Box<[Instruction; COUNT]>,
     quiet: Box<[u16; COUNT]>,
     halt: Box<[u16; COUNT]>,
@@ -27,42 +57,154 @@ struct Found {
     ahead: Box<[Ahead; COUNT]>,
     /// The slack that `ahead` was found with.
     slack: (u64, u64),
+    /// Monotonic tick of last use, for LRU eviction.
+    last_used: u64,
 }
 
-/// The last contents of IMEM that were found, the latest first. Programs change between a few microcodes, so most are found again
-/// here. A copy has none.
-#[derive(Default)]
-struct Kept(Vec<Found>);
+impl Found {
+    fn empty() -> Self {
+        Self {
+            imem: Box::new([0; 4096]),
+            hash: 0,
+            decoded: vec![Instruction::default(); COUNT].into_boxed_slice().try_into().unwrap(),
+            quiet: Box::new([0; COUNT]),
+            halt: Box::new([0; COUNT]),
+            dpc: Box::new([0; COUNT]),
+            dma: Box::new([0; COUNT]),
+            jump: Box::new([NEVER; COUNT]),
+            jump_writes: Box::new([0; COUNT]),
+            ahead: Box::new([Ahead::default(); COUNT]),
+            slack: (0, 0),
+            last_used: 0,
+        }
+    }
 
-impl Clone for Kept {
-    fn clone(&self) -> Self {
-        Self::default()
+    /// Recomputes `ahead` from the distance tables and `slack`.
+    fn find_ahead(&mut self, dpc_slack: u64, dma_slack: u64) {
+        let slack = [0, dpc_slack, dma_slack]
+            .map(|slack| u32::try_from(slack).unwrap_or(u32::MAX - 1));
+        for index in 0..COUNT {
+            let quiet = [self.halt[index], self.dpc[index], self.dma[index]];
+            let jump = self.jump[index];
+            let mut ahead = Ahead {
+                cycles: u32::MAX,
+                before_jump: u32::MAX,
+                writes: self.jump_writes[index],
+                jump,
+                rs: 0,
+            };
+            if jump != NEVER {
+                ahead.rs =
+                    (self.decoded[(index + usize::from(jump)) % COUNT].word >> 21 & 31) as u8;
+            }
+            for (quiet, slack) in quiet.into_iter().zip(slack) {
+                if quiet == NEVER {
+                    continue;
+                }
+                let cycles = (u32::from(quiet) / 2).saturating_add(slack).min(u32::MAX - 1);
+                ahead.cycles = ahead.cycles.min(cycles);
+                if jump == NEVER || quiet < jump + 2 {
+                    ahead.before_jump = ahead.before_jump.min(cycles);
+                }
+            }
+            self.ahead[index] = ahead;
+        }
+        self.slack = (dpc_slack, dma_slack);
+    }
+
+    /// Computes all tables in place for `imem`.
+    fn compute(&mut self, imem: &Memory, hash: u64, dpc_slack: u64, dma_slack: u64) {
+        *self.imem = *imem;
+        self.hash = hash;
+        for index in 0..COUNT {
+            self.decoded[index] = decode(word(imem, index));
+        }
+        distances(&self.decoded, is_seen, &mut self.quiet);
+        distances(&self.decoded, is_halt, &mut self.halt);
+        distances(&self.decoded, is_dpc, &mut self.dpc);
+        distances(&self.decoded, is_dma, &mut self.dma);
+        // From the end of each straight run backwards, twice around IMEM, so that runs that wrap are found too.
+        let (mut jump, mut writes) = (NEVER, 0);
+        for step in (0..2 * COUNT).rev() {
+            let index = step % COUNT;
+            let instruction = &self.decoded[index];
+            (jump, writes) = match instruction.op {
+                Op::Jr | Op::Jalr => (0, 0),
+                _ if instruction.has(BRANCH) => (NEVER, 0),
+                _ => (jump.saturating_add(1), writes | scalar_writes(instruction)),
+            };
+            self.jump[index] = jump;
+            self.jump_writes[index] = writes;
+        }
+        self.find_ahead(dpc_slack, dma_slack);
+    }
+}
+
+/// Hash-indexed LRU pool of IMEM lookahead snapshots.
+struct Kept {
+    entries: Vec<Found>,
+    index: [u16; INDEX_SIZE],
+    tick: u64,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self { entries: Vec::new(), index: [EMPTY; INDEX_SIZE], tick: 0 }
+    }
+}
+
+impl Kept {
+    fn rebuild_index(&mut self) {
+        self.index.fill(EMPTY);
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let mut slot = (entry.hash as usize) & (INDEX_SIZE - 1);
+            while self.index[slot] != EMPTY {
+                slot = (slot + 1) & (INDEX_SIZE - 1);
+            }
+            self.index[slot] = idx as u16;
+        }
+    }
+
+    fn insert_index(&mut self, hash: u64, idx: usize) {
+        let mut slot = (hash as usize) & (INDEX_SIZE - 1);
+        while self.index[slot] != EMPTY {
+            slot = (slot + 1) & (INDEX_SIZE - 1);
+        }
+        self.index[slot] = idx as u16;
+    }
+
+    fn find_exact(&self, hash: u64, imem: &Memory) -> Option<usize> {
+        let mut slot = (hash as usize) & (INDEX_SIZE - 1);
+        loop {
+            let idx = self.index[slot];
+            if idx == EMPTY {
+                return None;
+            }
+            let entry = &self.entries[usize::from(idx)];
+            if entry.hash == hash && entry.imem[..] == imem[..] {
+                return Some(usize::from(idx));
+            }
+            slot = (slot + 1) & (INDEX_SIZE - 1);
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
     }
 }
 
 /// What is known of IMEM. All of it can be forgotten at any time.
-#[derive(Clone)]
 pub(crate) struct Cache {
-    decoded: Box<[Instruction; COUNT]>,
-    /// For each instruction, how many others come before one that can be seen from outside.
-    quiet: Box<[u16; COUNT]>,
-    /// The same, before BREAK or MTC0 to SP_STATUS, which can set the interrupt.
-    halt: Box<[u16; COUNT]>,
-    /// The same, before MTC0 to the RDP's registers.
-    dpc: Box<[u16; COUNT]>,
-    /// The same, before MTC0 to SP_DMA_RD_LEN, which can start a DMA into IMEM.
-    dma: Box<[u16; COUNT]>,
+    /// Active snapshot inside [`Cache::kept`], valid whenever `!self.stale`.
+    active: Option<usize>,
+    /// Lazy per-word decode buffer used only while `self.stale` is true.
+    stale_decoded: Box<[Instruction; COUNT]>,
+    stale_valid: [u64; 16],
     /// How much later than a write to the RDP's registers, and than the start of a DMA, the console needs to know of them
     /// ([`Bus::dpc_write_slack`](crate::Bus::dpc_write_slack) and [`Bus::dma_start_slack`](crate::Bus::dma_start_slack)).
     pub(crate) dpc_slack: u64,
     pub(crate) dma_slack: u64,
-    /// For each instruction, how many instructions come before a jump to an address in a register (JR or JALR) when the program goes on
-    /// straight from it, with no other branch, jump or BREAK in between, and `u16::MAX` without one. Our own.
-    jump: Box<[u16; COUNT]>,
-    /// The scalar registers that those instructions in between may write.
-    jump_writes: Box<[u32; COUNT]>,
-    /// What [`Cache::signal_cycles`] needs of each instruction, found from the tables and the slack in one place.
-    ahead: Box<[Ahead; COUNT]>,
     /// Whether IMEM changed after `quiet` was found.
     stale: bool,
     /// How often `quiet` was found.
@@ -74,19 +216,49 @@ pub(crate) struct Cache {
 impl Default for Cache {
     fn default() -> Self {
         Self {
-            decoded: Box::new([Instruction::default(); COUNT]),
-            quiet: Box::new([0; COUNT]),
-            halt: Box::new([0; COUNT]),
-            jump: Box::new([NEVER; COUNT]),
-            ahead: Box::new([Ahead::default(); COUNT]),
-            jump_writes: Box::new([0; COUNT]),
-            dpc: Box::new([0; COUNT]),
-            dma: Box::new([0; COUNT]),
+            active: None,
+            stale_decoded: vec![Instruction::default(); COUNT]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            stale_valid: [0; 16],
             dpc_slack: 0,
             dma_slack: 0,
             stale: true,
             found: 0,
             kept: Kept::default(),
+        }
+    }
+}
+
+/// Clones only the currently active snapshot (if ready), not the full pool of kept IMEMs.
+impl Clone for Cache {
+    fn clone(&self) -> Self {
+        let mut kept = Kept::default();
+        let active = if !self.stale
+            && let Some(idx) = self.active
+        {
+            let entry = self.kept.entries[idx].clone();
+            let hash = entry.hash;
+            kept.entries.push(entry);
+            kept.insert_index(hash, 0);
+            kept.tick = 1;
+            Some(0)
+        } else {
+            None
+        };
+        Self {
+            active,
+            stale_decoded: vec![Instruction::default(); COUNT]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            stale_valid: [0; 16],
+            dpc_slack: self.dpc_slack,
+            dma_slack: self.dma_slack,
+            stale: self.stale,
+            found: self.found,
+            kept,
         }
     }
 }
@@ -171,27 +343,52 @@ fn is_seen(instruction: &Instruction) -> bool {
 }
 
 impl Cache {
+    /// Active snapshot, if any.
+    #[inline(always)]
+    fn active_entry(&self) -> Option<&Found> {
+        self.active.map(|idx| &self.kept.entries[idx])
+    }
+
     /// The instruction at an address.
     #[inline(always)]
     pub(crate) fn fetch(&mut self, imem: &Memory, pc: u16) -> Instruction {
         let index = usize::from(pc >> 2) % COUNT;
-        let slot = &mut self.decoded[index];
-        if slot.op == Op::Stale {
+        if !self.stale
+            && let Some(active) = self.active
+        {
+            return self.kept.entries[active].decoded[index];
+        }
+        self.fetch_stale(imem, index)
+    }
+
+    /// Lazy fetch while IMEM has pending unanalyzed changes.
+    #[inline(never)]
+    fn fetch_stale(&mut self, imem: &Memory, index: usize) -> Instruction {
+        let bit = 1u64 << (index & 63);
+        let mask = &mut self.stale_valid[index >> 6];
+        let slot = &mut self.stale_decoded[index];
+        if *mask & bit == 0 {
             *slot = decode(word(imem, index));
+            *mask |= bit;
         }
         *slot
     }
 
     /// The word at this address of IMEM may have changed.
     pub(crate) fn changed(&mut self, address: usize) {
-        self.decoded[address / 4 % COUNT].op = Op::Stale;
-        self.stale = true;
+        if !self.stale {
+            self.stale = true;
+            self.stale_valid = [0; 16];
+        } else {
+            let index = address / 4 % COUNT;
+            self.stale_valid[index >> 6] &= !(1u64 << (index & 63));
+        }
     }
 
     /// Any of IMEM may have changed.
     pub(crate) fn forget(&mut self) {
-        self.decoded.fill(Instruction::default());
         self.stale = true;
+        self.stale_valid = [0; 16];
     }
 
     /// How often [`Cache::look_ahead`] had something to do.
@@ -204,21 +401,27 @@ impl Cache {
     ///
     /// `next` is the address after this one, which is elsewhere in a delay slot.
     pub(crate) fn quiet(&self, kind: Kind, pc: u16, next: u16) -> u16 {
+        if self.stale {
+            return 0;
+        }
+        let Some(entry) = self.active_entry() else {
+            return 0;
+        };
         let table = match kind {
-            Kind::Seen => &self.quiet,
-            Kind::Halt => &self.halt,
-            Kind::Dpc => &self.dpc,
-            Kind::Dma => &self.dma,
+            Kind::Seen => &entry.quiet,
+            Kind::Halt => &entry.halt,
+            Kind::Dpc => &entry.dpc,
+            Kind::Dma => &entry.dma,
         };
         let index = usize::from(pc >> 2) % COUNT;
         let here = table[index];
-        if self.stale || here == 0 {
+        if here == 0 {
             0
         } else if usize::from(next >> 2) % COUNT == (index + 1) % COUNT {
             here
         } else {
             // A delay slot. A jump in it makes `next` a delay slot too, so then nothing more is known.
-            1 + if self.decoded[index].has(BRANCH) {
+            1 + if entry.decoded[index].has(BRANCH) {
                 0
             } else {
                 table[usize::from(next >> 2) % COUNT].min(NEVER - 1)
@@ -238,111 +441,95 @@ impl Cache {
         }
         self.stale = false;
         self.found += 1;
-        if self.find_kept(imem) {
+        let hash = hash_imem(imem);
+        if self.find_kept(imem, hash) {
             return;
         }
-        for index in 0..COUNT {
-            self.fetch(imem, (index * 4) as u16);
-        }
-        distances(&self.decoded, is_seen, &mut self.quiet);
-        distances(&self.decoded, is_halt, &mut self.halt);
-        distances(&self.decoded, is_dpc, &mut self.dpc);
-        distances(&self.decoded, is_dma, &mut self.dma);
-        // From the end of each straight run backwards, twice around IMEM, so that runs that wrap are found too.
-        let (mut jump, mut writes) = (NEVER, 0);
-        for step in (0..2 * COUNT).rev() {
-            let index = step % COUNT;
-            let instruction = &self.decoded[index];
-            (jump, writes) = match instruction.op {
-                Op::Jr | Op::Jalr => (0, 0),
-                _ if instruction.has(BRANCH) => (NEVER, 0),
-                _ => (jump.saturating_add(1), writes | scalar_writes(instruction)),
-            };
-            self.jump[index] = jump;
-            self.jump_writes[index] = writes;
-        }
-        self.find_ahead();
-        self.keep(imem);
+        let tick = self.kept.next_tick();
+        let idx = if self.kept.entries.len() < KEPT {
+            let idx = self.kept.entries.len();
+            self.kept.entries.push(Found::empty());
+            self.kept.entries[idx].compute(imem, hash, self.dpc_slack, self.dma_slack);
+            self.kept.entries[idx].last_used = tick;
+            self.kept.insert_index(hash, idx);
+            idx
+        } else {
+            let idx = self
+                .kept
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map_or(0, |(idx, _)| idx);
+            self.kept.entries[idx].compute(imem, hash, self.dpc_slack, self.dma_slack);
+            self.kept.entries[idx].last_used = tick;
+            self.kept.rebuild_index();
+            idx
+        };
+        self.active = Some(idx);
     }
 
-    /// Takes what was found for this content of IMEM before, if it was kept. Whether it was. **A content that differs from a kept one
-    /// only in a few words that change no table** (both before and after: no branch, nothing of the four kinds, and the same scalar
-    /// registers written, which is all that the tables look at) has the same tables, with those words decoded again; it takes that one's
-    /// place. Programs change such words between tasks (data in IMEM).
-    fn find_kept(&mut self, imem: &Memory) -> bool {
-        let at = match self.kept.0.iter().position(|found| found.imem[..] == imem[..]) {
-            Some(at) => at,
-            None => match self.kept.0.iter().position(|found| neutral_changes(found, imem)) {
-                Some(at) => {
-                    let found = &mut self.kept.0[at];
-                    for (index, (old, new)) in found
-                        .imem
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(imem.as_chunks::<4>().0)
-                        .enumerate()
-                    {
-                        if old != new {
-                            *old = *new;
-                            found.decoded[index] = decode(u32::from_be_bytes(*new));
-                        }
-                    }
-                    at
-                }
-                None => return false,
-            },
-        };
-        let found = self.kept.0.remove(at);
-        *self.decoded = *found.decoded;
-        *self.quiet = *found.quiet;
-        *self.halt = *found.halt;
-        *self.dpc = *found.dpc;
-        *self.dma = *found.dma;
-        *self.jump = *found.jump;
-        *self.jump_writes = *found.jump_writes;
-        if found.slack == (self.dpc_slack, self.dma_slack) {
-            *self.ahead = *found.ahead;
-        } else {
-            self.find_ahead();
+    /// Activates a kept snapshot for `imem` in place if one matches, avoiding copying tables.
+    /// **A content that differs from a kept one only in a few words that change no table** (both before and after: no branch,
+    /// nothing of the four kinds, and the same scalar registers written, which is all that the tables look at) has the same tables,
+    /// with those words decoded again; it updates that snapshot in place.
+    fn find_kept(&mut self, imem: &Memory, hash: u64) -> bool {
+        if let Some(idx) = self.active
+            && self.kept.entries[idx].hash == hash
+            && self.kept.entries[idx].imem[..] == imem[..]
+        {
+            self.activate(idx);
+            return true;
         }
-        self.kept.0.insert(0, found);
+        if let Some(idx) = self.kept.find_exact(hash, imem) {
+            self.activate(idx);
+            return true;
+        }
+        // Check the currently active snapshot first for small data-only changes, then the rest of the pool.
+        let neutral = self
+            .active
+            .filter(|&idx| neutral_changes(&self.kept.entries[idx], imem))
+            .or_else(|| {
+                self.kept
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, _)| Some(idx) != self.active)
+                    .find(|(_, found)| neutral_changes(found, imem))
+                    .map(|(idx, _)| idx)
+            });
+        let Some(idx) = neutral else {
+            return false;
+        };
+        let found = &mut self.kept.entries[idx];
+        for (index, (old, new)) in found
+            .imem
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(imem.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if old != new {
+                *old = *new;
+                found.decoded[index] = decode(u32::from_be_bytes(*new));
+            }
+        }
+        found.hash = hash;
+        self.kept.rebuild_index();
+        self.activate(idx);
         true
     }
 
-    /// Keeps what was found for this content of IMEM, in place of the one that was used longest ago.
-    fn keep(&mut self, imem: &Memory) {
-        let slack = (self.dpc_slack, self.dma_slack);
-        if self.kept.0.len() < KEPT {
-            self.kept.0.insert(
-                0,
-                Found {
-                    imem: Box::new(*imem),
-                    decoded: self.decoded.clone(),
-                    quiet: self.quiet.clone(),
-                    halt: self.halt.clone(),
-                    dpc: self.dpc.clone(),
-                    dma: self.dma.clone(),
-                    jump: self.jump.clone(),
-                    jump_writes: self.jump_writes.clone(),
-                    ahead: self.ahead.clone(),
-                    slack,
-                },
-            );
-            return;
+    /// Switches `self.active` to `idx` in place and refreshes `ahead` only if slack changed.
+    fn activate(&mut self, idx: usize) {
+        let tick = self.kept.next_tick();
+        let entry = &mut self.kept.entries[idx];
+        entry.last_used = tick;
+        if entry.slack != (self.dpc_slack, self.dma_slack) {
+            entry.find_ahead(self.dpc_slack, self.dma_slack);
         }
-        let Some(mut found) = self.kept.0.pop() else { return };
-        *found.imem = *imem;
-        *found.decoded = *self.decoded;
-        *found.quiet = *self.quiet;
-        *found.halt = *self.halt;
-        *found.dpc = *self.dpc;
-        *found.dma = *self.dma;
-        *found.jump = *self.jump;
-        *found.jump_writes = *self.jump_writes;
-        *found.ahead = *self.ahead;
-        found.slack = slack;
-        self.kept.0.insert(0, found);
+        self.active = Some(idx);
     }
 
     /// Sets the slack, and finds [`Cache::ahead`] again if it changed.
@@ -350,41 +537,11 @@ impl Cache {
     pub(crate) fn set_slack(&mut self, dpc: u64, dma: u64) {
         if (dpc, dma) != (self.dpc_slack, self.dma_slack) {
             (self.dpc_slack, self.dma_slack) = (dpc, dma);
-            if !self.stale {
-                self.find_ahead();
+            if !self.stale
+                && let Some(idx) = self.active
+            {
+                self.kept.entries[idx].find_ahead(dpc, dma);
             }
-        }
-    }
-
-    /// Finds [`Cache::ahead`] from the tables and the slack.
-    fn find_ahead(&mut self) {
-        let slack = [0, self.dpc_slack, self.dma_slack]
-            .map(|slack| u32::try_from(slack).unwrap_or(u32::MAX - 1));
-        for index in 0..COUNT {
-            let quiet = [self.halt[index], self.dpc[index], self.dma[index]];
-            let jump = self.jump[index];
-            let mut ahead = Ahead {
-                cycles: u32::MAX,
-                before_jump: u32::MAX,
-                writes: self.jump_writes[index],
-                jump,
-                rs: 0,
-            };
-            if jump != NEVER {
-                ahead.rs =
-                    (self.decoded[(index + usize::from(jump)) % COUNT].word >> 21 & 31) as u8;
-            }
-            for (quiet, slack) in quiet.into_iter().zip(slack) {
-                if quiet == NEVER {
-                    continue;
-                }
-                let cycles = (u32::from(quiet) / 2).saturating_add(slack).min(u32::MAX - 1);
-                ahead.cycles = ahead.cycles.min(cycles);
-                if jump == NEVER || quiet < jump + 2 {
-                    ahead.before_jump = ahead.before_jump.min(cycles);
-                }
-            }
-            self.ahead[index] = ahead;
         }
     }
 
@@ -394,9 +551,12 @@ impl Cache {
     /// half of the instructions up to there and what the target has. That is never later than counting them together.
     #[inline]
     pub(crate) fn signal_cycles(&self, pc: u16, registers: &[u32; 32]) -> u32 {
-        let ahead = &self.ahead[usize::from(pc >> 2) % COUNT];
+        let Some(entry) = self.active_entry() else {
+            return 0;
+        };
+        let ahead = &entry.ahead[usize::from(pc >> 2) % COUNT];
         if ahead.jump != NEVER && ahead.writes & 1 << ahead.rs == 0 {
-            let target = &self.ahead[(registers[usize::from(ahead.rs)] >> 2) as usize % COUNT];
+            let target = &entry.ahead[(registers[usize::from(ahead.rs)] >> 2) as usize % COUNT];
             let through = (u32::from(ahead.jump) + 2) / 2;
             ahead.before_jump.min(target.cycles.saturating_add(through))
         } else {
@@ -409,17 +569,20 @@ impl Cache {
     /// Then that jump's delay slot does not lead anywhere, but to `registers[rs]`. `[u16::MAX; 3]` is never. Not in a delay slot.
     #[inline]
     pub(crate) fn quiet_signals(&self, pc: u16, registers: &[u32; 32]) -> [u16; 3] {
+        let Some(entry) = self.active_entry() else {
+            return [0; 3];
+        };
         let index = usize::from(pc >> 2) % COUNT;
-        let mut quiet = [self.halt[index], self.dpc[index], self.dma[index]];
-        let jump = self.jump[index];
+        let mut quiet = [entry.halt[index], entry.dpc[index], entry.dma[index]];
+        let jump = entry.jump[index];
         if jump != NEVER {
             let at = (index + usize::from(jump)) % COUNT;
-            let rs = (self.decoded[at].word >> 21 & 31) as usize;
-            if self.jump_writes[index] & 1 << rs == 0 {
+            let rs = (entry.decoded[at].word >> 21 & 31) as usize;
+            if entry.jump_writes[index] & 1 << rs == 0 {
                 // Up to the delay slot, what the tables say is on this straight way. After it, they say "anywhere", which is now known.
                 let target = (registers[rs] >> 2) as usize % COUNT;
                 let through = jump + 2;
-                for (quiet, table) in quiet.iter_mut().zip([&self.halt, &self.dpc, &self.dma]) {
+                for (quiet, table) in quiet.iter_mut().zip([&entry.halt, &entry.dpc, &entry.dma]) {
                     if *quiet == through {
                         *quiet = table[target].saturating_add(through);
                     }
@@ -593,23 +756,15 @@ mod tests {
         let mut fresh = Cache::default();
         fresh.set_slack(4, 6);
         fresh.look_ahead(&a);
-        assert!(cache.decoded == fresh.decoded);
-        for (kept, new) in [
-            (&cache.quiet, &fresh.quiet),
-            (&cache.halt, &fresh.halt),
-            (&cache.dpc, &fresh.dpc),
-            (&cache.dma, &fresh.dma),
-            (&cache.jump, &fresh.jump),
-        ] {
-            assert!(kept == new);
-        }
-        assert!(cache.jump_writes == fresh.jump_writes);
-        assert!(cache.ahead == fresh.ahead);
+        assert!(same_tables(&cache, &fresh));
         assert_eq!(cache.times_found(), 3);
     }
 
     /// The tables of two caches are the same.
     fn same_tables(a: &Cache, b: &Cache) -> bool {
+        let (Some(a), Some(b)) = (a.active_entry(), b.active_entry()) else {
+            return false;
+        };
         a.decoded == b.decoded
             && a.quiet == b.quiet
             && a.halt == b.halt
@@ -618,6 +773,26 @@ mod tests {
             && a.jump == b.jump
             && a.jump_writes == b.jump_writes
             && a.ahead == b.ahead
+    }
+
+    #[test]
+    fn more_than_sixteen_imems_are_kept_in_the_lookahead_pool() {
+        let imems: Vec<Memory> = (10..42u32).map(imem).collect();
+        let mut cache = Cache::default();
+        for m in &imems {
+            cache.forget();
+            cache.look_ahead(m);
+        }
+        assert_eq!(cache.kept.entries.len(), imems.len());
+        // Cycling back through all 32 should hit in place without growing or evicting.
+        for (i, m) in imems.iter().enumerate() {
+            cache.forget();
+            cache.look_ahead(m);
+            assert_eq!(cache.active, Some(i));
+            let mut fresh = Cache::default();
+            fresh.look_ahead(m);
+            assert!(same_tables(&cache, &fresh));
+        }
     }
 
     #[test]

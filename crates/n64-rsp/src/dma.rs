@@ -173,34 +173,87 @@ impl Rsp {
         let bytes = current.bytes();
         let start = usize::from(current.address & 0xfff);
         let ram = current.ram_address % RAM_END;
-        let memory = if current.imem { &mut self.imem } else { &mut self.dmem };
         let write = *busy == Direction::Write;
-        if let Some(row) = memory.get_mut(start..start + bytes) {
-            if write {
-                bus.dma_write(at, ram, row);
-            } else {
-                bus.dma_read(at, ram, row);
-            }
-        } else {
-            // It goes on at the memory's start.
+        if current.imem && !write {
             let mut row = [0; 4096];
             let row = &mut row[..bytes];
-            let split = 4096 - start;
-            if write {
-                row[..split].copy_from_slice(&memory[start..]);
-                row[split..].copy_from_slice(&memory[..bytes - split]);
-                bus.dma_write(at, ram, row);
+            bus.dma_read(at, ram, row);
+            let mut changed = false;
+            if start + bytes <= 4096 {
+                let target = &mut self.imem[start..start + bytes];
+                if target != row {
+                    for (n, (old, new)) in target
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(row.as_chunks::<4>().0)
+                        .enumerate()
+                    {
+                        if old != new {
+                            *old = *new;
+                            self.cache.changed(start + n * 4);
+                        }
+                    }
+                    changed = true;
+                }
             } else {
-                bus.dma_read(at, ram, row);
-                memory[start..].copy_from_slice(&row[..split]);
-                memory[..bytes - split].copy_from_slice(&row[split..]);
+                let split = 4096 - start;
+                if self.imem[start..] != row[..split]
+                    || self.imem[..bytes - split] != row[split..]
+                {
+                    for (n, (old, new)) in self.imem[start..]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(row[..split].as_chunks::<4>().0)
+                        .enumerate()
+                    {
+                        if old != new {
+                            *old = *new;
+                            self.cache.changed(start + n * 4);
+                        }
+                    }
+                    for (n, (old, new)) in self.imem[..bytes - split]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(row[split..].as_chunks::<4>().0)
+                        .enumerate()
+                    {
+                        if old != new {
+                            *old = *new;
+                            self.cache.changed(n * 4);
+                        }
+                    }
+                    changed = true;
+                }
             }
-        }
-        if current.imem && !write {
-            for n in (0..bytes).step_by(4) {
-                self.cache.changed(start + n);
+            if changed {
+                self.blocks.forget();
             }
-            self.blocks.forget();
+        } else {
+            let memory = if current.imem { &mut self.imem } else { &mut self.dmem };
+            if let Some(row) = memory.get_mut(start..start + bytes) {
+                if write {
+                    bus.dma_write(at, ram, row);
+                } else {
+                    bus.dma_read(at, ram, row);
+                }
+            } else {
+                // It goes on at the memory's start.
+                let mut row = [0; 4096];
+                let row = &mut row[..bytes];
+                let split = 4096 - start;
+                if write {
+                    row[..split].copy_from_slice(&memory[start..]);
+                    row[split..].copy_from_slice(&memory[..bytes - split]);
+                    bus.dma_write(at, ram, row);
+                } else {
+                    bus.dma_read(at, ram, row);
+                    memory[start..].copy_from_slice(&row[..split]);
+                    memory[..bytes - split].copy_from_slice(&row[split..]);
+                }
+            }
         }
         current.address = current.address.wrapping_add(bytes as u16) & 0xfff;
         current.ram_address = current.ram_address.wrapping_add(bytes as u32) % RAM_END;

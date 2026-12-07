@@ -127,11 +127,15 @@ impl Rsp {
         match address >> 18 & 3 {
             0 => {
                 let imem = address & 0x1000 != 0;
-                let memory = if imem { &mut self.imem } else { &mut self.dmem };
-                memory[index..index + 4].copy_from_slice(&value.to_be_bytes());
+                let bytes = value.to_be_bytes();
                 if imem {
-                    self.cache.changed(index);
-                    self.blocks.forget();
+                    if self.imem[index..index + 4] != bytes {
+                        self.imem[index..index + 4].copy_from_slice(&bytes);
+                        self.cache.changed(index);
+                        self.blocks.forget();
+                    }
+                } else {
+                    self.dmem[index..index + 4].copy_from_slice(&bytes);
                 }
             }
             1 => {

@@ -371,7 +371,7 @@ fn counting_changes_nothing() {
     let mut random = Random::new(7);
     for quiet in 0..3 {
         let mut counts = Counts::default();
-        for _ in 0..100 {
+        for _ in 0..200 {
             let (mut rsp, mut console) = start(&mut random, quiet);
             let (mut other, mut its_console) = (rsp.clone(), console.clone());
             let mut at = 10;
