@@ -357,5 +357,66 @@ fn a_word_of_imem_that_is_no_code_does_not_make_another_microcode() {
     }
     let report = rsp.recompiler_report().unwrap_or_default();
     assert!(report.contains("rsp_jit microcodes 1 "), "{report}");
-    assert_eq!(reported(&rsp, "found_again"), 3, "{report}");
+    assert_eq!(reported(&rsp, "units_compiled_in_play"), 1, "{report}");
+    assert_eq!(reported(&rsp, "code_changes"), 0, "{report}");
+    assert!(reported(&rsp, "compiled_cycles") > 3000, "{report}");
+}
+
+#[test]
+fn a_contact_first_key_does_not_create_an_empty_family_that_shadows_later_microcodes() {
+    let (mut rsp, mut console) = (Rsp::new(), Console::default());
+    rsp.set_recompiler(Some(recompiler(Check::Off)));
+    // First microcode starts on a contact instruction (MFC0 from DPC), which cannot produce a node.
+    let contact_first = [mfc0(1, 11), BREAK];
+    let loop_a = [addiu(1, 1, 1), j(0), NOP];
+    let loop_b = [addiu(2, 2, 1), j(0), NOP];
+    let sequence: [&[u32]; 5] = [&contact_first, &loop_a, &loop_b, &loop_a, &loop_b];
+    for (n, program) in sequence.into_iter().enumerate() {
+        let at = 1000 * n as u64 + 1;
+        rsp.reset(at);
+        load(&mut rsp, &mut console, at, program);
+        rsp.write(at, STATUS, 1, &mut console);
+        rsp.run_to(at + 900, &mut console);
+    }
+    let report = rsp.recompiler_report().unwrap_or_default();
+    assert!(report.contains("rsp_jit microcodes 2 "), "{report}");
+    assert_eq!(reported(&rsp, "units_compiled_in_play"), 2, "{report}");
+    assert_eq!(reported(&rsp, "found_again"), 2, "{report}");
+}
+
+#[test]
+fn a_shared_prefix_does_not_shadow_an_overlay_microcode() {
+    let (mut rsp, mut console) = (Rsp::new(), Console::default());
+    rsp.set_recompiler(Some(recompiler(Check::Off)));
+    // Shared dispatcher at 0x000..0x010 that jumps via JR r2 to an overlay at 0x040.
+    let mut base = vec![addiu(1, 1, 1), jr(2), NOP];
+    base.resize(0x10, NOP);
+    let mut overlay_a = base.clone();
+    overlay_a.extend([addiu(3, 3, 1), j(0x40), NOP]);
+    let mut overlay_b = base.clone();
+    overlay_b.extend([addiu(4, 4, 1), j(0x40), NOP]);
+    // First run only the shared prefix looping on itself, so Family 0 only tracks 0x000..0x010.
+    let mut stub_only = base;
+    stub_only.extend([BREAK]);
+    let runs: [(&[u32], u32); 5] = [
+        (&stub_only, 0),
+        (&overlay_a, 0x40),
+        (&overlay_b, 0x40),
+        (&overlay_a, 0x40),
+        (&overlay_b, 0x40),
+    ];
+    for (n, (program, target)) in runs.into_iter().enumerate() {
+        let at = 1000 * n as u64 + 1;
+        rsp.reset(at);
+        load(&mut rsp, &mut console, at, program);
+        rsp.scalar.r[2] = target;
+        rsp.write(at, STATUS, 1, &mut console);
+        rsp.run_to(at + 900, &mut console);
+    }
+    let report = rsp.recompiler_report().unwrap_or_default();
+    assert!(
+        reported(&rsp, "microcodes") <= 3,
+        "shared prefix shadowed overlay microcodes:\n{report}"
+    );
+    assert!(reported(&rsp, "found_again") >= 2, "{report}");
 }

@@ -136,16 +136,26 @@ pub struct Planned {
 /// interpreter's own steps and blocks, so a recompiler that times its code with it has the interpreter's time.
 #[must_use]
 pub fn plan_step(imem: &Memory, pc: u16, pipeline: &mut Pipeline) -> Planned {
-    let word = |pc: u16| {
+    plan_step_with(pc, pipeline, |pc| {
         let at = usize::from(pc & 0xffc);
-        u32::from_be_bytes([imem[at], imem[at + 1], imem[at + 2], imem[at + 3]])
-    };
-    let first = decode(word(pc));
+        decode(u32::from_be_bytes([imem[at], imem[at + 1], imem[at + 2], imem[at + 3]]))
+    })
+}
+
+/// The same as [`plan_step`], fetching decoded instructions from `fetch`.
+#[must_use]
+#[inline]
+pub fn plan_step_with(
+    pc: u16,
+    pipeline: &mut Pipeline,
+    mut fetch: impl FnMut(u16) -> Instruction,
+) -> Planned {
+    let first = fetch(pc);
     let mut issue = Issue::default();
     issue.issue(&first);
     let mut second = None;
     if !pipeline.single && !first.has(BRANCH) {
-        let next = decode(word(pc.wrapping_add(4) & 0xfff));
+        let next = fetch(pc.wrapping_add(4) & 0xfff);
         if first.pairs_with(&next) {
             issue.issue(&next);
             second = Some(next);

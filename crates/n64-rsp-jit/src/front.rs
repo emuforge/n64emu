@@ -15,7 +15,7 @@
 //! [`OnHost::interpret`] runs nothing and [`OnHost::after_step`] ends the run, and `n64-rsp` runs that step (or block) with the console.
 //! Units leave with the key of where the program goes on, which [`FrontEnd::place`] puts into the program counter and the pipeline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use n64_jit::{
@@ -28,6 +28,14 @@ use n64_rsp::{Bus, Rsp};
 
 use crate::{build, calls, key, plan};
 
+/// Plan cached between [`FrontEnd::entries_beside`] and the immediately following [`FrontEnd::build_beside`].
+struct CachedPlan {
+    source: Source,
+    entries: Vec<u64>,
+    known: Vec<u64>,
+    plan: plan::Plan,
+}
+
 /// The front end: what `n64-jit` needs to know of the RSP.
 pub struct Front {
     /// Units are made for lockstep: then all nodes are entries.
@@ -36,8 +44,19 @@ pub struct Front {
     stuck: bool,
     /// The microcodes that were seen.
     families: Vec<Family>,
+    /// Families indexed by the 64-bit hash of their IMEM snapshot.
+    by_hash: HashMap<u64, Vec<usize>>,
     /// The family of IMEM while [`Rsp::code_epoch`] is this.
     current: Option<(u64, usize)>,
+    /// Cached IMEM hash for [`Rsp::code_epoch`].
+    epoch_hash: Option<(u64, u64)>,
+    /// Families whose units may currently reside in `n64-jit`'s active directory.
+    active: Vec<usize>,
+    /// Reusable lazily decoded instruction table for [`Rsp::code_epoch`].
+    decoded: plan::Decoded,
+    decoded_epoch: Option<u64>,
+    /// Cached plan from [`FrontEnd::entries_beside`] for the following [`FrontEnd::build_beside`].
+    last_plan: Option<CachedPlan>,
     /// For developers: calls of [`FrontEnd::source`] and [`FrontEnd::entries`], and the host's nanoseconds in them (the host's clock,
     /// only reported).
     time: [(u64, u64); 2],
@@ -49,8 +68,10 @@ pub struct Front {
 struct Family {
     imem: Box<Memory>,
     source: Source,
-    /// The words that its units were made from, one bit for each.
+    /// The words that its units were made from, one bit for each. Never all zeros.
     read: [u64; 16],
+    /// Number of tracked words in `read`.
+    read_words: u32,
     /// **The keys that were asked about:** a key is compiled when it is asked about the second time (the dispatcher asks again after
     /// its first 16 visits), and then with all the others, so that keys that run once are left to the interpreter, and a unit is made
     /// again for many new keys at once.
@@ -58,6 +79,61 @@ struct Family {
     /// **Places inside the nodes of its units,** after their first step: a run that starts there (as the run before it ended there) is
     /// left to the interpreter up to the next node, and never made an entry, as all of them would make the units much larger.
     inside: HashSet<u64>,
+}
+
+/// Deterministic 64-bit hash over 512 big-endian 64-bit chunks of IMEM.
+fn hash_imem(imem: &Memory) -> u64 {
+    const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K2: u64 = 0x94d0_49bb_1331_11eb;
+    const K3: u64 = 0x517c_c1b7_2722_0a95;
+    let (mut h0, mut h1, mut h2, mut h3) = (K0, K1, K2, K3);
+    for chunk in imem.as_chunks::<32>().0 {
+        let a = u64::from_be_bytes(chunk[0..8].try_into().unwrap());
+        let b = u64::from_be_bytes(chunk[8..16].try_into().unwrap());
+        let c = u64::from_be_bytes(chunk[16..24].try_into().unwrap());
+        let d = u64::from_be_bytes(chunk[24..32].try_into().unwrap());
+        h0 = (h0 ^ a).wrapping_mul(K0).rotate_left(27);
+        h1 = (h1 ^ b).wrapping_mul(K1).rotate_left(31);
+        h2 = (h2 ^ c).wrapping_mul(K2).rotate_left(29);
+        h3 = (h3 ^ d).wrapping_mul(K3).rotate_left(23);
+    }
+    let mut h = h0 ^ h1.rotate_left(13) ^ h2.rotate_left(29) ^ h3.rotate_left(47);
+    h ^= h >> 30;
+    h = h.wrapping_mul(K1);
+    h ^= h >> 27;
+    h = h.wrapping_mul(K2);
+    h ^ (h >> 31)
+}
+
+/// Same 64-bit hash computed directly from a 1024-word [`Source`].
+fn hash_source(source: &Source) -> u64 {
+    const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K2: u64 = 0x94d0_49bb_1331_11eb;
+    const K3: u64 = 0x517c_c1b7_2722_0a95;
+    let (mut h0, mut h1, mut h2, mut h3) = (K0, K1, K2, K3);
+    for chunk in source.words.as_chunks::<8>().0 {
+        let a = u64::from(chunk[0]) << 32 | u64::from(chunk[1]);
+        let b = u64::from(chunk[2]) << 32 | u64::from(chunk[3]);
+        let c = u64::from(chunk[4]) << 32 | u64::from(chunk[5]);
+        let d = u64::from(chunk[6]) << 32 | u64::from(chunk[7]);
+        h0 = (h0 ^ a).wrapping_mul(K0).rotate_left(27);
+        h1 = (h1 ^ b).wrapping_mul(K1).rotate_left(31);
+        h2 = (h2 ^ c).wrapping_mul(K2).rotate_left(29);
+        h3 = (h3 ^ d).wrapping_mul(K3).rotate_left(23);
+    }
+    let mut h = h0 ^ h1.rotate_left(13) ^ h2.rotate_left(29) ^ h3.rotate_left(47);
+    h ^= h >> 30;
+    h = h.wrapping_mul(K1);
+    h ^= h >> 27;
+    h = h.wrapping_mul(K2);
+    h ^ (h >> 31)
+}
+
+/// Number of tracked IMEM words in `read`.
+fn word_count(read: &[u64; 16]) -> u32 {
+    read.iter().map(|bits| bits.count_ones()).sum()
 }
 
 /// Whether two IMEMs have the same words where `read` has a bit.
@@ -77,39 +153,177 @@ fn same(a: &Memory, b: &Memory, read: &[u64; 16]) -> bool {
 
 impl Front {
     fn new(lockstep: bool) -> Self {
-        Self { lockstep, stuck: false, families: Vec::new(), current: None, time: [(0, 0); 2] }
+        Self {
+            lockstep,
+            stuck: false,
+            families: Vec::new(),
+            by_hash: HashMap::new(),
+            current: None,
+            epoch_hash: None,
+            active: Vec::new(),
+            decoded: plan::Decoded::default(),
+            decoded_epoch: None,
+            last_plan: None,
+            time: [(0, 0); 2],
+        }
     }
 
-    /// A new family from what IMEM has now.
-    fn found(&mut self, imem: &Memory) -> usize {
+    /// Registers a new non-empty family from what IMEM has now.
+    fn found(&mut self, imem: &Memory, hash: u64, read: [u64; 16]) -> usize {
+        let read_words = word_count(&read);
+        let idx = self.families.len();
         self.families.push(Family {
             imem: Box::new(*imem),
             source: source_of(imem),
-            read: [0; 16],
+            read,
+            read_words,
             asked: HashSet::new(),
             inside: HashSet::new(),
         });
-        self.families.len() - 1
+        self.by_hash.entry(hash).or_default().push(idx);
+        idx
+    }
+
+    /// Records that `family` may have compiled entries in `n64-jit`'s active directory.
+    fn mark_active(&mut self, family: usize) {
+        if !self.active.contains(&family) {
+            self.active.push(family);
+        }
+    }
+
+    /// Ensures the lazily decoded instruction buffer is valid for `epoch`.
+    fn prepare_decoded(&mut self, epoch: u64) {
+        if self.decoded_epoch != Some(epoch) {
+            self.decoded.clear();
+            self.decoded_epoch = Some(epoch);
+        }
+    }
+
+    /// Returns IMEM's hash, cached for `epoch`.
+    fn imem_hash(&mut self, imem: &Memory, epoch: u64) -> u64 {
+        if let Some((known, hash)) = self.epoch_hash
+            && known == epoch
+        {
+            return hash;
+        }
+        let hash = hash_imem(imem);
+        self.epoch_hash = Some((epoch, hash));
+        hash
+    }
+
+    /// Finds the index of the family owning `source`, if any.
+    fn family_of_source(&self, source: &Source) -> Option<usize> {
+        if source.words.len() != 1024 {
+            return None;
+        }
+        let hash = hash_source(source);
+        self.by_hash
+            .get(&hash)
+            .and_then(|indices| indices.iter().copied().find(|&i| self.families[i].source == *source))
+    }
+
+    /// Checks whether a `code_epoch` change actually invalidated any tracked IMEM words of active families.
+    /// Returns `true` if `n64-jit`'s active directory must be forgotten.
+    fn on_epoch_change(&mut self, rsp: &Rsp) -> bool {
+        self.decoded_epoch = None;
+        self.epoch_hash = None;
+        let epoch = rsp.code_epoch();
+        let kept = if !self.active.is_empty() {
+            self.active.iter().all(|&idx| {
+                let family = &self.families[idx];
+                family.read_words > 0 && same(&family.imem, &rsp.imem, &family.read)
+            })
+        } else if let Some((_, cur)) = self.current {
+            let family = &self.families[cur];
+            family.read_words > 0 && same(&family.imem, &rsp.imem, &family.read)
+        } else {
+            false
+        };
+        if kept {
+            if let Some((_, cur)) = self.current {
+                let family = &self.families[cur];
+                if family.read_words > 0 && same(&family.imem, &rsp.imem, &family.read) {
+                    self.current = Some((epoch, cur));
+                } else {
+                    self.current = None;
+                }
+            }
+            false
+        } else {
+            self.active.clear();
+            self.current = None;
+            true
+        }
     }
 
     /// A family for each unit of a hot list, with its keys as asked already, so that they are compiled when they come.
     fn learn(&mut self, hot: &HotList) {
         for (source, keys) in &hot.units {
-            if source.words.len() != 1024
-                || self.families.iter().any(|family| family.source == *source)
-            {
+            if source.words.len() != 1024 || self.family_of_source(source).is_some() {
                 continue;
             }
             let imem = imem_of(source);
             let read = plan::unit(&imem, keys).read();
+            let read_words = word_count(&read);
+            if read_words == 0 {
+                continue;
+            }
+            let hash = hash_source(source);
+            let idx = self.families.len();
             self.families.push(Family {
                 imem,
                 source: source.clone(),
                 read,
+                read_words,
                 asked: keys.iter().copied().collect(),
                 inside: HashSet::new(),
             });
+            self.by_hash.entry(hash).or_default().push(idx);
         }
+    }
+
+    /// Finds an existing non-empty family matching `imem`: exact IMEM match first, otherwise the matching family with the most tracked words.
+    fn find_existing_family(&self, imem: &Memory, hash: u64) -> Option<usize> {
+        if let Some(indices) = self.by_hash.get(&hash)
+            && let Some(&idx) = indices
+                .iter()
+                .find(|&&i| self.families[i].read_words > 0 && *self.families[i].imem == *imem)
+        {
+            return Some(idx);
+        }
+        let mut best: Option<(usize, u32)> = None;
+        for (idx, family) in self.families.iter().enumerate() {
+            if family.read_words == 0 {
+                continue;
+            }
+            if best.is_some_and(|(_, words)| family.read_words <= words) {
+                continue;
+            }
+            if same(&family.imem, imem, &family.read) {
+                best = Some((idx, family.read_words));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
+    /// Finds an existing non-empty family whose tracked words and `read` both match `imem`, preferring one that already knows `key`.
+    fn find_compatible_family(&self, imem: &Memory, read: &[u64; 16], key: u64) -> Option<usize> {
+        let mut best: Option<(usize, bool, u32)> = None;
+        for (idx, family) in self.families.iter().enumerate() {
+            if family.read_words == 0 {
+                continue;
+            }
+            let knows = family.asked.contains(&key) || family.inside.contains(&key);
+            if let Some((_, best_knows, best_words)) = best
+                && (best_knows && !knows || best_knows == knows && family.read_words <= best_words)
+            {
+                continue;
+            }
+            if same(&family.imem, imem, &family.read) && same(&family.imem, imem, read) {
+                best = Some((idx, knows, family.read_words));
+            }
+        }
+        best.map(|(idx, _, _)| idx)
     }
 
     /// **The words of the microcode** ([`Family`]) that IMEM has now, if a node can start at the key (not where the first step is the
@@ -119,36 +333,81 @@ impl Front {
         if key == key::NONE {
             return None;
         }
-        let mut family = self.family(state);
-        // Inside a node: also where the key was asked about before the node was made, which made it a place inside.
-        if self.families[family].inside.contains(&key) && !self.lockstep {
-            return None;
+        let epoch = state.code_epoch();
+        let family = match self.current {
+            Some((known, idx)) if known == epoch => Some(idx),
+            _ => {
+                let hash = self.imem_hash(&state.imem, epoch);
+                let found = self.find_existing_family(&state.imem, hash);
+                if let Some(idx) = found {
+                    self.current = Some((epoch, idx));
+                }
+                found
+            }
+        };
+        if let Some(idx) = family {
+            // Inside a node: also where the key was asked about before the node was made, which made it a place inside.
+            if self.families[idx].inside.contains(&key) && !self.lockstep {
+                return None;
+            }
+            // A key that was asked about: its code is all in the family's words, which IMEM has (`family` compared them all).
+            if self.families[idx].asked.contains(&key) {
+                self.mark_active(idx);
+                return Some(self.families[idx].source.clone());
+            }
         }
-        // A key that was asked about: its code is all in the family's words, which IMEM has (`family` compared them all).
-        if self.families[family].asked.contains(&key) {
-            return Some(self.families[family].source.clone());
-        }
-        plan::node(&state.imem, key)?;
-        let read = plan::unit(&state.imem, &[key]).read();
-        if !same(&self.families[family].imem, &state.imem, &read) {
-            family = self.found(&state.imem);
-            self.current = Some((state.code_epoch(), family));
-        }
-        let family = &mut self.families[family];
-        for (all, new) in family.read.iter_mut().zip(read) {
+        // Verify that `key` can produce a compiled node before registering or updating any family.
+        self.prepare_decoded(epoch);
+        let read = plan::read_from_decoded(&state.imem, &mut self.decoded, key)?;
+        let chosen = match family {
+            Some(idx) if same(&self.families[idx].imem, &state.imem, &read) => idx,
+            _ => {
+                if let Some(idx) = self.find_compatible_family(&state.imem, &read, key) {
+                    self.current = Some((epoch, idx));
+                    if self.families[idx].inside.contains(&key) && !self.lockstep {
+                        return None;
+                    }
+                    if self.families[idx].asked.contains(&key) {
+                        self.mark_active(idx);
+                        return Some(self.families[idx].source.clone());
+                    }
+                    idx
+                } else {
+                    let hash = self.imem_hash(&state.imem, epoch);
+                    let idx = self.found(&state.imem, hash, read);
+                    self.current = Some((epoch, idx));
+                    idx
+                }
+            }
+        };
+        let fam = &mut self.families[chosen];
+        for (all, new) in fam.read.iter_mut().zip(read) {
             *all |= new;
         }
-        let first = family.asked.insert(key);
-        (!first || self.lockstep).then(|| family.source.clone())
+        fam.read_words = word_count(&fam.read);
+        let first = fam.asked.insert(key);
+        if !first || self.lockstep {
+            let source = fam.source.clone();
+            self.mark_active(chosen);
+            Some(source)
+        } else {
+            None
+        }
     }
 
     /// **The nodes that can be reached from the wanted key, but those at keys that other pieces have (`known`),** as each of them is a
     /// place where a run can come back to the unit; in lockstep, where every node leaves, all of them are entries. Their words are all the
     /// microcode's (`find_source` made sure of it).
     fn all_entries(&mut self, source: &Source, wanted: u64, known: &[u64]) -> Vec<u64> {
-        let known: HashSet<u64> = known.iter().copied().collect();
-        let plan = plan::beside(&imem_of(source), &[wanted], &known);
-        if let Some(family) = self.families.iter_mut().find(|family| family.source == *source) {
+        let known_set: HashSet<u64> = known.iter().copied().collect();
+        let family_idx = self.family_of_source(source);
+        let plan = if let Some(idx) = family_idx {
+            plan::beside(&self.families[idx].imem, &[wanted], &known_set)
+        } else {
+            plan::beside(&imem_of(source), &[wanted], &known_set)
+        };
+        if let Some(idx) = family_idx {
+            let family = &mut self.families[idx];
             for node in &plan.nodes {
                 for pair in node.steps.windows(2) {
                     if let Some(key) = key::encode(pair[1].pc, &pair[0].after) {
@@ -160,26 +419,18 @@ impl Front {
             for node in &plan.nodes {
                 family.inside.remove(&node.key);
             }
-            for key in &known {
+            for key in &known_set {
                 family.inside.remove(key);
             }
         }
-        plan.nodes.iter().map(|node| node.key).collect()
-    }
-
-    /// The family of what IMEM has now.
-    fn family(&mut self, state: &Rsp) -> usize {
-        let epoch = state.code_epoch();
-        if let Some((known, family)) = self.current
-            && known == epoch
-        {
-            return family;
-        }
-        let found =
-            self.families.iter().position(|family| same(&family.imem, &state.imem, &family.read));
-        let family = found.unwrap_or_else(|| self.found(&state.imem));
-        self.current = Some((epoch, family));
-        family
+        let entries: Vec<u64> = plan.nodes.iter().map(|node| node.key).collect();
+        self.last_plan = Some(CachedPlan {
+            source: source.clone(),
+            entries: entries.clone(),
+            known: known.to_vec(),
+            plan,
+        });
+        entries
     }
 }
 
@@ -375,9 +626,20 @@ impl FrontEnd for Front {
         known: &[u64],
         emit: &mut Emit<'_>,
     ) -> Result<(), Error> {
-        let known: HashSet<u64> =
-            if self.lockstep { HashSet::new() } else { known.iter().copied().collect() };
-        let plan = plan::beside(&imem_of(source), entries, &known);
+        let effective_known = if self.lockstep { &[] } else { known };
+        if let Some(cached) = self.last_plan.take()
+            && cached.source == *source
+            && cached.entries == entries
+            && cached.known == effective_known
+        {
+            return build::unit(&cached.plan, entries, emit);
+        }
+        let known_set: HashSet<u64> = effective_known.iter().copied().collect();
+        let plan = if let Some(idx) = self.family_of_source(source) {
+            plan::beside(&self.families[idx].imem, entries, &known_set)
+        } else {
+            plan::beside(&imem_of(source), entries, &known_set)
+        };
         build::unit(&plan, entries, emit)
     }
 }
@@ -651,13 +913,16 @@ impl Recompiler for RspJit {
         if self.jit.check() == Check::Lockstep {
             rsp.set_exact_waits(true);
         }
-        // IMEM may have changed: keys are found again, by IMEM's words.
+        // IMEM may have changed: forget the active directory only if tracked IMEM words changed.
         if self.epoch != Some(rsp.code_epoch()) {
-            if self.epoch.is_some() {
-                self.more.code_changes += 1;
-            }
-            self.jit.forget();
+            let had_epoch = self.epoch.is_some();
             self.epoch = Some(rsp.code_epoch());
+            if self.jit.front.on_epoch_change(rsp) {
+                if had_epoch {
+                    self.more.code_changes += 1;
+                }
+                self.jit.forget();
+            }
         }
         let start = rsp.clock;
         let end = self.jit.run(rsp, &mut (), limit);
@@ -696,9 +961,8 @@ impl Recompiler for RspJit {
     fn hot_code(&self) -> Option<Vec<u8>> {
         let mut hot = self.jit.hot_list();
         for (source, keys) in &mut hot.units {
-            if let Some(family) =
-                self.jit.front.families.iter().find(|family| family.source == *source)
-            {
+            if let Some(idx) = self.jit.front.family_of_source(source) {
+                let family = &self.jit.front.families[idx];
                 let mut asked: Vec<u64> =
                     family.asked.iter().copied().filter(|key| !keys.contains(key)).collect();
                 asked.sort_unstable();
