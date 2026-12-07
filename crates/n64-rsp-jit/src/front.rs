@@ -76,6 +76,8 @@ struct Family {
     /// its first 16 visits), and then with all the others, so that keys that run once are left to the interpreter, and a unit is made
     /// again for many new keys at once.
     asked: HashSet<u64>,
+    /// Keys for which this family returned a [`Source`] for compilation (at least two asks, lockstep, or loaded from a hot list).
+    compiled: HashSet<u64>,
     /// **Places inside the nodes of its units,** after their first step: a run that starts there (as the run before it ended there) is
     /// left to the interpreter up to the next node, and never made an entry, as all of them would make the units much larger.
     inside: HashSet<u64>,
@@ -178,6 +180,7 @@ impl Front {
             read,
             read_words,
             asked: HashSet::new(),
+            compiled: HashSet::new(),
             inside: HashSet::new(),
         });
         self.by_hash.entry(hash).or_default().push(idx);
@@ -276,6 +279,7 @@ impl Front {
                 read,
                 read_words,
                 asked: keys.iter().copied().collect(),
+                compiled: keys.iter().copied().collect(),
                 inside: HashSet::new(),
             });
             self.by_hash.entry(hash).or_default().push(idx);
@@ -352,6 +356,7 @@ impl Front {
             }
             // A key that was asked about: its code is all in the family's words, which IMEM has (`family` compared them all).
             if self.families[idx].asked.contains(&key) {
+                self.families[idx].compiled.insert(key);
                 self.mark_active(idx);
                 return Some(self.families[idx].source.clone());
             }
@@ -368,6 +373,7 @@ impl Front {
                         return None;
                     }
                     if self.families[idx].asked.contains(&key) {
+                        self.families[idx].compiled.insert(key);
                         self.mark_active(idx);
                         return Some(self.families[idx].source.clone());
                     }
@@ -387,6 +393,7 @@ impl Front {
         fam.read_words = word_count(&fam.read);
         let first = fam.asked.insert(key);
         if !first || self.lockstep {
+            fam.compiled.insert(key);
             let source = fam.source.clone();
             self.mark_active(chosen);
             Some(source)
@@ -956,17 +963,21 @@ impl Recompiler for RspJit {
         self.jit.prepare(&hot).map_err(|why| why.to_string())
     }
 
-    /// `n64-jit`'s list, with all the keys that each unit's microcode was asked about, as its units were made from all of them
-    /// ([`FrontEnd::entries`]).
+    /// `n64-jit`'s list, with the compiled entry keys of each unit's microcode, excluding never-compiled once-asked and interior keys.
     fn hot_code(&self) -> Option<Vec<u8>> {
         let mut hot = self.jit.hot_list();
         for (source, keys) in &mut hot.units {
             if let Some(idx) = self.jit.front.family_of_source(source) {
                 let family = &self.jit.front.families[idx];
-                let mut asked: Vec<u64> =
-                    family.asked.iter().copied().filter(|key| !keys.contains(key)).collect();
-                asked.sort_unstable();
-                keys.extend(asked);
+                keys.retain(|key| !family.inside.contains(key));
+                let mut compiled: Vec<u64> = family
+                    .compiled
+                    .iter()
+                    .copied()
+                    .filter(|key| !family.inside.contains(key) && !keys.contains(key))
+                    .collect();
+                compiled.sort_unstable();
+                keys.extend(compiled);
             }
         }
         Some(hot.to_bytes())

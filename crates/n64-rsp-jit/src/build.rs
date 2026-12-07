@@ -116,8 +116,6 @@ pub(crate) struct Cache {
 pub(crate) struct Gen<'e, 'a> {
     pub(crate) e: &'e mut Emit<'a>,
     pub(crate) c: Cache,
-    /// The target of a jump to an address in a register, for the table of nodes.
-    target: Variable,
     /// A value of 32 bits that two paths make.
     merge: Variable,
     /// A vector register that two paths make.
@@ -607,6 +605,8 @@ struct Ending<'p> {
     plan: &'p Plan,
     heads: &'p [Block],
     node: &'p Node,
+    /// Shared dispatch switch block for this `JR`/`JALR` node, emitted once after its tails.
+    jump_table: Option<(u64, u64, Block)>,
 }
 
 impl Ending<'_> {
@@ -614,11 +614,27 @@ impl Ending<'_> {
     fn head(&self, key: u64) -> Option<Block> {
         self.plan.by_key.get(&key).map(|&n| self.heads[n])
     }
+
+    /// Returns this node's single `JR`/`JALR` dispatch switch block, creating it on first use.
+    fn jump_table(&mut self, b: &mut FunctionBuilder<'_>, even: u64, odd: u64) -> Block {
+        if let Some((_, _, table)) = self.jump_table {
+            return table;
+        }
+        let table = b.create_block();
+        self.jump_table = Some((even, odd, table));
+        table
+    }
 }
 
 /// **The end of a node after its branch:** the delay slot, what changed written back, and the end of the block. `taken` is whether the
 /// branch was taken, `spent` the cycles that a call already spent, and `dynamic` the target in a register.
-fn tail(g: &mut Gen<'_, '_>, end: &Ending<'_>, taken: bool, spent: u32, dynamic: Option<Value>) {
+fn tail(
+    g: &mut Gen<'_, '_>,
+    end: &mut Ending<'_>,
+    taken: bool,
+    spent: u32,
+    dynamic: Option<Value>,
+) {
     let node = end.node;
     let slot = node.steps[node.steps.len() - 1];
     g.pc = slot.pc;
@@ -645,27 +661,32 @@ fn tail(g: &mut Gen<'_, '_>, end: &Ending<'_>, taken: bool, spent: u32, dynamic:
             let keys = [0, 4].map(|word| key::encode(0, &slot.after.jumped(word)));
             let [Some(even), Some(odd)] = keys else { return };
             let next = jump_key(g, target, even, odd);
-            let table = g.b().create_block();
-            let variable = g.target;
-            g.b().def_var(variable, target);
+            let table = end.jump_table(g.b(), even, odd);
             g.e.end_block_to(cycles, next, Some(table));
-            g.b().switch_to_block(table);
-            let target = g.b().use_var(variable);
-            let mut switch = Switch::new();
-            for (n, other) in end.plan.nodes.iter().enumerate() {
-                let (pc, pipeline) = key::decode(other.key);
-                if pipeline == slot.after.jumped(pc) {
-                    switch.set_entry(u128::from(pc), end.heads[n]);
-                }
-            }
-            let otherwise = g.b().create_block();
-            switch.emit(g.b(), target, otherwise);
-            g.b().switch_to_block(otherwise);
-            let next = jump_key(g, target, even, odd);
-            g.e.exit(Stop::Leave, next);
         }
         (Target::Register, None) => {}
     }
+}
+
+/// Emits the shared `JR`/`JALR` dispatch switch for one node, if it used one. `target` was computed in `taken_block` and dominates `table`.
+fn emit_jump_table(g: &mut Gen<'_, '_>, end: &Ending<'_>, target: Value) {
+    let Some((even, odd, table)) = end.jump_table else {
+        return;
+    };
+    g.b().switch_to_block(table);
+    let mut switch = Switch::new();
+    for (n, other) in end.plan.nodes.iter().enumerate() {
+        let pc = (other.key & key::PC_MASK) as u16;
+        let expected = if pc & 4 == 0 { even } else { odd };
+        if other.key == (expected | u64::from(pc)) {
+            switch.set_entry(u128::from(pc), end.heads[n]);
+        }
+    }
+    let otherwise = g.b().create_block();
+    switch.emit(g.b(), target, otherwise);
+    g.b().switch_to_block(otherwise);
+    let next = jump_key(g, target, even, odd);
+    g.e.exit(Stop::Leave, next);
 }
 
 /// The key of a jump's target in a register, from the keys of the pipelines for an even and an odd word.
@@ -682,14 +703,14 @@ fn jump_key(g: &mut Gen<'_, '_>, target: Value, even: u64, odd: u64) -> Value {
 /// **After a branch back that was taken,** the check for loops that wait, and then the end of the node. All is written back first. Where
 /// the check would only note this place ([`Rsp::arrive_compiled`] says when), the code does that itself; otherwise it calls the
 /// interpreter's check ([`calls::ARRIVE`]), which spends the node's cycles up to the end of the step.
-fn back(g: &mut Gen<'_, '_>, end: &Ending<'_>, target: Value, dynamic: Option<Value>) {
+fn back(g: &mut Gen<'_, '_>, end: &mut Ending<'_>, target: Value, dynamic: Option<Value>) {
     let node = end.node;
     let branch = node.steps[node.steps.len() - 2];
     let slot = node.steps[node.steps.len() - 1];
     g.flush();
     g.sync_unseen();
     let Some(key) = key::encode(slot.pc, &branch.after) else {
-        tail(g, end, true, node.before_last(), dynamic);
+        tail(g, end, true, 0, dynamic);
         return;
     };
     let o = Rsp::offsets();
@@ -736,7 +757,7 @@ fn back(g: &mut Gen<'_, '_>, end: &Ending<'_>, target: Value, dynamic: Option<Va
 /// **One node,** at its head.
 fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
     let node = &plan.nodes[n];
-    let end = Ending { plan, heads, node };
+    let mut end = Ending { plan, heads, node, jump_table: None };
     g.b().switch_to_block(heads[n]);
     // A step of the node would start at or after the limit: the interpreter runs the rest, step by step.
     g.e.begin_block(node.before_last() + 1, node.key);
@@ -792,19 +813,20 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             match (target, dynamic) {
                 (Target::Known(to), _) if to < slot.pc => {
                     let to = g.u32(u32::from(to));
-                    back(g, &end, to, None);
+                    back(g, &mut end, to, None);
                 }
-                (Target::Known(_), _) => tail(g, &end, true, 0, None),
+                (Target::Known(_), _) => tail(g, &mut end, true, 0, None),
                 (Target::Register, Some(to)) => {
                     let backwards =
                         g.b().ins().icmp_imm(IntCC::UnsignedLessThan, to, i64::from(slot.pc));
-                    let (call, plain) = (g.b().create_block(), g.b().create_block());
-                    g.b().ins().brif(backwards, call, &[], plain, &[]);
-                    g.b().switch_to_block(call);
-                    back(g, &end, to, Some(to));
+                    let (check, plain) = (g.b().create_block(), g.b().create_block());
+                    g.b().ins().brif(backwards, check, &[], plain, &[]);
+                    g.b().switch_to_block(check);
+                    back(g, &mut end, to, Some(to));
                     g.c = saved;
                     g.b().switch_to_block(plain);
-                    tail(g, &end, true, 0, Some(to));
+                    tail(g, &mut end, true, 0, Some(to));
+                    emit_jump_table(g, &end, to);
                 }
                 // A jump in a register always has its target.
                 (Target::Register, None) => g.e.exit_at(Stop::Fallback, node.key),
@@ -812,7 +834,7 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             g.c = saved;
             if let Some(not_taken_block) = not_taken_block {
                 g.b().switch_to_block(not_taken_block);
-                tail(g, &end, false, 0, None);
+                tail(g, &mut end, false, 0, None);
             }
         }
     }
@@ -836,10 +858,9 @@ pub fn unit(plan: &Plan, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Err
             None => emit.exit_at(Stop::Fallback, key),
         }
     }
-    let target = emit.builder().declare_var(I32);
     let merge = emit.builder().declare_var(I32);
     let vmerge = emit.builder().declare_var(I16X8);
-    let mut g = Gen { e: emit, c: Cache::default(), target, merge, vmerge, pc: 0 };
+    let mut g = Gen { e: emit, c: Cache::default(), merge, vmerge, pc: 0 };
     for n in 0..plan.nodes.len() {
         node(&mut g, plan, &heads, n);
     }

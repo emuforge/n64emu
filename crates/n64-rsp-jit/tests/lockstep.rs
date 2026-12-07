@@ -479,3 +479,42 @@ fn steps_after_a_bus_contact_return_to_compiled_code_instead_of_overshooting() {
     assert!(reported(&fast, "compiled_cycles") > 1000, "{report}");
     assert!(reported(&fast, "interpreted_outside") < 300, "{report}");
 }
+
+#[test]
+fn hot_code_excludes_once_asked_and_interior_keys() {
+    use n64_jit::HotList;
+    use n64_rsp::pipeline::Pipeline;
+    use n64_rsp_jit::key;
+
+    let (mut rsp, mut console) = (Rsp::new(), Console::default());
+    rsp.set_recompiler(Some(recompiler(Check::Off)));
+    // 0x00..0x0c: cold once-run stub that jumps to a hot loop at 0x20.
+    // 0x20..0x30: multi-step hot loop where 0x24 is an interior step of the node starting at 0x20.
+    let mut program = vec![addiu(1, 1, 1), j(0x20), NOP];
+    program.resize(8, NOP);
+    program.extend([addiu(2, 2, 1), addiu(2, 2, 1), addiu(2, 2, 1), j(0x20), NOP]);
+    load(&mut rsp, &mut console, 0, &program);
+    rsp.write(0, STATUS, 1, &mut console);
+    // Start at 0x00 (runs once -> asked once, never compiled), then loops at 0x20 (compiled).
+    rsp.run_to(1000, &mut console);
+    // Also start directly at interior PC 0x24 once after a PC write so it would be seen if not filtered.
+    rsp.write(1001, PC, 0x24, &mut console);
+    rsp.run_to(1100, &mut console);
+
+    let bytes = rsp.recompiler_hot_code().expect("hot code bytes");
+    let hot = HotList::from_bytes(&bytes).expect("valid hot list");
+    assert_eq!(hot.units.len(), 1);
+    let keys = &hot.units[0].1;
+    let cold_key = key::encode(0x00, &Pipeline::default()).unwrap();
+    let hot_key = key::encode(0x20, &Pipeline::default()).unwrap();
+    assert!(!keys.contains(&cold_key), "once-asked cold key should be excluded: {keys:?}");
+    // Any key at interior PC 0x24 should be excluded as well.
+    assert!(
+        keys.iter().all(|&k| (k & key::PC_MASK) != 0x24),
+        "interior key at 0x24 should be excluded: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|&k| (k & key::PC_MASK) == (hot_key & key::PC_MASK)),
+        "compiled hot loop key should be present: {keys:?}"
+    );
+}
