@@ -469,6 +469,11 @@ impl Vr4300 {
     /// Writes a register of CP0 as DMTC0 does, and at once.
     pub fn set_system(&mut self, number: usize, value: u64) {
         self.scratch.effects += 1;
+        self.set_system_internal(number, value);
+    }
+
+    /// Writes a register of CP0 as DMTC0 does, without noting an external effect.
+    pub(crate) fn set_system_internal(&mut self, number: usize, value: u64) {
         let asid = self.cop0.asid();
         self.cop0.write(number, value, self.now, self.instructions);
         if self.cop0.asid() != asid {
@@ -667,7 +672,7 @@ impl Vr4300 {
             }
             let pins = u32::from(bus.interrupts() & 0x1F) << 10;
             // Effects for a loop that waits ([`crate::wait`])
-            if pins != self.cop0.pins || self.now >= self.cop0.timer_at || self.cop0.is_waiting() {
+            if pins != self.cop0.pins || self.now >= self.cop0.timer_at {
                 self.scratch.effects += 1;
             }
             self.cop0.pins = pins;
@@ -704,7 +709,14 @@ impl Vr4300 {
             let cop0::Waiting { due, value, register } = self.cop0.waiting[at];
             if due != 0 && due <= instruction {
                 self.cop0.waiting[at] = cop0::Waiting::default();
-                self.set_system(usize::from(register), value);
+                let number = usize::from(register);
+                if matches!(
+                    number,
+                    cop0::register::WIRED | cop0::register::COUNT | cop0::register::COMPARE
+                ) {
+                    self.scratch.effects += 1;
+                }
+                self.set_system_internal(number, value);
             }
         }
     }
@@ -960,10 +972,12 @@ impl Vr4300 {
     /// Ends a step that did not end as usual.
     #[cold]
     fn end(&mut self, halt: Halt) {
-        self.scratch.effects += 1;
         match halt {
             Halt::Raised(exception) => self.raise(exception),
-            Halt::Paused => self.scratch.limit = 0,
+            Halt::Paused => {
+                self.scratch.effects += 1;
+                self.scratch.limit = 0;
+            }
             Halt::Returned => {
                 let address = self.scratch.target;
                 self.instructions += 1;

@@ -261,7 +261,11 @@ impl Vr4300 {
         value: u64,
     ) -> Outcome {
         if self.hits(address, size.bytes()) {
-            self.settle(DataCache::line(address));
+            let line = DataCache::line(address);
+            self.settle(line);
+            if self.scratch.watch.is_watching() {
+                self.note_dcache_write(line);
+            }
             self.data.write(address, size, value);
             self.pipe.after_store = self.instructions + 1;
             return Ok(());
@@ -288,6 +292,9 @@ impl Vr4300 {
             return self.store_past(bus, write);
         }
         self.reach_line(bus, address, physical, Cause::Store)?;
+        if self.scratch.watch.is_watching() {
+            self.note_dcache_write(DataCache::line(address));
+        }
         self.data.write(address, size, value);
         self.pipe.after_store = self.instructions + 1;
         Ok(())
@@ -313,6 +320,9 @@ impl Vr4300 {
             return self.store_past(bus, write);
         }
         self.reach_line(bus, address, physical, Cause::Store)?;
+        if self.scratch.watch.is_watching() {
+            self.note_dcache_write(DataCache::line(address));
+        }
         self.data.write_part(address, value, mask);
         self.pipe.after_store = self.instructions + 1;
         Ok(())

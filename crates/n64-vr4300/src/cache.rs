@@ -154,4 +154,12 @@ impl DataCache {
         let old = self.read(address & !7, Size::Double);
         self.write(address & !7, Size::Double, old & !written | value & written);
     }
+
+    /// The four words of a line, by line number.
+    #[inline]
+    #[must_use]
+    pub fn line_words(&self, line: usize) -> [u32; 4] {
+        let at = line * 4;
+        [self.words[at], self.words[at + 1], self.words[at + 2], self.words[at + 3]]
+    }
 }

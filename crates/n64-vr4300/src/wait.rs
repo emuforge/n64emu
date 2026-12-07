@@ -23,16 +23,16 @@
 use crate::buffer::Buffer;
 use crate::cop0::Cop0;
 use crate::cop1::Cop1;
-use crate::processor::{Pipe, Registers, Vr4300};
+use crate::processor::{Fault, Pipe, Registers, Vr4300};
 use crate::tlb::Tlb;
 
 /// How many instructions a round may have at most. Longer ones are no wait that this looks for.
-const LONGEST: u64 = 256;
+const LONGEST: u64 = 512;
 /// How many branches back are left alone after a loop that is no wait, at first and at most.
 const FIRST_SKIP: u32 = 4;
 const LONGEST_SKIP: u32 = 256;
 
-/// All that a round could depend on, but for the caches, which only a use of the bus or CACHE changes.
+/// All that a round could depend on, but for the caches, which only a use of the bus, CACHE or a mutating store changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Rest {
     cop0: Cop0,
@@ -42,24 +42,34 @@ struct Rest {
     tlb: Tlb,
     is_stopped: bool,
     has_nmi: bool,
+    /// When the round stored to the data cache (`after_store > start_instructions`), how far `after_store` was from `instructions`
+    /// (`Some(instructions + 1 - after_store)`). `None` when the round did not store.
+    store_offset: Option<u64>,
+}
+
+/// Pipe with `after_store` zeroed when the round itself stored, so its exact relative offset is compared via `store_offset`.
+fn pipe_for_rest(pipe: &Pipe, store_offset: Option<u64>) -> Pipe {
+    if store_offset.is_some() { Pipe { after_store: 0, ..pipe.clone() } } else { pipe.clone() }
 }
 
 impl Rest {
-    fn of(processor: &Vr4300) -> Self {
+    fn of(processor: &Vr4300, store_offset: Option<u64>) -> Self {
         Self {
             cop0: processor.cop0.clone(),
             cop1: processor.cop1.clone(),
-            pipe: processor.pipe.clone(),
+            pipe: pipe_for_rest(&processor.pipe, store_offset),
             buffer: processor.buffer.clone(),
             tlb: processor.tlb.clone(),
             is_stopped: processor.is_stopped,
             has_nmi: processor.has_nmi,
+            store_offset,
         }
     }
 
-    fn is(&self, processor: &Vr4300) -> bool {
-        self.cop0 == processor.cop0
-            && self.pipe == processor.pipe
+    fn is(&self, processor: &Vr4300, store_offset: Option<u64>) -> bool {
+        self.store_offset == store_offset
+            && self.cop0 == processor.cop0
+            && self.pipe == pipe_for_rest(&processor.pipe, store_offset)
             && self.cop1 == processor.cop1
             && self.buffer == processor.buffer
             && self.tlb == processor.tlb
@@ -85,6 +95,17 @@ pub struct WaitCounts {
     pub cycles_passed: u64,
 }
 
+/// How many distinct data-cache lines a wait loop may write to in one round while checking for zero net change.
+const LOGGED_LINES: usize = 8;
+
+/// Pre-round contents of one data-cache line written during a candidate wait round.
+#[derive(Clone, Copy, Debug, Default)]
+struct SavedLine {
+    line: u16,
+    tag: u32,
+    words: [u32; 4],
+}
+
 /// What is kept of the last branch back. **It is no state:** not saved, and equal to any other.
 #[derive(Clone, Debug, Default)]
 pub struct Watch {
@@ -98,6 +119,9 @@ pub struct Watch {
     registers: Registers,
     /// The rest, once the registers were the same.
     rest: Option<Box<Rest>>,
+    /// Data-cache lines touched since the anchor was last reached, with their tags and words before the first write.
+    touched: [SavedLine; LOGGED_LINES],
+    touched_len: u8,
     /// The last round was found to be a wait.
     proven: bool,
     pub(crate) skip: u32,
@@ -111,6 +135,12 @@ impl Watch {
     pub(crate) fn new(passes: bool) -> Self {
         Self { passes, next_skip: FIRST_SKIP, ..Self::default() }
     }
+
+    /// Whether a candidate wait round is currently being checked and needs data-cache writes logged.
+    #[inline(always)]
+    pub(crate) const fn is_watching(&self) -> bool {
+        self.pc != 0 && !self.proven
+    }
 }
 
 impl PartialEq for Watch {
@@ -122,6 +152,39 @@ impl PartialEq for Watch {
 impl Eq for Watch {}
 
 impl Vr4300 {
+    /// Records the pre-round state of a data-cache line before a store modifies it while checking a candidate wait round.
+    #[inline(never)]
+    pub(crate) fn note_dcache_write(&mut self, line: usize) {
+        let watch = &mut self.scratch.watch;
+        if watch.effects != self.scratch.effects {
+            return;
+        }
+        let line_u16 = line as u16;
+        let len = usize::from(watch.touched_len);
+        if watch.touched[..len].iter().any(|saved| saved.line == line_u16) {
+            return;
+        }
+        if len < LOGGED_LINES {
+            watch.touched[len] = SavedLine {
+                line: line_u16,
+                tag: self.data.tags[line],
+                words: self.data.line_words(line),
+            };
+            watch.touched_len += 1;
+        } else {
+            self.scratch.effects += 1;
+        }
+    }
+
+    /// Whether every data-cache line written during the round ended with the exact tag and words it started with.
+    fn dcache_unchanged(&self) -> bool {
+        let watch = &self.scratch.watch;
+        watch.touched[..usize::from(watch.touched_len)].iter().all(|saved| {
+            let line = usize::from(saved.line);
+            self.data.tags[line] == saved.tag && self.data.line_words(line) == saved.words
+        })
+    }
+
     /// A branch back was taken, and its delay slot is the current instruction.
     #[inline(never)]
     pub(crate) fn branched_back(&mut self) {
@@ -131,9 +194,18 @@ impl Vr4300 {
             watch.skip -= 1;
             return;
         }
-        let same_place = watch.pc == self.pipe.pc
+        let still_within = watch.pc != 0
             && watch.effects == self.scratch.effects
             && self.instructions - watch.instructions <= LONGEST;
+        // An inner branch back (such as a helper call's return) leaves the outer anchor in place so multi-branch loops are caught.
+        if still_within && watch.pc != self.pipe.pc {
+            return;
+        }
+        let clean = !self.cop0.is_waiting()
+            && self.pipe.fault == Fault::None
+            && !self.pipe.is_waiting
+            && self.buffer.count == 0;
+        let same_place = still_within && watch.pc == self.pipe.pc && clean;
         if same_place && watch.proven {
             // The round before was a wait, and nothing has happened since that it does not show. So it was the same again.
             self.waits();
@@ -142,12 +214,23 @@ impl Vr4300 {
         if same_place {
             watch.counts.compared += 1;
             if watch.registers == self.registers {
-                if self.scratch.watch.rest.as_ref().is_some_and(|rest| rest.is(self)) {
+                let dcache_ok = self.dcache_unchanged();
+                let store_offset = (self.pipe.after_store > self.scratch.watch.instructions)
+                    .then(|| self.instructions + 1 - self.pipe.after_store);
+                if dcache_ok
+                    && self
+                        .scratch
+                        .watch
+                        .rest
+                        .as_ref()
+                        .is_some_and(|rest| rest.is(self, store_offset))
+                {
                     self.scratch.watch.proven = true;
+                    self.scratch.watch.touched_len = 0;
                     self.waits();
                     return;
                 }
-                let rest = Rest::of(self);
+                let rest = Rest::of(self, store_offset);
                 match &mut self.scratch.watch.rest {
                     Some(kept) => **kept = rest,
                     kept @ None => *kept = Some(Box::new(rest)),
@@ -158,15 +241,20 @@ impl Vr4300 {
                 watch.skip = watch.next_skip;
                 watch.next_skip = (watch.next_skip * 2).min(LONGEST_SKIP);
                 watch.pc = 0;
+                watch.touched_len = 0;
                 return;
             }
         } else {
+            if !clean {
+                return;
+            }
             let watch = &mut self.scratch.watch;
             watch.registers.clone_from(&self.registers);
             watch.rest = None;
         }
         let watch = &mut self.scratch.watch;
         watch.proven = false;
+        watch.touched_len = 0;
         (watch.pc, watch.effects) = (self.pipe.pc, self.scratch.effects);
         (watch.now, watch.instructions) = (self.now, self.instructions);
     }
@@ -182,10 +270,15 @@ impl Vr4300 {
         if watch.passes && !self.scratch.careful && cycles != 0 && limit > self.now + cycles {
             // The last round ends before the limit, so that nothing in it could have stopped.
             let rounds = (limit - self.now - 1) / cycles;
-            self.now += rounds * cycles;
-            self.instructions += rounds * instructions;
+            let added_cycles = rounds * cycles;
+            let added_instructions = rounds * instructions;
+            if self.pipe.after_store > watch.instructions {
+                self.pipe.after_store += added_instructions;
+            }
+            self.now += added_cycles;
+            self.instructions += added_instructions;
             watch.counts.rounds_passed += rounds;
-            watch.counts.cycles_passed += rounds * cycles;
+            watch.counts.cycles_passed += added_cycles;
         }
         (watch.now, watch.instructions) = (self.now, self.instructions);
     }
@@ -202,7 +295,10 @@ impl Vr4300 {
             && watch.effects == self.scratch.effects
             && !self.scratch.careful
             && !self.has_nmi
-            && !self.is_stopped;
+            && !self.is_stopped
+            && !self.cop0.is_waiting()
+            && self.pipe.fault == Fault::None
+            && !self.pipe.is_waiting;
         waits.then(|| self.cop0.timer_at.min(self.buffer.due()))
     }
 

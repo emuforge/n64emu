@@ -252,3 +252,50 @@ fn waits_that_are_passed_leave_everything_as_each_step_would() {
     println!("{passed} cycles passed in waits, {run} run");
     assert!(passed > 100_000 && run > 1000, "{passed} {run}");
 }
+
+#[test]
+fn a_wait_loop_with_helper_calls_stack_writes_and_status_toggles_is_passed_exactly() {
+    // A loop that toggles Status with MTC0, takes an inner backward branch, and overwrites a cached stack slot with two
+    // different values before restoring the same end-of-round value.
+    let words = vec![
+        ori(4, 0, 0x0000),
+        ori(5, 0, 0x0001),
+        ori(6, 0, 0x1111),
+        ori(7, 0, 0x2222),
+        // Word 4 (loop start): toggle Status off and back on, write 0x1111 then 0x2222 to the same cached word.
+        mtc0(4, register::STATUS),
+        sw(6, 0, 1),
+        mtc0(5, register::STATUS),
+        sw(7, 0, 1),
+        // Word 8: branch forward to word 12 (8 + 1 + 3).
+        beq(0, 0, 3),
+        NOP,
+        // Word 10: outer branch back to word 4 (10 + 1 - 7).
+        beq(0, 0, -7),
+        NOP,
+        // Word 12: inner branch back to word 10 (12 + 1 - 3).
+        beq(0, 0, -3),
+        NOP,
+    ];
+    let mut random = Random(0xA11C_E001);
+    let begin = start_with(&mut random, words);
+    let end = 5000;
+    let mut exact = begin.clone();
+    exact.0.pass_waits(false);
+    drive(&mut exact, end, How::Whole, &mut random, &mut Seen::default());
+    assert_eq!(exact.0.wait_counts().rounds_passed, 0);
+    for how in [How::Whole, How::Random, How::Saved] {
+        let mut other = begin.clone();
+        drive(&mut other, end, how, &mut random, &mut Seen::default());
+        assert_eq!(other.1.bus.calls, exact.1.bus.calls, "{how:?}");
+        assert!(other.1 == exact.1, "{how:?}: the console differs");
+        assert!(other.0 == exact.0, "{how:?}: the processor differs");
+        if how != How::Saved {
+            assert!(
+                other.0.wait_counts().rounds_passed > 100,
+                "{how:?}: expected rounds passed, got {:?}",
+                other.0.wait_counts()
+            );
+        }
+    }
+}

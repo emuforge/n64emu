@@ -523,10 +523,10 @@ impl Vr4300 {
     /// TLBR, TLBWI, TLBWR, TLBP and ERET. Their results are there for the next instruction: **chapter 19 asks for some instructions between
     /// them, and what one in between sees is not known.**
     fn tlb_instruction(&mut self, i: Instruction) -> Outcome {
-        self.scratch.effects += 1;
         let index = self.cop0.index as usize & 31;
         match i.function() {
             0x01 if !self.scratch.probing => {
+                self.scratch.effects += 1;
                 let entry = self.tlb.entries[index];
                 let global = u64::from(entry.global);
                 self.set_system(register::PAGE_MASK, u64::from(entry.mask));
@@ -534,11 +534,16 @@ impl Vr4300 {
                 self.set_system(register::ENTRY_LO0, u64::from(entry.low[0]) | global);
                 self.set_system(register::ENTRY_LO1, u64::from(entry.low[1]) | global);
             }
-            0x02 if !self.scratch.probing => self.write_entry(index),
+            0x02 if !self.scratch.probing => {
+                self.scratch.effects += 1;
+                self.write_entry(index);
+            }
             0x06 if !self.scratch.probing => {
+                self.scratch.effects += 1;
                 self.write_entry(self.cop0.random(self.instructions) as usize);
             }
             0x08 => {
+                self.scratch.effects += 1;
                 let (high, wide) = (self.cop0.entry_hi, self.scratch.space.wide);
                 self.cop0.index = match self.tlb.find(high, high as u8, wide) {
                     Found::One(number) => number as u32,
