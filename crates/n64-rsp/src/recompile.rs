@@ -236,12 +236,12 @@ impl Rsp {
     }
 
     /// For a recompiler: what the interpreter does after a step with a jump or branch back that was taken, for loops that wait. `limit` is
-    /// as for [`Recompiler::run`]. **Where no RDP's register was read since the last branch back** ([`Offsets::dpc_read`] is 0) **and that
-    /// one was elsewhere** (not known, at another delay slot or target, or with another count of [`Offsets::unseen`]), all that it does is
-    /// note this one: known, the delay slot, the target and the count, and the two flags cleared. It moves no time then, so compiled code
-    /// may do that itself. The fields have to be as the interpreter's are at that point: the program counter in the delay slot,
-    /// the time at the end of the step. It can move the time on, by rounds of the loop that are passed. It asks the console nothing, as
-    /// [`Rsp::run_to_call`] does not: a round that read the RDP's registers is then not passed.
+    /// as for [`Recompiler::run`]. **Where the last branch back was elsewhere** (not known, at another delay slot or target, or with another
+    /// count of [`Offsets::unseen`]), all that it does is clear [`Offsets::dpc_read`] and note this one: known, the delay slot, the target
+    /// and the count, and the two flags cleared. It asks the console nothing and moves no time then, so compiled code may do that itself.
+    /// The fields have to be as the interpreter's are at that point: the program counter in the delay slot, the time at the end of the step.
+    /// It can move the time on, by rounds of the loop that are passed. It asks the console nothing, as [`Rsp::run_to_call`] does not: a
+    /// round that read the RDP's registers is then not passed.
     pub fn arrive_compiled(&mut self, limit: u64) {
         self.arrive::<{ crate::run::QUIET }, Nothing>(limit, &mut Nothing);
     }

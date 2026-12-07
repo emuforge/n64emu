@@ -693,7 +693,6 @@ fn back(g: &mut Gen<'_, '_>, end: &Ending<'_>, target: Value, dynamic: Option<Va
         return;
     };
     let o = Rsp::offsets();
-    let read = g.e.load_state(I8, o.dpc_read);
     let known = g.e.load_state(I8, o.wait_known);
     let pc = g.e.load_state(I16, o.wait_pc);
     let next = g.e.load_state(I16, o.wait_next_pc);
@@ -705,13 +704,11 @@ fn back(g: &mut Gen<'_, '_>, end: &Ending<'_>, target: Value, dynamic: Option<Va
     let same_next = b.ins().icmp(IntCC::Equal, next, target16);
     let same_count = b.ins().icmp(IntCC::Equal, count, unseen);
     let known = b.ins().icmp_imm(IntCC::NotEqual, known, 0);
-    let read = b.ins().icmp_imm(IntCC::NotEqual, read, 0);
     let same = b.ins().band(known, same_pc);
     let same_too = b.ins().band(same_next, same_count);
     let same = b.ins().band(same, same_too);
-    let check = b.ins().bor(same, read);
     let (call, note) = (b.create_block(), b.create_block());
-    b.ins().brif(check, call, &[], note, &[]);
+    b.ins().brif(same, call, &[], note, &[]);
     let saved = g.c;
 
     g.b().switch_to_block(call);
@@ -726,6 +723,7 @@ fn back(g: &mut Gen<'_, '_>, end: &Ending<'_>, target: Value, dynamic: Option<Va
     g.b().switch_to_block(note);
     let (yes, no) = (g.b().ins().iconst(I8, 1), g.b().ins().iconst(I8, 0));
     let slot_pc = g.b().ins().iconst(I16, i64::from(slot.pc));
+    g.e.store_state(o.dpc_read, no);
     g.e.store_state(o.wait_known, yes);
     g.e.store_state(o.wait_pc, slot_pc);
     g.e.store_state(o.wait_next_pc, target16);

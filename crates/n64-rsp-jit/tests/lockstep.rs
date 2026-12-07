@@ -420,3 +420,34 @@ fn a_shared_prefix_does_not_shadow_an_overlay_microcode() {
     );
     assert!(reported(&rsp, "found_again") >= 2, "{report}");
 }
+
+#[test]
+fn a_non_wait_backward_branch_after_an_rdp_read_does_not_exit_with_contact() {
+    let (mut plain, mut console) = (Rsp::new(), Console::default());
+    // Reads DPC_STATUS (bus contact), then runs a backward branch that writes DMEM (unseen changes each round),
+    // so it is NOT a wait loop and must clear dpc_read inline without a Stop::Contact exit.
+    let program = [
+        mfc0(1, 11),      // 0x00: read DPC_STATUS -> sets dpc_read
+        addiu(2, 2, 1),   // 0x04
+        sw(2, 0, 0),      // 0x08: unseen += 1
+        bne(2, 3, -2),    // 0x0c: backward branch to 0x08 (inner loop, unseen changes -> !same)
+        NOP,              // 0x10: delay slot
+        addiu(4, 4, -1),  // 0x14
+        bne(4, 0, -7),    // 0x18: outer loop back to 0x00 (mfc0)
+        NOP,              // 0x1c: delay slot
+        BREAK,            // 0x20
+    ];
+    load(&mut plain, &mut console, 0, &program);
+    plain.scalar.r[3] = 5;
+    plain.scalar.r[4] = 80;
+    plain.write(0, STATUS, 1, &mut console);
+    let (mut fast, mut other) = (plain.clone(), console.clone());
+    fast.set_recompiler(Some(recompiler(Check::Off)));
+    plain.run_to(50_000, &mut console);
+    fast.run_to(50_000, &mut other);
+    assert!(plain == fast, "{:?}", n64_rsp_jit::difference(&plain, &fast));
+    assert_eq!(console, other);
+    let report = fast.recompiler_report().unwrap_or_default();
+    assert_eq!(reported(&fast, "contact"), 0, "unexpected contact exits:\n{report}");
+    assert!(reported(&fast, "compiled_cycles") > 500, "{report}");
+}
