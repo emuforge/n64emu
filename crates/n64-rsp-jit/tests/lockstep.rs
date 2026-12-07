@@ -427,15 +427,15 @@ fn a_non_wait_backward_branch_after_an_rdp_read_does_not_exit_with_contact() {
     // Reads DPC_STATUS (bus contact), then runs a backward branch that writes DMEM (unseen changes each round),
     // so it is NOT a wait loop and must clear dpc_read inline without a Stop::Contact exit.
     let program = [
-        mfc0(1, 11),      // 0x00: read DPC_STATUS -> sets dpc_read
-        addiu(2, 2, 1),   // 0x04
-        sw(2, 0, 0),      // 0x08: unseen += 1
-        bne(2, 3, -2),    // 0x0c: backward branch to 0x08 (inner loop, unseen changes -> !same)
-        NOP,              // 0x10: delay slot
-        addiu(4, 4, -1),  // 0x14
-        bne(4, 0, -7),    // 0x18: outer loop back to 0x00 (mfc0)
-        NOP,              // 0x1c: delay slot
-        BREAK,            // 0x20
+        mfc0(1, 11),     // 0x00: read DPC_STATUS -> sets dpc_read
+        addiu(2, 2, 1),  // 0x04
+        sw(2, 0, 0),     // 0x08: unseen += 1
+        bne(2, 3, -2),   // 0x0c: backward branch to 0x08 (inner loop, unseen changes -> !same)
+        NOP,             // 0x10: delay slot
+        addiu(4, 4, -1), // 0x14
+        bne(4, 0, -7),   // 0x18: outer loop back to 0x00 (mfc0)
+        NOP,             // 0x1c: delay slot
+        BREAK,           // 0x20
     ];
     load(&mut plain, &mut console, 0, &program);
     plain.scalar.r[3] = 5;

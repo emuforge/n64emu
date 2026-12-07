@@ -396,7 +396,10 @@ fn trace_node_read(
         let branch = if planned.first.has(BRANCH) {
             Some((planned.first, pc))
         } else {
-            planned.second.filter(|second| second.has(BRANCH)).map(|second| (second, (pc + 4) & 0xfff))
+            planned
+                .second
+                .filter(|second| second.has(BRANCH))
+                .map(|second| (second, (pc + 4) & 0xfff))
         };
         if let Some((branch, branch_pc)) = branch {
             let mut slot_pipeline = pipeline;
@@ -441,9 +444,7 @@ fn trace_node_read(
                 out[n] = Some(key);
                 n += 1;
             }
-            if !always
-                && let Some(key) = key::encode(last_next_pc, &last_after)
-            {
+            if !always && let Some(key) = key::encode(last_next_pc, &last_after) {
                 out[n] = Some(key);
             }
             out

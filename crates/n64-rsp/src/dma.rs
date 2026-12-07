@@ -198,8 +198,7 @@ impl Rsp {
                 }
             } else {
                 let split = 4096 - start;
-                if self.imem[start..] != row[..split]
-                    || self.imem[..bytes - split] != row[split..]
+                if self.imem[start..] != row[..split] || self.imem[..bytes - split] != row[split..]
                 {
                     for (n, (old, new)) in self.imem[start..]
                         .as_chunks_mut::<4>()

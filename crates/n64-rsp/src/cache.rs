@@ -81,8 +81,8 @@ impl Found {
 
     /// Recomputes `ahead` from the distance tables and `slack`.
     fn find_ahead(&mut self, dpc_slack: u64, dma_slack: u64) {
-        let slack = [0, dpc_slack, dma_slack]
-            .map(|slack| u32::try_from(slack).unwrap_or(u32::MAX - 1));
+        let slack =
+            [0, dpc_slack, dma_slack].map(|slack| u32::try_from(slack).unwrap_or(u32::MAX - 1));
         for index in 0..COUNT {
             let quiet = [self.halt[index], self.dpc[index], self.dma[index]];
             let jump = self.jump[index];
@@ -502,13 +502,8 @@ impl Cache {
             return false;
         };
         let found = &mut self.kept.entries[idx];
-        for (index, (old, new)) in found
-            .imem
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(imem.as_chunks::<4>().0)
-            .enumerate()
+        for (index, (old, new)) in
+            found.imem.as_chunks_mut::<4>().0.iter_mut().zip(imem.as_chunks::<4>().0).enumerate()
         {
             if old != new {
                 *old = *new;

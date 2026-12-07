@@ -220,9 +220,9 @@ impl Front {
             return None;
         }
         let hash = hash_source(source);
-        self.by_hash
-            .get(&hash)
-            .and_then(|indices| indices.iter().copied().find(|&i| self.families[i].source == *source))
+        self.by_hash.get(&hash).and_then(|indices| {
+            indices.iter().copied().find(|&i| self.families[i].source == *source)
+        })
     }
 
     /// Checks whether a `code_epoch` change actually invalidated any tracked IMEM words of active families.
