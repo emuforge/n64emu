@@ -96,7 +96,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 1, 2 | emuforge's interface and the C API in the library, and mapping buttons from a front end. libretro is a second library beside the program (`apps/n64emu-libretro`), and not the same file, and draws on its own Vulkan device |
+| 1, 2 | emuforge's interface and the C API in the library, and mapping buttons from a front end. libretro is a second library beside the program (`apps/n64emu-libretro`), and not the same file, and draws on its own Vulkan device. No WebAssembly core (`apps/n64emu-wasm`): the RDP requires Vulkan (`n64-rdp`) and the CPU/RSP recompilers use Cranelift's native backend |
 | 5 | rewind, and of what the base has for a console that draws in 3D, antialiasing (FXAA) and anisotropic filtering. The render scale is there |
 | 6 | savestates have versions, and each crate has tests of its state |
 | 8 | the standard for its speed, and its measurement in use, in each mode, from the core to the screen |
