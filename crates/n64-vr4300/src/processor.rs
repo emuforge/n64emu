@@ -959,7 +959,7 @@ impl Vr4300 {
         if flow.after.rotate_right(2) >> 3 == self.scratch.fetch_line {
             self.pipe.next_word = self.code.word(flow.after);
         } else {
-            match self.fetch(bus, flow.after) {
+            match self.fetch_other_line(bus, flow.after) {
                 Some(word) => self.pipe.next_word = word,
                 None => self.pipe.stage = Stage::Fetch,
             }

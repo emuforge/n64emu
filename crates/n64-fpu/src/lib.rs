@@ -123,37 +123,129 @@ pub const fn unimplemented<T: Copy>(unused: T) -> Outcome<T> {
     Outcome { bits: unused, flags: Flags::UNIMPLEMENTED }
 }
 
+/// Whether `bits` is a finite single strictly larger in magnitude than `f32::MIN_POSITIVE`
+/// (so a subnormal result could not have rounded up into it).
+#[inline(always)]
+const fn is_strictly_normal_s(bits: u32) -> bool {
+    (bits & 0x7FFF_FFFF).wrapping_sub(0x0080_0001) < (0x7F80_0000 - 0x0080_0001)
+}
+
 /// ADD.S: `fs + ft`.
+#[inline]
 #[must_use]
 pub fn add_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
+    if mode.rounding == Rounding::Nearest
+        && format::is_normal::<Single>(u64::from(fs))
+        && format::is_normal::<Single>(u64::from(ft))
+    {
+        let ea = (fs >> 23 & 0xFF) as i32;
+        let eb = (ft >> 23 & 0xFF) as i32;
+        if (ea - eb).abs() <= 27 {
+            let exact = f64::from(f32::from_bits(fs)) + f64::from(f32::from_bits(ft));
+            let rounded = exact as f32;
+            let bits = rounded.to_bits();
+            if is_strictly_normal_s(bits) {
+                let flags =
+                    if f64::from(rounded) != exact { Flags::INEXACT } else { Flags::default() };
+                return Outcome { bits, flags };
+            }
+            if exact == 0.0 {
+                return Outcome { bits: 0, flags: Flags::default() };
+            }
+        }
+    }
+    add_s_slow(fs, ft, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn add_s_slow(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
     narrow(arithmetic::add::<Single>(u64::from(fs), u64::from(ft), mode))
 }
 
 /// SUB.S: `fs - ft`.
+#[inline]
 #[must_use]
 pub fn sub_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
-    narrow(arithmetic::sub::<Single>(u64::from(fs), u64::from(ft), mode))
+    add_s(fs, ft ^ 0x8000_0000, mode)
 }
 
 /// MUL.S: `fs * ft`.
+#[inline]
 #[must_use]
 pub fn mul_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
+    if mode.rounding == Rounding::Nearest
+        && format::is_normal::<Single>(u64::from(fs))
+        && format::is_normal::<Single>(u64::from(ft))
+    {
+        let exact = f64::from(f32::from_bits(fs)) * f64::from(f32::from_bits(ft));
+        let rounded = exact as f32;
+        let bits = rounded.to_bits();
+        if is_strictly_normal_s(bits) {
+            let flags = if f64::from(rounded) != exact { Flags::INEXACT } else { Flags::default() };
+            return Outcome { bits, flags };
+        }
+    }
+    mul_s_slow(fs, ft, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn mul_s_slow(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
     narrow(arithmetic::mul::<Single>(u64::from(fs), u64::from(ft), mode))
 }
 
 /// DIV.S: `fs / ft`.
+#[inline]
 #[must_use]
 pub fn div_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
+    if mode.rounding == Rounding::Nearest
+        && format::is_normal::<Single>(u64::from(fs))
+        && format::is_normal::<Single>(u64::from(ft))
+    {
+        let (fa, fb) = (f64::from(f32::from_bits(fs)), f64::from(f32::from_bits(ft)));
+        let rounded = (fa / fb) as f32;
+        let bits = rounded.to_bits();
+        if is_strictly_normal_s(bits) {
+            let flags =
+                if f64::from(rounded) * fb != fa { Flags::INEXACT } else { Flags::default() };
+            return Outcome { bits, flags };
+        }
+    }
+    div_s_slow(fs, ft, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn div_s_slow(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
     narrow(arithmetic::div::<Single>(u64::from(fs), u64::from(ft), mode))
 }
 
 /// SQRT.S: the square root of `fs`.
+#[inline]
 #[must_use]
 pub fn sqrt_s(fs: u32, mode: Mode) -> Outcome<u32> {
+    if mode.rounding == Rounding::Nearest
+        && fs & 0x8000_0000 == 0
+        && format::is_normal::<Single>(u64::from(fs))
+    {
+        let fa = f64::from(f32::from_bits(fs));
+        let rounded = f32::from_bits(fs).sqrt();
+        let r64 = f64::from(rounded);
+        let flags = if r64 * r64 != fa { Flags::INEXACT } else { Flags::default() };
+        return Outcome { bits: rounded.to_bits(), flags };
+    }
+    sqrt_s_slow(fs, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn sqrt_s_slow(fs: u32, mode: Mode) -> Outcome<u32> {
     narrow(arithmetic::sqrt::<Single>(u64::from(fs), mode))
 }
 
 /// ABS.S: `fs` without its sign. It is arithmetic, so it raises what a NaN or a denormal operand does.
+#[inline]
 #[must_use]
 pub fn abs_s(fs: u32) -> Outcome<u32> {
     let fs = u64::from(fs);
@@ -161,6 +253,7 @@ pub fn abs_s(fs: u32) -> Outcome<u32> {
 }
 
 /// NEG.S: `fs` with its sign changed. It is arithmetic, so it raises what a NaN or a denormal operand does.
+#[inline]
 #[must_use]
 pub fn neg_s(fs: u32) -> Outcome<u32> {
     let fs = u64::from(fs);
@@ -169,48 +262,75 @@ pub fn neg_s(fs: u32) -> Outcome<u32> {
 
 /// C.cond.S: compares `fs` with `ft`. `condition` is the instruction's lowest four bits, and higher bits
 /// are ignored. `bits` is the new C bit, when the instruction does not trap. If it does, the C bit stays as it was.
+#[inline]
 #[must_use]
 pub fn compare_s(fs: u32, ft: u32, condition: u32) -> Outcome<bool> {
     arithmetic::compare::<Single>(u64::from(fs), u64::from(ft), condition)
 }
 
 /// ADD.D: `fs + ft`.
+#[inline]
 #[must_use]
 pub fn add_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
+    if mode.rounding == Rounding::Nearest {
+        let ea = (fs >> 52 & 0x7FF) as u32;
+        let eb = (ft >> 52 & 0x7FF) as u32;
+        // Exponents in [60, 1985]: guaranteed normal operands and no overflow/underflow in TwoSum.
+        if ea.wrapping_sub(60) < 1926 && eb.wrapping_sub(60) < 1926 {
+            let (fa, fb) = (f64::from_bits(fs), f64::from_bits(ft));
+            let s = fa + fb;
+            let v = s - fa;
+            let e = (fa - (s - v)) + (fb - v);
+            let flags = if e != 0.0 { Flags::INEXACT } else { Flags::default() };
+            return Outcome { bits: s.to_bits(), flags };
+        }
+    }
+    add_d_slow(fs, ft, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn add_d_slow(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
     arithmetic::add::<Double>(fs, ft, mode)
 }
 
 /// SUB.D: `fs - ft`.
+#[inline]
 #[must_use]
 pub fn sub_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
-    arithmetic::sub::<Double>(fs, ft, mode)
+    add_d(fs, ft ^ Double::SIGN, mode)
 }
 
 /// MUL.D: `fs * ft`.
+#[inline]
 #[must_use]
 pub fn mul_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
     arithmetic::mul::<Double>(fs, ft, mode)
 }
 
 /// DIV.D: `fs / ft`.
+#[inline]
 #[must_use]
 pub fn div_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
     arithmetic::div::<Double>(fs, ft, mode)
 }
 
 /// SQRT.D: the square root of `fs`.
+#[inline]
 #[must_use]
 pub fn sqrt_d(fs: u64, mode: Mode) -> Outcome<u64> {
     arithmetic::sqrt::<Double>(fs, mode)
 }
 
 /// ABS.D: `fs` without its sign. It is arithmetic, so it raises what a NaN or a denormal operand does.
+#[inline]
 #[must_use]
 pub fn abs_d(fs: u64) -> Outcome<u64> {
     arithmetic::change_sign::<Double>(fs, fs & !Double::SIGN)
 }
 
 /// NEG.D: `fs` with its sign changed. It is arithmetic, so it raises what a NaN or a denormal operand does.
+#[inline]
 #[must_use]
 pub fn neg_d(fs: u64) -> Outcome<u64> {
     arithmetic::change_sign::<Double>(fs, fs ^ Double::SIGN)
@@ -218,66 +338,135 @@ pub fn neg_d(fs: u64) -> Outcome<u64> {
 
 /// C.cond.D: compares `fs` with `ft`. `condition` is the instruction's lowest four bits, and higher bits
 /// are ignored. `bits` is the new C bit, when the instruction does not trap. If it does, the C bit stays as it was.
+#[inline]
 #[must_use]
 pub fn compare_d(fs: u64, ft: u64, condition: u32) -> Outcome<bool> {
     arithmetic::compare::<Double>(fs, ft, condition)
 }
 
 /// CVT.S.D.
+#[inline]
 #[must_use]
 pub fn cvt_s_d(fs: u64, mode: Mode) -> Outcome<u32> {
+    if mode.rounding == Rounding::Nearest && format::is_normal::<Double>(fs) {
+        let d = f64::from_bits(fs);
+        let s = d as f32;
+        let bits = s.to_bits();
+        if is_strictly_normal_s(bits) {
+            let flags = if f64::from(s) != d { Flags::INEXACT } else { Flags::default() };
+            return Outcome { bits, flags };
+        }
+    }
+    cvt_s_d_slow(fs, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn cvt_s_d_slow(fs: u64, mode: Mode) -> Outcome<u32> {
     narrow(convert::convert::<Double, Single>(fs, mode))
 }
 
 /// CVT.D.S. It is always exact.
+#[inline]
 #[must_use]
 pub fn cvt_d_s(fs: u32) -> Outcome<u64> {
+    if format::is_normal::<Single>(u64::from(fs)) {
+        return Outcome { bits: f64::from(f32::from_bits(fs)).to_bits(), flags: Flags::default() };
+    }
+    cvt_d_s_slow(fs)
+}
+
+#[cold]
+#[inline(never)]
+fn cvt_d_s_slow(fs: u32) -> Outcome<u64> {
     convert::convert::<Single, Double>(u64::from(fs), Mode::default())
 }
 
 /// CVT.S.W.
+#[inline]
 #[must_use]
 pub fn cvt_s_w(fs: u32, rounding: Rounding) -> Outcome<u32> {
+    if rounding == Rounding::Nearest {
+        let i = fs as i32;
+        let s = i as f32;
+        let flags = if f64::from(s) != f64::from(i) { Flags::INEXACT } else { Flags::default() };
+        return Outcome { bits: s.to_bits(), flags };
+    }
     narrow(convert::from_word::<Single>(fs, rounding))
 }
 
 /// CVT.S.L.
+#[inline]
 #[must_use]
 pub fn cvt_s_l(fs: u64, rounding: Rounding) -> Outcome<u32> {
     narrow(convert::from_long::<Single>(fs, rounding))
 }
 
 /// CVT.D.W. It is always exact.
+#[inline]
 #[must_use]
 pub fn cvt_d_w(fs: u32) -> Outcome<u64> {
-    convert::from_word::<Double>(fs, Rounding::Nearest)
+    Outcome { bits: f64::from(fs as i32).to_bits(), flags: Flags::default() }
 }
 
 /// CVT.D.L.
+#[inline]
 #[must_use]
 pub fn cvt_d_l(fs: u64, rounding: Rounding) -> Outcome<u64> {
     convert::from_long::<Double>(fs, rounding)
 }
 
 /// CVT.W.S, ROUND.W.S, TRUNC.W.S, CEIL.W.S and FLOOR.W.S, which differ only in their rounding.
+#[inline]
 #[must_use]
 pub fn cvt_w_s(fs: u32, rounding: Rounding) -> Outcome<u32> {
+    if format::is_normal::<Single>(u64::from(fs)) && (fs >> 23 & 0xFF) < 158 {
+        let f = f32::from_bits(fs);
+        let r = match rounding {
+            Rounding::Nearest => f.round_ties_even(),
+            Rounding::Zero => f.trunc(),
+            Rounding::Up => f.ceil(),
+            Rounding::Down => f.floor(),
+        };
+        let v = r as i64;
+        if (i32::MIN as i64..=i32::MAX as i64).contains(&v) {
+            let flags = if r != f { Flags::INEXACT } else { Flags::default() };
+            return Outcome { bits: v as u32, flags };
+        }
+    }
     narrow(convert::to_integer::<Single>(u64::from(fs), rounding, convert::WORD))
 }
 
 /// CVT.L.S, ROUND.L.S, TRUNC.L.S, CEIL.L.S and FLOOR.L.S, which differ only in their rounding.
+#[inline]
 #[must_use]
 pub fn cvt_l_s(fs: u32, rounding: Rounding) -> Outcome<u64> {
     convert::to_integer::<Single>(u64::from(fs), rounding, convert::LONG)
 }
 
 /// CVT.W.D, ROUND.W.D, TRUNC.W.D, CEIL.W.D and FLOOR.W.D, which differ only in their rounding.
+#[inline]
 #[must_use]
 pub fn cvt_w_d(fs: u64, rounding: Rounding) -> Outcome<u32> {
+    if format::is_normal::<Double>(fs) && (fs >> 52 & 0x7FF) < 1054 {
+        let f = f64::from_bits(fs);
+        let r = match rounding {
+            Rounding::Nearest => f.round_ties_even(),
+            Rounding::Zero => f.trunc(),
+            Rounding::Up => f.ceil(),
+            Rounding::Down => f.floor(),
+        };
+        let v = r as i64;
+        if (i32::MIN as i64..=i32::MAX as i64).contains(&v) {
+            let flags = if r != f { Flags::INEXACT } else { Flags::default() };
+            return Outcome { bits: v as u32, flags };
+        }
+    }
     narrow(convert::to_integer::<Double>(fs, rounding, convert::WORD))
 }
 
 /// CVT.L.D, ROUND.L.D, TRUNC.L.D, CEIL.L.D and FLOOR.L.D, which differ only in their rounding.
+#[inline]
 #[must_use]
 pub fn cvt_l_d(fs: u64, rounding: Rounding) -> Outcome<u64> {
     convert::to_integer::<Double>(fs, rounding, convert::LONG)

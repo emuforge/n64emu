@@ -71,12 +71,6 @@ fn shift_right(value: u64, by: i32) -> u64 {
     }
 }
 
-/// `a - b`.
-#[inline(always)]
-pub(crate) fn sub<F: Format>(a: u64, b: u64, mode: Mode) -> Outcome<u64> {
-    add::<F>(a, b ^ F::SIGN, mode)
-}
-
 /// `a * b`.
 #[inline(always)]
 pub(crate) fn mul<F: Format>(a: u64, b: u64, mode: Mode) -> Outcome<u64> {

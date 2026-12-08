@@ -4,7 +4,7 @@
 use crate::arithmetic::{self as fpu, Flags, Mode, Outcome as Answer, Rounding};
 use crate::instruction::{self, Instruction};
 use crate::processor::{Exception, Halt, Outcome, Vr4300};
-use crate::timing::{self, Operand};
+use crate::timing;
 
 /// FCR0: implementation 0Ah and revision 0. **Measured on one console, the owner's** (US, NTSC: record `m1-2026-12-01`, read by
 /// our program `tools/console/m1.c`); other consoles may have others. Its implementation is not PRId's 0Bh.
@@ -217,28 +217,31 @@ impl Vr4300 {
 
     fn compute_single(&mut self, i: Instruction) -> Outcome {
         let (fs, ft, fd) = (self.single(i.rd()), self.single(i.rt()), i.sa() as usize);
-        let (a, b) = (Operand::single(fs), Operand::single(ft));
-        let mode = self.cop1.mode();
         match i.function() {
             0 => {
-                self.spend(timing::add(a, b))?;
+                self.spend(timing::add_single(fs, ft))?;
+                let mode = self.cop1.mode();
                 self.end_single(fd, fpu::add_s(fs, ft, mode))
             }
             1 => {
-                self.spend(timing::add(a, b))?;
+                self.spend(timing::add_single(fs, ft))?;
+                let mode = self.cop1.mode();
                 self.end_single(fd, fpu::sub_s(fs, ft, mode))
             }
             // MULTIPLICATION BUG: not here, and off (see `multiply_divide` in `execute`).
             2 => {
-                self.spend(timing::multiply(a, b, 5))?;
+                self.spend(timing::multiply_single(fs, ft))?;
+                let mode = self.cop1.mode();
                 self.end_single(fd, fpu::mul_s(fs, ft, mode))
             }
             3 => {
-                self.spend(timing::divide(a, b, 29))?;
+                self.spend(timing::divide_single(fs, ft))?;
+                let mode = self.cop1.mode();
                 self.end_single(fd, fpu::div_s(fs, ft, mode))
             }
             4 => {
-                self.spend(timing::square_root(a, fs >> 31 != 0, 29))?;
+                self.spend(timing::sqrt_single(fs))?;
+                let mode = self.cop1.mode();
                 self.end_single(fd, fpu::sqrt_s(fs, mode))
             }
             5 => self.end_single(fd, fpu::abs_s(fs)),
@@ -253,15 +256,21 @@ impl Vr4300 {
             7 => self.end_single(fd, fpu::neg_s(fs)),
             function @ (8..=11 | 37) => {
                 self.need_wide()?;
-                self.spend(timing::convert(timing::is_trivial_source(a)))?;
-                let rounding =
-                    if function == 37 { mode.rounding } else { Self::fixed_rounding(function) };
+                self.spend(timing::convert(!timing::is_normal_single(fs)))?;
+                let rounding = if function == 37 {
+                    self.cop1.rounding()
+                } else {
+                    Self::fixed_rounding(function)
+                };
                 self.end_double(fd, fpu::cvt_l_s(fs, rounding))
             }
             function @ (12..=15 | 36) => {
-                self.spend(timing::convert(timing::is_trivial_source(a)))?;
-                let rounding =
-                    if function == 36 { mode.rounding } else { Self::fixed_rounding(function) };
+                self.spend(timing::convert(!timing::is_normal_single(fs)))?;
+                let rounding = if function == 36 {
+                    self.cop1.rounding()
+                } else {
+                    Self::fixed_rounding(function)
+                };
                 self.end_single(fd, fpu::cvt_w_s(fs, rounding))
             }
             33 => self.end_double(fd, fpu::cvt_d_s(fs)),
@@ -272,28 +281,31 @@ impl Vr4300 {
 
     fn compute_double(&mut self, i: Instruction) -> Outcome {
         let (fs, ft, fd) = (self.double(i.rd()), self.double(i.rt()), i.sa() as usize);
-        let (a, b) = (Operand::double(fs), Operand::double(ft));
-        let mode = self.cop1.mode();
         match i.function() {
             0 => {
-                self.spend(timing::add(a, b))?;
+                self.spend(timing::add_double(fs, ft))?;
+                let mode = self.cop1.mode();
                 self.end_double(fd, fpu::add_d(fs, ft, mode))
             }
             1 => {
-                self.spend(timing::add(a, b))?;
+                self.spend(timing::add_double(fs, ft))?;
+                let mode = self.cop1.mode();
                 self.end_double(fd, fpu::sub_d(fs, ft, mode))
             }
             // MULTIPLICATION BUG: not here, and off (see `multiply_divide` in `execute`).
             2 => {
-                self.spend(timing::multiply(a, b, 8))?;
+                self.spend(timing::multiply_double(fs, ft))?;
+                let mode = self.cop1.mode();
                 self.end_double(fd, fpu::mul_d(fs, ft, mode))
             }
             3 => {
-                self.spend(timing::divide(a, b, 58))?;
+                self.spend(timing::divide_double(fs, ft))?;
+                let mode = self.cop1.mode();
                 self.end_double(fd, fpu::div_d(fs, ft, mode))
             }
             4 => {
-                self.spend(timing::square_root(a, fs >> 63 != 0, 58))?;
+                self.spend(timing::sqrt_double(fs))?;
+                let mode = self.cop1.mode();
                 self.end_double(fd, fpu::sqrt_d(fs, mode))
             }
             5 => self.end_double(fd, fpu::abs_d(fs)),
@@ -305,19 +317,26 @@ impl Vr4300 {
             7 => self.end_double(fd, fpu::neg_d(fs)),
             function @ (8..=11 | 37) => {
                 self.need_wide()?;
-                self.spend(timing::convert(timing::is_trivial_source(a)))?;
-                let rounding =
-                    if function == 37 { mode.rounding } else { Self::fixed_rounding(function) };
+                self.spend(timing::convert(!timing::is_normal_double(fs)))?;
+                let rounding = if function == 37 {
+                    self.cop1.rounding()
+                } else {
+                    Self::fixed_rounding(function)
+                };
                 self.end_double(fd, fpu::cvt_l_d(fs, rounding))
             }
             function @ (12..=15 | 36) => {
-                self.spend(timing::convert(timing::is_trivial_source(a)))?;
-                let rounding =
-                    if function == 36 { mode.rounding } else { Self::fixed_rounding(function) };
+                self.spend(timing::convert(!timing::is_normal_double(fs)))?;
+                let rounding = if function == 36 {
+                    self.cop1.rounding()
+                } else {
+                    Self::fixed_rounding(function)
+                };
                 self.end_single(fd, fpu::cvt_w_d(fs, rounding))
             }
             32 => {
                 self.spend(timing::CVT_S_D)?;
+                let mode = self.cop1.mode();
                 self.end_single(fd, fpu::cvt_s_d(fs, mode))
             }
             condition @ 48..=63 => self.end_compare(fpu::compare_d(fs, ft, condition & 15)),

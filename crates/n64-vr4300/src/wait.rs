@@ -156,7 +156,9 @@ impl Vr4300 {
     #[inline(never)]
     pub(crate) fn note_dcache_write(&mut self, line: usize) {
         let watch = &mut self.scratch.watch;
-        if watch.effects != self.scratch.effects {
+        if watch.effects != self.scratch.effects || self.instructions - watch.instructions > LONGEST
+        {
+            watch.pc = 0;
             return;
         }
         let line_u16 = line as u16;

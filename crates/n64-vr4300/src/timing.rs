@@ -112,90 +112,97 @@ pub const fn multiply_divide(function: u32) -> u64 {
     }
 }
 
-/// What matters of a floating point operand for how long an instruction takes (7.5.6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Operand {
-    /// Zero.
-    Zero,
-    /// Infinity.
-    Infinite,
-    /// A NaN or a denormal number: the instruction ends with what 7.5.6 calls a source exception.
-    Exception,
-    /// A power of two, with either sign.
-    Power,
-    /// Any other number.
-    Number,
-}
-
-impl Operand {
-    /// What a single is.
-    #[must_use]
-    pub const fn single(bits: u32) -> Self {
-        Self::of(bits >> 23 & 0xFF, 0xFF, (bits & 0x7F_FFFF) as u64)
-    }
-
-    /// What a double is.
-    #[must_use]
-    pub const fn double(bits: u64) -> Self {
-        Self::of((bits >> 52 & 0x7FF) as u32, 0x7FF, bits & 0xF_FFFF_FFFF_FFFF)
-    }
-
-    const fn of(exponent: u32, highest: u32, fraction: u64) -> Self {
-        match (exponent, fraction) {
-            (0, 0) => Self::Zero,
-            (0, _) => Self::Exception,
-            (_, 0) if exponent == highest => Self::Infinite,
-            (_, _) if exponent == highest => Self::Exception,
-            (_, 0) => Self::Power,
-            _ => Self::Number,
-        }
-    }
-
-    /// Whether the result can be seen from this operand alone: it is zero, infinity, or an exception.
-    const fn is_trivial(self) -> bool {
-        matches!(self, Self::Zero | Self::Infinite | Self::Exception)
-    }
-}
-
 /// What ends early ends in the second cycle (7.5.6).
 const EARLY: u64 = 2;
 
-/// ADD and SUB (7.5.6 and table 7-14).
+/// Whether a single-precision value is a normal finite non-zero number (neither zero, denormal, infinity, nor NaN).
+#[inline(always)]
 #[must_use]
-pub const fn add(a: Operand, b: Operand) -> u64 {
-    if a.is_trivial() || b.is_trivial() { EARLY } else { 3 }
+pub const fn is_normal_single(bits: u32) -> bool {
+    (bits & 0x7F80_0000).wrapping_sub(0x0080_0000) < 0x7F00_0000
 }
 
-/// MUL, which takes `full` cycles if it cannot end early. It also does when an operand is a power of two (7.5.6).
+/// Whether a double-precision value is a normal finite non-zero number.
+#[inline(always)]
 #[must_use]
-pub const fn multiply(a: Operand, b: Operand, full: u64) -> u64 {
-    let power = matches!(a, Operand::Power) || matches!(b, Operand::Power);
-    if power || a.is_trivial() || b.is_trivial() { EARLY } else { full }
+pub const fn is_normal_double(bits: u64) -> bool {
+    (bits & 0x7FF0_0000_0000_0000).wrapping_sub(0x0010_0000_0000_0000) < 0x7FE0_0000_0000_0000
 }
 
-/// DIV, which takes `full` cycles if it cannot end early (7.5.6).
+/// ADD.S and SUB.S (7.5.6 and table 7-14).
+#[inline(always)]
 #[must_use]
-pub const fn divide(a: Operand, b: Operand, full: u64) -> u64 {
-    if a.is_trivial() || b.is_trivial() { EARLY } else { full }
+pub const fn add_single(a: u32, b: u32) -> u64 {
+    if is_normal_single(a) && is_normal_single(b) { 3 } else { EARLY }
 }
 
-/// SQRT, which takes `full` cycles if it cannot end early. A negative number is a source exception (7.5.6, 8.2.3).
+/// ADD.D and SUB.D (7.5.6 and table 7-14).
+#[inline(always)]
 #[must_use]
-pub const fn square_root(a: Operand, negative: bool, full: u64) -> u64 {
-    if negative || a.is_trivial() { EARLY } else { full }
+pub const fn add_double(a: u64, b: u64) -> u64 {
+    if is_normal_double(a) && is_normal_double(b) { 3 } else { EARLY }
+}
+
+/// MUL.S (7.5.6 and table 7-14): also ends early when either operand is a power of two.
+#[inline(always)]
+#[must_use]
+pub const fn multiply_single(a: u32, b: u32) -> u64 {
+    if is_normal_single(a) && is_normal_single(b) && (a & 0x7F_FFFF) != 0 && (b & 0x7F_FFFF) != 0 {
+        5
+    } else {
+        EARLY
+    }
+}
+
+/// MUL.D (7.5.6 and table 7-14): also ends early when either operand is a power of two.
+#[inline(always)]
+#[must_use]
+pub const fn multiply_double(a: u64, b: u64) -> u64 {
+    if is_normal_double(a)
+        && is_normal_double(b)
+        && (a & 0xF_FFFF_FFFF_FFFF) != 0
+        && (b & 0xF_FFFF_FFFF_FFFF) != 0
+    {
+        8
+    } else {
+        EARLY
+    }
+}
+
+/// DIV.S (7.5.6 and table 7-14).
+#[inline(always)]
+#[must_use]
+pub const fn divide_single(a: u32, b: u32) -> u64 {
+    if is_normal_single(a) && is_normal_single(b) { 29 } else { EARLY }
+}
+
+/// DIV.D (7.5.6 and table 7-14).
+#[inline(always)]
+#[must_use]
+pub const fn divide_double(a: u64, b: u64) -> u64 {
+    if is_normal_double(a) && is_normal_double(b) { 58 } else { EARLY }
+}
+
+/// SQRT.S (7.5.6 and table 7-14).
+#[inline(always)]
+#[must_use]
+pub const fn sqrt_single(a: u32) -> u64 {
+    if a >> 31 == 0 && is_normal_single(a) { 29 } else { EARLY }
+}
+
+/// SQRT.D (7.5.6 and table 7-14).
+#[inline(always)]
+#[must_use]
+pub const fn sqrt_double(a: u64) -> u64 {
+    if a >> 63 == 0 && is_normal_double(a) { 58 } else { EARLY }
 }
 
 /// All conversions to and from W and L take 5 cycles (table 7-14), and 2 in "trivial cases" (7.5.6). **Which ones these are is a
 /// guess:** zero, infinity, NaNs, denormal numbers, and an L that is too large to be converted.
+#[inline(always)]
 #[must_use]
 pub const fn convert(trivial: bool) -> u64 {
     if trivial { EARLY } else { 5 }
-}
-
-/// Whether converting this number to W or L is a trivial case of [`convert`].
-#[must_use]
-pub const fn is_trivial_source(operand: Operand) -> bool {
-    operand.is_trivial()
 }
 
 /// Whether converting this L is a trivial case of [`convert`]: it is zero, or bits 63 to 55 are not all the same (7.5.2).

@@ -687,6 +687,12 @@ impl Vr4300 {
         if address.rotate_right(2) >> 3 == self.scratch.fetch_line {
             return Some(self.code.word(address));
         }
+        self.fetch_other_line(bus, address)
+    }
+
+    /// Fetches the next instruction from a line other than `scratch.fetch_line`.
+    #[inline(always)]
+    pub(crate) fn fetch_other_line<B: Bus>(&mut self, bus: &mut B, address: u64) -> Option<u32> {
         // Another line of kseg0 that the cache has: what `fetch_slow` would find, without looking at the rest.
         let offset = address.wrapping_sub(KSEG0);
         if offset < self.scratch.fetch_direct
