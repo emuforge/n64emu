@@ -128,6 +128,7 @@ impl Stateful for Vr4300 {
                 tlb,
                 data,
                 code,
+                needs_cache: _,
             } = self;
             io.io(now);
             io.io(instructions);

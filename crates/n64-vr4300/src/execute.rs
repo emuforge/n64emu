@@ -13,9 +13,9 @@ use crate::{Bus, Size, alu, timing};
 impl Flow {
     /// Goes to an address after the delay slot.
     #[inline(always)]
-    const fn jump(&mut self, target: u64) {
-        self.branches = true;
+    const fn jump(&mut self, target: u64, pc: u64) {
         self.after = target;
+        self.flags = if target <= pc { 3 } else { 1 };
     }
 }
 
@@ -34,10 +34,10 @@ impl Vr4300 {
             0x00 => return self.special(i, rs, rt, flow),
             0x01 => return self.immediate(i, rs, flow),
             // J and JAL. The target is in the same 256 MB as the delay slot.
-            0x02 => flow.jump(i.jump(self.slot())),
+            0x02 => flow.jump(i.jump(self.slot()), self.pipe.pc),
             0x03 => {
                 self.set(31, self.return_address());
-                flow.jump(i.jump(self.slot()));
+                flow.jump(i.jump(self.slot()), self.pipe.pc);
             }
             // BEQ, BNE, BLEZ and BGTZ, and then the ones that are likely.
             0x04 => self.branch(flow, i, rs == rt),
@@ -256,10 +256,10 @@ impl Vr4300 {
     /// Branches, if the condition is true. The next instruction is in a delay slot either way.
     #[inline(always)]
     const fn branch(&self, flow: &mut Flow, i: Instruction, taken: bool) {
-        flow.branches = true;
         if taken {
             flow.after = i.branch(self.slot());
         }
+        flow.flags = if flow.after <= self.pipe.pc { 3 } else { 1 };
     }
 
     /// The same, but the delay slot does nothing if the branch is not taken (3.2.3). It has been fetched by then, and goes through the
@@ -276,7 +276,10 @@ impl Vr4300 {
     /// Makes the next instruction one that does nothing.
     fn drop_slot(&mut self) {
         self.pipe.next_word = 0;
-        self.pipe.fault = crate::processor::Fault::None;
+        if self.pipe.fault != crate::processor::Fault::None {
+            self.pipe.fault = crate::processor::Fault::None;
+            self.refresh();
+        }
     }
 
     /// Writes what a load gave. The next instruction's EX has to wait for it (4.6.5). **That this is also
@@ -320,10 +323,10 @@ impl Vr4300 {
             0x06 => self.set(rd, alu::srl(rt, rs as u32)),
             0x07 => self.set(rd, alu::sra(rt, rs as u32)),
             // JR and JALR. If both registers of JALR are the same, the result is undefined, and here it goes to the old value.
-            0x08 => flow.jump(self.address(rs, 0)),
+            0x08 => flow.jump(self.address(rs, 0), self.pipe.pc),
             0x09 => {
                 self.set(rd, self.return_address());
-                flow.jump(self.address(rs, 0));
+                flow.jump(self.address(rs, 0), self.pipe.pc);
             }
             0x0C => return raise(Exception::Syscall),
             0x0D => return raise(Exception::Break),
@@ -565,6 +568,7 @@ impl Vr4300 {
         self.tlb.write(number, mask, high, low);
         self.forget_pages();
         self.scratch.fetch_line = u64::MAX;
+        self.scratch.fetch_user_page = u64::MAX;
     }
 
     /// ERET.

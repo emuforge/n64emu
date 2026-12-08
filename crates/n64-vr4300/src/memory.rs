@@ -25,6 +25,16 @@ impl Size {
         }
     }
 
+    /// Base-2 logarithm of [`Size::bytes`].
+    const fn shift(self) -> u32 {
+        match self {
+            Self::Byte => 0,
+            Self::Half => 1,
+            Self::Word => 2,
+            Self::Double => 3,
+        }
+    }
+
     /// Its bits in a register.
     const fn mask(self) -> u64 {
         u64::MAX >> (64 - 8 * self.bytes())
@@ -88,6 +98,7 @@ impl Vr4300 {
                 self.tlb.forget();
                 self.forget_pages();
                 self.scratch.fetch_line = u64::MAX;
+                self.scratch.fetch_user_page = u64::MAX;
                 None
             }
         }
@@ -180,17 +191,16 @@ impl Vr4300 {
 
     /// Whether a load or store can use the data cache at once: its address is in kseg0, and its line is there.
     #[inline(always)]
-    fn hits(&self, address: u64, aligned: u64) -> bool {
+    fn hits(&self, address: u64, shift: u32) -> bool {
         let offset = address.wrapping_sub(KSEG0);
-        offset < self.scratch.direct
-            && offset & (aligned - 1) == 0
+        offset.rotate_right(shift) < (self.scratch.direct >> shift)
             && self.data.has(DataCache::line(address), offset as u32)
     }
 
     /// Loads. The result's upper bits are 0.
     #[inline(always)]
     pub(crate) fn load<B: Bus>(&mut self, bus: &mut B, address: u64, size: Size) -> Outcome<u64> {
-        if self.hits(address, size.bytes()) {
+        if self.hits(address, size.shift()) {
             self.settle(DataCache::line(address));
             return Ok(self.data.read(address, size));
         }
@@ -206,7 +216,7 @@ impl Vr4300 {
         address: u64,
         size: Size,
     ) -> Outcome<u64> {
-        if self.hits(address, 1) {
+        if self.hits(address, 0) {
             self.settle(DataCache::line(address));
             return Ok(self.data.read(address & !(size.bytes() - 1), size));
         }
@@ -260,7 +270,7 @@ impl Vr4300 {
         size: Size,
         value: u64,
     ) -> Outcome {
-        if self.hits(address, size.bytes()) {
+        if self.hits(address, size.shift()) {
             let line = DataCache::line(address);
             self.settle(line);
             if self.scratch.watch.is_watching() {
@@ -680,6 +690,23 @@ impl Vr4300 {
         Ok(failed)
     }
 
+    /// Updates the remembered kuseg page for direct instruction fetches from `tlb.micro[0]`.
+    #[inline]
+    pub(crate) fn refresh_user_fetch(&mut self) {
+        let micro = self.tlb.micro[0];
+        if self.scratch.fetches_user
+            && self.pipe.fault == Fault::None
+            && micro.cached
+            && micro.page != 0
+            && (micro.page - 1) < (1 << 19)
+        {
+            self.scratch.fetch_user_page = micro.page - 1;
+            self.scratch.fetch_user_tag = micro.physical | cache::VALID;
+        } else {
+            self.scratch.fetch_user_page = u64::MAX;
+        }
+    }
+
     /// Fetches the next instruction. Nothing if that has to wait for its turn.
     #[inline(always)]
     pub(crate) fn fetch<B: Bus>(&mut self, bus: &mut B, address: u64) -> Option<u32> {
@@ -687,38 +714,26 @@ impl Vr4300 {
         if address.rotate_right(2) >> 3 == self.scratch.fetch_line {
             return Some(self.code.word(address));
         }
-        self.fetch_other_line(bus, address)
+        self.fetch_other(bus, address)
     }
 
     /// Fetches the next instruction from a line other than `scratch.fetch_line`.
     #[inline(always)]
-    pub(crate) fn fetch_other_line<B: Bus>(&mut self, bus: &mut B, address: u64) -> Option<u32> {
+    pub(crate) fn fetch_other<B: Bus>(&mut self, bus: &mut B, address: u64) -> Option<u32> {
         // Another line of kseg0 that the cache has: what `fetch_slow` would find, without looking at the rest.
         let offset = address.wrapping_sub(KSEG0);
-        if offset < self.scratch.fetch_direct
-            && offset & 3 == 0
-            && self.pipe.fault == Fault::None
+        if offset.rotate_right(2) < self.scratch.fetch_direct
             && self.code.has(InstructionCache::line(address), offset as u32)
         {
             self.scratch.fetch_line = address >> 5;
             return Some(self.code.word(address));
         }
-        // Another line of the user's segment, in the page that the micro-TLB used last, that the cache has: the same, as finding the
-        // first entry of the micro-TLB changes nothing.
-        if address >> 31 == 0
-            && self.scratch.fetches_user
-            && self.pipe.fault == Fault::None
-            && address & 3 == 0
+        // User segment page in `tlb.micro[0]` (4 KB page, aligned word, no fault).
+        if address.rotate_right(2) >> 10 == self.scratch.fetch_user_page
+            && self.code.tags[InstructionCache::line(address)] == self.scratch.fetch_user_tag
         {
-            let micro = self.tlb.micro[0];
-            let physical = micro.physical | address as u32 & 0xFFF;
-            if micro.page == (address >> 12) + 1
-                && micro.cached
-                && self.code.has(InstructionCache::line(address), physical)
-            {
-                self.scratch.fetch_line = address >> 5;
-                return Some(self.code.word(address));
-            }
+            self.scratch.fetch_line = address >> 5;
+            return Some(self.code.word(address));
         }
         self.fetch_slow(bus, address, 1)
     }
@@ -732,6 +747,8 @@ impl Vr4300 {
     const fn keep_fault(&mut self, fault: Fault, ahead: u64) -> Option<u32> {
         self.pipe.fault = fault;
         self.pipe.fault_at = self.instructions + ahead;
+        self.scratch.fetch_direct = 0;
+        self.scratch.fetch_user_page = u64::MAX;
         self.scratch.limit = 0;
         Some(0)
     }
@@ -754,23 +771,27 @@ impl Vr4300 {
             Segment::Error => return self.keep_fault(Fault::Address, ahead),
             // **That these addresses do not use the micro-TLB is a guess.** They do not use the TLB, which it has parts of (5.1).
             Segment::Direct(physical, cached) => (physical, cached),
-            Segment::Mapped => match self.tlb.find_micro(address) {
-                Some(found) => found,
-                None if is_killed(self) => return self.keep_fault(Fault::Unfetched, ahead),
-                None => {
-                    let Some(page) = self.find_fetched_page(address) else {
-                        return self.keep_fault(Fault::Miss, ahead);
-                    };
-                    if !page.valid {
-                        return self.keep_fault(Fault::Invalid, ahead);
+            Segment::Mapped => {
+                let found = match self.tlb.find_micro(address) {
+                    Some(found) => found,
+                    None if is_killed(self) => return self.keep_fault(Fault::Unfetched, ahead),
+                    None => {
+                        let Some(page) = self.find_fetched_page(address) else {
+                            return self.keep_fault(Fault::Miss, ahead);
+                        };
+                        if !page.valid {
+                            return self.keep_fault(Fault::Invalid, ahead);
+                        }
+                        self.now += timing::MICRO_TLB;
+                        self.pipe.waited += timing::MICRO_TLB;
+                        self.pipe.waited_fetch += timing::MICRO_TLB;
+                        self.tlb.fill_micro(address, page.physical, page.cached);
+                        (page.physical, page.cached)
                     }
-                    self.now += timing::MICRO_TLB;
-                    self.pipe.waited += timing::MICRO_TLB;
-                    self.pipe.waited_fetch += timing::MICRO_TLB;
-                    self.tlb.fill_micro(address, page.physical, page.cached);
-                    (page.physical, page.cached)
-                }
-            },
+                };
+                self.refresh_user_fetch();
+                found
+            }
         };
         // Table 19-1 says that a fetch also depends on RE. **That the two words of a doubleword change places, as they do for LW, is a guess.**
         let turned = if self.scratch.reversed { 4 } else { 0 };
@@ -800,6 +821,7 @@ impl Vr4300 {
             // The program counter itself, as that is what it is compared with.
             self.scratch.fetch_line = pc >> 5;
         }
+        self.refresh_user_fetch();
         Some(self.code.word(from))
     }
 

@@ -36,13 +36,11 @@ impl Cop1 {
     }
 
     /// The rounding mode (table 7-3).
+    #[inline(always)]
     const fn rounding(&self) -> Rounding {
-        match self.control & 3 {
-            0 => Rounding::Nearest,
-            1 => Rounding::Zero,
-            2 => Rounding::Up,
-            _ => Rounding::Down,
-        }
+        const TABLE: [Rounding; 4] =
+            [Rounding::Nearest, Rounding::Zero, Rounding::Up, Rounding::Down];
+        TABLE[(self.control & 3) as usize]
     }
 
     /// What arithmetic depends on.
@@ -128,11 +126,14 @@ impl Vr4300 {
     #[inline(always)]
     fn keep<T: Copy>(&mut self, answer: Answer<T>) -> Outcome<T> {
         let Answer { bits, flags } = answer;
-        self.cop1.control = self.cop1.control & !CAUSE | u32::from(flags.0) << 12;
-        if self.cop1.has_trap() {
+        let control = self.cop1.control;
+        let f = u32::from(flags.0);
+        let next = (control & !CAUSE) | (f << 12);
+        if f & ((control >> 7 & 0x1F) | u32::from(Flags::UNIMPLEMENTED.0)) != 0 {
+            self.cop1.control = next;
             return Err(Halt::Raised(Exception::Float));
         }
-        self.cop1.control |= u32::from(flags.0 & 0x1F) << 2;
+        self.cop1.control = next | ((f & 0x1F) << 2);
         Ok(bits)
     }
 
@@ -167,6 +168,8 @@ impl Vr4300 {
     }
 
     /// Instructions with codes for later use, and formats that an operation does not have (8.2.7). Only E is set then (B.1.5).
+    #[cold]
+    #[inline(never)]
     fn unimplemented(&mut self) -> Outcome {
         self.keep(fpu::unimplemented(())).map(|_| ())
     }
@@ -206,13 +209,11 @@ impl Vr4300 {
     }
 
     /// The rounding of ROUND, TRUNC, CEIL and FLOOR, by the low bits of their function.
+    #[inline(always)]
     const fn fixed_rounding(function: u32) -> Rounding {
-        match function & 3 {
-            0 => Rounding::Nearest,
-            1 => Rounding::Zero,
-            2 => Rounding::Up,
-            _ => Rounding::Down,
-        }
+        const TABLE: [Rounding; 4] =
+            [Rounding::Nearest, Rounding::Zero, Rounding::Up, Rounding::Down];
+        TABLE[(function & 3) as usize]
     }
 
     fn compute_single(&mut self, i: Instruction) -> Outcome {
@@ -279,6 +280,7 @@ impl Vr4300 {
         }
     }
 
+    #[inline(never)]
     fn compute_double(&mut self, i: Instruction) -> Outcome {
         let (fs, ft, fd) = (self.double(i.rd()), self.double(i.rt()), i.sa() as usize);
         match i.function() {
@@ -359,6 +361,7 @@ impl Vr4300 {
         }
     }
 
+    #[inline(never)]
     fn convert_long(&mut self, i: Instruction) -> Outcome {
         let (fs, fd) = (self.double(i.rd()), i.sa() as usize);
         let function = i.function();

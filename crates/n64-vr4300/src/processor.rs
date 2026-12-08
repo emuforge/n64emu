@@ -113,8 +113,9 @@ pub enum Halt {
 pub struct Flow {
     /// The address of the instruction after the next one.
     pub after: u64,
-    /// Whether the current instruction is a branch or a jump.
-    pub branches: bool,
+    /// Bit 0: whether the current instruction is a branch or a jump.
+    /// Bit 1: whether it is a branch or jump back (`after <= pc`).
+    pub flags: u8,
 }
 
 /// What an instruction gives.
@@ -254,6 +255,33 @@ pub struct Remembered {
     pub dirty: bool,
 }
 
+/// Cached [`Instruction::needs`] masks for the current `FR` mode, indexed by `(pc >> 2) & 4095`.
+/// **It is no state:** it is not saved, and equal to any other.
+#[derive(Clone, Debug)]
+#[repr(C)]
+pub struct NeedsCache {
+    /// The words of `needs` (placed before `needs` so the two arrays are 16 KB apart, avoiding 32 KB L1d set aliasing).
+    pub words: [u32; 4096],
+    /// What [`Instruction::needs`] gave for the word in `words` at the same place.
+    pub needs: [Needs; 4096],
+    /// Whether `needs` was computed with FR = 1.
+    pub fr: bool,
+}
+
+impl Default for NeedsCache {
+    fn default() -> Self {
+        Self { words: [0; 4096], needs: [0; 4096], fr: true }
+    }
+}
+
+impl PartialEq for NeedsCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for NeedsCache {}
+
 /// What is found again at any time, or only used inside of a step. **It is no state:** it is not saved, and equal to any other.
 #[derive(Clone, Debug)]
 #[repr(C)]
@@ -264,14 +292,16 @@ pub struct Scratch {
     pub fetch_line: u64,
     /// How much of kseg0 loads and stores can use without looking at anything but the cache: all of it or nothing.
     pub direct: u64,
-    /// The same for instruction fetches.
+    /// `SEGMENT >> 2` if a fetch from kseg0 can use the instruction cache directly (and no fetch fault is pending), or 0.
     pub fetch_direct: u64,
-    /// Whether an instruction fetch from the user's segment can use the micro-TLB's first entry without looking at anything else.
-    pub fetches_user: bool,
-    /// Where ERET goes.
-    pub target: u64,
+    /// Virtual page number (`pc >> 12`, in kuseg) that `tlb.micro[0]` caches for direct instruction fetch, or `u64::MAX`.
+    pub fetch_user_page: u64,
     /// How many cycles of its EX the current instruction has had already.
     pub ahead: u64,
+    /// Expected `code.tags[line]` value for `fetch_user_page`.
+    pub fetch_user_tag: u32,
+    /// Whether an instruction fetch from the user's segment can use the micro-TLB's first entry without looking at anything else.
+    pub fetches_user: bool,
     /// Whether 64-bit instructions exist now.
     pub wide: bool,
     /// Whether the instruction may only go as far as DC.
@@ -282,23 +312,20 @@ pub struct Scratch {
     pub careful: bool,
     /// What addresses mean now.
     pub space: Space,
+    /// Where ERET goes.
+    pub target: u64,
     /// The address that an exception is about.
     pub bad_address: u64,
     /// Until when the processor runs at most.
     pub until: u64,
     /// When the bus was last used.
     pub used_at: u64,
-    /// Translations.
-    pub pages: [Remembered; PAGES],
     /// A number that changes with all that a loop that waits may not do ([`crate::wait`]).
     pub effects: u64,
+    /// Translations.
+    pub pages: [Remembered; PAGES],
     /// The last branch back, to find loops that wait.
     pub watch: Watch,
-    /// What [`Instruction::needs`] gave with FR = 1, for the word in `needed_words` at the same place. The place is that of the
-    /// instruction's address in the instruction cache, but it is only kept by its word.
-    pub needs: [Needs; 4096],
-    /// The words of `needs`.
-    pub needed_words: [u32; 4096],
 }
 
 impl PartialEq for Scratch {
@@ -316,9 +343,10 @@ impl Default for Scratch {
             fetch_line: u64::MAX,
             direct: 0,
             fetch_direct: 0,
-            fetches_user: false,
-            target: 0,
+            fetch_user_page: u64::MAX,
             ahead: 0,
+            fetch_user_tag: 0,
+            fetches_user: false,
             wide: true,
             probing: false,
             reversed: false,
@@ -329,15 +357,13 @@ impl Default for Scratch {
                 error_level: true,
                 kseg0_cached: false,
             },
+            target: 0,
             bad_address: 0,
             until: 0,
             used_at: 0,
-            pages: [Remembered::default(); PAGES],
             effects: 0,
+            pages: [Remembered::default(); PAGES],
             watch: Watch::new(true),
-            // What the word 0 needs.
-            needs: [0; 4096],
-            needed_words: [0; 4096],
         }
     }
 }
@@ -346,8 +372,7 @@ impl Default for Scratch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Vr4300 {
-    // It is not next to `instructions`, as the compiler then reads both at once, also right after only one was written. What
-    // that costs was not measured.
+    // It is not next to `instructions`, as the compiler then reads both at once, also right after only one was written.
     pub(crate) now: u64,
     pub(crate) scratch: Scratch,
     /// How many instructions have ended, and 1. It is the current one's number.
@@ -364,6 +389,7 @@ pub struct Vr4300 {
     pub(crate) tlb: Tlb,
     pub(crate) data: DataCache,
     pub(crate) code: InstructionCache,
+    pub(crate) needs_cache: NeedsCache,
 }
 
 impl Default for Vr4300 {
@@ -391,6 +417,7 @@ impl Vr4300 {
             tlb: Tlb::default(),
             data: DataCache::EMPTY,
             code: InstructionCache::EMPTY,
+            needs_cache: NeedsCache::default(),
         };
         this.cold_reset();
         // Count and Compare are both 0. An interrupt at once would only come from that.
@@ -599,15 +626,24 @@ impl Vr4300 {
             && !self.scratch.careful;
         self.scratch.direct = if is_direct { SEGMENT } else { 0 };
         // What `Vr4300::can_remember_line` asks for, in Kernel mode, where the order of bytes is never reversed.
-        let fetches_direct = mode == Mode::Kernel
+        let no_fault = self.pipe.fault == Fault::None;
+        let fetches_direct = no_fault
+            && mode == Mode::Kernel
             && kseg0_cached
             && !self.scratch.careful
             && self.cop0.status & status::ITS == 0;
-        self.scratch.fetch_direct = if fetches_direct { SEGMENT } else { 0 };
+        self.scratch.fetch_direct = if fetches_direct { SEGMENT >> 2 } else { 0 };
         // The user's segment is mapped in every mode, but with ERL (5.2.4).
         self.scratch.fetches_user = self.cop0.status & status::ERL == 0 && self.can_remember_line();
         self.scratch.fetch_line = u64::MAX;
+        self.refresh_user_fetch();
         self.scratch.limit = 0;
+        let fr = self.has_wide_floats();
+        if self.needs_cache.fr != fr {
+            self.needs_cache.fr = fr;
+            self.needs_cache.words = [0; 4096];
+            self.needs_cache.needs = [0; 4096];
+        }
     }
 
     /// Forgets the translations that are remembered.
@@ -751,6 +787,7 @@ impl Vr4300 {
             Fault::Unfetched => {
                 self.pipe.fault = Fault::None;
                 self.pipe.stage = Stage::Refill;
+                self.refresh();
             }
         }
     }
@@ -826,8 +863,23 @@ impl Vr4300 {
     }
 
     /// What the current instruction raises in EX, if it does. It is what [`Vr4300::execute`] would find before anything else.
+    #[inline]
     pub(crate) fn raises_early(&self) -> Option<Exception> {
-        match Instruction(self.pipe.word).kind() {
+        let i = Instruction(self.pipe.word);
+        if self.scratch.wide {
+            let op = i.opcode();
+            if instruction::PLAIN_OR_WIDE_OPCODE >> op & 1 != 0
+                || (op == 0 && instruction::PLAIN_OR_WIDE_SPECIAL >> i.function() & 1 != 0)
+            {
+                return None;
+            }
+        }
+        self.raises_early_slow(i)
+    }
+
+    #[inline(never)]
+    fn raises_early_slow(&self, i: Instruction) -> Option<Exception> {
+        match i.kind() {
             Kind::Plain => None,
             Kind::Wide => (!self.scratch.wide).then_some(Exception::Reserved),
             Kind::Reserved => Some(Exception::Reserved),
@@ -882,16 +934,15 @@ impl Vr4300 {
     }
 
     /// What the current instruction needs at the start of its EX, as [`Instruction::needs`] gives it. It is kept for the
-    /// word, so that it is found only once while the word stays in the instruction cache.
+    /// word and current FR mode, so that it is found only once while the word stays in the instruction cache.
     #[inline(always)]
     fn needs_now(&mut self) -> Needs {
         let (at, word) = ((self.pipe.pc >> 2 & 4095) as usize, self.pipe.word);
-        if self.scratch.needed_words[at] != word {
-            self.scratch.needed_words[at] = word;
-            self.scratch.needs[at] = Instruction(word).needs(true);
+        if self.needs_cache.words[at] != word {
+            self.needs_cache.words[at] = word;
+            self.needs_cache.needs[at] = Instruction(word).needs(self.needs_cache.fr);
         }
-        let needs = self.scratch.needs[at];
-        if self.has_wide_floats() { needs } else { instruction::pair_floats(needs) }
+        self.needs_cache.needs[at]
     }
 
     /// Whether there are 32 floating point registers of 64 bits (FR in Status).
@@ -925,7 +976,7 @@ impl Vr4300 {
     /// Where the program goes on if the current instruction does not change that.
     #[inline(always)]
     pub(crate) const fn flow(&self) -> Flow {
-        Flow { after: self.pipe.next.wrapping_add(4), branches: false }
+        Flow { after: self.pipe.next.wrapping_add(4), flags: 0 }
     }
 
     /// Runs the current instruction, and fetches the one after the next.
@@ -947,9 +998,7 @@ impl Vr4300 {
     /// The end of a step that ended as usual: the next instruction becomes the current one, and the one after it is fetched.
     #[inline(always)]
     pub(crate) fn advance<B: Bus>(&mut self, bus: &mut B, flow: Flow) {
-        // A branch back that is taken, or a jump back
-        let back = flow.branches && flow.after <= self.pipe.pc;
-        self.pipe.delayed = flow.branches;
+        self.pipe.delayed = flow.flags & 1 != 0;
         self.pipe.pc = self.pipe.next;
         self.pipe.next = flow.after;
         self.pipe.word = self.pipe.next_word;
@@ -959,12 +1008,12 @@ impl Vr4300 {
         if flow.after.rotate_right(2) >> 3 == self.scratch.fetch_line {
             self.pipe.next_word = self.code.word(flow.after);
         } else {
-            match self.fetch_other_line(bus, flow.after) {
+            match self.fetch_other(bus, flow.after) {
                 Some(word) => self.pipe.next_word = word,
                 None => self.pipe.stage = Stage::Fetch,
             }
         }
-        if back {
+        if flow.flags > 1 {
             self.branched_back();
         }
     }
@@ -1028,6 +1077,7 @@ impl Vr4300 {
         let counts = self.scratch.watch.counts;
         self.scratch = Scratch { careful: self.scratch.careful, watch, ..Scratch::default() };
         self.scratch.watch.counts = counts;
+        self.needs_cache = NeedsCache::default();
         self.refresh();
     }
 }

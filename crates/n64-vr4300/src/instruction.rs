@@ -27,16 +27,6 @@ pub const fn floating(register: usize, fr: bool) -> Needs {
     1 << (32 + (register & if fr { 31 } else { 30 }))
 }
 
-/// The floating point registers with odd numbers, as [`Needs`].
-const ODD_FLOATS: Needs = 0xAAAA_AAAA << 32;
-
-/// What [`Instruction::needs`] gives with FR = 0, from what it gives with FR = 1: an odd register is the even one before it.
-#[inline]
-#[must_use]
-pub const fn pair_floats(needs: Needs) -> Needs {
-    needs & !ODD_FLOATS | (needs & ODD_FLOATS) >> 1
-}
-
 /// Opcodes that do not exist (figure 16-1, with `*`). Opcode 19 is COP3, which is one too (1.4.5).
 const NO_OPCODE: u64 = bits(&[0x13, 0x1C, 0x1D, 0x1E, 0x1F, 0x33, 0x3B]);
 /// Opcodes of 64-bit instructions (figure 16-1, with an epsilon).
@@ -51,6 +41,11 @@ const WIDE_SPECIAL: u64 = bits(&[
 ]);
 /// The instructions of REGIMM that exist.
 const REGIMM: u64 = bits(&[0, 1, 2, 3, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x10, 0x11, 0x12, 0x13]);
+/// Opcodes whose [`Instruction::kind`] is always [`Kind::Plain`] or [`Kind::Wide`].
+pub(crate) const PLAIN_OR_WIDE_OPCODE: u64 = !(NO_OPCODE
+    | bits(&[0x00, 0x01, 0x10, 0x11, 0x12, 0x2F, 0x31, 0x32, 0x35, 0x36, 0x39, 0x3A, 0x3D, 0x3E]));
+/// Functions of SPECIAL whose [`Instruction::kind`] is always [`Kind::Plain`] or [`Kind::Wide`].
+pub(crate) const PLAIN_OR_WIDE_SPECIAL: u64 = !(NO_SPECIAL | (1 << 0x0C) | (1 << 0x0D));
 
 /// A set of numbers below 64.
 const fn bits(numbers: &[u32]) -> u64 {
@@ -225,26 +220,42 @@ impl Instruction {
     ///
     /// LWL, LWR, LDL and LDR do not wait for the register that they merge into: it is bypassed inside the
     /// processor (16.6), and a pair of them takes only one cycle more than one aligned load (1.4.4).
+    #[inline(never)]
     #[must_use]
     pub const fn needs(self, fr: bool) -> Needs {
-        let rs = general(self.rs());
-        let rt = general(self.rt());
+        // 0 = none, 1 = rs, 2 = rt, 3 = rs|rt, 4 = SPECIAL, 5 = COP0/COP1/SWC1/SDC1.
+        const OPCODE: [u8; 64] = [
+            4, 1, 0, 0, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 5, 5, 1, 1, 3, 3, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 5,
+            1, 1, 3, 5, 1, 3,
+        ];
+        const SPECIAL: [u8; 64] = [
+            2, 3, 2, 2, 3, 3, 3, 3, 1, 1, 3, 3, 0, 0, 0, 0, 0, 1, 0, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+            3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2,
+            2, 2, 2, 2, 2, 2,
+        ];
+        let mut kind = OPCODE[self.opcode() as usize];
+        if kind == 4 {
+            kind = SPECIAL[self.function() as usize];
+        }
+        if kind < 4 {
+            let rs_mask = ((kind & 1) as u64).wrapping_neg() & general(self.rs());
+            let rt_mask = (((kind >> 1) & 1) as u64).wrapping_neg() & general(self.rt());
+            return rs_mask | rt_mask;
+        }
+        self.needs_cop(fr)
+    }
+
+    #[inline]
+    const fn needs_cop(self, fr: bool) -> Needs {
         match self.opcode() {
-            0x00 => match self.function() {
-                0x00 | 0x02 | 0x03 | 0x38..=0x3F => rt,
-                0x08 | 0x09 | 0x11 | 0x13 => rs,
-                0x0C..=0x10 | 0x12 => 0,
-                _ => rs | rt,
-            },
-            0x02 | 0x03 | 0x0F => 0,
-            0x04 | 0x05 | 0x14 | 0x15 => rs | rt,
             0x10 => match self.rs() {
-                4 | 5 => rt,
+                4 | 5 => general(self.rt()),
                 _ => 0,
             },
             0x11 => match self.rs() {
                 0 | 1 => floating(self.rd(), fr),
-                4..=6 => rt,
+                4..=6 => general(self.rt()),
                 8 => CONDITION,
                 16.. => match self.function() {
                     0..=3 | 48..=63 => floating(self.rd(), fr) | floating(self.rt(), fr),
@@ -252,9 +263,7 @@ impl Instruction {
                 },
                 _ => 0,
             },
-            0x28..=0x2E | 0x38 | 0x3C | 0x3F => rs | rt,
-            0x39 | 0x3D => rs | floating(self.rt(), fr),
-            _ => rs,
+            _ => general(self.rs()) | floating(self.rt(), fr),
         }
     }
 }
