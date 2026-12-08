@@ -93,6 +93,9 @@ const fn scalar_offset(n: u32) -> usize {
     offset_of!(Rsp, scalar) + offset_of!(Scalar, r) + 4 * (n as usize & 31)
 }
 
+const SCALAR_NEXT_PC: usize = offset_of!(Rsp, scalar) + offset_of!(Scalar, next_pc);
+const SCALAR_DELAY: usize = offset_of!(Rsp, scalar) + offset_of!(Scalar, delay);
+
 /// Where a vector register is in the state.
 const fn vector_offset(n: u32) -> usize {
     offset_of!(Rsp, vector) + offset_of!(Vector, r) + 16 * (n as usize & 31)
@@ -108,11 +111,21 @@ pub(crate) struct Cache {
     vector_dirty: u32,
     unit: [Option<Value>; 8],
     unit_dirty: u8,
+    /// Cached 32-bit joined `(HIGH << 16 | MID)` lanes `[low4, high4]` (I32X4).
+    /// When `acc_upper_dirty` is true, any `None` entry in `unit[MID]`/`unit[HIGH]` is extracted lazily from `acc_upper`.
+    pub(crate) acc_upper: Option<[Value; 2]>,
+    pub(crate) acc_upper_dirty: bool,
+    /// Cached 32-bit joined `(MID << 16 | LOW)` lanes `[low4, high4]` (I32X4).
+    /// When `acc_lower_dirty` is true, any `None` entry in `unit[LOW]`/`unit[MID]` is extracted lazily from `acc_lower`.
+    pub(crate) acc_lower: Option<[Value; 2]>,
+    pub(crate) acc_lower_dirty: bool,
     /// Instructions with `UNSEEN` that were not counted in the state yet.
     unseen: u32,
+    /// Whether `Gen::copied_inv` holds `!rsp.copied` for the current node.
+    has_copied: bool,
 }
 
-/// The code of one unit as it is made: the emitter, the registers that the current node holds, and two variables.
+/// The code of one unit as it is made: the emitter, the registers that the current node holds, and three variables.
 pub(crate) struct Gen<'e, 'a> {
     pub(crate) e: &'e mut Emit<'a>,
     pub(crate) c: Cache,
@@ -120,6 +133,8 @@ pub(crate) struct Gen<'e, 'a> {
     merge: Variable,
     /// A vector register that two paths make.
     pub(crate) vmerge: Variable,
+    /// Cached `!rsp.copied` within the current node (refreshed in `will_store`'s cold path).
+    copied_inv: Variable,
     /// The address of the instruction that is being compiled.
     pc: u16,
 }
@@ -186,6 +201,22 @@ impl<'a> Gen<'_, 'a> {
         if let Some(value) = self.c.unit[field] {
             return value;
         }
+        if self.c.acc_upper_dirty && (field == MID || field == HIGH) {
+            let [u0, u1] = self.c.acc_upper.unwrap();
+            let value =
+                if field == MID { self.truncate(u0, u1) } else { self.upper_halves(u0, u1) };
+            self.c.unit[field] = Some(value);
+            self.c.unit_dirty |= 1 << field;
+            return value;
+        }
+        if self.c.acc_lower_dirty && (field == LOW || field == MID) {
+            let [l0, l1] = self.c.acc_lower.unwrap();
+            let value =
+                if field == LOW { self.truncate(l0, l1) } else { self.upper_halves(l0, l1) };
+            self.c.unit[field] = Some(value);
+            self.c.unit_dirty |= 1 << field;
+            return value;
+        }
         let value = self.e.load_state(I16X8, UNIT_OFFSETS[field]);
         self.c.unit[field] = Some(value);
         value
@@ -193,12 +224,133 @@ impl<'a> Gen<'_, 'a> {
 
     /// Writes one of them.
     pub(crate) fn uset(&mut self, field: usize, value: Value) {
+        if field == MID || field == HIGH {
+            if self.c.acc_upper_dirty {
+                let other = if field == MID { HIGH } else { MID };
+                if self.c.unit[other].is_none() {
+                    let [u0, u1] = self.c.acc_upper.unwrap();
+                    let kept = if other == MID {
+                        self.truncate(u0, u1)
+                    } else {
+                        self.upper_halves(u0, u1)
+                    };
+                    self.c.unit[other] = Some(kept);
+                    self.c.unit_dirty |= 1 << other;
+                }
+                self.c.acc_upper_dirty = false;
+            }
+            self.c.acc_upper = None;
+        }
+        if field == LOW || field == MID {
+            if self.c.acc_lower_dirty {
+                let other = if field == LOW { MID } else { LOW };
+                if self.c.unit[other].is_none() {
+                    let [l0, l1] = self.c.acc_lower.unwrap();
+                    let kept = if other == LOW {
+                        self.truncate(l0, l1)
+                    } else {
+                        self.upper_halves(l0, l1)
+                    };
+                    self.c.unit[other] = Some(kept);
+                    self.c.unit_dirty |= 1 << other;
+                }
+                self.c.acc_lower_dirty = false;
+            }
+            self.c.acc_lower = None;
+        }
         self.c.unit[field] = Some(value);
         self.c.unit_dirty |= 1 << field;
     }
 
+    /// Materializes any unsplit lazy 32-bit accumulator halves into `self.c.unit`.
+    fn materialize_acc(&mut self) {
+        if self.c.acc_upper_dirty {
+            let [u0, u1] = self.c.acc_upper.unwrap();
+            self.c.acc_upper_dirty = false;
+            if self.c.unit[MID].is_none() {
+                self.c.unit[MID] = Some(self.truncate(u0, u1));
+                self.c.unit_dirty |= 1 << MID;
+            }
+            if self.c.unit[HIGH].is_none() {
+                self.c.unit[HIGH] = Some(self.upper_halves(u0, u1));
+                self.c.unit_dirty |= 1 << HIGH;
+            }
+        }
+        if self.c.acc_lower_dirty {
+            let [l0, l1] = self.c.acc_lower.unwrap();
+            self.c.acc_lower_dirty = false;
+            if self.c.unit[LOW].is_none() {
+                self.c.unit[LOW] = Some(self.truncate(l0, l1));
+                self.c.unit_dirty |= 1 << LOW;
+            }
+            if self.c.unit[MID].is_none() {
+                self.c.unit[MID] = Some(self.upper_halves(l0, l1));
+                self.c.unit_dirty |= 1 << MID;
+            }
+        }
+    }
+
+    /// Reads `(HIGH << 16 | MID)` as two `I32X4` vectors, using the cached pair if available.
+    pub(crate) fn acc_upper_get(&mut self) -> [Value; 2] {
+        if let Some(upper) = self.c.acc_upper {
+            return upper;
+        }
+        let mid = self.uget(MID);
+        let high = self.uget(HIGH);
+        let upper = self.join(high, mid);
+        self.c.acc_upper = Some(upper);
+        upper
+    }
+
+    /// Sets `(HIGH << 16 | MID)` lazily without splitting until `MID`/`HIGH` is read or flushed.
+    pub(crate) fn acc_upper_set(&mut self, upper: [Value; 2]) {
+        if self.c.acc_lower_dirty {
+            if self.c.unit[LOW].is_none() {
+                let [l0, l1] = self.c.acc_lower.unwrap();
+                self.c.unit[LOW] = Some(self.truncate(l0, l1));
+                self.c.unit_dirty |= 1 << LOW;
+            }
+            self.c.acc_lower_dirty = false;
+        }
+        self.c.acc_lower = None;
+        self.c.unit[MID] = None;
+        self.c.unit[HIGH] = None;
+        self.c.acc_upper = Some(upper);
+        self.c.acc_upper_dirty = true;
+    }
+
+    /// Reads `(MID << 16 | LOW)` as two `I32X4` vectors, using the cached pair if available.
+    pub(crate) fn acc_lower_get(&mut self) -> [Value; 2] {
+        if let Some(lower) = self.c.acc_lower {
+            return lower;
+        }
+        let low = self.uget(LOW);
+        let mid = self.uget(MID);
+        let lower = self.join(mid, low);
+        self.c.acc_lower = Some(lower);
+        lower
+    }
+
+    /// Sets `(MID << 16 | LOW)` lazily without splitting until `LOW`/`MID` is read or flushed.
+    pub(crate) fn acc_lower_set(&mut self, lower: [Value; 2]) {
+        if self.c.acc_upper_dirty {
+            if self.c.unit[HIGH].is_none() {
+                let [u0, u1] = self.c.acc_upper.unwrap();
+                self.c.unit[HIGH] = Some(self.upper_halves(u0, u1));
+                self.c.unit_dirty |= 1 << HIGH;
+            }
+            self.c.acc_upper_dirty = false;
+        }
+        self.c.acc_upper = None;
+        self.c.unit[LOW] = None;
+        self.c.unit[MID] = None;
+        self.c.acc_lower = Some(lower);
+        self.c.acc_lower_dirty = true;
+    }
+
     /// Writes back all that changed. The values stay.
     pub(crate) fn flush(&mut self) {
+        self.materialize_acc();
         for n in 1..32 {
             if self.c.scalar_dirty & 1 << n != 0
                 && let Some(value) = self.c.scalar[n]
@@ -237,17 +389,6 @@ impl<'a> Gen<'_, 'a> {
             self.e.store_state(scalar_offset(n), value);
         }
         self.c.scalar_dirty &= !(1 << n);
-    }
-
-    /// Writes back one vector register if it changed. Its value stays.
-    pub(crate) fn flush_vector(&mut self, n: u32) {
-        let n = n & 31;
-        if self.c.vector_dirty & 1 << n != 0
-            && let Some(value) = self.c.vector[n as usize]
-        {
-            self.e.store_state(vector_offset(n), value);
-        }
-        self.c.vector_dirty &= !(1 << n);
     }
 
     /// A vector register as the state has it now, after a call that wrote it.
@@ -330,28 +471,36 @@ impl<'a> Gen<'_, 'a> {
 
     /// Tells a mark of a store at this address, if its lines were not copied yet (`Rsp::will_store`).
     pub(crate) fn will_store(&mut self, address: Value) {
+        let copied_var = self.copied_inv;
+        let copied_inv = if self.c.has_copied {
+            self.b().use_var(copied_var)
+        } else {
+            let copied = self.e.load_state(I64, Rsp::offsets().copied);
+            let inv = self.b().ins().bnot(copied);
+            self.b().def_var(copied_var, inv);
+            self.c.has_copied = true;
+            inv
+        };
+        // `start = address & 0xff0`, `first = start >> 6`, `second = ((start + 39) & 0xfff) >> 6`.
+        // When `address & 0x20 == 0` (`start & 0x30` is `0x00` or `0x10`), `second == first` (mask 1).
+        // When `address & 0x20 != 0` (`start & 0x30` is `0x20` or `0x30`), `second == (first + 1) & 63` (mask 3).
         let b = self.b();
-        let start = b.ins().band_imm(address, 0xff0);
-        let first = b.ins().ushr_imm(start, 6);
-        let end = b.ins().iadd_imm(start, 39);
-        let end = b.ins().band_imm(end, 0xfff);
-        let second = b.ins().ushr_imm(end, 6);
-        let one = b.ins().iconst(I64, 1);
-        let first = b.ins().uextend(I64, first);
-        let second = b.ins().uextend(I64, second);
-        let first = b.ins().ishl(one, first);
-        let second = b.ins().ishl(one, second);
-        let lines = b.ins().bor(first, second);
-        let copied = self.e.load_state(I64, Rsp::offsets().copied);
-        let b = self.b();
-        let have = b.ins().band(copied, lines);
-        let missing = b.ins().icmp(IntCC::NotEqual, have, lines);
+        let first = b.ins().ushr_imm(address, 6);
+        let rot = b.ins().rotr(copied_inv, first);
+        let bit5 = b.ins().ushr_imm(address, 4);
+        let bit5 = b.ins().band_imm(bit5, 2);
+        let mask32 = b.ins().bor_imm(bit5, 1);
+        let mask = b.ins().uextend(I64, mask32);
+        let missing = b.ins().band(rot, mask);
         let (call, after) = (b.create_block(), b.create_block());
         b.ins().brif(missing, call, &[], after, &[]);
         b.switch_to_block(call);
         let a = self.b().ins().uextend(I64, address);
         let zero = self.u64(0);
         self.e.call(calls::STORE, a, zero, None);
+        let copied = self.e.load_state(I64, Rsp::offsets().copied);
+        let inv = self.b().ins().bnot(copied);
+        self.b().def_var(copied_var, inv);
         self.b().ins().jump(after, &[]);
         self.b().switch_to_block(after);
     }
@@ -397,6 +546,7 @@ impl<'a> Gen<'_, 'a> {
     pub(crate) fn interpret_alone(&mut self, word: u32) {
         let (word, pc) = (self.u64(u64::from(word)), self.u64(u64::from(self.pc)));
         self.e.call(calls::EXECUTE, word, pc, None);
+        self.c.has_copied = false;
     }
 
     // Instructions
@@ -646,15 +796,25 @@ fn tail(
     let End::Branch { target, .. } = node.end else { return };
     if !taken {
         let Some(next) = key::encode(slot.next_pc(), &slot.after) else { return };
-        let then = end.head(next);
-        g.e.end_block(cycles, next, then);
+        if let Some(then) = end.head(next) {
+            g.e.end_block(cycles, next, Some(then));
+        } else if end.plan.contacts.contains(&next) {
+            g.e.end_block_stop(cycles, next, Stop::Contact);
+        } else {
+            g.e.end_block(cycles, next, None);
+        }
         return;
     }
     match (target, dynamic) {
         (Target::Known(target), _) => {
             let Some(next) = key::encode(target, &slot.after.jumped(target)) else { return };
-            let then = end.head(next);
-            g.e.end_block(cycles, next, then);
+            if let Some(then) = end.head(next) {
+                g.e.end_block(cycles, next, Some(then));
+            } else if end.plan.contacts.contains(&next) {
+                g.e.end_block_stop(cycles, next, Stop::Contact);
+            } else {
+                g.e.end_block(cycles, next, None);
+            }
         }
         (Target::Register, Some(target)) => {
             // The key of the target: its address, with the pipeline after a jump to an even or an odd word.
@@ -675,15 +835,47 @@ fn emit_jump_table(g: &mut Gen<'_, '_>, end: &Ending<'_>, target: Value) {
     };
     g.b().switch_to_block(table);
     let mut switch = Switch::new();
+    let mut contact_block = None;
+    let mut in_switch = [0u64; 16];
     for (n, other) in end.plan.nodes.iter().enumerate() {
         let pc = (other.key & key::PC_MASK) as u16;
         let expected = if pc & 4 == 0 { even } else { odd };
         if other.key == (expected | u64::from(pc)) {
             switch.set_entry(u128::from(pc), end.heads[n]);
+            let w = (pc >> 2) as usize;
+            in_switch[w >> 6] |= 1u64 << (w & 63);
+        }
+    }
+    if !g.e.lockstep() {
+        for &contact_key in &end.plan.contacts {
+            let pc = (contact_key & key::PC_MASK) as u16;
+            let expected = if pc & 4 == 0 { even } else { odd };
+            let w = (pc >> 2) as usize;
+            if contact_key == (expected | u64::from(pc)) && (in_switch[w >> 6] >> (w & 63)) & 1 == 0
+            {
+                let block = *contact_block.get_or_insert_with(|| g.b().create_block());
+                switch.set_entry(u128::from(pc), block);
+                in_switch[w >> 6] |= 1u64 << (w & 63);
+            }
+        }
+        for (chunk_idx, &bits) in end.plan.imem_contacts.iter().enumerate() {
+            let mut rem = bits & !in_switch[chunk_idx];
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let pc = ((chunk_idx * 64 + bit) * 4) as u16;
+                let block = *contact_block.get_or_insert_with(|| g.b().create_block());
+                switch.set_entry(u128::from(pc), block);
+            }
         }
     }
     let otherwise = g.b().create_block();
     switch.emit(g.b(), target, otherwise);
+    if let Some(block) = contact_block {
+        g.b().switch_to_block(block);
+        let next = jump_key(g, target, even, odd);
+        g.e.exit(Stop::Contact, next);
+    }
     g.b().switch_to_block(otherwise);
     let next = jump_key(g, target, even, odd);
     g.e.exit(Stop::Leave, next);
@@ -754,6 +946,98 @@ fn back(g: &mut Gen<'_, '_>, end: &mut Ending<'_>, target: Value, dynamic: Optio
     tail(g, end, true, 0, dynamic);
 }
 
+/// Exits right before a contact delay slot after a branch step (`End::BranchContact`).
+/// When `taken` is true, sets `scalar.next_pc = target` and `scalar.delay = true` (which `Front::place` preserves).
+fn branch_contact_exit(
+    g: &mut Gen<'_, '_>,
+    node: &Node,
+    slot_key: u64,
+    slot_pc: u16,
+    taken: bool,
+    target: Option<Value>,
+) {
+    g.flush();
+    g.sync_unseen();
+    let cycles = node.cycles();
+    if !taken {
+        g.e.end_block_stop(cycles, slot_key, Stop::Contact);
+        return;
+    }
+    let Some(target) = target else {
+        g.e.end_block_stop(cycles, slot_key, Stop::Contact);
+        return;
+    };
+    let finish_delay = |g: &mut Gen<'_, '_>, target: Value| {
+        let target16 = g.b().ins().ireduce(I16, target);
+        let one = g.b().ins().iconst(I8, 1);
+        g.e.store_state(SCALAR_NEXT_PC, target16);
+        g.e.store_state(SCALAR_DELAY, one);
+        g.e.end_block_stop(cycles, slot_key, Stop::Contact);
+    };
+    // Backward branch check for wait loops (same semantics as `back()`, stopping at the delay slot).
+    let emit_back_contact = |g: &mut Gen<'_, '_>, target: Value| {
+        let o = Rsp::offsets();
+        let known = g.e.load_state(I8, o.wait_known);
+        let pc = g.e.load_state(I16, o.wait_pc);
+        let next = g.e.load_state(I16, o.wait_next_pc);
+        let count = g.e.load_state(I32, o.wait_count);
+        let unseen = g.e.load_state(I32, o.unseen);
+        let b = g.b();
+        let target16 = b.ins().ireduce(I16, target);
+        let same_pc = b.ins().icmp_imm(IntCC::Equal, pc, i64::from(slot_pc));
+        let same_next = b.ins().icmp(IntCC::Equal, next, target16);
+        let same_count = b.ins().icmp(IntCC::Equal, count, unseen);
+        let known = b.ins().icmp_imm(IntCC::NotEqual, known, 0);
+        let same = b.ins().band(known, same_pc);
+        let same_too = b.ins().band(same_next, same_count);
+        let same = b.ins().band(same, same_too);
+        let (call, note) = (b.create_block(), b.create_block());
+        b.ins().brif(same, call, &[], note, &[]);
+
+        g.b().switch_to_block(call);
+        let key_val = g.u64(slot_key);
+        let pending = g.u64(u64::from(cycles) << 16);
+        let wide = g.b().ins().uextend(I64, target);
+        let packed = g.b().ins().bor(wide, pending);
+        g.e.call(calls::ARRIVE, key_val, packed, Some(key::NONE));
+        let one = g.b().ins().iconst(I8, 1);
+        g.e.store_state(SCALAR_DELAY, one);
+        let stop = if g.e.lockstep() { Stop::Leave } else { Stop::Contact };
+        g.e.exit_at(stop, key::NONE);
+
+        g.b().switch_to_block(note);
+        let (yes, no) = (g.b().ins().iconst(I8, 1), g.b().ins().iconst(I8, 0));
+        let slot_pc_val = g.b().ins().iconst(I16, i64::from(slot_pc));
+        g.e.store_state(o.dpc_read, no);
+        g.e.store_state(o.wait_known, yes);
+        g.e.store_state(o.wait_pc, slot_pc_val);
+        g.e.store_state(o.wait_next_pc, target16);
+        g.e.store_state(o.wait_count, unseen);
+        g.e.store_state(o.wait_copied, no);
+        g.e.store_state(o.wait_proven, no);
+        finish_delay(g, target);
+    };
+    match node.end {
+        End::BranchContact { target: Target::Known(to), .. } if to < slot_pc => {
+            emit_back_contact(g, target);
+        }
+        End::BranchContact { target: Target::Known(_), .. } => {
+            finish_delay(g, target);
+        }
+        End::BranchContact { target: Target::Register, .. } => {
+            let backwards =
+                g.b().ins().icmp_imm(IntCC::UnsignedLessThan, target, i64::from(slot_pc));
+            let (check, plain) = (g.b().create_block(), g.b().create_block());
+            g.b().ins().brif(backwards, check, &[], plain, &[]);
+            g.b().switch_to_block(check);
+            emit_back_contact(g, target);
+            g.b().switch_to_block(plain);
+            finish_delay(g, target);
+        }
+        _ => finish_delay(g, target),
+    }
+}
+
 /// **One node,** at its head.
 fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
     let node = &plan.nodes[n];
@@ -771,6 +1055,66 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             g.sync_unseen();
             let then = end.head(next);
             g.e.end_block(node.cycles(), next, then);
+        }
+        End::Contact(next) => {
+            for step in &node.steps {
+                g.step(step);
+            }
+            g.flush();
+            g.sync_unseen();
+            g.e.end_block_stop(node.cycles(), next, Stop::Contact);
+        }
+        End::BranchContact { target, slot_pc, .. } => {
+            let steps = node.steps.len();
+            for step in &node.steps[..steps - 1] {
+                g.step(step);
+            }
+            let step = node.steps[steps - 1];
+            let Some(slot_key) = key::encode(slot_pc, &step.after) else {
+                g.e.exit_at(Stop::Fallback, node.key);
+                return;
+            };
+            let mut taken = None;
+            let mut dynamic = None;
+            for (k, instruction) in
+                [Some(step.first), step.second].into_iter().flatten().enumerate()
+            {
+                let pc = (step.pc + 4 * k as u16) & 0xfff;
+                if instruction.op == step.branch().map_or(Op::Stale, |(branch, _)| branch.op)
+                    && Some(pc) == step.branch().map(|(_, at)| at)
+                {
+                    (taken, dynamic) = g.branch(&instruction, pc);
+                } else {
+                    g.pc = pc;
+                    g.instruction(&instruction);
+                }
+            }
+            g.c.unseen += step.unseen;
+            let saved = g.c;
+            let taken_block = g.b().create_block();
+            let not_taken_block = match taken {
+                Some(taken) => {
+                    let not_taken_block = g.b().create_block();
+                    g.b().ins().brif(taken, taken_block, &[], not_taken_block, &[]);
+                    Some(not_taken_block)
+                }
+                None => {
+                    g.b().ins().jump(taken_block, &[]);
+                    None
+                }
+            };
+            g.b().switch_to_block(taken_block);
+            let target_val = match (target, dynamic) {
+                (Target::Known(to), _) => Some(g.u32(u32::from(to))),
+                (Target::Register, Some(to)) => Some(to),
+                (Target::Register, None) => None,
+            };
+            branch_contact_exit(g, node, slot_key, slot_pc, true, target_val);
+            g.c = saved;
+            if let Some(not_taken_block) = not_taken_block {
+                g.b().switch_to_block(not_taken_block);
+                branch_contact_exit(g, node, slot_key, slot_pc, false, None);
+            }
         }
         End::Branch { target, .. } => {
             let steps = node.steps.len();
@@ -860,7 +1204,8 @@ pub fn unit(plan: &Plan, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Err
     }
     let merge = emit.builder().declare_var(I32);
     let vmerge = emit.builder().declare_var(I16X8);
-    let mut g = Gen { e: emit, c: Cache::default(), merge, vmerge, pc: 0 };
+    let copied_inv = emit.builder().declare_var(I64);
+    let mut g = Gen { e: emit, c: Cache::default(), merge, vmerge, copied_inv, pc: 0 };
     for n in 0..plan.nodes.len() {
         node(&mut g, plan, &heads, n);
     }

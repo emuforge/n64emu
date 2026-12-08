@@ -305,6 +305,30 @@ pub fn sub_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
 #[inline]
 #[must_use]
 pub fn mul_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
+    if mode.rounding == Rounding::Nearest {
+        let ea = (fs >> 52 & 0x7FF) as u32;
+        let eb = (ft >> 52 & 0x7FF) as u32;
+        if ea.wrapping_sub(1) < 2046 && eb.wrapping_sub(1) < 2046 {
+            let esum = ea + eb;
+            // Result exponent is esum - 1023 (or +1): [1025, 3067] guarantees strictly normal result (exp in [2, 2045]).
+            if esum.wrapping_sub(1025) < 2043 {
+                let bits = (f64::from_bits(fs) * f64::from_bits(ft)).to_bits();
+                let ma = (fs & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+                let mb = (ft & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+                let p = u128::from(ma) * u128::from(mb);
+                let shift = 52 + ((p >> 105) as u32);
+                let flags =
+                    if p.trailing_zeros() < shift { Flags::INEXACT } else { Flags::default() };
+                return Outcome { bits, flags };
+            }
+        }
+    }
+    mul_d_slow(fs, ft, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn mul_d_slow(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
     arithmetic::mul::<Double>(fs, ft, mode)
 }
 
@@ -312,6 +336,30 @@ pub fn mul_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
 #[inline]
 #[must_use]
 pub fn div_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
+    if mode.rounding == Rounding::Nearest {
+        let ea = (fs >> 52 & 0x7FF) as u32;
+        let eb = (ft >> 52 & 0x7FF) as u32;
+        if ea.wrapping_sub(1) < 2046 && eb.wrapping_sub(1) < 2046 {
+            let ediff = ea as i32 - eb as i32;
+            // Result exponent is ediff + 1023 (or -1): [-1020, 1021] guarantees strictly normal result (exp in [2, 2044]).
+            if ((ediff + 1020) as u32) <= 2041 {
+                let bits = (f64::from_bits(fs) / f64::from_bits(ft)).to_bits();
+                let ma = (fs & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+                let mb = (ft & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+                let mq = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+                let exact = u128::from(mq) * u128::from(mb)
+                    == (u128::from(ma) << (52 + u32::from(ma < mb)));
+                let flags = if exact { Flags::default() } else { Flags::INEXACT };
+                return Outcome { bits, flags };
+            }
+        }
+    }
+    div_d_slow(fs, ft, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn div_d_slow(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
     arithmetic::div::<Double>(fs, ft, mode)
 }
 

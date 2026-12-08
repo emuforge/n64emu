@@ -611,23 +611,25 @@ impl<P: Parts> Bus<P> {
         self.rcp.catch_up();
     }
 
-    /// **The processor reached its stop, and goes on without returning if it is only the RSP's.** That is what
-    /// [`crate::machine::Machine`]'s `step` would do: nothing else is due at that time, so it only brings the RSP up to it, and no
+    /// **The processor reached its stop, and goes on without returning if it is only the RSP's or RDP's.** That is what
+    /// [`crate::machine::Machine`]'s `step` would do: nothing else is due at that time, so it only brings the RSP/RDP up to it, and no
     /// event of the PIF or end of a frame can come of it. A processor that waits returns, so that it can be parked.
     pub(crate) fn pass_stop(&mut self, waiting: bool) -> bool {
         let events = &self.rcp.events;
         let next = events.next();
-        if !self.passes_stops
-            || waiting && self.parks
-            || events.first() != Event::Rsp
-            || events.after_rsp() <= next
-        {
+        let first = events.first();
+        let can_pass = match first {
+            Event::Rsp => events.after_rsp() > next,
+            Event::Rdp => events.after_rdp() > next,
+            _ => false,
+        };
+        if !self.passes_stops || waiting && self.parks || !can_pass {
             return false;
         }
         if waiting {
             self.note_wait();
         }
-        self.stops[Event::Rsp as usize].went_on += 1;
+        self.stops[first as usize].went_on += 1;
         self.advance(next);
         true
     }
@@ -646,19 +648,30 @@ impl<P: Parts> Bus<P> {
     ///
     /// **Nothing is ever due here.** The processor only uses the bus at cycles before [`Bus::stop_at`], and such a
     /// cycle begins before the next event.
+    #[inline(always)]
     fn arrive(&mut self, at: u64, address: u32) -> u64 {
         let time = at * PROCESSOR;
         debug_assert!(time < self.rcp.events.next(), "an access at or after the stop");
         debug_assert!(time >= self.rcp.devices.now, "an access before the last event or access");
-        self.run_rsp_to(time, Why::Access(address));
+        let is_rsp_or_rdp = matches!(address >> 20, 0x040 | 0x041);
+        let cycle = time / RCP;
+        if cycle <= self.rsp_ran && self.rsp_spins.is_none()
+            || (self.rsp_idle && self.skips_idle_rsp && !is_rsp_or_rdp)
+        {
+            let now = &mut self.rcp.devices.now;
+            *now = time.max(*now);
+        } else {
+            self.run_rsp_to(time, Why::Access(address));
+        }
         // An access to the RSP or the RDP's registers would only undo it
-        if !matches!(address >> 20, 0x040 | 0x041) {
+        if !is_rsp_or_rdp && self.lead.is_none() && self.leads && !self.rsp_idle {
             self.lead();
         }
         self.rcp.devices.now.div_ceil(RCP)
     }
 
     /// How many of its cycles the processor waits until a cycle of the RCP.
+    #[inline(always)]
     fn wait(&self, at: u64, until: u64) -> u32 {
         let cycles = to_processor(of_rcp(until)).saturating_sub(at);
         u32::try_from(cycles).unwrap_or(NO_ANSWER).min(NO_ANSWER - 1)
@@ -667,23 +680,54 @@ impl<P: Parts> Bus<P> {
     // How long the memory takes
 
     /// The memory is asked.
+    #[inline(always)]
     fn ask(&mut self, at: u64, address: u32, bytes: u32, write: bool) -> u64 {
         self.rcp.run_rdp();
+        self.ask_after_rdp(at, address, bytes, write)
+    }
+
+    /// The memory is asked after `rcp.run_rdp()` has already run at the current time.
+    #[inline(always)]
+    fn ask_after_rdp(&mut self, at: u64, address: u32, bytes: u32, write: bool) -> u64 {
         let devices = &mut self.rcp.devices;
         let wait = if devices.dpc.busy(at) { RDP_WAIT } else { 0 };
         devices.bank.channel.short(at + wait, address, bytes, write)
     }
 
     /// A read, until this many words of it were on SysAD. The first ones come while the others are still being read.
+    #[inline(always)]
     fn read_time(&mut self, at: u64, start: u64, address: u32, bytes: u32, words: u64) -> u32 {
         let done = self.ask(start + READ_REQUEST, address, bytes, false);
         let first = done - u64::from(bytes.div_ceil(8) - 1);
         self.wait(at, first + READ_ANSWER + words)
     }
 
+    /// Same as [`Bus::read_time`] when `rcp.run_rdp()` has already run.
+    #[inline(always)]
+    fn read_time_after_rdp(
+        &mut self,
+        at: u64,
+        start: u64,
+        address: u32,
+        bytes: u32,
+        words: u64,
+    ) -> u32 {
+        let done = self.ask_after_rdp(start + READ_REQUEST, address, bytes, false);
+        let first = done - u64::from(bytes.div_ceil(8) - 1);
+        self.wait(at, first + READ_ANSWER + words)
+    }
+
     /// A write, until the next access can begin.
+    #[inline(always)]
     fn write_time(&mut self, at: u64, start: u64, address: u32, bytes: u32) -> u32 {
         let done = self.ask(start + WRITE_REQUEST, address, bytes, true);
+        self.wait(at, done + WRITE_REST)
+    }
+
+    /// Same as [`Bus::write_time`] when `rcp.run_rdp()` has already run.
+    #[inline(always)]
+    fn write_time_after_rdp(&mut self, at: u64, start: u64, address: u32, bytes: u32) -> u32 {
+        let done = self.ask_after_rdp(start + WRITE_REQUEST, address, bytes, true);
         self.wait(at, done + WRITE_REST)
     }
 
@@ -1026,15 +1070,11 @@ impl<P: Parts> Bus<P> {
         if address >= MEMORY_END {
             return NO_ANSWER;
         }
-        let mut data = [0; 32];
-        let data = &mut data[..line.len().min(8) * 4];
-        self.rcp.read_memory(address, data);
-        for (word, bytes) in line.iter_mut().zip(data.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*bytes);
-        }
+        let words_to_read = line.len().min(8);
+        self.rcp.read_memory_words(address, &mut line[..words_to_read]);
         let words = if line.len() > 4 { 8 } else { 2 };
-        let length = data.len() as u32;
-        self.read_time(at, start, address, length, words)
+        let length = (words_to_read * 4) as u32;
+        self.read_time_after_rdp(at, start, address, length, words)
     }
 
     /// Writes back a line of the data cache. **Outside of the memory, it is lost,** as other writes that nothing answers.
@@ -1064,6 +1104,7 @@ impl<P: Parts> Bus<P> {
                 *to = word.to_be_bytes();
             }
             self.rcp.write_memory(address, &bytes);
+            return self.write_time_after_rdp(at, start, address, 16);
         } else {
             let pairs = [(line[0], line[1]), (line[2], line[3])];
             for ((first, second), place) in pairs.into_iter().zip([0, 8]) {

@@ -308,13 +308,14 @@ impl<R: Rdp> Fetch for Commands<'_, R> {
 
     fn fetch(&mut self, at: u64, address: u32, words: &mut [u64]) -> u64 {
         let user = std::mem::replace(&mut self.memory.user, User::Fetch);
-        for (word, n) in words.iter_mut().zip(0u32..) {
-            let mut bytes = [0; 8];
-            self.memory.read(self.bank, address + n * 8, &mut bytes);
-            *word = u64::from_be_bytes(bytes);
+        let mut bytes = [0u8; crate::timing::COMMAND_BATCH * 8];
+        let len = words.len() * 8;
+        self.memory.read(self.bank, address, &mut bytes[..len]);
+        for (word, chunk) in words.iter_mut().zip(bytes[..len].as_chunks::<8>().0) {
+            *word = u64::from_be_bytes(*chunk);
         }
         self.memory.user = user;
-        self.bank.channel.long(at, address, words.len() as u32 * 8, false)
+        self.bank.channel.long(at, address, len as u32, false)
     }
 
     fn start(&mut self, at: u64, words: &[u64]) {
@@ -532,11 +533,8 @@ impl<P: Parts> Rcp<P> {
     pub(crate) fn ahead(&mut self) -> Ahead {
         self.run_rdp();
         let cycle = self.cycle();
-        let dpc = &self.devices.dpc;
-        Ahead {
-            values: std::array::from_fn(|register| dpc.read(cycle, register as u8)),
-            steady: std::array::from_fn(|register| dpc.steady_until(cycle, 1 << register)),
-        }
+        let (values, steady) = self.devices.dpc.ahead(cycle);
+        Ahead { values, steady }
     }
 
     /// The AI comes up to now, after what the RDP did until then.
@@ -579,6 +577,11 @@ impl<P: Parts> Rcp<P> {
     pub(crate) fn read_memory(&mut self, address: u32, data: &mut [u8]) {
         self.run_rdp();
         self.memory.read(&mut self.devices.bank, address, data);
+    }
+
+    pub(crate) fn read_memory_words(&mut self, address: u32, line: &mut [u32]) {
+        self.run_rdp();
+        self.memory.read_words(&mut self.devices.bank, address, line);
     }
 
     pub(crate) fn write_memory(&mut self, address: u32, data: &[u8]) {

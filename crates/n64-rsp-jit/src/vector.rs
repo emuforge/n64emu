@@ -109,17 +109,17 @@ impl Gen<'_, '_> {
     }
 
     /// The lowest 16 bits of each lane of two vectors of 32 bits, as one of 16.
-    fn truncate(&mut self, low: Value, high: Value) -> Value {
+    pub(crate) fn truncate(&mut self, low: Value, high: Value) -> Value {
         self.shuffle(low, high, [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29], I16X8)
     }
 
     /// The upper 16 bits of each lane.
-    fn upper_halves(&mut self, low: Value, high: Value) -> Value {
+    pub(crate) fn upper_halves(&mut self, low: Value, high: Value) -> Value {
         self.shuffle(low, high, [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31], I16X8)
     }
 
     /// Lanes of 32 bits made of a vector of upper halves and one of lower halves.
-    fn join(&mut self, upper: Value, lower: Value) -> [Value; 2] {
+    pub(crate) fn join(&mut self, upper: Value, lower: Value) -> [Value; 2] {
         let low = self.shuffle(
             lower,
             upper,
@@ -176,17 +176,13 @@ impl Gen<'_, '_> {
         let lower32 =
             if doubled { products.map(|product| self.ishl32(product, 1)) } else { products };
         let sign = products.map(|product| self.sshr32(product, 31));
-        let sign = self.truncate(sign[0], sign[1]);
-        let (low, mid, high) = match accumulate {
-            Accumulate::Set => {
-                let low = self.truncate(lower32[0], lower32[1]);
-                let mid = self.upper_halves(lower32[0], lower32[1]);
-                (low, mid, sign)
-            }
+        // Each sign lane is 0 or -1, so `snarrow` narrows to `i16x8` in one instruction.
+        let sign = self.b().ins().snarrow(sign[0], sign[1]);
+        let (new_lower, high) = match accumulate {
+            Accumulate::Set => (lower32, sign),
             Accumulate::Add => {
-                let (old_low, old_mid, old_high) =
-                    (self.uget(LOW), self.uget(MID), self.uget(HIGH));
-                let old = self.join(old_mid, old_low);
+                let old = self.acc_lower_get();
+                let old_high = self.uget(HIGH);
                 let sums = [
                     self.b().ins().iadd(old[0], lower32[0]),
                     self.b().ins().iadd(old[1], lower32[1]),
@@ -195,52 +191,52 @@ impl Gen<'_, '_> {
                     self.b().ins().icmp(IntCC::UnsignedLessThan, sums[0], old[0]),
                     self.b().ins().icmp(IntCC::UnsignedLessThan, sums[1], old[1]),
                 ];
-                let carry = self.truncate(carries[0], carries[1]);
-                let low = self.truncate(sums[0], sums[1]);
-                let mid = self.upper_halves(sums[0], sums[1]);
+                let carry = self.b().ins().snarrow(carries[0], carries[1]);
                 let high = self.b().ins().iadd(old_high, sign);
                 let high = self.b().ins().isub(high, carry);
-                (low, mid, high)
+                (sums, high)
             }
         };
-        self.uset(LOW, low);
-        self.uset(MID, mid);
+        self.acc_lower_set(new_lower);
         self.uset(HIGH, high);
-        self.result(low, mid, high, out)
+        self.result_from_acc(high, out)
     }
 
-    /// The result from the accumulators.
-    fn result(&mut self, low: Value, mid: Value, high: Value, out: Out) -> Value {
+    /// Computes the clamped/unclamped result directly in 16-bit `i16x8` SIMD without re-joining `high:mid`,
+    /// reading only the accumulator halves (`LOW` and/or `MID`) that `out` actually needs.
+    fn result_from_acc(&mut self, high: Value, out: Out) -> Value {
         match out {
-            Out::Low => low,
-            Out::Mid => mid,
+            Out::Low => self.uget(LOW),
+            Out::Mid => self.uget(MID),
             Out::ClampMid => {
-                let upper = self.join(high, mid);
-                self.b().ins().snarrow(upper[0], upper[1])
+                let mid = self.uget(MID);
+                let fifteen = self.b().ins().iconst(I32, 15);
+                let mid_sign = self.b().ins().sshr(mid, fifteen);
+                let fits = self.b().ins().icmp(IntCC::Equal, high, mid_sign);
+                let high_sign = self.b().ins().sshr(high, fifteen);
+                let max_pos = self.b().ins().iconst(n64_jit::ir::types::I16, 0x7fff);
+                let max_pos = self.b().ins().splat(I16X8, max_pos);
+                let clamped = self.b().ins().bxor(high_sign, max_pos);
+                self.b().ins().bitselect(fits, mid, clamped)
             }
             Out::ClampLow => {
-                let upper = self.join(high, mid);
-                let fits = [0, 1].map(|n| {
-                    let up = self.ishl32(upper[n], 16);
-                    let back = self.sshr32(up, 16);
-                    self.b().ins().icmp(IntCC::Equal, back, upper[n])
-                });
-                let fits = self.truncate(fits[0], fits[1]);
-                let negative = [0, 1].map(|n| self.sshr32(upper[n], 31));
-                let negative = self.truncate(negative[0], negative[1]);
+                let low = self.uget(LOW);
+                let mid = self.uget(MID);
+                let fifteen = self.b().ins().iconst(I32, 15);
+                let mid_sign = self.b().ins().sshr(mid, fifteen);
+                let fits = self.b().ins().icmp(IntCC::Equal, high, mid_sign);
+                let negative = self.b().ins().sshr(high, fifteen);
                 let instead = self.b().ins().bnot(negative);
                 self.b().ins().bitselect(fits, low, instead)
             }
             Out::ClampUnsigned => {
-                let upper = self.join(high, mid);
-                let limit = self.b().ins().iconst(I32, 0x7fff);
-                let limit = self.b().ins().splat(I32X4, limit);
-                let over =
-                    [0, 1].map(|n| self.b().ins().icmp(IntCC::SignedGreaterThan, upper[n], limit));
-                let over = self.truncate(over[0], over[1]);
-                let negative = [0, 1].map(|n| self.sshr32(upper[n], 31));
-                let negative = self.truncate(negative[0], negative[1]);
+                let mid = self.uget(MID);
+                let zero = self.zero(I16X8);
+                let high_nz = self.b().ins().icmp(IntCC::NotEqual, high, zero);
+                let mid_neg = self.b().ins().icmp(IntCC::SignedLessThan, mid, zero);
+                let over = self.b().ins().bor(high_nz, mid_neg);
                 let ones = self.b().ins().bor(mid, over);
+                let negative = self.b().ins().icmp(IntCC::SignedLessThan, high, zero);
                 self.b().ins().band_not(ones, negative)
             }
         }
@@ -407,9 +403,8 @@ impl Gen<'_, '_> {
                 // The product's upper half without a sign, added at the bottom of the accumulators.
                 let products = self.products(s, t, U, U);
                 let product = self.upper_halves(products[0], products[1]);
-                let (old_low, old_mid, old_high) =
-                    (self.uget(LOW), self.uget(MID), self.uget(HIGH));
-                let old = self.join(old_mid, old_low);
+                let old = self.acc_lower_get();
+                let old_high = self.uget(HIGH);
                 let added = self.widen(product, U);
                 let sums =
                     [self.b().ins().iadd(old[0], added.0), self.b().ins().iadd(old[1], added.1)];
@@ -417,14 +412,11 @@ impl Gen<'_, '_> {
                     self.b().ins().icmp(IntCC::UnsignedLessThan, sums[0], old[0]),
                     self.b().ins().icmp(IntCC::UnsignedLessThan, sums[1], old[1]),
                 ];
-                let carry = self.truncate(carries[0], carries[1]);
-                let low = self.truncate(sums[0], sums[1]);
-                let mid = self.upper_halves(sums[0], sums[1]);
+                let carry = self.b().ins().snarrow(carries[0], carries[1]);
                 let high = self.b().ins().isub(old_high, carry);
-                self.uset(LOW, low);
-                self.uset(MID, mid);
+                self.acc_lower_set(sums);
                 self.uset(HIGH, high);
-                self.result(low, mid, high, Out::ClampLow)
+                self.result_from_acc(high, Out::ClampLow)
             }
             Op::Vmudm => self.multiply(s, t, S, U, false, false, Set, Out::Mid),
             Op::Vmadm => self.multiply(s, t, S, U, false, false, Add, Out::ClampMid),
@@ -436,27 +428,20 @@ impl Gen<'_, '_> {
             Op::Vmacu => self.multiply(s, t, S, S, true, false, Add, Out::ClampUnsigned),
             Op::Vmudh => {
                 let products = self.products(s, t, S, S);
-                let mid = self.truncate(products[0], products[1]);
-                let high = self.upper_halves(products[0], products[1]);
                 let zero = self.zero(I16X8);
+                self.acc_upper_set(products);
                 self.uset(LOW, zero);
-                self.uset(MID, mid);
-                self.uset(HIGH, high);
-                self.result(zero, mid, high, Out::ClampMid)
+                self.b().ins().snarrow(products[0], products[1])
             }
             Op::Vmadh => {
                 // The product is added to the upper 32 bits.
                 let products = self.products(s, t, S, S);
-                let (old_mid, old_high) = (self.uget(MID), self.uget(HIGH));
-                let upper = self.join(old_high, old_mid);
+                let upper = self.acc_upper_get();
                 let sums = [
                     self.b().ins().iadd(upper[0], products[0]),
                     self.b().ins().iadd(upper[1], products[1]),
                 ];
-                let mid = self.truncate(sums[0], sums[1]);
-                let high = self.upper_halves(sums[0], sums[1]);
-                self.uset(MID, mid);
-                self.uset(HIGH, high);
+                self.acc_upper_set(sums);
                 self.b().ins().snarrow(sums[0], sums[1])
             }
             Op::Vabs => {

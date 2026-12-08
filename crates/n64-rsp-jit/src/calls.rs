@@ -80,6 +80,8 @@ fn arrive(call: &mut Call<'_, Front, ()>, slot: u64, packed: u64) -> u64 {
     call.spend(reached - entry - spent);
     if reached >= limit || deferred {
         call.stop_now();
+    } else {
+        call.state.scalar.delay = false;
     }
     0
 }

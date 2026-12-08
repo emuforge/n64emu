@@ -216,16 +216,22 @@ impl parts::Rdp for RealRdp {
     fn write_ninth_odd_words(&mut self, first: u32, piece: &[u8]) -> u64 {
         /// Computes one ninth-bits byte for two consecutive 4-byte words (`first` is 8-byte aligned):
         /// upper nibble = word 0 (bytes 1, 3), lower nibble = word 1 (bytes 5, 7).
+        /// Bit 0 of bytes 1, 3, 5, 7 sit at bit positions 8, 24, 40, 56 in little-endian `u64`;
+        /// multiplying by `(3 << 54) | (3 << 36) | (3 << 18) | 3` packs them into bits 56..64 with disjoint partial products.
         #[inline(always)]
         const fn pack_pair(c: &[u8; 8]) -> u8 {
-            ((c[1] & 1) * 0b1100_0000)
-                | ((c[3] & 1) * 0b0011_0000)
-                | ((c[5] & 1) * 0b0000_1100)
-                | ((c[7] & 1) * 0b0000_0011)
+            let v = u64::from_le_bytes(*c) & 0x0100_0100_0100_0100;
+            (v.wrapping_mul(0x00C0_0030_000C_0003) >> 56) as u8
         }
         #[inline(always)]
         const fn diff_nibbles(diff: u8) -> u64 {
             ((diff & 0xF0 != 0) as u64) + ((diff & 0x0F != 0) as u64)
+        }
+        #[inline(always)]
+        const fn diff_nibbles_u64(diff: u64) -> u64 {
+            let any = diff | (diff >> 1);
+            let any = (any | (any >> 2)) & 0x1111_1111_1111_1111;
+            any.count_ones() as u64
         }
         // Fast path: 8-byte aligned writes (16-byte cache lines and nearly all DMAs).
         if first & 7 == 0 && piece.len() & 7 == 0 {
@@ -253,7 +259,7 @@ impl parts::Rdp for RealRdp {
                     }
                     return diff_nibbles(d0) + diff_nibbles(d1);
                 }
-                // General 8-byte-aligned write (DMAs): process in 64-byte (512-byte RDRAM) chunks on the stack in a single pass.
+                // General 8-byte-aligned write (DMAs): process 64 ninth bytes (512 RDRAM bytes) per chunk, 8 ninth bytes at a time.
                 let mut changed = 0u64;
                 let mut offset = 0usize;
                 let mut buf = [0u8; 64];
@@ -261,7 +267,45 @@ impl parts::Rdp for RealRdp {
                     let count = (pairs.len() - offset).min(buf.len());
                     let cur = &self.rdram.ninth()[start + offset..start + offset + count];
                     let (mut min_i, mut max_i) = (usize::MAX, 0usize);
-                    for i in 0..count {
+                    let mut i = 0usize;
+                    while i + 8 <= count {
+                        let packed = [
+                            pack_pair(&pairs[offset + i]),
+                            pack_pair(&pairs[offset + i + 1]),
+                            pack_pair(&pairs[offset + i + 2]),
+                            pack_pair(&pairs[offset + i + 3]),
+                            pack_pair(&pairs[offset + i + 4]),
+                            pack_pair(&pairs[offset + i + 5]),
+                            pack_pair(&pairs[offset + i + 6]),
+                            pack_pair(&pairs[offset + i + 7]),
+                        ];
+                        let p64 = u64::from_le_bytes(packed);
+                        let c64 = u64::from_le_bytes([
+                            cur[i],
+                            cur[i + 1],
+                            cur[i + 2],
+                            cur[i + 3],
+                            cur[i + 4],
+                            cur[i + 5],
+                            cur[i + 6],
+                            cur[i + 7],
+                        ]);
+                        let d64 = c64 ^ p64;
+                        if d64 != 0 {
+                            buf[i..i + 8].copy_from_slice(&packed);
+                            changed += diff_nibbles_u64(d64);
+                            let first_diff = i + (d64.trailing_zeros() / 8) as usize;
+                            let last_diff = i + 8 - (d64.leading_zeros() / 8) as usize;
+                            if min_i == usize::MAX {
+                                min_i = first_diff;
+                            }
+                            max_i = last_diff;
+                        } else if min_i != usize::MAX {
+                            buf[i..i + 8].copy_from_slice(&packed);
+                        }
+                        i += 8;
+                    }
+                    while i < count {
                         let b = pack_pair(&pairs[offset + i]);
                         buf[i] = b;
                         let diff = cur[i] ^ b;
@@ -272,6 +316,7 @@ impl parts::Rdp for RealRdp {
                             }
                             max_i = i + 1;
                         }
+                        i += 1;
                     }
                     if min_i != usize::MAX {
                         let lo = (start + offset + min_i) as u32;

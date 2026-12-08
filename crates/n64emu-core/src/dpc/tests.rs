@@ -392,12 +392,21 @@ fn no_register_reads_otherwise_before_the_time_that_it_is_steady_until() {
                     }
                 }
             }
-            // A mask is the earliest of its registers
+            // A mask is the earliest of its registers, and `ahead` matches `read` + `steady_until` for all 8.
             if at % 251 == 0 {
                 let mask = numbers.next() as u8;
                 let each = (0..8).filter(|r| mask >> r & 1 != 0);
                 let least = each.map(|r| dpc.steady_until(at, 1 << r)).fold(NEVER, u64::min);
                 assert_eq!(dpc.steady_until(at, mask), least, "{round} {at}");
+                let (values, steady) = dpc.ahead(at);
+                for r in 0..8 {
+                    assert_eq!(values[r], dpc.read(at, r as u8), "ahead value {round} {at} {r}");
+                    assert_eq!(
+                        steady[r],
+                        dpc.steady_until(at, 1 << r),
+                        "ahead steady {round} {at} {r}"
+                    );
+                }
             }
         }
     }

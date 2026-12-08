@@ -146,6 +146,21 @@ pub trait OnHost<H: ?Sized>: FrontEnd {
     /// so pointers are always made from the latest references. Unused places are [`RawRegion::none`].
     fn regions(state: &mut Self::State, host: &mut H) -> [RawRegion; REGIONS];
 
+    /// Called before interpreting after compiled code ran in this [`Jit::run`] call.
+    fn before_interpret(&mut self, _state: &mut Self::State) {}
+
+    /// Optional fast path for [`Stop::Limit`]: runs the interpreter up to `limit` in one call instead of one step at a time.
+    /// Returns `Some(true)` if the limit was reached, `Some(false)` if stopped early for contact/halt, or `None` to use the
+    /// default step-by-step loop.
+    fn finish_limit(
+        &mut self,
+        _state: &mut Self::State,
+        _host: &mut H,
+        _limit: u64,
+    ) -> Option<bool> {
+        None
+    }
+
     /// **One step of the interpreter,** at the state's key, for a fallback or a key without a unit. Its cycles are in the state's time.
     fn interpret(&mut self, state: &mut Self::State, host: &mut H);
 
@@ -207,7 +222,8 @@ pub struct Jit<F: FrontEnd> {
     pub front: F,
     engine: Engine,
     cache: CodeCache,
-    directory: Directory,
+    directories: Vec<Directory>,
+    active_dir: usize,
     counts: Counts,
     check: Check,
     /// Whether units are compiled during play, or only at the start from the hot list (developers: to see the cost of each).
@@ -239,7 +255,8 @@ impl<F: FrontEnd> Jit<F> {
             front,
             engine: Engine::new(settings)?,
             cache: CodeCache::default(),
-            directory: Directory::default(),
+            directories: vec![Directory::default()],
+            active_dir: 0,
             counts: Counts::default(),
             check,
             compile_in_play: true,
@@ -300,6 +317,8 @@ impl<F: FrontEnd> Jit<F> {
         let mut rechecked = None;
         // The key after an exit, for a front end whose exits always give it (`FrontEnd::EXIT_IS_KEY`), so that it is not asked again
         let mut known = None;
+        // Whether compiled code ran since the last interpreter step in this run
+        let mut compiled_ran = false;
         loop {
             let now = F::now(state);
             if now >= limit {
@@ -309,10 +328,14 @@ impl<F: FrontEnd> Jit<F> {
                 Some(key) => key,
                 None => F::key(state),
             };
-            let (id, entry) = match self.directory.look(key) {
+            let (id, entry) = match self.directories[self.active_dir].look(key) {
                 Looked::Unit(id, entry) => (id, entry),
                 Looked::Interpret => {
                     self.counts.not_compiled += 1;
+                    if compiled_ran {
+                        self.front.before_interpret(state);
+                        compiled_ran = false;
+                    }
                     match self.step(state, host, limit) {
                         Some(earlier) => limit = earlier,
                         None => return RunEnd::Contact,
@@ -323,6 +346,10 @@ impl<F: FrontEnd> Jit<F> {
                     Ok(Some(found)) => found,
                     Ok(None) => {
                         self.counts.not_compiled += 1;
+                        if compiled_ran {
+                            self.front.before_interpret(state);
+                            compiled_ran = false;
+                        }
                         match self.step(state, host, limit) {
                             Some(earlier) => limit = earlier,
                             None => return RunEnd::Contact,
@@ -334,7 +361,7 @@ impl<F: FrontEnd> Jit<F> {
             };
             let Some(&unit) = self.cache.codes.get(id.0 as usize) else {
                 // The directory only has units of this cache
-                self.directory.remove(key);
+                self.directories[self.active_dir].remove(key);
                 continue;
             };
             self.counts.entries += 1;
@@ -344,6 +371,7 @@ impl<F: FrontEnd> Jit<F> {
                 self.engine.enter_with::<F, H>(unit, entry, state, host, slots, left);
             F::place(state, exit.next);
             F::spend(state, exit.cycles);
+            compiled_ran = true;
             self.counts.compiled_cycles += exit.cycles;
             self.counts.stops[exit.stop as usize] += 1;
             if exit.note != 0 {
@@ -362,7 +390,12 @@ impl<F: FrontEnd> Jit<F> {
             match exit.stop {
                 Stop::Leave => known = F::EXIT_IS_KEY.then_some(exit.next),
                 Stop::Contact => return RunEnd::Contact,
-                Stop::Limit => return self.finish(state, host, limit),
+                Stop::Limit => {
+                    if compiled_ran {
+                        self.front.before_interpret(state);
+                    }
+                    return self.finish(state, host, limit);
+                }
                 Stop::Changed
                     if rechecked != Some(exit.next) && self.recheck(id, exit.next, state) =>
                 {
@@ -372,10 +405,14 @@ impl<F: FrontEnd> Jit<F> {
                 Stop::Fallback | Stop::Changed => {
                     if exit.stop == Stop::Changed {
                         // Not entered there again until its words are found again; this step goes on at once
-                        self.directory.remove(exit.next);
+                        self.directories[self.active_dir].remove(exit.next);
                         self.counts.not_compiled += 1;
                     } else {
                         self.counts.fallbacks += 1;
+                    }
+                    if compiled_ran {
+                        self.front.before_interpret(state);
+                        compiled_ran = false;
                     }
                     match self.step(state, host, limit) {
                         Some(earlier) => limit = earlier,
@@ -395,7 +432,7 @@ impl<F: FrontEnd> Jit<F> {
             return false;
         }
         self.counts.rechecked += 1;
-        self.directory.set(key, id, u32::try_from(entry).unwrap_or(u32::MAX));
+        self.directories[self.active_dir].set(key, id, u32::try_from(entry).unwrap_or(u32::MAX));
         true
     }
 
@@ -416,6 +453,14 @@ impl<F: FrontEnd> Jit<F> {
     where
         F: OnHost<H>,
     {
+        if F::now(state) < limit {
+            let before = F::now(state);
+            if let Some(reached_limit) = self.front.finish_limit(state, host, limit) {
+                self.counts.limit_steps += 1;
+                self.counts.interpreted_cycles += F::now(state).saturating_sub(before);
+                return if reached_limit { RunEnd::Limit } else { RunEnd::Contact };
+            }
+        }
         while F::now(state) < limit {
             self.counts.limit_steps += 1;
             match self.step(state, host, limit) {
@@ -430,7 +475,7 @@ impl<F: FrontEnd> Jit<F> {
     /// compiled. `None`: the interpreter runs it, and the directory says so.
     fn resolve(&mut self, key: u64, state: &mut F::State) -> Result<Option<(UnitId, u32)>, Error> {
         let Some(source) = self.front.source(state, key) else {
-            self.directory.interpret(key);
+            self.directories[self.active_dir].interpret(key);
             return Ok(None);
         };
         // A unit of these words with an entry here, or the keys of those that have other entries: a new piece goes beside them
@@ -445,7 +490,7 @@ impl<F: FrontEnd> Jit<F> {
             merge(&mut known, unit_keys.iter().copied());
         }
         if !self.compile_in_play {
-            self.directory.interpret(key);
+            self.directories[self.active_dir].interpret(key);
             return Ok(None);
         }
         let mut keys = Vec::new();
@@ -456,7 +501,7 @@ impl<F: FrontEnd> Jit<F> {
         };
         merge(&mut keys, entries);
         let Some(entry) = keys.iter().position(|&other| other == key) else {
-            self.directory.interpret(key);
+            self.directories[self.active_dir].interpret(key);
             return Err(Error::FrontEnd(format!("the entries for key {key:#x} do not have it")));
         };
         if !known.is_empty() {
@@ -469,7 +514,7 @@ impl<F: FrontEnd> Jit<F> {
                 Ok(Some(self.enters(key, id, entry)))
             }
             Err(error) => {
-                self.directory.interpret(key);
+                self.directories[self.active_dir].interpret(key);
                 Err(error)
             }
         }
@@ -483,8 +528,12 @@ impl<F: FrontEnd> Jit<F> {
         for id in ids {
             let Some((_, _, keys)) = self.cache.units.get(id.0 as usize) else { continue };
             for (entry, &key) in keys.iter().enumerate() {
-                if self.directory.find(key).is_none() {
-                    self.directory.set(key, id, u32::try_from(entry).unwrap_or(u32::MAX));
+                if self.directories[self.active_dir].find(key).is_none() {
+                    self.directories[self.active_dir].set(
+                        key,
+                        id,
+                        u32::try_from(entry).unwrap_or(u32::MAX),
+                    );
                 }
             }
         }
@@ -493,7 +542,7 @@ impl<F: FrontEnd> Jit<F> {
     /// The key enters this unit's entry from now on, and it is hot.
     fn enters(&mut self, key: u64, id: UnitId, entry: usize) -> (UnitId, u32) {
         let entry = u32::try_from(entry).unwrap_or(u32::MAX);
-        self.directory.set(key, id, entry);
+        self.directories[self.active_dir].set(key, id, entry);
         if let Some(keys) = self.hot.get_mut(id.0 as usize)
             && !keys.contains(&key)
         {
@@ -637,9 +686,17 @@ impl<F: FrontEnd> Jit<F> {
         list
     }
 
-    /// Forgets which unit each key enters, as after a state was loaded. Units stay, and are found again by their words.
+    /// Selects which directory slot is active, growing the table of directories as needed.
+    pub fn select_directory(&mut self, slot: usize) {
+        if slot >= self.directories.len() {
+            self.directories.resize_with(slot + 1, Directory::default);
+        }
+        self.active_dir = slot;
+    }
+
+    /// Forgets which unit each key enters in the active directory, as after a state was loaded. Units stay, and are found again by their words.
     pub fn forget(&mut self) {
-        self.directory.clear();
+        self.directories[self.active_dir].clear();
     }
 
     /// What it did.

@@ -822,6 +822,64 @@ impl Dpc {
         until
     }
 
+    /// Reads all 8 DPC registers and computes each register's `steady_until` time in a single pass,
+    /// avoiding 8 separate `read` + `steady_until` calls when constructing `Rcp::ahead`.
+    #[inline]
+    pub(crate) fn ahead(&self, now: u64) -> ([u32; 8], [u64; 8]) {
+        let fetching = self.fetching();
+        let commands_busy = self.count > 0 || self.done > now;
+        let pipe_busy = self.pipe_since.is_some();
+        let loads_busy = self.loads.until > now;
+        let room = COMMAND_BUFFER - self.count >= COMMAND_BATCH;
+        let status_reg = self.modes
+            | u32::from(pipe_busy) << 3
+            | u32::from(loads_busy) << 4
+            | u32::from(pipe_busy) << 5
+            | u32::from(commands_busy) << 6
+            | u32::from(room) << 7
+            | u32::from(fetching) << 8
+            | u32::from(self.end_pending) << 9
+            | u32::from(self.start_pending) << 10;
+        let running = self.pipe_since.map_or(0, |since| now - since);
+        let values = [
+            self.start,
+            self.end,
+            self.current,
+            status_reg,
+            (now.wrapping_sub(self.clock_from) & 0xFF_FFFF) as u32,
+            self.commands.read(now),
+            ((self.pipe + running) & 0xFF_FFFF) as u32,
+            self.loads.read(now),
+        ];
+
+        let step = self.next.max(now + 1);
+        let fetch = if !fetching || self.frozen() {
+            NEVER
+        } else if room {
+            self.fetch_from.max(self.arrival).max(step)
+        } else {
+            step
+        };
+        let mut status_steady = step;
+        if self.done > now {
+            status_steady = status_steady.min(self.done);
+        }
+        if self.loads.until > now {
+            status_steady = status_steady.min(self.loads.until);
+        }
+        let steady = [
+            NEVER,
+            NEVER,
+            fetch,
+            status_steady,
+            now + 1,
+            if self.commands.until > now { now + 1 } else { step },
+            if pipe_busy { now + 1 } else { step },
+            if loads_busy { now + 1 } else { step },
+        ];
+        (values, steady)
+    }
+
     /// The RDP is drawing or loading.
     pub(crate) fn busy(&self, now: u64) -> bool {
         self.done > now

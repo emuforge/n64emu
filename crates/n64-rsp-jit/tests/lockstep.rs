@@ -518,3 +518,39 @@ fn hot_code_excludes_once_asked_and_interior_keys() {
         "compiled hot loop key should be present: {keys:?}"
     );
 }
+
+#[test]
+fn a_branch_with_a_contact_delay_slot_exits_with_contact_and_matches_the_interpreter() {
+    let (mut plain, mut console) = (Rsp::new(), Console::default());
+    // Loop whose backward branch has a bus-contact delay slot (MTC0 DPC_END), plus a taken/not-taken forward branch
+    // whose delay slot is also a bus-contact instruction.
+    let program = [
+        addiu(2, 2, 1),  // 0x00
+        bne(2, 3, 2),    // 0x04: taken forward to 0x10 until r2 == r3, delay slot is MTC0 DPC_END
+        mtc0(1, 9),      // 0x08: contact delay slot
+        addiu(4, 4, 10), // 0x0c: reached only when r2 == r3
+        addiu(5, 5, 1),  // 0x10
+        bne(5, 6, -6),   // 0x14: backward branch to 0x00 with contact delay slot
+        mtc0(1, 9),      // 0x18: contact delay slot
+        BREAK,           // 0x1c
+    ];
+    load(&mut plain, &mut console, 0, &program);
+    plain.scalar.r[3] = 5;
+    plain.scalar.r[6] = 60;
+    plain.write(0, STATUS, 1, &mut console);
+    for check in [Check::Lockstep, Check::Off] {
+        let (mut fast, mut other) = (plain.clone(), console.clone());
+        let mut ref_rsp = plain.clone();
+        let mut ref_console = console.clone();
+        fast.set_recompiler(Some(recompiler(check)));
+        ref_rsp.run_to(50_000, &mut ref_console);
+        fast.run_to(50_000, &mut other);
+        assert!(ref_rsp == fast, "{check:?}: {:?}", n64_rsp_jit::difference(&ref_rsp, &fast));
+        assert_eq!(ref_console, other, "{check:?}");
+        if check == Check::Off {
+            let report = fast.recompiler_report().unwrap_or_default();
+            assert!(reported(&fast, "contact") >= 60, "{report}");
+            assert_eq!(reported(&fast, "leave"), 0, "{report}");
+        }
+    }
+}

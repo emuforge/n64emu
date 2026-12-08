@@ -135,8 +135,9 @@ fn frames(console: &mut Console, count: usize) {
 
 /// The RDP gets the commands that have started, and does not finish them.
 fn hand_over(console: &mut Console) {
-    let rcp = &mut console.bus.rcp;
-    rcp.memory.read(&mut rcp.devices.bank, 0x0030_0000, &mut [0; 8]);
+    // Hand over directly: reading an unrelated RDRAM address no longer forces a hand-over
+    // when the buffered commands' conservative bounds do not overlap it.
+    console.bus.rcp.memory.hand_over();
 }
 
 #[test]

@@ -519,6 +519,7 @@ impl Channel {
     }
 
     /// Opens the row of an access of at most [`BURST`] bytes in one row, and says how long all of it takes.
+    #[inline(always)]
     fn access(&mut self, address: u32, octbytes: u32, write: bool) -> u64 {
         let mut clocks = if write { WRITE_HIT + AFTER_WRITE } else { READ_HIT + AFTER_READ };
         clocks += octbytes * OCTBYTE;
@@ -540,9 +541,10 @@ impl Channel {
     }
 
     /// One access that nothing comes between. It gives when it is done.
+    #[inline(always)]
     fn single(&mut self, at: u64, address: u32, octbytes: u32, write: bool) -> u64 {
         let mut start = at.max(self.free);
-        if (self.from..self.until).contains(&start) {
+        if start < self.until && start >= self.from {
             let burst = u64::from(BURST / 8 * OCTBYTE / 4 + BURST_GAP);
             start = (self.from + (start - self.from).div_ceil(burst) * burst).min(self.until);
         }
@@ -551,7 +553,15 @@ impl Channel {
     }
 
     /// The VI's bursts up to this time. They come first.
+    #[inline(always)]
     pub(crate) fn picture_to(&mut self, at: u64) {
+        if self.picture_left > 0 && self.picture_at <= at {
+            self.picture_to_slow(at);
+        }
+    }
+
+    #[cold]
+    fn picture_to_slow(&mut self, at: u64) {
         while self.picture_left > 0 && self.picture_at <= at {
             let (when, address) = (self.picture_at, self.picture_address);
             self.single(when, address, BURST / 8, false);
@@ -572,6 +582,7 @@ impl Channel {
     }
 
     /// An access of the processor, or another short one. It gives when it is done.
+    #[inline(always)]
     pub(crate) fn short(&mut self, at: u64, address: u32, bytes: u32, write: bool) -> u64 {
         self.picture_to(at);
         self.single(at, address, octbytes(address, bytes), write)

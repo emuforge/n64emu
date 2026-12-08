@@ -52,6 +52,10 @@ pub struct Front {
     epoch_hash: Option<(u64, u64)>,
     /// Families whose units may currently reside in `n64-jit`'s active directory.
     active: Vec<usize>,
+    /// Dedicated family owning the currently selected per-family directory, if any.
+    dir_family: Option<usize>,
+    /// Set when `find_source` needs a different family than `dir_family`, requesting a switch to the scratch directory.
+    need_scratch: bool,
     /// Reusable lazily decoded instruction table for [`Rsp::code_epoch`].
     decoded: plan::Decoded,
     decoded_epoch: Option<u64>,
@@ -79,8 +83,8 @@ struct Family {
     /// Keys for which this family returned a [`Source`] for compilation (at least two asks, lockstep, or loaded from a hot list).
     compiled: HashSet<u64>,
     /// **Places inside the nodes of its units,** after their first step: a run that starts there (as the run before it ended there) is
-    /// left to the interpreter up to the next node, and never made an entry, as all of them would make the units much larger.
-    inside: HashSet<u64>,
+    /// left to the interpreter up to the next node, unless asked repeatedly (hot `JR`/`JALR` target), so cold interior keys never bloat units.
+    inside: HashMap<u64, u8>,
 }
 
 /// Deterministic 64-bit hash over 512 big-endian 64-bit chunks of IMEM.
@@ -163,6 +167,8 @@ impl Front {
             current: None,
             epoch_hash: None,
             active: Vec::new(),
+            dir_family: None,
+            need_scratch: false,
             decoded: plan::Decoded::default(),
             decoded_epoch: None,
             last_plan: None,
@@ -181,7 +187,7 @@ impl Front {
             read_words,
             asked: HashSet::new(),
             compiled: HashSet::new(),
-            inside: HashSet::new(),
+            inside: HashMap::new(),
         });
         self.by_hash.entry(hash).or_default().push(idx);
         idx
@@ -225,9 +231,10 @@ impl Front {
         })
     }
 
-    /// Checks whether a `code_epoch` change actually invalidated any tracked IMEM words of active families.
-    /// Returns `true` if `n64-jit`'s active directory must be forgotten.
-    fn on_epoch_change(&mut self, rsp: &Rsp) -> bool {
+    /// Checks whether a `code_epoch` change invalidated any tracked IMEM words of active families.
+    /// Returns `None` if the active directory remains valid, `Some(Some(idx))` to switch to family `idx`'s
+    /// dedicated directory, or `Some(None)` to clear and use the scratch directory.
+    fn on_epoch_change(&mut self, rsp: &Rsp) -> Option<Option<usize>> {
         self.decoded_epoch = None;
         self.epoch_hash = None;
         let epoch = rsp.code_epoch();
@@ -251,12 +258,21 @@ impl Front {
                     self.current = None;
                 }
             }
-            false
-        } else {
-            self.active.clear();
-            self.current = None;
-            true
+            return None;
         }
+        self.active.clear();
+        self.current = None;
+        self.dir_family = None;
+        if !self.lockstep {
+            let hash = self.imem_hash(&rsp.imem, epoch);
+            if let Some(idx) = self.find_existing_family(&rsp.imem, hash) {
+                self.current = Some((epoch, idx));
+                self.active.push(idx);
+                self.dir_family = Some(idx);
+                return Some(Some(idx));
+            }
+        }
+        Some(None)
     }
 
     /// A family for each unit of a hot list, with its keys as asked already, so that they are compiled when they come.
@@ -280,7 +296,7 @@ impl Front {
                 read_words,
                 asked: keys.iter().copied().collect(),
                 compiled: keys.iter().copied().collect(),
-                inside: HashSet::new(),
+                inside: HashMap::new(),
             });
             self.by_hash.entry(hash).or_default().push(idx);
         }
@@ -317,7 +333,7 @@ impl Front {
             if family.read_words == 0 {
                 continue;
             }
-            let knows = family.asked.contains(&key) || family.inside.contains(&key);
+            let knows = family.asked.contains(&key) || family.inside.contains_key(&key);
             if let Some((_, best_knows, best_words)) = best
                 && (best_knows && !knows || best_knows == knows && family.read_words <= best_words)
             {
@@ -350,9 +366,16 @@ impl Front {
             }
         };
         if let Some(idx) = family {
-            // Inside a node: also where the key was asked about before the node was made, which made it a place inside.
-            if self.families[idx].inside.contains(&key) && !self.lockstep {
-                return None;
+            // Inside a node: leave to the interpreter unless asked repeatedly (>= 9 times, i.e. >= 8,176 visits: hot JR/JALR target).
+            if !self.lockstep
+                && let Some(hits) = self.families[idx].inside.get_mut(&key)
+            {
+                *hits = hits.saturating_add(1);
+                if *hits < 9 {
+                    return None;
+                }
+                self.families[idx].inside.remove(&key);
+                self.families[idx].asked.insert(key);
             }
             // A key that was asked about: its code is all in the family's words, which IMEM has (`family` compared them all).
             if self.families[idx].asked.contains(&key) {
@@ -367,10 +390,23 @@ impl Front {
         let chosen = match family {
             Some(idx) if same(&self.families[idx].imem, &state.imem, &read) => idx,
             _ => {
+                // Never insert another family's unit into a dedicated per-family directory: bail out to scratch first.
+                if self.dir_family.is_some() {
+                    self.need_scratch = true;
+                    self.dir_family = None;
+                    return None;
+                }
                 if let Some(idx) = self.find_compatible_family(&state.imem, &read, key) {
                     self.current = Some((epoch, idx));
-                    if self.families[idx].inside.contains(&key) && !self.lockstep {
-                        return None;
+                    if !self.lockstep
+                        && let Some(hits) = self.families[idx].inside.get_mut(&key)
+                    {
+                        *hits = hits.saturating_add(1);
+                        if *hits < 9 {
+                            return None;
+                        }
+                        self.families[idx].inside.remove(&key);
+                        self.families[idx].asked.insert(key);
                     }
                     if self.families[idx].asked.contains(&key) {
                         self.families[idx].compiled.insert(key);
@@ -417,8 +453,10 @@ impl Front {
             let family = &mut self.families[idx];
             for node in &plan.nodes {
                 for pair in node.steps.windows(2) {
-                    if let Some(key) = key::encode(pair[1].pc, &pair[0].after) {
-                        family.inside.insert(key);
+                    if let Some(key) = key::encode(pair[1].pc, &pair[0].after)
+                        && !family.compiled.contains(&key)
+                    {
+                        family.inside.entry(key).or_insert(0);
                     }
                 }
             }
@@ -590,9 +628,16 @@ impl FrontEnd for Front {
     }
 
     /// The program counter and pipeline of the key; nothing for [`key::NONE`], where a call left the state as it is ([`calls::ARRIVE`]).
+    /// If compiled code exited into a contact delay slot (`scalar.delay` already set), preserves `scalar.next_pc` and `scalar.delay`.
     fn place(state: &mut Rsp, next: u64) {
         if next != key::NONE {
+            let delay = state.scalar.delay;
+            let target = state.scalar.next_pc;
             key::place(state, next);
+            if delay {
+                state.scalar.next_pc = target;
+                state.scalar.delay = true;
+            }
         }
     }
 
@@ -666,11 +711,26 @@ impl OnHost<()> for Front {
         regions
     }
 
+    fn before_interpret(&mut self, state: &mut Rsp) {
+        state.leave_block();
+    }
+
+    fn finish_limit(&mut self, state: &mut Rsp, (): &mut (), limit: u64) -> Option<bool> {
+        if self.need_scratch || state.dpc_read_pending() {
+            return None;
+        }
+        let mut refuse = Refuse::default();
+        state.run_to_call(limit - 1, &mut refuse);
+        Some(state.clock >= limit && !state.status.halted)
+    }
+
     /// One step, if it calls no console: this front end has none (its host is `()`), so the interpreter's steps that call it are
     /// run by `n64-rsp` itself, after the run ([`OnHost::after_step`] ends it).
     fn interpret(&mut self, state: &mut Rsp, (): &mut ()) {
-        // Compiled code may have run since the interpreter left a block.
-        state.leave_block();
+        if self.need_scratch {
+            self.stuck = true;
+            return;
+        }
         let (clock, pc) = (state.clock, state.scalar.pc);
         // A branch after reads of the RDP's registers: its check for loops that wait asks the console, so `n64-rsp` runs it.
         if state.dpc_read_pending() && !state.scalar.delay {
@@ -902,7 +962,7 @@ impl RspJit {
             text,
             "rsp_jit front_end source_calls {sources} source_ms {:.1} entries_calls {entries} entries_ms {:.1}",
             source_nanos as f64 / 1e6,
-            entries_nanos as f64 / 1e6
+            entries_nanos as f64 / 1e6,
         );
         if let Some(why) = &self.failed {
             let _ = writeln!(text, "rsp_jit FAILED {why}");
@@ -920,26 +980,45 @@ impl Recompiler for RspJit {
         if self.jit.check() == Check::Lockstep {
             rsp.set_exact_waits(true);
         }
-        // IMEM may have changed: forget the active directory only if tracked IMEM words changed.
+        // IMEM may have changed: switch to a matching family's directory or forget the scratch directory.
         if self.epoch != Some(rsp.code_epoch()) {
             let had_epoch = self.epoch.is_some();
             self.epoch = Some(rsp.code_epoch());
-            if self.jit.front.on_epoch_change(rsp) {
+            if let Some(dir) = self.jit.front.on_epoch_change(rsp) {
                 if had_epoch {
                     self.more.code_changes += 1;
                 }
-                self.jit.forget();
+                match dir {
+                    Some(idx) => self.jit.select_directory(idx + 1),
+                    None => {
+                        self.jit.select_directory(0);
+                        self.jit.forget();
+                    }
+                }
             }
         }
         let start = rsp.clock;
-        let end = self.jit.run(rsp, &mut (), limit);
-        match end {
-            RunEnd::Limit | RunEnd::Contact => {}
-            RunEnd::Differs(why) => self.failed = Some(format!("lockstep: {why}")),
-            RunEnd::Failed(error) => self.failed = Some(format!("{error}")),
+        loop {
+            let end = self.jit.run(rsp, &mut (), limit);
+            if self.jit.front.need_scratch {
+                self.jit.front.need_scratch = false;
+                self.jit.front.active.clear();
+                self.jit.front.current = None;
+                self.jit.select_directory(0);
+                self.jit.forget();
+                continue;
+            }
+            match end {
+                RunEnd::Limit | RunEnd::Contact => {}
+                RunEnd::Differs(why) => self.failed = Some(format!("lockstep: {why}")),
+                RunEnd::Failed(error) => self.failed = Some(format!("{error}")),
+            }
+            break;
         }
         let ran = rsp.clock != start;
-        if !ran {
+        if ran {
+            rsp.leave_block();
+        } else {
             self.more.declined += 1;
         }
         ran
@@ -969,12 +1048,12 @@ impl Recompiler for RspJit {
         for (source, keys) in &mut hot.units {
             if let Some(idx) = self.jit.front.family_of_source(source) {
                 let family = &self.jit.front.families[idx];
-                keys.retain(|key| !family.inside.contains(key));
+                keys.retain(|key| !family.inside.contains_key(key));
                 let mut compiled: Vec<u64> = family
                     .compiled
                     .iter()
                     .copied()
-                    .filter(|key| !family.inside.contains(key) && !keys.contains(key))
+                    .filter(|key| !family.inside.contains_key(key) && !keys.contains(key))
                     .collect();
                 compiled.sort_unstable();
                 keys.extend(compiled);

@@ -9,7 +9,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     Block, Function, InstBuilder, MemFlags, SigRef, Signature, Type, Value, types,
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 
 use crate::engine::Error;
 use crate::frame::{Stop, offset};
@@ -28,6 +28,7 @@ pub struct Emit<'a> {
     frame: Value,
     state: Value,
     entries: Vec<Block>,
+    region_vars: Vec<(Variable, Variable)>,
     call_signature: SigRef,
     state_size: usize,
     regions: usize,
@@ -57,6 +58,19 @@ impl<'a> Emit<'a> {
         b.switch_to_block(start);
         let (frame, entry) = (b.block_params(start)[0], b.block_params(start)[1]);
         let state = b.ins().load(pointer, MemFlags::trusted(), frame, offset::STATE);
+        let region_count = regions.min(crate::frame::REGIONS);
+        let mut region_vars = Vec::with_capacity(region_count);
+        for r in 0..region_count {
+            let base_var = b.declare_var(pointer);
+            let mask_var = b.declare_var(types::I64);
+            let at = offset::REGIONS + (r as i32) * offset::REGION_SIZE;
+            let flags = MemFlags::trusted();
+            let base = b.ins().load(pointer, flags, frame, at + offset::REGION_BASE);
+            let mask = b.ins().load(types::I64, flags, frame, at + offset::REGION_MASK);
+            b.def_var(base_var, base);
+            b.def_var(mask_var, mask);
+            region_vars.push((base_var, mask_var));
+        }
         let blocks: Vec<Block> = (0..entries).map(|_| b.create_block()).collect();
         let none = b.create_block();
         let mut switch = Switch::new();
@@ -73,6 +87,7 @@ impl<'a> Emit<'a> {
             frame,
             state,
             entries: blocks,
+            region_vars,
             call_signature,
             state_size,
             regions,
@@ -230,17 +245,15 @@ impl<'a> Emit<'a> {
 
     /// The address of `bytes` at `index` in a region: masked so that it is inside it, and aligned to `bytes`.
     fn region_address(&mut self, region: RegionId, index: Value, bytes: u32) -> Option<Value> {
-        if usize::from(region.0) >= self.regions.min(crate::frame::REGIONS) {
+        let Some(&(base_var, mask_var)) = self.region_vars.get(usize::from(region.0)) else {
             self.fault(format!(
                 "region {} is not one of the front end's {}",
                 region.0, self.regions
             ));
             return None;
-        }
-        let at = offset::REGIONS + i32::from(region.0) * offset::REGION_SIZE;
-        let flags = MemFlags::trusted();
-        let base = self.b.ins().load(self.pointer, flags, self.frame, at + offset::REGION_BASE);
-        let mask = self.b.ins().load(types::I64, flags, self.frame, at + offset::REGION_MASK);
+        };
+        let base = self.b.use_var(base_var);
+        let mask = self.b.use_var(mask_var);
         let index = match self.b.func.dfg.value_type(index) {
             types::I64 => index,
             ty if ty.is_int() && ty.bits() < 64 => self.b.ins().uextend(types::I64, index),
@@ -249,8 +262,12 @@ impl<'a> Emit<'a> {
                 return None;
             }
         };
-        let align = !(i64::from(bytes) - 1);
-        let mask = self.b.ins().band_imm(mask, align);
+        let mask = if bytes == 1 {
+            mask
+        } else {
+            let align = !(i64::from(bytes) - 1);
+            self.b.ins().band_imm(mask, align)
+        };
         let index = self.b.ins().band(index, mask);
         Some(self.b.ins().iadd(base, index))
     }
@@ -297,6 +314,14 @@ impl<'a> Emit<'a> {
         let inst =
             self.b.ins().call_indirect(self.call_signature, trampoline, &[self.frame, slot, a, b]);
         let result = self.b.inst_results(inst)[0];
+        // Reload region pointers and masks in case the call moved any backing buffer.
+        for (r, &(base_var, mask_var)) in self.region_vars.iter().enumerate() {
+            let at = offset::REGIONS + (r as i32) * offset::REGION_SIZE;
+            let base = self.b.ins().load(self.pointer, flags, self.frame, at + offset::REGION_BASE);
+            let mask = self.b.ins().load(types::I64, flags, self.frame, at + offset::REGION_MASK);
+            self.b.def_var(base_var, base);
+            self.b.def_var(mask_var, mask);
+        }
         if let Some(next) = may_stop {
             let contact = self.b.ins().load(types::I32, flags, self.frame, offset::CONTACT);
             let (stop, go_on) = (self.b.create_block(), self.b.create_block());
@@ -375,6 +400,22 @@ impl<'a> Emit<'a> {
     pub fn end_block(&mut self, cycles: u32, next: u64, then: Option<Block>) {
         let next_value = self.b.ins().iconst(types::I64, next.cast_signed());
         self.end_block_to(cycles, next_value, then);
+    }
+
+    /// The same as [`Emit::end_block`] with no in-unit successor, leaving with `stop` when time remains (or [`Stop::Leave`] in lockstep).
+    pub fn end_block_stop(&mut self, cycles: u32, next: u64, stop: Stop) {
+        let flags = MemFlags::trusted();
+        let left = self.left();
+        let left = self.b.ins().iadd_imm(left, -i64::from(cycles));
+        self.b.ins().store(flags, left, self.frame, offset::LEFT);
+        let over = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, left, 0);
+        let (limit, go_on) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(over, limit, &[], go_on, &[]);
+        self.b.switch_to_block(limit);
+        self.exit_at(Stop::Limit, next);
+        self.b.switch_to_block(go_on);
+        let stop = if self.lockstep { Stop::Leave } else { stop };
+        self.exit_at(stop, next);
     }
 
     /// The same, at a key known only when it runs (a jump to an address in a register): `then`, if any, has to start at that key.

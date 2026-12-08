@@ -106,8 +106,20 @@ pub enum Target {
 /// How a node ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
-    /// It goes on at this key without a branch: the node was full, or the next step is the interpreter's.
+    /// It goes on at this key without a branch: the node was full, or a branch with a contact/branch delay slot follows.
     Fall(u64),
+    /// The next step is a bus-contact or halt step (`is_contact`): compiled code leaves with [`n64_jit::Stop::Contact`] directly.
+    Contact(u64),
+    /// Its last step is a branch whose delay slot is a bus-contact or halt step (`is_contact`): compiled code runs the branch, sets
+    /// `scalar.next_pc` / `scalar.delay` when taken, and exits with [`n64_jit::Stop::Contact`] right before the delay slot.
+    BranchContact {
+        /// Where it goes when taken.
+        target: Target,
+        /// Whether it is always taken (J, JAL, JR, JALR).
+        always: bool,
+        /// Address of the contact delay slot.
+        slot_pc: u16,
+    },
     /// Its last two steps are a branch and its delay slot.
     Branch {
         /// Where it goes when taken.
@@ -151,6 +163,7 @@ impl Node {
         let last = self.steps[self.steps.len() - 1];
         match self.end {
             End::Fall(next) => vec![next],
+            End::Contact(_) | End::BranchContact { .. } => Vec::new(),
             End::Branch { target, always } => {
                 let mut next = Vec::new();
                 if let Target::Known(target) = target
@@ -238,7 +251,7 @@ fn node_with(at: u64, mut fetch: impl FnMut(u16) -> Instruction) -> Option<Node>
         let here = key::encode(pc, &before)?;
         reads(&mut read, pc, &before, &step.first);
         if step_is_contact(&step.first, step.second.as_ref()) {
-            end = Some(End::Fall(here));
+            end = Some(End::Contact(here));
             break;
         }
         if let Some((branch, branch_pc)) = step.branch() {
@@ -247,11 +260,14 @@ fn node_with(at: u64, mut fetch: impl FnMut(u16) -> Instruction) -> Option<Node>
             let slot_before = slot_pipeline;
             let slot = plan_step_with(slot_pc, &mut slot_pipeline, &mut fetch);
             reads(&mut read, slot_pc, &slot_before, &slot.first);
-            if slot.second.is_some()
-                || slot.first.has(BRANCH)
-                || step_is_contact(&slot.first, slot.second.as_ref())
-            {
+            if slot.second.is_some() || slot.first.has(BRANCH) {
                 end = Some(End::Fall(here));
+                break;
+            }
+            if step_is_contact(&slot.first, slot.second.as_ref()) {
+                steps.push(step);
+                let (target, always) = target(&branch, branch_pc);
+                end = Some(End::BranchContact { target, always, slot_pc });
                 break;
             }
             steps.push(step);
@@ -292,6 +308,11 @@ pub struct Plan {
     pub by_key: HashMap<u64, usize>,
     /// The keys whose first step is the interpreter's, that were found.
     pub interpreter: HashSet<u64>,
+    /// The keys in `interpreter` whose first step is a bus-contact or halt step (`step_is_contact`),
+    /// where compiled code can exit directly with [`n64_jit::Stop::Contact`].
+    pub contacts: HashSet<u64>,
+    /// IMEM word bitmask of instructions where [`is_contact`] is true, populated when the plan has a register jump (`JR`/`JALR`).
+    pub imem_contacts: [u64; 16],
 }
 
 impl Plan {
@@ -354,6 +375,21 @@ pub fn beside_decoded(
             }
             None => {
                 plan.interpreter.insert(key);
+                let (pc, mut pipeline) = key::decode(key);
+                if pc & 3 == 0 {
+                    let planned = plan_step_with(pc, &mut pipeline, |at| decoded.fetch(imem, at));
+                    if step_is_contact(&planned.first, planned.second.as_ref()) {
+                        plan.contacts.insert(key);
+                    }
+                }
+            }
+        }
+    }
+    if plan.nodes.iter().any(|n| matches!(n.end, End::Branch { target: Target::Register, .. })) {
+        for w in 0..1024usize {
+            let inst = decoded.fetch(imem, (w * 4) as u16);
+            if is_contact(&inst) {
+                plan.imem_contacts[w >> 6] |= 1u64 << (w & 63);
             }
         }
     }
@@ -389,7 +425,7 @@ fn trace_node_read(
         let here = key::encode(pc, &before)?;
         mark(pc, &before, &planned.first);
         if step_is_contact(&planned.first, planned.second.as_ref()) {
-            end = Some(End::Fall(here));
+            end = Some(End::Contact(here));
             break;
         }
         let next_pc = (pc + if planned.second.is_some() { 8 } else { 4 }) & 0xfff;
@@ -407,11 +443,14 @@ fn trace_node_read(
             let slot_before = slot_pipeline;
             let slot = plan_step_with(slot_pc, &mut slot_pipeline, &mut fetch);
             mark(slot_pc, &slot_before, &slot.first);
-            if slot.second.is_some()
-                || slot.first.has(BRANCH)
-                || step_is_contact(&slot.first, slot.second.as_ref())
-            {
+            if slot.second.is_some() || slot.first.has(BRANCH) {
                 end = Some(End::Fall(here));
+                break;
+            }
+            if step_is_contact(&slot.first, slot.second.as_ref()) {
+                steps += 1;
+                let (target, always) = target(&branch, branch_pc);
+                end = Some(End::BranchContact { target, always, slot_pc });
                 break;
             }
             steps += 2;
@@ -435,6 +474,7 @@ fn trace_node_read(
     }
     let succ = match end {
         End::Fall(next) => [Some(next), None],
+        End::Contact(_) | End::BranchContact { .. } => [None, None],
         End::Branch { target, always } => {
             let mut out = [None; 2];
             let mut n = 0;

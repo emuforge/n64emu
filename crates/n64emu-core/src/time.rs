@@ -148,6 +148,11 @@ impl Events {
         self.times[1..].iter().copied().fold(NEVER, u64::min)
     }
 
+    /// When the first event after RSP and RDP is.
+    pub(crate) fn after_rdp(&self) -> u64 {
+        self.times[2..].iter().copied().fold(NEVER, u64::min)
+    }
+
     /// The first event.
     pub(crate) fn first(&self) -> Event {
         let place = self.times.iter().position(|&time| time == self.next);

@@ -67,6 +67,7 @@ pub(crate) fn slots<F: OnHost<H>, H: ?Sized>() -> Box<[Slot]> {
 }
 
 /// Whether a table is the one for a host of type `H`, entry by entry. Then it can be used for it, whatever host it was made for.
+#[inline]
 pub(crate) fn are_slots<F: OnHost<H>, H: ?Sized>(slots: &[Slot]) -> bool {
     slots.len() == F::CALL_COUNT
         && slots.iter().enumerate().all(|(number, have)| *have == slot::<F, H>(F::call(number)))

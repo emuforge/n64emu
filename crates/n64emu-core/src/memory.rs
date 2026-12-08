@@ -39,8 +39,284 @@ impl Stateful for Bank {
     }
 }
 
+#[inline(always)]
+fn page_mask(range: &Range<u32>) -> u64 {
+    if range.start >= range.end {
+        return 0;
+    }
+    let lo = (range.start >> 17).min(63);
+    let hi = ((range.end - 1) >> 17).min(63);
+    (!0u64 << lo) & (!0u64 >> (63 - hi))
+}
+
+#[inline]
+fn list_page_mask(all: &[Range<u32>]) -> u64 {
+    let mut mask = 0u64;
+    for range in all {
+        mask |= page_mask(range);
+    }
+    mask
+}
+
+#[inline]
 fn overlaps(all: &[Range<u32>], range: &Range<u32>) -> bool {
     all.iter().any(|other| other.start < range.end && range.start < other.end)
+}
+
+#[inline]
+fn push_range<const N: usize>(
+    list: &mut [Range<u32>; N],
+    len: &mut usize,
+    add: Range<u32>,
+) -> bool {
+    if add.start >= add.end {
+        return true;
+    }
+    for slot in &mut list[..*len] {
+        if add.start <= slot.end && slot.start <= add.end {
+            slot.start = slot.start.min(add.start);
+            slot.end = slot.end.max(add.end);
+            return true;
+        }
+    }
+    if *len < N {
+        list[*len] = add;
+        *len += 1;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn any_overlaps(list: &[Range<u32>], range: &Range<u32>) -> bool {
+    list.iter().any(|other| other.start < range.end && range.start < other.end)
+}
+
+#[inline]
+const fn pixels_to_bytes_ceil(pixels: u32, size: u8) -> u32 {
+    match size & 3 {
+        0 => pixels.div_ceil(2),
+        1 => pixels,
+        2 => pixels.saturating_mul(2),
+        _ => pixels.saturating_mul(4),
+    }
+}
+
+#[inline]
+const fn pixels_to_bytes_floor(pixels: u32, size: u8) -> u32 {
+    match size & 3 {
+        0 => pixels >> 1,
+        1 => pixels,
+        2 => pixels.saturating_mul(2),
+        _ => pixels.saturating_mul(4),
+    }
+}
+
+/// Conservative shadow of RDP image registers used only to defer `Memory::hand_over` when buffered
+/// commands cannot possibly overlap an RDRAM access. Reset to unknown on power-on and state load.
+#[derive(Clone, Debug)]
+struct StartedBounds {
+    color: Option<(u32, u32, u8)>,
+    depth: Option<u32>,
+    texture: Option<(u32, u32, u8)>,
+    scissor_bottom: Option<u32>,
+    tile_sizes: [u8; 8],
+    writes: [Range<u32>; 4],
+    writes_len: usize,
+    reads: [Range<u32>; 16],
+    reads_len: usize,
+    write_mask: u64,
+    read_mask: u64,
+    unknown_write: bool,
+    unknown_read: bool,
+}
+
+impl Default for StartedBounds {
+    fn default() -> Self {
+        Self {
+            color: None,
+            depth: None,
+            texture: None,
+            scissor_bottom: None,
+            tile_sizes: [3; 8],
+            writes: std::array::from_fn(|_| 0..0),
+            writes_len: 0,
+            reads: std::array::from_fn(|_| 0..0),
+            reads_len: 0,
+            write_mask: 0,
+            read_mask: 0,
+            unknown_write: false,
+            unknown_read: false,
+        }
+    }
+}
+
+impl StartedBounds {
+    fn clear_batch(&mut self) {
+        self.writes_len = 0;
+        self.reads_len = 0;
+        self.write_mask = 0;
+        self.read_mask = 0;
+        self.unknown_write = false;
+        self.unknown_read = false;
+    }
+
+    #[inline]
+    fn add_write(&mut self, range: Range<u32>) {
+        self.write_mask |= page_mask(&range);
+        if !push_range(&mut self.writes, &mut self.writes_len, range) {
+            self.unknown_write = true;
+            self.write_mask = u64::MAX;
+        }
+    }
+
+    #[inline]
+    fn add_read(&mut self, range: Range<u32>) {
+        self.read_mask |= page_mask(&range);
+        if !push_range(&mut self.reads, &mut self.reads_len, range) {
+            self.unknown_read = true;
+            self.read_mask = u64::MAX;
+        }
+    }
+
+    #[inline]
+    fn mark_unknown_write(&mut self) {
+        self.unknown_write = true;
+        self.write_mask = u64::MAX;
+    }
+
+    #[inline]
+    fn mark_unknown_read(&mut self) {
+        self.unknown_read = true;
+        self.read_mask = u64::MAX;
+    }
+
+    fn note(&mut self, first: u64, mem_size: u32) {
+        let op = ((first >> 56) & 0x3F) as u8;
+        match op {
+            0x2D => {
+                // SetScissor: yl is 10.2 fixed point in bits 0..12
+                self.scissor_bottom = Some(((first & 0xFFF) as u32 >> 2) + 2);
+            }
+            0x35 => {
+                // SetTile: size in bits 51..53, tile index in bits 24..27
+                let tile = ((first >> 24) & 7) as usize;
+                let size = ((first >> 51) & 3) as u8;
+                self.tile_sizes[tile] = size;
+            }
+            0x3D => {
+                // SetTextureImage
+                let size = ((first >> 51) & 3) as u8;
+                let width = (((first >> 32) & 0x3FF) as u32) + 1;
+                let base = (first & 0xFF_FFFF) as u32;
+                self.texture = Some((base, width, size));
+            }
+            0x3E => {
+                // SetZImage
+                self.depth = Some((first & 0xFF_FFFF) as u32);
+            }
+            0x3F => {
+                // SetColorImage
+                let size = ((first >> 51) & 3) as u8;
+                let width = (((first >> 32) & 0x3FF) as u32) + 1;
+                let base = (first & 0xFF_FFFF) as u32;
+                self.color = Some((base, width, size));
+            }
+            0x08..=0x0F | 0x24 | 0x25 | 0x36 => {
+                // Drawing commands can write (and read for blending/Z) color and depth images.
+                let lines = self.scissor_bottom.unwrap_or(1025);
+                if let Some((base, width, size)) = self.color {
+                    let bytes = pixels_to_bytes_ceil(width, size)
+                        .saturating_mul(lines)
+                        .saturating_add(pixels_to_bytes_ceil(1024, size));
+                    let end = base.saturating_add(bytes);
+                    if end <= mem_size {
+                        self.add_write(base..end);
+                        self.add_read(base..end);
+                    } else {
+                        self.mark_unknown_write();
+                        self.mark_unknown_read();
+                    }
+                } else {
+                    self.mark_unknown_write();
+                    self.mark_unknown_read();
+                }
+                if op != 0x36 {
+                    if let (Some(dbase), Some((_, width, _))) = (self.depth, self.color) {
+                        let bytes =
+                            width.saturating_mul(2).saturating_mul(lines).saturating_add(2048);
+                        let end = dbase.saturating_add(bytes);
+                        if end <= mem_size {
+                            self.add_write(dbase..end);
+                            self.add_read(dbase..end);
+                        } else {
+                            self.mark_unknown_write();
+                            self.mark_unknown_read();
+                        }
+                    } else {
+                        self.mark_unknown_write();
+                        self.mark_unknown_read();
+                    }
+                }
+            }
+            0x30 | 0x33 | 0x34 => {
+                // Texture load commands read RDRAM from the texture image.
+                if let Some((base, width, tex_size)) = self.texture {
+                    let tile = ((first >> 24) & 7) as usize;
+                    let size = if op == 0x30 {
+                        tex_size.max(2)
+                    } else {
+                        tex_size.max(self.tile_sizes[tile])
+                    };
+                    let (start, end) = match op {
+                        0x33 => {
+                            let uls = ((first >> 44) & 0xFFF) as u32;
+                            let ult = ((first >> 32) & 0xFFF) as u32;
+                            let lrs = ((first >> 12) & 0xFFF) as u32;
+                            let start_px = ult.saturating_mul(width).saturating_add(uls);
+                            let end_px = ult.saturating_mul(width).saturating_add(lrs.max(uls) + 1);
+                            (
+                                base.saturating_add(pixels_to_bytes_floor(start_px, tex_size)) & !7,
+                                base.saturating_add(pixels_to_bytes_ceil(end_px, size))
+                                    .saturating_add(16),
+                            )
+                        }
+                        _ => {
+                            let uls = ((first >> 44) & 0xFFF) as u32 >> 2;
+                            let ult = ((first >> 32) & 0xFFF) as u32 >> 2;
+                            let lrs = ((first >> 12) & 0xFFF) as u32 >> 2;
+                            let lrt = (first & 0xFFF) as u32 >> 2;
+                            let start_px = ult.saturating_mul(width).saturating_add(uls);
+                            let end_px = (lrt.max(ult) + 1)
+                                .saturating_mul(width)
+                                .saturating_add(lrs.max(uls) + 2);
+                            (
+                                base.saturating_add(pixels_to_bytes_floor(start_px, tex_size)) & !7,
+                                base.saturating_add(pixels_to_bytes_ceil(end_px, size))
+                                    .saturating_add(16),
+                            )
+                        }
+                    };
+                    if start <= end && end <= mem_size {
+                        self.add_read(start..end);
+                    } else {
+                        self.mark_unknown_read();
+                    }
+                } else {
+                    self.mark_unknown_read();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn may_touch(&self, range: &Range<u32>, write: bool) -> bool {
+        self.unknown_write
+            || any_overlaps(&self.writes[..self.writes_len], range)
+            || (write && (self.unknown_read || any_overlaps(&self.reads[..self.reads_len], range)))
+    }
 }
 
 /// **For developers:** who uses the memory, for counting why the RDP had to finish. It changes nothing else.
@@ -112,6 +388,11 @@ pub(crate) struct Memory<R> {
     size: u32,
     /// Whole commands that have started, and that the RDP does not have yet.
     started: Vec<u64>,
+    /// Conservative bounds of what `started` may read or write in RDRAM.
+    bounds: StartedBounds,
+    /// Conservative 128 KiB-chunk bitmasks for `rdp.pending_writes()` and `rdp.unsent()`.
+    pending_write_mask: u64,
+    unsent_mask: u64,
     /// The RDP has nothing that is not finished.
     quiet: bool,
     /// Why the RDP cannot go on. Then the memory is not what it would have left.
@@ -134,6 +415,9 @@ impl<R: Rdp> Memory<R> {
             rdp,
             size,
             started,
+            bounds: StartedBounds::default(),
+            pending_write_mask: 0,
+            unsent_mask: 0,
             quiet: true,
             error: None,
             ninth_bits: crate::timing::NINTH_BITS,
@@ -160,12 +444,29 @@ impl<R: Rdp> Memory<R> {
     /// All of it was replaced by a state, so that the RDP can go on if it took its part. What was wrong before no longer matters.
     pub(crate) fn replaced(&mut self, result: Result<(), String>) {
         self.started.clear();
+        self.bounds = StartedBounds::default();
+        self.pending_write_mask = 0;
+        self.unsent_mask = 0;
         self.quiet = true;
         self.error = result.err();
     }
 
+    #[inline]
+    fn refresh_rdp_masks(&mut self) {
+        if self.quiet {
+            self.pending_write_mask = 0;
+            self.unsent_mask = 0;
+        } else {
+            self.pending_write_mask = list_page_mask(self.rdp.pending_writes());
+            self.unsent_mask = list_page_mask(self.rdp.unsent());
+        }
+    }
+
     /// A command has started.
     pub(crate) fn start(&mut self, words: &[u64]) {
+        if let Some(&first) = words.first() {
+            self.bounds.note(first, self.size);
+        }
         self.started.extend_from_slice(words);
         if self.started.len() >= KEPT {
             self.hand_over();
@@ -187,8 +488,10 @@ impl<R: Rdp> Memory<R> {
             let ranges = self.rdp.pending().len() as u64;
             self.counts.pending_ranges += ranges;
             self.counts.most_pending_ranges = self.counts.most_pending_ranges.max(ranges);
+            self.refresh_rdp_masks();
         }
         self.started.clear();
+        self.bounds.clear_batch();
     }
 
     /// Everything that has started is done.
@@ -208,14 +511,36 @@ impl<R: Rdp> Memory<R> {
             }
             let waited = self.rdp.waited_nanos().saturating_sub(before);
             self.counts.finish_nanos[self.user as usize][why] += waited;
+            self.refresh_rdp_masks();
         }
     }
 
     /// Comes before this part is read, or written. **What the RDP could write** has to be finished first. **A write where commands only
     /// read** needs only that the GPU gets those commands that it does not have yet, with the bytes as they are before the write
     /// ([`Rdp::send`]): it does not wait for the GPU, and gives the same bytes.
+    #[inline(always)]
     fn prepare(&mut self, range: &Range<u32>, write: bool) {
-        self.hand_over();
+        let bits = page_mask(range);
+        let started_mask = if write {
+            self.bounds.write_mask | self.bounds.read_mask
+        } else {
+            self.bounds.write_mask
+        };
+        if bits & started_mask != 0 && self.bounds.may_touch(range, write) {
+            self.hand_over();
+        }
+        let rdp_mask = if write {
+            self.pending_write_mask | self.unsent_mask
+        } else {
+            self.pending_write_mask
+        };
+        if bits & rdp_mask != 0 {
+            self.prepare_slow(range, write);
+        }
+    }
+
+    #[cold]
+    fn prepare_slow(&mut self, range: &Range<u32>, write: bool) {
         if !self.quiet {
             if overlaps(self.rdp.pending_writes(), range) {
                 self.finish_for(usize::from(write));
@@ -224,6 +549,7 @@ impl<R: Rdp> Memory<R> {
                 if let Err(why) = self.rdp.send() {
                     self.fail(why);
                 }
+                self.refresh_rdp_masks();
             }
         }
     }
@@ -269,7 +595,24 @@ impl<R: Rdp> Memory<R> {
 
     /// Reads. **Where no chip answers, it reads zeros.** n64brew's RDRAM Interface page also shows some other values there
     /// on a console. How they come about is not known, so they are not here.
+    #[inline]
     pub(crate) fn read(&mut self, bank: &mut Bank, address: u32, data: &mut [u8]) {
+        if bank.chips.straight()
+            && let Some(range) = self.range(address, data.len())
+        {
+            self.prepare(&range, false);
+            let span = range.start as usize..range.end as usize;
+            match self.rdp.bytes().get(span) {
+                Some(bytes) => data.copy_from_slice(bytes),
+                None => data.fill(0),
+            }
+            return;
+        }
+        self.read_slow(bank, address, data);
+    }
+
+    #[cold]
+    fn read_slow(&mut self, bank: &mut Bank, address: u32, data: &mut [u8]) {
         self.pieces(bank, address, data.len(), |memory, found, part| {
             let data = &mut data[part];
             match found {
@@ -286,8 +629,119 @@ impl<R: Rdp> Memory<R> {
         });
     }
 
+    /// Reads 4 big-endian 32-bit words (data cache line) directly into `line`.
+    #[inline(always)]
+    pub(crate) fn read_4_words(&mut self, bank: &mut Bank, address: u32, line: &mut [u32; 4]) {
+        if bank.chips.straight()
+            && let Some(range) = self.range(address, 16)
+        {
+            self.prepare(&range, false);
+            let start = range.start as usize;
+            if let Some(bytes) = self.rdp.bytes().get(start..start + 16) {
+                let chunks = bytes.as_chunks::<4>().0;
+                line[0] = u32::from_be_bytes(chunks[0]);
+                line[1] = u32::from_be_bytes(chunks[1]);
+                line[2] = u32::from_be_bytes(chunks[2]);
+                line[3] = u32::from_be_bytes(chunks[3]);
+            } else {
+                *line = [0; 4];
+            }
+            return;
+        }
+        let mut data = [0u8; 16];
+        self.read_slow(bank, address, &mut data);
+        let chunks = data.as_chunks::<4>().0;
+        line[0] = u32::from_be_bytes(chunks[0]);
+        line[1] = u32::from_be_bytes(chunks[1]);
+        line[2] = u32::from_be_bytes(chunks[2]);
+        line[3] = u32::from_be_bytes(chunks[3]);
+    }
+
+    /// Reads 8 big-endian 32-bit words (instruction cache line) directly into `line`.
+    #[inline(always)]
+    pub(crate) fn read_8_words(&mut self, bank: &mut Bank, address: u32, line: &mut [u32; 8]) {
+        if bank.chips.straight()
+            && let Some(range) = self.range(address, 32)
+        {
+            self.prepare(&range, false);
+            let start = range.start as usize;
+            if let Some(bytes) = self.rdp.bytes().get(start..start + 32) {
+                let chunks = bytes.as_chunks::<4>().0;
+                line[0] = u32::from_be_bytes(chunks[0]);
+                line[1] = u32::from_be_bytes(chunks[1]);
+                line[2] = u32::from_be_bytes(chunks[2]);
+                line[3] = u32::from_be_bytes(chunks[3]);
+                line[4] = u32::from_be_bytes(chunks[4]);
+                line[5] = u32::from_be_bytes(chunks[5]);
+                line[6] = u32::from_be_bytes(chunks[6]);
+                line[7] = u32::from_be_bytes(chunks[7]);
+            } else {
+                *line = [0; 8];
+            }
+            return;
+        }
+        let mut data = [0u8; 32];
+        self.read_slow(bank, address, &mut data);
+        let chunks = data.as_chunks::<4>().0;
+        for i in 0..8 {
+            line[i] = u32::from_be_bytes(chunks[i]);
+        }
+    }
+
+    /// Reads big-endian 32-bit words directly into `line`, avoiding an intermediate byte copy on straight RDRAM.
+    #[inline]
+    pub(crate) fn read_words(&mut self, bank: &mut Bank, address: u32, line: &mut [u32]) {
+        if let Ok(line4) = <&mut [u32; 4]>::try_from(&mut *line) {
+            return self.read_4_words(bank, address, line4);
+        }
+        if let Ok(line8) = <&mut [u32; 8]>::try_from(&mut *line) {
+            return self.read_8_words(bank, address, line8);
+        }
+        let len = line.len() * 4;
+        if bank.chips.straight()
+            && let Some(range) = self.range(address, len)
+        {
+            self.prepare(&range, false);
+            let span = range.start as usize..range.end as usize;
+            if let Some(bytes) = self.rdp.bytes().get(span) {
+                for (word, chunk) in line.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                    *word = u32::from_be_bytes(*chunk);
+                }
+            } else {
+                line.fill(0);
+            }
+            return;
+        }
+        let mut data = [0u8; 32];
+        let data = &mut data[..len.min(32)];
+        self.read_slow(bank, address, data);
+        for (word, chunk) in line.iter_mut().zip(data.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*chunk);
+        }
+    }
+
     /// Writes, and the ninth bits as [`crate::timing::NINTH_BITS`] says. Where no chip answers, it is lost.
+    #[inline]
     pub(crate) fn write(&mut self, bank: &mut Bank, address: u32, data: &[u8]) {
+        if bank.chips.straight()
+            && let Some(range) = self.range(address, data.len())
+        {
+            self.prepare(&range, true);
+            let first = range.start;
+            self.counts.writes += 1;
+            self.counts.bytes += u64::from(range.end - range.start);
+            let bytes = self.rdp.write(range);
+            if bytes.len() == data.len() {
+                bytes.copy_from_slice(data);
+                self.write_ninth(first, data);
+            }
+            return;
+        }
+        self.write_slow(bank, address, data);
+    }
+
+    #[cold]
+    fn write_slow(&mut self, bank: &mut Bank, address: u32, data: &[u8]) {
         self.pieces(bank, address, data.len(), |memory, found, part| {
             if let Some((range, _)) = found {
                 memory.prepare(&range, true);
