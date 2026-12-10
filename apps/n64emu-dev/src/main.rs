@@ -1247,7 +1247,7 @@ impl FrameTimes {
             over_33
         );
         let mut slowest: Vec<&FrameSample> = self.samples.iter().collect();
-        slowest.sort_by(|a, b| b.total_ns.cmp(&a.total_ns));
+        slowest.sort_by_key(|a| std::cmp::Reverse(a.total_ns));
         for s in slowest.into_iter().take(12) {
             println!(
                 "slow_frame {} total_ms {:.2} run_ms {:.2} pic_ms {:.2} rdp_record_ms {:.2} rdp_submit_ms {:.2} rdp_wait_ms {:.2} rdp_pic_ms {:.2}",

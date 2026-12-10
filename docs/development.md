@@ -98,9 +98,9 @@ the core's own test programs, and `-` reads the game from standard input. The op
 | `--no-rsp-jit`, `--rsp-jit-lockstep` | the RSP's interpreter alone, or each block of its recompiler compared with the interpreter. Only the speed may differ |
 | `--exact-waits`, `--each-rsp-step`, `--no-lead` | the exact way, without passing the processor's waits, without the RSP's lead, or with a stop at each of the RSP's steps. Only the speed may differ, and a check compares them |
 | `--quantum N` | **inexact:** longer pieces for the RSP, to measure what they could give |
-| `--calls`, `--rsp-counts`, `--rsp-spins`, `--rdp-waits`, `--gpu-times` | counters for speed work ([the scheduler](hw/scheduler.md)). They change nothing that comes out |
+| `--calls`, `--rsp-counts`, `--rsp-spins`, `--rdp-waits`, `--gpu-times`, `--frame-times` | counters and per-frame timings for speed work ([the scheduler](hw/scheduler.md)). They change nothing that comes out |
 | `--hot PATH`, `--shader-list PATH`, `--pace HZ`, `--pictures`, `--pictures-late` | running as the app does: hot code and shaders compiled ahead, the app's frame rate, and its pictures |
-| `--scale 1\|2\|4`, `--scaled-pictures`, `--screenshot-scaled FRAME:PATH` | the render scale |
+| `--scale 1\|2\|4`, `--scaled-pictures`, `--screenshot-scaled FRAME:PATH` | the render scale (`--scaled-pictures` also follows `--pictures-late`) |
 | `--trace FROM-TO` | hashes of each part's calls, to find where two runs part |
 | `--registers`, `--accesses N`, `--exceptions`, `--chips`, `--unknown-*`, and the options for RDRAM's guesses | finding what a boot code needs, by addresses, times and hashes only |
 | `--compare`, `--compare-frames`, `--own-start-wait`, `--own-start-try` | [comparing two starts](#comparing-two-starts) |

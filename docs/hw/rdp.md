@@ -7,8 +7,8 @@ their depth into RDRAM. The VI (Video Interface) reads a finished image from RDR
 (MIT), with thanks, which this page calls the base. [Its credits](../../crates/n64-rdp/ATTRIBUTION.md) name the commit, what was ported and how
 its author says that it was made. The rest of n64emu is written from scratch. The noise, the Vulkan code and the way that memory is shared are n64emu's own.
 
-**What works now:** drawing and loads, saving them in a state, and the VI's picture, on llvmpipe and on an Arc A750. As extras: a picture at two or
-four times the size, and pictures that a front end reads straight from the GPU's memory.
+**What works now:** drawing and loads, saving them in a state, and the VI's picture, on llvmpipe, on an Arc A750, and on Apple silicon (M2,
+through MoltenVK). As extras: a picture at two or four times the size, and pictures that a front end reads straight from the GPU's memory.
 
 ## How a list is drawn
 
@@ -93,14 +93,19 @@ the divot filter takes out single pixels that stand out, and at last it is scale
 
 ## The same bytes each time
 
-- Nothing depends on how long the GPU takes or when a shader was compiled. **Each shader is compiled before it is used,** and nothing else is drawn in
-  its place. The first use of a new combination of modes can make the game wait for that.
-- **Shaders are compiled ahead, on threads of their own,** so that the game seldom waits: those that every game uses as soon as an RDP is made, and
-  the new ones of one batch side by side. A front end can keep the list of what a game used (`Rdp::shader_list`) and give it back the next time
-  (`Rdp::compile_ahead`); `n64emu-dev --shader-list PATH` does that. A batch that needs a shader that is not ready waits for it, so this changes when the
-  work is done and never what it gives. Measured on 2026-12-02 with an empty shader cache, Ocarina of Time (USA), 1,200 frames: without a list the game
-  waited 20 times longer than 0.5 ms, 829 ms in all and 122 ms at most, on an Arc A750 (337 ms on llvmpipe); with a list, never. With a full shader
-  cache, a shader takes about 0.2 ms on the Arc and 5 to 20 ms on llvmpipe.
+- Nothing depends on how long the GPU takes or when a shader was compiled. **When a specialized rasterizer shader is not ready yet, a precompiled
+  general rasterizer runs in its place** while background threads compile the specialized one, using cached `VkShaderModule`s and a priority queue
+  that puts active scaled and 1x shaders ahead of speculative startup variants. The general shader reads the same state and tile buffers dynamically
+  and gives the same bytes and pictures at 1x, 2x and 4x (checked by a GPU test on Apple M2, and across 3,000 frames of five games).
+- **Shaders are compiled ahead, on threads of their own,** so that specialized shaders are ready early and fixed passes do not stall: essential
+  shaders as soon as an RDP is made (and when the render scale changes), then any saved list for the game, and less common VI variants last. A front
+  end can keep the list of what a game used (`Rdp::shader_list`) and give it back the next time (`Rdp::compile_ahead`); `n64emu-dev --shader-list
+  PATH` does that. Measured on 2026-12-02 with an empty shader cache, Ocarina of Time (USA), 1,200 frames, before the general rasterizer: without a
+  list the game waited 20 times longer than 0.5 ms, 829 ms in all and 122 ms at most, on an Arc A750 (337 ms on llvmpipe); with a list, never.
+  Measured on 2026-12-09 on Apple M2 (MoltenVK), Ocarina of Time (USA), 900 frames at 2x without a saved list (`n64emu-dev --scale 2 --scaled-pictures
+  --pictures-late --frame-times`): before, `rdp_host record` took 1,805.8 ms with a 641.8 ms compile pause (worst frame 646.4 ms, 10 frames over
+  33.3 ms); with the general rasterizer and cached shader modules, `rdp_host record` took 38.4 ms (worst `rdp_record_ms` 0.10 ms, 0 frames over
+  33.3 ms).
 - Every variable in the shaders has a value before it is used. [Tests](../../crates/n64-rdp/tests/shaders.rs) look for that in the sources and in what was
   compiled, and say what they do not see.
 - Lines in a load are worked out with whole numbers, and not with floating point.
@@ -150,14 +155,21 @@ compares all of them, and the hashes of Super Mario 64 (900 frames, memory, soun
 
 - The shaders are the base's, which kept its upscaling: lines, squares and pixels are worked out at the larger size, and each pixel of RDRAM has
   a slice for each of its samples. Textures are read from TMEM as always, so they stay as sharp as the game made them.
-- **The upscaled copy takes the exact RDRAM where that changed some other way** (n64emu's own shader, `upscale_sync.comp`): before each batch and each
-  picture, every slice takes the exact bytes where they are not what it last took, and after a batch is drawn exactly, it notes the exact result, so
-  that only the upscaled drawing is kept there. So what the processor wrote, and a batch whose color and depth overlap (which is not drawn
-  upscaled), show at the exact size.
+- **The upscaled copy takes the exact RDRAM where that changed some other way** (n64emu's own shader, `upscale_sync.comp`): dirty pages written by
+  the console and the target rows of each batch are tracked so only touched ranges are synced before each batch and picture, and after a batch is
+  drawn exactly it notes the exact result for its rows, so that only the upscaled drawing is kept there. What the processor wrote, and a batch whose
+  color and depth overlap (which is not drawn upscaled), show at the exact size.
+- **On unified-memory GPUs** (where device-local memory is also host-visible, coherent and cached, such as Apple silicon), batch inputs and the
+  VI's final scaled output stay in unified memory directly, avoiding extra buffer-to-buffer copies.
 - The picture goes through the VI's passes at the larger size. The fetch bug is not emulated there, as in the base.
 - **Cost, measured on 2026-12-02 on the Arc A750, Super Mario 64 (USA), 900 frames:** 12.9 s at 1, 12.8 s at 2 and 13.5 s at 4 without pictures;
   with an upscaled picture after each frame, 15.1 s, 15.0 s and 16.8 s. A picture at 4 is 2,560 by 960 dots (9.8 MB), which `picture_scaled` copies
   from the GPU to the processor each frame. Shared pictures (below) are not copied.
+- **Measured on 2026-12-09 on Apple M2 (MoltenVK),** 900 frames each with warm `.hot` and `.shaders` files (`n64emu-dev --pictures-late --gpu-times
+  --frame-times`): at 1x with late pictures, total GPU time dropped from 1,259 to 1,133 ms on Super Mario 64 (-10.1%), 1,405 to 1,308 ms on
+  Banjo-Kazooie (-6.9%), and 1,635 to 1,528 ms on GoldenEye 007 (-6.5%), with VI pass time down 22–30% and 0 frames over 16.67 ms (max 7.2–10.1 ms).
+  At 2x with late scaled pictures, all three ran with 0 frames over 16.67 ms (max 10.14–12.45 ms, p50 3.71–4.21 ms); at 4x on Super Mario 64 (600
+  frames), 0 frames exceeded 16.67 ms (max 15.22 ms, p50 3.48 ms).
 
 ## Pictures shared with the front end, without a copy
 
