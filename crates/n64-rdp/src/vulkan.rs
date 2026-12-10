@@ -9,6 +9,7 @@
 //! - **The shaders are trusted.** They are this crate's own, and their indices have to stay inside of what is bound.
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -331,6 +332,17 @@ pub struct FrontEnd {
     pub queue_lock: Arc<Mutex<()>>,
 }
 
+/// Cached shader modules, descriptor set layouts, and pipeline layouts shared across pipelines on one device.
+#[derive(Default)]
+struct ShaderCache {
+    /// Compiled `VkShaderModule`s, keyed by `(ptr, len)` of the `'static` SPIR-V slice.
+    modules: HashMap<(usize, usize), vk::ShaderModule>,
+    /// `VkDescriptorSetLayout`s for compute storage-buffer sets, keyed by binding count.
+    set_layouts: HashMap<u32, vk::DescriptorSetLayout>,
+    /// `VkPipelineLayout`s, keyed by `(bindings_per_set, push_constant_bytes)`.
+    pipeline_layouts: HashMap<(Vec<u32>, usize), vk::PipelineLayout>,
+}
+
 struct Inner {
     device: ash::Device,
     parts: Parts,
@@ -338,6 +350,9 @@ struct Inner {
     /// Where a range of a storage buffer can start.
     alignment: u64,
     cache: vk::PipelineCache,
+    /// Shared shader modules and layouts kept alive for the device's lifetime so drivers (especially MoltenVK)
+    /// retain per-module compilation artifacts across specialization variants.
+    shaders: Mutex<ShaderCache>,
     /// It is there when this crate made the device, and then closes both.
     owned: Option<Arc<Instance>>,
     /// Nanoseconds for each step of a timestamp, or none when the queue has no timestamps.
@@ -377,9 +392,19 @@ pub(crate) struct PassTimes {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        let shaders = self.shaders.get_mut().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: every object made from the device keeps an `Arc` of this, so all of them are gone, and nothing that they were
         // in is running. Only a device that this crate made is closed.
         unsafe {
+            for &layout in shaders.pipeline_layouts.values() {
+                self.device.destroy_pipeline_layout(layout, None);
+            }
+            for &set in shaders.set_layouts.values() {
+                self.device.destroy_descriptor_set_layout(set, None);
+            }
+            for &module in shaders.modules.values() {
+                self.device.destroy_shader_module(module, None);
+            }
             self.device.destroy_pipeline_cache(self.cache, None);
             if self.owned.is_some() {
                 self.device.destroy_device(None);
@@ -480,6 +505,7 @@ impl Gpu {
             memory,
             alignment,
             cache,
+            shaders: Mutex::default(),
             owned,
             timestamp_period,
             times: Mutex::new(None),
@@ -828,54 +854,43 @@ impl Buffer {
     }
 }
 
-/// A compute shader with its constants.
-pub(crate) struct Pipeline {
-    gpu: Gpu,
-    pipeline: vk::Pipeline,
-    layout: vk::PipelineLayout,
-    sets: Vec<vk::DescriptorSetLayout>,
-    bindings: Vec<u32>,
-    push: usize,
-}
-
-impl Drop for Pipeline {
-    fn drop(&mut self) {
-        // SAFETY: recorders and submissions keep an `Arc` of it, so no GPU work uses it. Null handles are allowed.
-        unsafe {
-            let d = &self.gpu.0.device;
-            d.destroy_pipeline(self.pipeline, None);
-            d.destroy_pipeline_layout(self.layout, None);
-            for set in &self.sets {
-                d.destroy_descriptor_set_layout(*set, None);
-            }
+impl Gpu {
+    /// Returns the cached `VkShaderModule` for a `'static` SPIR-V binary, parsing and creating it once.
+    fn shader_module(&self, spirv: &'static [u8]) -> Result<vk::ShaderModule, Error> {
+        let key = (spirv.as_ptr() as usize, spirv.len());
+        let mut cache = self.0.shaders.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&module) = cache.modules.get(&key) {
+            return Ok(module);
         }
-    }
-}
-
-impl Pipeline {
-    /// Compiles a shader, and waits for it. `bindings` says how many storage buffers each set has, from binding 0 on, `push` how many
-    /// bytes of push constants it has, and `constants` are its specialization constants with their numbers.
-    pub(crate) fn new(
-        gpu: &Gpu,
-        spirv: &[u8],
-        bindings: &[u32],
-        push: usize,
-        constants: &[(u32, u32)],
-    ) -> Result<Arc<Pipeline>, Error> {
-        let d = &gpu.0.device;
         let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
             .map_err(|e| misuse(&format!("bad SPIR-V: {e}")))?;
-        // From here on, dropping `made` destroys what is there.
-        let mut made = Pipeline {
-            gpu: gpu.clone(),
-            pipeline: vk::Pipeline::null(),
-            layout: vk::PipelineLayout::null(),
-            sets: Vec::new(),
-            bindings: bindings.to_vec(),
-            push,
-        };
-        for count in bindings {
-            let list: Vec<_> = (0..*count)
+        // SAFETY: the code is this crate's own, which spirv-val accepted (`shaders/build.sh`).
+        // The module stays in `Inner::shaders` and is destroyed only in `Inner::drop`, when nothing uses it.
+        let module = unsafe {
+            self.0
+                .device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+        }
+        .map_err(|e| error("making a shader module", e))?;
+        cache.modules.insert(key, module);
+        Ok(module)
+    }
+
+    /// Returns cached `VkPipelineLayout` and `VkDescriptorSetLayout`s for a compute pipeline signature.
+    fn pipeline_layout(
+        &self,
+        bindings: &[u32],
+        push: usize,
+    ) -> Result<(vk::PipelineLayout, Vec<vk::DescriptorSetLayout>), Error> {
+        let d = &self.0.device;
+        let mut cache = self.0.shaders.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sets = Vec::with_capacity(bindings.len());
+        for &count in bindings {
+            if let Some(&set) = cache.set_layouts.get(&count) {
+                sets.push(set);
+                continue;
+            }
+            let list: Vec<_> = (0..count)
                 .map(|binding| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(binding)
@@ -885,21 +900,65 @@ impl Pipeline {
                 })
                 .collect();
             let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&list);
-            // SAFETY: `info` and its list live until the call is over.
-            made.sets.push(
-                unsafe { d.create_descriptor_set_layout(&info, None) }
-                    .map_err(|e| error("making a set layout", e))?,
-            );
+            // SAFETY: `info` and its list live until the call is over. The layout stays in `Inner::shaders`
+            // and is destroyed only in `Inner::drop`, when nothing uses it.
+            let set = unsafe { d.create_descriptor_set_layout(&info, None) }
+                .map_err(|e| error("making a set layout", e))?;
+            cache.set_layouts.insert(count, set);
+            sets.push(set);
+        }
+        let key = (bindings.to_vec(), push);
+        if let Some(&layout) = cache.pipeline_layouts.get(&key) {
+            return Ok((layout, sets));
         }
         let ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .size(push as u32)];
-        let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&made.sets);
+        let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
         let info = if push == 0 { info } else { info.push_constant_ranges(&ranges) };
         // SAFETY: the set layouts are this device's, and what `info` points to lives until the call is over.
-        made.layout = unsafe { d.create_pipeline_layout(&info, None) }
+        // The layout stays in `Inner::shaders` and is destroyed only in `Inner::drop`, when nothing uses it.
+        let layout = unsafe { d.create_pipeline_layout(&info, None) }
             .map_err(|e| error("making a pipeline layout", e))?;
+        cache.pipeline_layouts.insert(key, layout);
+        Ok((layout, sets))
+    }
+}
 
+/// A compute shader with its constants.
+pub(crate) struct Pipeline {
+    gpu: Gpu,
+    pipeline: vk::Pipeline,
+    /// Shared from `Gpu`'s `ShaderCache`; destroyed in `Inner::drop`.
+    layout: vk::PipelineLayout,
+    /// Shared from `Gpu`'s `ShaderCache`; destroyed in `Inner::drop`.
+    sets: Vec<vk::DescriptorSetLayout>,
+    bindings: Vec<u32>,
+    push: usize,
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        // SAFETY: recorders and submissions keep an `Arc` of it, so no GPU work uses it. Null handles are allowed.
+        // `layout` and `sets` are shared in `Inner::shaders` and destroyed in `Inner::drop`.
+        unsafe {
+            self.gpu.0.device.destroy_pipeline(self.pipeline, None);
+        }
+    }
+}
+
+impl Pipeline {
+    /// Compiles a shader, and waits for it. `bindings` says how many storage buffers each set has, from binding 0 on, `push` how many
+    /// bytes of push constants it has, and `constants` are its specialization constants with their numbers.
+    pub(crate) fn new(
+        gpu: &Gpu,
+        spirv: &'static [u8],
+        bindings: &[u32],
+        push: usize,
+        constants: &[(u32, u32)],
+    ) -> Result<Arc<Pipeline>, Error> {
+        let module = gpu.shader_module(spirv)?;
+        let (layout, sets) = gpu.pipeline_layout(bindings, push)?;
         let entries: Vec<_> = constants
             .iter()
             .enumerate()
@@ -909,32 +968,34 @@ impl Pipeline {
             .collect();
         let data: Vec<u8> = constants.iter().flat_map(|(_, value)| value.to_ne_bytes()).collect();
         let special = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        // SAFETY: the code is this crate's own, which spirv-val accepted (`shaders/build.sh`).
-        let module = unsafe {
-            d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-        }
-        .map_err(|e| error("making a shader module", e))?;
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(c"main")
             .specialization_info(&special);
-        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(made.layout)];
-        // SAFETY: the module and the layout are this device's, all that `info` points to lives until the call is over, and the cache
-        // is synchronized by Vulkan. The module is not needed after that.
-        let result = unsafe {
-            let result = d.create_compute_pipelines(gpu.0.cache, &info, None);
-            d.destroy_shader_module(module, None);
-            result
-        };
-        match result {
-            Ok(list) => made.pipeline = list[0],
+        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+        // SAFETY: the cached module and layout are this device's and stay alive in `Inner::shaders`
+        // for as long as `gpu` exists, all that `info` points to lives until the call is over, and the cache
+        // is synchronized by Vulkan.
+        let result = unsafe { gpu.0.device.create_compute_pipelines(gpu.0.cache, &info, None) };
+        let pipeline = match result {
+            Ok(list) => list[0],
             Err((list, e)) => {
-                made.pipeline = list.first().copied().unwrap_or_default();
+                if let Some(&handle) = list.first() {
+                    // SAFETY: Vulkan returned a handle on partial failure; nothing uses it.
+                    unsafe { gpu.0.device.destroy_pipeline(handle, None) };
+                }
                 return Err(error("compiling a shader", e));
             }
-        }
-        Ok(Arc::new(made))
+        };
+        Ok(Arc::new(Pipeline {
+            gpu: gpu.clone(),
+            pipeline,
+            layout,
+            sets,
+            bindings: bindings.to_vec(),
+            push,
+        }))
     }
 }
 

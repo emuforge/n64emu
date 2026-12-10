@@ -48,6 +48,8 @@ const DITHER_FILTER: u32 = 1 << 16;
 /// Two bits that say what the antialiasing mode is made of. They are not the VI's own.
 const AA: u32 = 1 << 17;
 const SCALE: u32 = 1 << 18;
+/// The bits of VI status that [`Stage::Extract`] and `ScaledExtract` depend on.
+pub(crate) const EXTRACT_STATUS_MASK: u32 = 3 | AA;
 
 /// What the VI's registers say, when they show something.
 #[derive(Clone, Debug, PartialEq, Eq)]

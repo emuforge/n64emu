@@ -86,6 +86,8 @@ const S_CONVERT: u32 = 1 << 22;
 const S_BILERP0: u32 = 1 << 23;
 const S_BILERP1: u32 = 1 << 24;
 const S_NOISE_TWICE: u32 = 1 << 25;
+/// Where the rasterizer's flags have the scale's power of two (`RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET` of the shaders).
+pub(crate) const S_UPSCALING_SHIFT: u32 = 26;
 const S_NOISE: u32 = 1 << 28;
 const S_STATIC_FORMAT: u32 = 1 << 29;
 /// The shader takes its state from its constants.

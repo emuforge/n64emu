@@ -1406,3 +1406,157 @@ fn the_console_writes_next_to_an_image_on_its_page_without_finish_and_both_stay(
         assert_eq!(bytes[0x3000 + 4 * 64..][..4], [0x55, 0x55, 0x66, 0x66], "{name}");
     }
 }
+
+/// Runs `scene` at `scale` with a forced rasterizer mode (`Some(true)` = ubershader, `Some(false)` = specialized,
+/// `None` = hybrid) and returns checksums of `(RDRAM, ninth bits, TMEM)`, exact pictures, scaled pictures, and `shader_list()`.
+fn run_with_rasterizer_mode(
+    gpu: &Gpu,
+    scene: &Scene,
+    scale: u32,
+    pictures: bool,
+    force_uber: Option<bool>,
+) -> ([u64; 3], Vec<u64>, Vec<u64>, Vec<u8>) {
+    let mut exact_pics = Vec::new();
+    let mut scaled_pics = Vec::new();
+    let mut rgba = Vec::new();
+    let (mut rdp, mut memory) = Rdp::new(gpu, scene.size).unwrap();
+    rdp.force_ubershader(force_uber);
+    rdp.set_render_scale(scale).unwrap();
+    for step in &scene.steps {
+        match step {
+            Step::Write(address, bytes) => {
+                memory.write(*address..address + bytes.len() as u32).copy_from_slice(bytes);
+            }
+            Step::Commands(words) => rdp.commands(words, &mut memory).unwrap(),
+            Step::Finish => rdp.finish(&mut memory).unwrap(),
+            Step::Picture(registers) if pictures => {
+                let field = exact_pics.len() as u64;
+                let regs = n64_rdp::ViRegisters(*registers);
+                rdp.picture(&regs, field, &mut memory, &mut rgba).unwrap();
+                exact_pics.push(checksum(&rgba));
+                if scale > 1 {
+                    rdp.picture_scaled(&regs, field, &mut memory, &mut rgba).unwrap();
+                    scaled_pics.push(checksum(&rgba));
+                }
+            }
+            Step::Picture(_) => {}
+        }
+    }
+    let state = rdp.save(&mut memory).unwrap();
+    let sums = [checksum(memory.bytes()), checksum(memory.ninth()), checksum(state.tmem())];
+    (sums, exact_pics, scaled_pics, rdp.shader_list())
+}
+
+#[test]
+fn the_ubershader_gives_the_same_bytes_and_pictures_as_specialized_shaders() {
+    let scenes = lists::all(1);
+    for (name, kind, gpu) in gpus() {
+        for scene in &scenes {
+            if scene.name.starts_with("long")
+                || scene.name.starts_with("wild") && !device::random_allowed(kind, &name)
+            {
+                continue;
+            }
+            let has_pictures = scene.steps.iter().any(|step| matches!(step, Step::Picture(_)));
+            let pictures = has_pictures
+                && (scene.name.starts_with("solid") || device::random_allowed(kind, &name));
+            // 1x: compare specialized vs ubershader vs hybrid across all scene kinds (fill, copy, 1/2-cycle, LOD, TLUT, dither, noise, etc.).
+            let (spec_mem, spec_pics, _, _) =
+                run_with_rasterizer_mode(&gpu, scene, 1, pictures, Some(false));
+            let (uber_mem, uber_pics, _, _) =
+                run_with_rasterizer_mode(&gpu, scene, 1, pictures, Some(true));
+            let (hyb_mem, hyb_pics, _, hyb_list) =
+                run_with_rasterizer_mode(&gpu, scene, 1, pictures, None);
+            assert_eq!(
+                uber_mem, spec_mem,
+                "{} on {name} at 1x: ubershader memory differs",
+                scene.name
+            );
+            assert_eq!(
+                uber_pics, spec_pics,
+                "{} on {name} at 1x: ubershader picture differs",
+                scene.name
+            );
+            assert_eq!(hyb_mem, spec_mem, "{} on {name} at 1x: hybrid memory differs", scene.name);
+            assert_eq!(
+                hyb_pics, spec_pics,
+                "{} on {name} at 1x: hybrid picture differs",
+                scene.name
+            );
+            assert!(!hyb_list.is_empty(), "{} on {name}: shader_list is empty", scene.name);
+
+            // 2x and 4x: verify scaled output (including scaled pictures) is bit-identical between specialized, ubershader, and hybrid.
+            if scene.name.starts_with("solid")
+                || scene.name.starts_with("triangles7")
+                || scene.name.starts_with("copy")
+                || scene.name.starts_with("texrect")
+            {
+                for scale in [2, 4] {
+                    let (s_mem, s_exact, s_scaled, _) =
+                        run_with_rasterizer_mode(&gpu, scene, scale, pictures, Some(false));
+                    let (u_mem, u_exact, u_scaled, _) =
+                        run_with_rasterizer_mode(&gpu, scene, scale, pictures, Some(true));
+                    let (h_mem, h_exact, h_scaled, h_list) =
+                        run_with_rasterizer_mode(&gpu, scene, scale, pictures, None);
+                    assert_eq!(
+                        u_mem, s_mem,
+                        "{} on {name} at {scale}x: ubershader memory differs",
+                        scene.name
+                    );
+                    assert_eq!(
+                        u_exact, s_exact,
+                        "{} on {name} at {scale}x: ubershader exact picture differs",
+                        scene.name
+                    );
+                    assert_eq!(
+                        u_scaled, s_scaled,
+                        "{} on {name} at {scale}x: ubershader scaled picture differs",
+                        scene.name
+                    );
+                    assert_eq!(
+                        h_mem, s_mem,
+                        "{} on {name} at {scale}x: hybrid memory differs",
+                        scene.name
+                    );
+                    assert_eq!(
+                        h_exact, s_exact,
+                        "{} on {name} at {scale}x: hybrid exact picture differs",
+                        scene.name
+                    );
+                    assert_eq!(
+                        h_scaled, s_scaled,
+                        "{} on {name} at {scale}x: hybrid scaled picture differs",
+                        scene.name
+                    );
+                    // Feed the recorded shader list (including scaled fixed shaders) into compile_ahead and verify output stays identical.
+                    let (mut rdp, mut memory) = Rdp::new(&gpu, scene.size).unwrap();
+                    rdp.set_render_scale(scale).unwrap();
+                    rdp.compile_ahead(&h_list);
+                    for step in &scene.steps {
+                        match step {
+                            Step::Write(address, bytes) => {
+                                memory
+                                    .write(*address..address + bytes.len() as u32)
+                                    .copy_from_slice(bytes);
+                            }
+                            Step::Commands(words) => rdp.commands(words, &mut memory).unwrap(),
+                            Step::Finish => rdp.finish(&mut memory).unwrap(),
+                            Step::Picture(_) => {}
+                        }
+                    }
+                    let state = rdp.save(&mut memory).unwrap();
+                    let sums = [
+                        checksum(memory.bytes()),
+                        checksum(memory.ninth()),
+                        checksum(state.tmem()),
+                    ];
+                    assert_eq!(
+                        sums, s_mem,
+                        "{} on {name} at {scale}x after compile_ahead",
+                        scene.name
+                    );
+                }
+            }
+        }
+    }
+}

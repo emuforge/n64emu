@@ -75,8 +75,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::batch::{
-    Batch, Format, GROUP, LOADS, PRIMITIVES, SIZE, SPANS, STATIC_STATES, TILE, TILE_INSTANCES,
-    Target, wrapped,
+    Batch, Format, GROUP, LOADS, PRIMITIVES, S_UPSCALING_SHIFT, SIZE, SPANS, STATIC_STATES, TILE,
+    TILE_INSTANCES, Target, wrapped,
 };
 use crate::compile::{self, Compiler, Shader};
 use crate::memory::{PAGE, Rdram, pack_ninth, unpack_ninth};
@@ -273,8 +273,18 @@ pub(crate) fn ranges(pages: &[usize]) -> Vec<Range<u32>> {
         .collect()
 }
 
-/// Where the rasterizer's flags have the scale's power of two (`RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET` of the shaders).
-const UPSCALING_SHIFT: u32 = 26;
+/// Which rasterizer pipeline selection strategy to use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RasterizerMode {
+    /// Default: use the specialized pipeline if compiled; otherwise queue it in the background
+    /// and dispatch the bit-exact ubershader for the same scale immediately without blocking.
+    #[default]
+    Hybrid,
+    /// For tests: always dispatch the bit-exact ubershader.
+    AlwaysUber,
+    /// For tests: always wait for and dispatch the specialized pipeline.
+    AlwaysSpecialized,
+}
 
 /// The parts of a batch in its buffer, and the TMEM that it draws with.
 struct Parts<'a> {
@@ -389,8 +399,11 @@ pub(crate) struct Renderer {
     squares: u32,
     /// Compiles every shader, some of them ahead of time.
     pub(crate) compiler: Compiler,
-    /// One for each state, color format, and so on. **Each is compiled before it is used, and nothing is drawn with another in its place.**
+    /// One for each state, color format, and so on. While a specialized rasterizer compiles in the
+    /// background, the bit-exact ubershader for the same scale runs in its place so drawing never stalls.
     pipelines: HashMap<Shader, Arc<Pipeline>>,
+    /// For tests: overrides the hybrid ubershader fallback.
+    pub(crate) rasterizer_mode: RasterizerMode,
     recorder: Option<Recorder>,
     batches: usize,
     primitives: usize,
@@ -449,6 +462,7 @@ impl Renderer {
             squares: TILE_INSTANCES as u32,
             compiler,
             pipelines: HashMap::new(),
+            rasterizer_mode: RasterizerMode::Hybrid,
             recorder: None,
             batches: 0,
             primitives: 0,
@@ -522,6 +536,7 @@ impl Renderer {
         }
         self.upscaled = None;
         let Some(log2) = log2 else { return Ok(()) };
+        self.compiler.ahead_front(compile::always_scaled(log2));
         let up = Upscaled::new(&self.gpu, self.size, log2)?;
         let mut recorder = self.recorder()?;
         recorder.barrier();
@@ -866,19 +881,21 @@ impl Renderer {
         recorder.mark("spans_binning_loads");
 
         if draws {
-            // New states of a batch are compiled side by side.
-            let new: Vec<Shader> = batch
-                .statics()
-                .iter()
-                .map(|state| Shader::Rasterizer(*state))
-                .filter(|shader| !self.pipelines.contains_key(shader))
-                .collect();
-            if new.len() > 1 {
-                self.compiler.ahead(new);
+            if self.rasterizer_mode == RasterizerMode::AlwaysSpecialized {
+                // New states of a batch are compiled side by side when waiting for specialized pipelines.
+                let new: Vec<Shader> = batch
+                    .statics()
+                    .iter()
+                    .map(|state| Shader::Rasterizer(*state))
+                    .filter(|shader| !self.pipelines.contains_key(shader))
+                    .collect();
+                if new.len() > 1 {
+                    self.compiler.ahead(new);
+                }
             }
             let tmem = if loaded == 0 { self.tmem.clone() } else { self.tmem_after.clone() };
             for (i, state) in batch.statics().iter().enumerate() {
-                let pipeline = self.rasterizer(state)?;
+                let pipeline = self.rasterizer(*state, 0)?;
                 let size = TILE_INSTANCES * 16;
                 let first = [
                     triangles.clone(),
@@ -1005,13 +1022,28 @@ impl Renderer {
         let binning = self.pipeline(Shader::ScaledBinning(log2))?;
         let same = target.color == target.depth;
         let blender = self.pipeline(Shader::ScaledBlender(target.format as u32, same, log2))?;
+        if self.rasterizer_mode == RasterizerMode::AlwaysSpecialized {
+            let new: Vec<Shader> = batch
+                .statics()
+                .iter()
+                .map(|state| {
+                    let mut state = *state;
+                    state[4] |= log2 << S_UPSCALING_SHIFT;
+                    Shader::Rasterizer(state)
+                })
+                .filter(|shader| !self.pipelines.contains_key(shader))
+                .collect();
+            if new.len() > 1 {
+                self.compiler.ahead(new);
+            }
+        }
         let rasterizers = batch
             .statics()
             .iter()
             .map(|state| {
                 let mut state = *state;
-                state[4] |= log2 << UPSCALING_SHIFT;
-                self.pipeline(Shader::Rasterizer(state))
+                state[4] |= log2 << S_UPSCALING_SHIFT;
+                self.rasterizer(state, log2)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let part = |i: usize| Part(parts.buffer, parts.places[i].clone());
@@ -1185,8 +1217,28 @@ impl Renderer {
         Ok(made)
     }
 
-    fn rasterizer(&mut self, state: &[u32; 8]) -> Result<Arc<Pipeline>, Error> {
-        self.pipeline(Shader::Rasterizer(*state))
+    /// Returns a rasterizer pipeline for `state` at scale `1 << log2`. In the default hybrid mode,
+    /// uses the specialized pipeline if already compiled; otherwise queues it on a background thread
+    /// and returns the bit-exact ubershader without waiting.
+    fn rasterizer(&mut self, state: [u32; 8], log2: u32) -> Result<Arc<Pipeline>, Error> {
+        match self.rasterizer_mode {
+            RasterizerMode::AlwaysUber => self.pipeline(Shader::RasterizerUber(log2)),
+            RasterizerMode::AlwaysSpecialized => self.pipeline(Shader::Rasterizer(state)),
+            RasterizerMode::Hybrid => {
+                let shader = Shader::Rasterizer(state);
+                if let Some(there) = self.pipelines.get(&shader) {
+                    return Ok(there.clone());
+                }
+                match self.compiler.try_get_or_queue(shader) {
+                    Some(result) => {
+                        let made = result?;
+                        self.pipelines.insert(shader, made.clone());
+                        Ok(made)
+                    }
+                    None => self.pipeline(Shader::RasterizerUber(log2)),
+                }
+            }
+        }
     }
 
     /// `pass` is 0, or 1 and then 2 when color and depth overlap at different addresses.

@@ -7,7 +7,7 @@ use forge_state::{StateIo, Stateful};
 
 use crate::batch::{Batch, Overlaps, Registers, Taken, Target, take};
 use crate::memory::{PageSet, Rdram};
-use crate::renderer::{Renderer, TMEM, Work};
+use crate::renderer::{RasterizerMode, Renderer, TMEM, Work};
 use crate::vi::{Out, Slot, Vi};
 use crate::{Error, Gpu, Memory, Picture, ViRegisters, length};
 
@@ -759,6 +759,17 @@ impl Rdp {
     #[doc(hidden)]
     pub fn poison(&mut self, value: Option<u32>) {
         self.renderer.poison = value;
+    }
+
+    /// For tests: forces the rasterizer to always use the ubershader (`Some(true)`), always wait for
+    /// specialized pipelines (`Some(false)`), or use the default hybrid fallback (`None`).
+    #[doc(hidden)]
+    pub fn force_ubershader(&mut self, force: Option<bool>) {
+        self.renderer.rasterizer_mode = match force {
+            None => RasterizerMode::Hybrid,
+            Some(true) => RasterizerMode::AlwaysUber,
+            Some(false) => RasterizerMode::AlwaysSpecialized,
+        };
     }
 }
 
