@@ -568,7 +568,7 @@ impl Vr4300 {
         self.tlb.write(number, mask, high, low);
         self.forget_pages();
         self.scratch.fetch_line = u64::MAX;
-        self.scratch.fetch_user_page = u64::MAX;
+        self.scratch.fetch_user_page = [u64::MAX; 2];
     }
 
     /// ERET.

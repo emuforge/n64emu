@@ -98,7 +98,7 @@ impl Vr4300 {
                 self.tlb.forget();
                 self.forget_pages();
                 self.scratch.fetch_line = u64::MAX;
-                self.scratch.fetch_user_page = u64::MAX;
+                self.scratch.fetch_user_page = [u64::MAX; 2];
                 None
             }
         }
@@ -106,22 +106,22 @@ impl Vr4300 {
 
     /// The same for an instruction fetch, which can use what loads and stores remember: a page that the TLB had, and that is valid.
     fn find_fetched_page(&mut self, address: u64) -> Option<Page> {
-        let key = (address >> 12) + 1;
+        let key = address >> 12;
+        let epoch = self.scratch.pages_epoch;
         let known = *self.remembered(address);
-        if known.page == key {
-            let Remembered { physical, cached, dirty, .. } = known;
+        if known.epoch == epoch && known.page == key {
             return Some(Page {
-                physical: physical | address as u32 & 0xFFF,
-                cached,
+                physical: known.physical() | address as u32 & 0xFFF,
+                cached: known.cached(),
                 valid: true,
-                dirty,
+                dirty: known.dirty(),
             });
         }
         let page = self.find_page(address)?;
         if page.valid && !self.scratch.careful {
-            let Page { physical, cached, dirty, .. } = page;
+            let epoch = self.scratch.pages_epoch;
             *self.remembered(address) =
-                Remembered { page: key, physical: physical & !0xFFF, cached, dirty };
+                Remembered::new(key, epoch, page.physical, page.cached, page.dirty);
         }
         Some(page)
     }
@@ -133,10 +133,11 @@ impl Vr4300 {
             Segment::Error => return self.refuse(address, Exception::Address(cause)),
             Segment::Mapped => {}
         }
-        let key = (address >> 12) + 1;
+        let key = address >> 12;
+        let epoch = self.scratch.pages_epoch;
         let known = *self.remembered(address);
-        if known.page == key && (known.dirty || cause == Cause::Load) {
-            return Ok((known.physical | address as u32 & 0xFFF, known.cached));
+        if known.epoch == epoch && known.page == key && (known.dirty() || cause == Cause::Load) {
+            return Ok((known.physical() | address as u32 & 0xFFF, known.cached()));
         }
         let Some(page) = self.find_page(address) else {
             return self.refuse(address, Exception::Miss(cause));
@@ -148,9 +149,9 @@ impl Vr4300 {
             return self.refuse(address, Exception::Modified);
         }
         if !self.scratch.careful {
-            let Page { physical, cached, dirty, .. } = page;
+            let epoch = self.scratch.pages_epoch;
             *self.remembered(address) =
-                Remembered { page: key, physical: physical & !0xFFF, cached, dirty };
+                Remembered::new(key, epoch, page.physical, page.cached, page.dirty);
         }
         Ok((page.physical, page.cached))
     }
@@ -197,6 +198,21 @@ impl Vr4300 {
             && self.data.has(DataCache::line(address), offset as u32)
     }
 
+    /// Whether an aligned `kuseg`/`xuseg` load or store (`WRITE`) hits both [`NeedsCache::pages`] and the data cache.
+    #[inline(always)]
+    fn hits_user<const WRITE: bool>(&self, address: u64, shift: u32) -> bool {
+        if address.rotate_right(shift) >= (self.scratch.user_direct >> shift) {
+            return false;
+        }
+        let page = address >> 12;
+        let known = self.needs_cache.pages[page as usize & (crate::processor::PAGES - 1)];
+        known.epoch == self.scratch.pages_epoch
+            && known.page == page
+            && known.cached()
+            && (!WRITE || known.dirty())
+            && self.data.has(DataCache::line(address), known.physical())
+    }
+
     /// Loads. The result's upper bits are 0.
     #[inline(always)]
     pub(crate) fn load<B: Bus>(&mut self, bus: &mut B, address: u64, size: Size) -> Outcome<u64> {
@@ -232,6 +248,10 @@ impl Vr4300 {
         size: Size,
         used: Use,
     ) -> Outcome<u64> {
+        if used == Use::Whole && self.hits_user::<false>(address, size.shift()) {
+            self.settle(DataCache::line(address));
+            return Ok(self.data.read(address, size));
+        }
         if used == Use::Whole && address & (size.bytes() - 1) != 0 {
             return self.refuse(address, Exception::Address(Cause::Load));
         }
@@ -286,6 +306,16 @@ impl Vr4300 {
     /// Stores, whatever the address is.
     #[inline(never)]
     fn store_slow<B: Bus>(&mut self, bus: &mut B, address: u64, size: Size, value: u64) -> Outcome {
+        if self.hits_user::<true>(address, size.shift()) {
+            let line = DataCache::line(address);
+            self.settle(line);
+            if self.scratch.watch.is_watching() {
+                self.note_dcache_write(line);
+            }
+            self.data.write(address, size, value);
+            self.pipe.after_store = self.instructions + 1;
+            return Ok(());
+        }
         if address & (size.bytes() - 1) != 0 {
             return self.refuse(address, Exception::Address(Cause::Store));
         }
@@ -690,20 +720,22 @@ impl Vr4300 {
         Ok(failed)
     }
 
-    /// Updates the remembered kuseg page for direct instruction fetches from `tlb.micro[0]`.
+    /// Updates the remembered `kuseg`/`xuseg` pages for direct instruction fetches from `tlb.micro`.
     #[inline]
     pub(crate) fn refresh_user_fetch(&mut self) {
-        let micro = self.tlb.micro[0];
-        if self.scratch.fetches_user
-            && self.pipe.fault == Fault::None
-            && micro.cached
-            && micro.page != 0
-            && (micro.page - 1) < (1 << 19)
-        {
-            self.scratch.fetch_user_page = micro.page - 1;
-            self.scratch.fetch_user_tag = micro.physical | cache::VALID;
-        } else {
-            self.scratch.fetch_user_page = u64::MAX;
+        if !self.scratch.fetches_user || self.pipe.fault != Fault::None {
+            self.scratch.fetch_user_page = [u64::MAX; 2];
+            return;
+        }
+        let limit = if self.scratch.space.wide { 1 << 28 } else { 1 << 19 };
+        for slot in 0..2 {
+            let micro = self.tlb.micro[slot];
+            if micro.cached && micro.page != 0 && (micro.page - 1) < limit {
+                self.scratch.fetch_user_page[slot] = micro.page - 1;
+                self.scratch.fetch_user_tag[slot] = micro.physical | cache::VALID;
+            } else {
+                self.scratch.fetch_user_page[slot] = u64::MAX;
+            }
         }
     }
 
@@ -728,10 +760,20 @@ impl Vr4300 {
             self.scratch.fetch_line = address >> 5;
             return Some(self.code.word(address));
         }
-        // User segment page in `tlb.micro[0]` (4 KB page, aligned word, no fault).
-        if address.rotate_right(2) >> 10 == self.scratch.fetch_user_page
-            && self.code.tags[InstructionCache::line(address)] == self.scratch.fetch_user_tag
+        // User segment page in `tlb.micro[0]` or `tlb.micro[1]` (4 KB page, aligned word, no fault).
+        let vpn = address.rotate_right(2) >> 10;
+        if vpn == self.scratch.fetch_user_page[0]
+            && self.code.tags[InstructionCache::line(address)] == self.scratch.fetch_user_tag[0]
         {
+            self.scratch.fetch_line = address >> 5;
+            return Some(self.code.word(address));
+        }
+        if vpn == self.scratch.fetch_user_page[1]
+            && self.code.tags[InstructionCache::line(address)] == self.scratch.fetch_user_tag[1]
+        {
+            self.tlb.micro.swap(0, 1);
+            self.scratch.fetch_user_page.swap(0, 1);
+            self.scratch.fetch_user_tag.swap(0, 1);
             self.scratch.fetch_line = address >> 5;
             return Some(self.code.word(address));
         }
@@ -748,7 +790,7 @@ impl Vr4300 {
         self.pipe.fault = fault;
         self.pipe.fault_at = self.instructions + ahead;
         self.scratch.fetch_direct = 0;
-        self.scratch.fetch_user_page = u64::MAX;
+        self.scratch.fetch_user_page = [u64::MAX; 2];
         self.scratch.limit = 0;
         Some(0)
     }

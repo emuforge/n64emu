@@ -130,6 +130,32 @@ const fn is_strictly_normal_s(bits: u32) -> bool {
     (bits & 0x7FFF_FFFF).wrapping_sub(0x0080_0001) < (0x7F80_0000 - 0x0080_0001)
 }
 
+/// Whether `bits` is `+0.0` or `-0.0` in format S.
+#[inline(always)]
+const fn is_zero_s(bits: u32) -> bool {
+    bits & 0x7FFF_FFFF == 0
+}
+
+/// Whether `bits` is `+0.0` or `-0.0` in format D.
+#[inline(always)]
+const fn is_zero_d(bits: u64) -> bool {
+    bits & !Double::SIGN == 0
+}
+
+/// Whether `bits` is a normal single or `±0.0` (so it raises no source exception).
+#[inline(always)]
+const fn is_normal_or_zero_s(bits: u32) -> bool {
+    let exp = bits & 0x7F80_0000;
+    is_zero_s(bits) || (exp != 0 && exp != 0x7F80_0000)
+}
+
+/// Whether `bits` is a normal double or `±0.0` (so it raises no source exception).
+#[inline(always)]
+const fn is_normal_or_zero_d(bits: u64) -> bool {
+    let exp = bits & 0x7FF0_0000_0000_0000;
+    is_zero_d(bits) || (exp != 0 && exp != 0x7FF0_0000_0000_0000)
+}
+
 /// ADD.S: `fs + ft`.
 #[inline]
 #[must_use]
@@ -152,6 +178,19 @@ pub fn add_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
             if exact == 0.0 {
                 return Outcome { bits: 0, flags: Flags::default() };
             }
+        }
+    }
+    if is_zero_s(ft) && format::is_normal::<Single>(u64::from(fs)) {
+        return Outcome { bits: fs, flags: Flags::default() };
+    }
+    if is_zero_s(fs) {
+        if format::is_normal::<Single>(u64::from(ft)) {
+            return Outcome { bits: ft, flags: Flags::default() };
+        }
+        if is_zero_s(ft) {
+            let bits =
+                if mode.rounding == Rounding::Down { (fs | ft) & 0x8000_0000 } else { fs & ft };
+            return Outcome { bits, flags: Flags::default() };
         }
     }
     add_s_slow(fs, ft, mode)
@@ -186,6 +225,9 @@ pub fn mul_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
             return Outcome { bits, flags };
         }
     }
+    if (is_zero_s(fs) || is_zero_s(ft)) && is_normal_or_zero_s(fs) && is_normal_or_zero_s(ft) {
+        return Outcome { bits: (fs ^ ft) & 0x8000_0000, flags: Flags::default() };
+    }
     mul_s_slow(fs, ft, mode)
 }
 
@@ -212,6 +254,9 @@ pub fn div_s(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
             return Outcome { bits, flags };
         }
     }
+    if is_zero_s(fs) && format::is_normal::<Single>(u64::from(ft)) {
+        return Outcome { bits: (fs ^ ft) & 0x8000_0000, flags: Flags::default() };
+    }
     div_s_slow(fs, ft, mode)
 }
 
@@ -225,6 +270,9 @@ fn div_s_slow(fs: u32, ft: u32, mode: Mode) -> Outcome<u32> {
 #[inline]
 #[must_use]
 pub fn sqrt_s(fs: u32, mode: Mode) -> Outcome<u32> {
+    if is_zero_s(fs) {
+        return Outcome { bits: fs, flags: Flags::default() };
+    }
     if mode.rounding == Rounding::Nearest
         && fs & 0x8000_0000 == 0
         && format::is_normal::<Single>(u64::from(fs))
@@ -248,6 +296,9 @@ fn sqrt_s_slow(fs: u32, mode: Mode) -> Outcome<u32> {
 #[inline]
 #[must_use]
 pub fn abs_s(fs: u32) -> Outcome<u32> {
+    if is_normal_or_zero_s(fs) {
+        return Outcome { bits: fs & 0x7FFF_FFFF, flags: Flags::default() };
+    }
     let fs = u64::from(fs);
     narrow(arithmetic::change_sign::<Single>(fs, fs & !Single::SIGN))
 }
@@ -256,6 +307,9 @@ pub fn abs_s(fs: u32) -> Outcome<u32> {
 #[inline]
 #[must_use]
 pub fn neg_s(fs: u32) -> Outcome<u32> {
+    if is_normal_or_zero_s(fs) {
+        return Outcome { bits: fs ^ 0x8000_0000, flags: Flags::default() };
+    }
     let fs = u64::from(fs);
     narrow(arithmetic::change_sign::<Single>(fs, fs ^ Single::SIGN))
 }
@@ -283,6 +337,19 @@ pub fn add_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
             let e = (fa - (s - v)) + (fb - v);
             let flags = if e != 0.0 { Flags::INEXACT } else { Flags::default() };
             return Outcome { bits: s.to_bits(), flags };
+        }
+    }
+    if is_zero_d(ft) && format::is_normal::<Double>(fs) {
+        return Outcome { bits: fs, flags: Flags::default() };
+    }
+    if is_zero_d(fs) {
+        if format::is_normal::<Double>(ft) {
+            return Outcome { bits: ft, flags: Flags::default() };
+        }
+        if is_zero_d(ft) {
+            let bits =
+                if mode.rounding == Rounding::Down { (fs | ft) & Double::SIGN } else { fs & ft };
+            return Outcome { bits, flags: Flags::default() };
         }
     }
     add_d_slow(fs, ft, mode)
@@ -323,6 +390,9 @@ pub fn mul_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
             }
         }
     }
+    if (is_zero_d(fs) || is_zero_d(ft)) && is_normal_or_zero_d(fs) && is_normal_or_zero_d(ft) {
+        return Outcome { bits: (fs ^ ft) & Double::SIGN, flags: Flags::default() };
+    }
     mul_d_slow(fs, ft, mode)
 }
 
@@ -354,6 +424,9 @@ pub fn div_d(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
             }
         }
     }
+    if is_zero_d(fs) && format::is_normal::<Double>(ft) {
+        return Outcome { bits: (fs ^ ft) & Double::SIGN, flags: Flags::default() };
+    }
     div_d_slow(fs, ft, mode)
 }
 
@@ -367,6 +440,27 @@ fn div_d_slow(fs: u64, ft: u64, mode: Mode) -> Outcome<u64> {
 #[inline]
 #[must_use]
 pub fn sqrt_d(fs: u64, mode: Mode) -> Outcome<u64> {
+    if is_zero_d(fs) {
+        return Outcome { bits: fs, flags: Flags::default() };
+    }
+    if mode.rounding == Rounding::Nearest
+        && fs & Double::SIGN == 0
+        && format::is_normal::<Double>(fs)
+    {
+        let bits = f64::from_bits(fs).sqrt().to_bits();
+        let odd = (((fs >> 52) as u32) & 1) ^ 1;
+        let ma = (fs & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+        let mr = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+        let exact = u128::from(mr) * u128::from(mr) == (u128::from(ma) << (52 + odd));
+        let flags = if exact { Flags::default() } else { Flags::INEXACT };
+        return Outcome { bits, flags };
+    }
+    sqrt_d_slow(fs, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn sqrt_d_slow(fs: u64, mode: Mode) -> Outcome<u64> {
     arithmetic::sqrt::<Double>(fs, mode)
 }
 
@@ -374,6 +468,9 @@ pub fn sqrt_d(fs: u64, mode: Mode) -> Outcome<u64> {
 #[inline]
 #[must_use]
 pub fn abs_d(fs: u64) -> Outcome<u64> {
+    if is_normal_or_zero_d(fs) {
+        return Outcome { bits: fs & !Double::SIGN, flags: Flags::default() };
+    }
     arithmetic::change_sign::<Double>(fs, fs & !Double::SIGN)
 }
 
@@ -381,6 +478,9 @@ pub fn abs_d(fs: u64) -> Outcome<u64> {
 #[inline]
 #[must_use]
 pub fn neg_d(fs: u64) -> Outcome<u64> {
+    if is_normal_or_zero_d(fs) {
+        return Outcome { bits: fs ^ Double::SIGN, flags: Flags::default() };
+    }
     arithmetic::change_sign::<Double>(fs, fs ^ Double::SIGN)
 }
 
@@ -396,6 +496,9 @@ pub fn compare_d(fs: u64, ft: u64, condition: u32) -> Outcome<bool> {
 #[inline]
 #[must_use]
 pub fn cvt_s_d(fs: u64, mode: Mode) -> Outcome<u32> {
+    if is_zero_d(fs) {
+        return Outcome { bits: (fs >> 32) as u32, flags: Flags::default() };
+    }
     if mode.rounding == Rounding::Nearest && format::is_normal::<Double>(fs) {
         let d = f64::from_bits(fs);
         let s = d as f32;
@@ -418,7 +521,7 @@ fn cvt_s_d_slow(fs: u64, mode: Mode) -> Outcome<u32> {
 #[inline]
 #[must_use]
 pub fn cvt_d_s(fs: u32) -> Outcome<u64> {
-    if format::is_normal::<Single>(u64::from(fs)) {
+    if is_normal_or_zero_s(fs) {
         return Outcome { bits: f64::from(f32::from_bits(fs)).to_bits(), flags: Flags::default() };
     }
     cvt_d_s_slow(fs)
@@ -468,6 +571,9 @@ pub fn cvt_d_l(fs: u64, rounding: Rounding) -> Outcome<u64> {
 #[inline]
 #[must_use]
 pub fn cvt_w_s(fs: u32, rounding: Rounding) -> Outcome<u32> {
+    if is_zero_s(fs) {
+        return Outcome { bits: 0, flags: Flags::default() };
+    }
     if format::is_normal::<Single>(u64::from(fs)) && (fs >> 23 & 0xFF) < 158 {
         let f = f32::from_bits(fs);
         let r = match rounding {
@@ -489,6 +595,9 @@ pub fn cvt_w_s(fs: u32, rounding: Rounding) -> Outcome<u32> {
 #[inline]
 #[must_use]
 pub fn cvt_l_s(fs: u32, rounding: Rounding) -> Outcome<u64> {
+    if is_zero_s(fs) {
+        return Outcome { bits: 0, flags: Flags::default() };
+    }
     convert::to_integer::<Single>(u64::from(fs), rounding, convert::LONG)
 }
 
@@ -496,6 +605,9 @@ pub fn cvt_l_s(fs: u32, rounding: Rounding) -> Outcome<u64> {
 #[inline]
 #[must_use]
 pub fn cvt_w_d(fs: u64, rounding: Rounding) -> Outcome<u32> {
+    if is_zero_d(fs) {
+        return Outcome { bits: 0, flags: Flags::default() };
+    }
     if format::is_normal::<Double>(fs) && (fs >> 52 & 0x7FF) < 1054 {
         let f = f64::from_bits(fs);
         let r = match rounding {
@@ -517,6 +629,9 @@ pub fn cvt_w_d(fs: u64, rounding: Rounding) -> Outcome<u32> {
 #[inline]
 #[must_use]
 pub fn cvt_l_d(fs: u64, rounding: Rounding) -> Outcome<u64> {
+    if is_zero_d(fs) {
+        return Outcome { bits: 0, flags: Flags::default() };
+    }
     convert::to_integer::<Double>(fs, rounding, convert::LONG)
 }
 

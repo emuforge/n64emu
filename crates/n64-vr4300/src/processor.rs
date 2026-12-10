@@ -240,19 +240,54 @@ const RESET: u64 = 0xFFFF_FFFF_BFC0_0000;
 const VECTORS: [u64; 2] = [0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_BFC0_0200];
 
 /// How many translations are remembered for loads and stores.
-const PAGES: usize = 16;
+pub(crate) const PAGES: usize = 512;
+/// Bit in [`Remembered::info`] marking a cached page.
+const PAGE_CACHED: u32 = 1;
+/// Bit in [`Remembered::info`] marking a writable page.
+const PAGE_DIRTY: u32 = 2;
 
 /// A translation that is remembered.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Remembered {
-    /// The address's bits from 12 on, and 1 more. 0 if there is none.
+    /// The address's bits from 12 on.
     pub page: u64,
-    /// The physical address of these 4 KB.
-    pub physical: u32,
-    /// Whether the cache is used for them.
-    pub cached: bool,
-    /// Whether they can be written to.
-    pub dirty: bool,
+    /// The generation in which this entry was recorded (matches [`Scratch::pages_epoch`]).
+    pub epoch: u32,
+    /// The physical address of these 4 KB (bits 31..12), plus [`PAGE_CACHED`] and [`PAGE_DIRTY`].
+    pub info: u32,
+}
+
+impl Remembered {
+    /// Records a valid 4 KB page for `epoch`.
+    #[inline(always)]
+    pub(crate) const fn new(
+        page: u64,
+        epoch: u32,
+        physical: u32,
+        cached: bool,
+        dirty: bool,
+    ) -> Self {
+        let flags = (if cached { PAGE_CACHED } else { 0 }) | (if dirty { PAGE_DIRTY } else { 0 });
+        Self { page, epoch, info: (physical & !0xFFF) | flags }
+    }
+
+    /// Physical 4 KB frame base (`bits 31..12`).
+    #[inline(always)]
+    pub(crate) const fn physical(self) -> u32 {
+        self.info & !0xFFF
+    }
+
+    /// Whether the caches are used for this page.
+    #[inline(always)]
+    pub(crate) const fn cached(self) -> bool {
+        self.info & PAGE_CACHED != 0
+    }
+
+    /// Whether stores are permitted without a TLB Modification exception.
+    #[inline(always)]
+    pub(crate) const fn dirty(self) -> bool {
+        self.info & PAGE_DIRTY != 0
+    }
 }
 
 /// Cached [`Instruction::needs`] masks for the current `FR` mode, indexed by `(pc >> 2) & 4095`.
@@ -266,11 +301,13 @@ pub struct NeedsCache {
     pub needs: [Needs; 4096],
     /// Whether `needs` was computed with FR = 1.
     pub fr: bool,
+    /// Remembered virtual-to-physical translations (kept out of [`Scratch`] so hot scalar processor fields stay within one 4 KB page).
+    pub pages: [Remembered; PAGES],
 }
 
 impl Default for NeedsCache {
     fn default() -> Self {
-        Self { words: [0; 4096], needs: [0; 4096], fr: true }
+        Self { words: [0; 4096], needs: [0; 4096], fr: true, pages: [Remembered::default(); PAGES] }
     }
 }
 
@@ -292,15 +329,19 @@ pub struct Scratch {
     pub fetch_line: u64,
     /// How much of kseg0 loads and stores can use without looking at anything but the cache: all of it or nothing.
     pub direct: u64,
+    /// How much of `kuseg`/`xuseg` loads and stores can use directly via [`Scratch::pages`] and the data cache, or 0.
+    pub user_direct: u64,
     /// `SEGMENT >> 2` if a fetch from kseg0 can use the instruction cache directly (and no fetch fault is pending), or 0.
     pub fetch_direct: u64,
-    /// Virtual page number (`pc >> 12`, in kuseg) that `tlb.micro[0]` caches for direct instruction fetch, or `u64::MAX`.
-    pub fetch_user_page: u64,
+    /// Virtual page numbers (`pc >> 12`, in `kuseg`/`xuseg`) that `tlb.micro` caches for direct instruction fetch, or `u64::MAX`.
+    pub fetch_user_page: [u64; 2],
     /// How many cycles of its EX the current instruction has had already.
     pub ahead: u64,
-    /// Expected `code.tags[line]` value for `fetch_user_page`.
-    pub fetch_user_tag: u32,
-    /// Whether an instruction fetch from the user's segment can use the micro-TLB's first entry without looking at anything else.
+    /// Expected `code.tags[line]` values for `fetch_user_page`.
+    pub fetch_user_tag: [u32; 2],
+    /// Current generation of [`Scratch::pages`], at least 1.
+    pub pages_epoch: u32,
+    /// Whether an instruction fetch from the user's segment can use the micro-TLB without looking at anything else.
     pub fetches_user: bool,
     /// Whether 64-bit instructions exist now.
     pub wide: bool,
@@ -322,8 +363,6 @@ pub struct Scratch {
     pub used_at: u64,
     /// A number that changes with all that a loop that waits may not do ([`crate::wait`]).
     pub effects: u64,
-    /// Translations.
-    pub pages: [Remembered; PAGES],
     /// The last branch back, to find loops that wait.
     pub watch: Watch,
 }
@@ -342,10 +381,12 @@ impl Default for Scratch {
             limit: 0,
             fetch_line: u64::MAX,
             direct: 0,
+            user_direct: 0,
             fetch_direct: 0,
-            fetch_user_page: u64::MAX,
+            fetch_user_page: [u64::MAX; 2],
             ahead: 0,
-            fetch_user_tag: 0,
+            fetch_user_tag: [0; 2],
+            pages_epoch: 1,
             fetches_user: false,
             wide: true,
             probing: false,
@@ -362,7 +403,6 @@ impl Default for Scratch {
             until: 0,
             used_at: 0,
             effects: 0,
-            pages: [Remembered::default(); PAGES],
             watch: Watch::new(true),
         }
     }
@@ -619,12 +659,25 @@ impl Vr4300 {
             Space { mode, wide, error_level: self.cop0.status & status::ERL != 0, kseg0_cached };
         self.scratch.wide = wide || mode == Mode::Kernel;
         self.scratch.reversed = mode == Mode::User && self.cop0.status & status::RE != 0;
+        let no_watch = self.cop0.watch_lo & 3 == 0 || self.cop0.status & status::EXL != 0;
         let is_direct = mode == Mode::Kernel
             && kseg0_cached
-            && self.cop0.watch_lo & 3 == 0
+            && no_watch
             && !self.scratch.probing
             && !self.scratch.careful;
         self.scratch.direct = if is_direct { SEGMENT } else { 0 };
+        let user_direct = !self.scratch.space.error_level
+            && !self.scratch.reversed
+            && no_watch
+            && !self.scratch.probing
+            && !self.scratch.careful;
+        self.scratch.user_direct = if !user_direct {
+            0
+        } else if wide {
+            1 << 40
+        } else {
+            1 << 31
+        };
         // What `Vr4300::can_remember_line` asks for, in Kernel mode, where the order of bytes is never reversed.
         let no_fault = self.pipe.fault == Fault::None;
         let fetches_direct = no_fault
@@ -647,14 +700,17 @@ impl Vr4300 {
     }
 
     /// Forgets the translations that are remembered.
-    pub(crate) const fn forget_pages(&mut self) {
-        self.scratch.pages =
-            [Remembered { page: 0, physical: 0, cached: false, dirty: false }; PAGES];
+    pub(crate) fn forget_pages(&mut self) {
+        self.scratch.pages_epoch = self.scratch.pages_epoch.wrapping_add(1);
+        if self.scratch.pages_epoch == 0 {
+            self.scratch.pages_epoch = 1;
+            self.needs_cache.pages = [Remembered::default(); PAGES];
+        }
     }
 
     /// Where a translation is remembered.
     pub(crate) const fn remembered(&mut self, address: u64) -> &mut Remembered {
-        &mut self.scratch.pages[(address >> 12) as usize & (PAGES - 1)]
+        &mut self.needs_cache.pages[(address >> 12) as usize & (PAGES - 1)]
     }
 
     /// Runs until `until`, or the bus's stop if that is earlier. [The crate's page](crate#where-a-run-stops) says what
@@ -866,13 +922,17 @@ impl Vr4300 {
     #[inline]
     pub(crate) fn raises_early(&self) -> Option<Exception> {
         let i = Instruction(self.pipe.word);
+        let op = i.opcode();
         if self.scratch.wide {
-            let op = i.opcode();
             if instruction::PLAIN_OR_WIDE_OPCODE >> op & 1 != 0
                 || (op == 0 && instruction::PLAIN_OR_WIDE_SPECIAL >> i.function() & 1 != 0)
             {
                 return None;
             }
+        } else if instruction::PLAIN_OPCODE >> op & 1 != 0
+            || (op == 0 && instruction::PLAIN_SPECIAL >> i.function() & 1 != 0)
+        {
+            return None;
         }
         self.raises_early_slow(i)
     }

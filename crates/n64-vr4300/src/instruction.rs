@@ -46,6 +46,10 @@ pub(crate) const PLAIN_OR_WIDE_OPCODE: u64 = !(NO_OPCODE
     | bits(&[0x00, 0x01, 0x10, 0x11, 0x12, 0x2F, 0x31, 0x32, 0x35, 0x36, 0x39, 0x3A, 0x3D, 0x3E]));
 /// Functions of SPECIAL whose [`Instruction::kind`] is always [`Kind::Plain`] or [`Kind::Wide`].
 pub(crate) const PLAIN_OR_WIDE_SPECIAL: u64 = !(NO_SPECIAL | (1 << 0x0C) | (1 << 0x0D));
+/// Opcodes whose [`Instruction::kind`] is always [`Kind::Plain`].
+pub(crate) const PLAIN_OPCODE: u64 = PLAIN_OR_WIDE_OPCODE & !WIDE_OPCODE;
+/// Functions of SPECIAL whose [`Instruction::kind`] is always [`Kind::Plain`].
+pub(crate) const PLAIN_SPECIAL: u64 = PLAIN_OR_WIDE_SPECIAL & !WIDE_SPECIAL;
 
 /// A set of numbers below 64.
 const fn bits(numbers: &[u32]) -> u64 {
