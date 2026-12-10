@@ -55,6 +55,7 @@
 //! | `--pictures` | makes the picture after each frame, as the app does (`--hashes` makes it too) |
 //! | `--pictures-late` | makes the pictures of `--pictures` and `--hashes` one frame later, without waiting for the GPU (`Console::previous_picture`). `--hashes` prints each frame's line when its picture is there, so the lines are the same |
 //! | `--rdp-waits` | counts, for each frame, how often the emulator waited for the GPU and why, with the host's time, and prints `rdp_wait` lines at the end |
+//! | `--frame-times` | times each frame (core step and picture), and prints percentiles, counts over 16.67 ms and 33.33 ms, and the ten slowest frames |
 //! | `--gpu-times` | measures the GPU's time in each of the RDP's passes with timestamps, and prints `gpu_pass NAME MS COUNT` at the end |
 //! | `--scaled-pictures` | makes the picture at that scale after each frame, to time it |
 //! | `--hot PATH` | the hot code of the recompilers ([`Console::hot_code`]): read before the first frame if the file is there (`hot read BYTES` or `hot unreadable`), and written at the end (`hot written BYTES`, or `hot not_written` and why). With `--no-rsp-jit`, it writes back what it read |
@@ -131,6 +132,7 @@ struct Run {
     pictures: bool,
     pictures_late: bool,
     rdp_waits: bool,
+    frame_times: bool,
     scaled_pictures: bool,
     scaled_screenshots: Vec<(u64, String)>,
 }
@@ -145,7 +147,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers|program:rdram-steps-08|program:rdram-steps-04|program:rdram-steps-normal\n  --frames N  --seconds S  --gpu NAME  --hashes  --no-rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH  --press FRAME:BUTTON\n  --accesses N  --accesses-after N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --trace FROM-TO\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers|program:rdram-steps-08|program:rdram-steps-04|program:rdram-steps-normal\n  --frames N  --seconds S  --gpu NAME  --hashes  --no-rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --frame-times  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH  --press FRAME:BUTTON\n  --accesses N  --accesses-after N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --trace FROM-TO\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -198,6 +200,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         pictures: false,
         pictures_late: false,
         rdp_waits: false,
+        frame_times: false,
         scaled_pictures: false,
         scaled_screenshots: Vec::new(),
     };
@@ -221,6 +224,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--pace" => run.pace = number(&value(&mut at, argument)?)?,
             "--pictures-late" => run.pictures_late = true,
             "--rdp-waits" => run.rdp_waits = true,
+            "--frame-times" => run.frame_times = true,
             "--screenshot-scaled" => {
                 let value = value(&mut at, argument)?;
                 let (frame, path) =
@@ -697,8 +701,9 @@ fn main() -> ExitCode {
         console.compile_ahead(&list);
     }
     console.time_rdp_passes(run.gpu_times);
-    console.time_rdp_waits(run.rdp_waits);
+    console.time_rdp_waits(run.rdp_waits || run.frame_times);
     let mut waits = RdpWaits::default();
+    let mut frame_times = FrameTimes::default();
     if let Some(path) = &run.hot
         && let Ok(bytes) = std::fs::read(path)
     {
@@ -760,10 +765,12 @@ fn main() -> ExitCode {
                 pads[0].buttons |= bit;
             }
         }
+        let frame_start = run.frame_times.then(Instant::now);
         if let Err(why) = console.run_frame(pads, true) {
             result = format!("error {why}");
             break;
         }
+        let run_nanos = frame_start.map_or(0, |t| t.elapsed().as_nanos() as u64);
         frames += 1;
         print_isviewer(&console.isviewer_text(), &mut line);
         if !boot_ended && console.boot_ended() {
@@ -809,6 +816,7 @@ fn main() -> ExitCode {
                 Err(why) => println!("screenshot frame {frames} failed {why}"),
             }
         }
+        let pic_start = run.frame_times.then(Instant::now);
         if run.pictures
             && !run.hashes
             && let Err(why) = picture(&mut console, &mut rgba, run.pictures_late)
@@ -817,11 +825,12 @@ fn main() -> ExitCode {
             break;
         }
         if run.scaled_pictures
-            && let Err(why) = console.picture_scaled(&mut rgba)
+            && let Err(why) = picture_scaled(&mut console, &mut rgba, run.pictures_late)
         {
             result = format!("error {why}");
             break;
         }
+        let pic_nanos = pic_start.map_or(0, |t| t.elapsed().as_nanos() as u64);
         for (_, path) in run.scaled_screenshots.iter().filter(|(frame, _)| *frame == frames) {
             let written =
                 console.picture_scaled(&mut rgba).map_err(|why| why.to_string()).and_then(|made| {
@@ -857,6 +866,15 @@ fn main() -> ExitCode {
         }
         if run.rdp_waits {
             waits.frame(&console);
+        }
+        if let Some(t) = frame_start {
+            frame_times.frame(
+                frames,
+                t.elapsed().as_nanos() as u64,
+                run_nanos,
+                pic_nanos,
+                &console,
+            );
         }
         if run.pace > 0 {
             let due = Duration::from_secs_f64(frames as f64 / run.pace as f64);
@@ -981,6 +999,9 @@ fn main() -> ExitCode {
             );
         }
     }
+    if run.frame_times {
+        frame_times.print();
+    }
     let users = USERS;
     for (user, [read, write, all]) in users.iter().zip(rdp.finishes) {
         if read + write + all > 0 {
@@ -1057,6 +1078,15 @@ fn print_calls(part: &n64emu_core::PartCalls, frames: u64) {
 /// The picture after the last frame, or with `late` the one after the frame before it.
 fn picture(console: &mut Console, rgba: &mut Vec<u8>, late: bool) -> Result<Picture, String> {
     if late { console.previous_picture(rgba) } else { console.picture(rgba) }
+}
+
+/// The scaled picture after the last frame, or with `late` the one after the frame before it.
+fn picture_scaled(
+    console: &mut Console,
+    rgba: &mut Vec<u8>,
+    late: bool,
+) -> Result<Picture, String> {
+    if late { console.previous_picture_scaled(rgba) } else { console.picture_scaled(rgba) }
 }
 
 /// The same, as `picture HASH SIZE` for `--hashes`.
@@ -1145,6 +1175,92 @@ impl RdpWaits {
             nanos += row.nanos;
         }
         println!("rdp_wait all count {count} ms {:.1}", nanos as f64 / 1e6);
+    }
+}
+
+/// For `--frame-times`: wall time of each frame and its RDP host/wait breakdown, to spot stutters.
+#[derive(Default)]
+struct FrameTimes {
+    samples: Vec<FrameSample>,
+    last_record: u64,
+    last_submit: u64,
+    last_wait: u64,
+    last_picture: u64,
+}
+
+struct FrameSample {
+    frame: u64,
+    total_ns: u64,
+    run_ns: u64,
+    pic_ns: u64,
+    record_ns: u64,
+    submit_ns: u64,
+    wait_ns: u64,
+    rdp_pic_ns: u64,
+}
+
+impl FrameTimes {
+    fn frame(&mut self, frame: u64, total_ns: u64, run_ns: u64, pic_ns: u64, console: &Console) {
+        let (mut record, mut submit, mut wait, mut rdp_pic) = (0, 0, 0, 0);
+        for (name, _, nanos) in console.rdp_host_times() {
+            match name {
+                "record" => record = nanos,
+                "submit" => submit = nanos,
+                "wait" => wait = nanos,
+                "picture" => rdp_pic = nanos,
+                _ => {}
+            }
+        }
+        let sample = FrameSample {
+            frame,
+            total_ns,
+            run_ns,
+            pic_ns,
+            record_ns: record.saturating_sub(self.last_record),
+            submit_ns: submit.saturating_sub(self.last_submit),
+            wait_ns: wait.saturating_sub(self.last_wait),
+            rdp_pic_ns: rdp_pic.saturating_sub(self.last_picture),
+        };
+        self.last_record = record;
+        self.last_submit = submit;
+        self.last_wait = wait;
+        self.last_picture = rdp_pic;
+        self.samples.push(sample);
+    }
+
+    fn print(&self) {
+        if self.samples.is_empty() {
+            return;
+        }
+        let mut totals: Vec<u64> = self.samples.iter().map(|s| s.total_ns).collect();
+        totals.sort_unstable();
+        let pct = |p: usize| totals[(totals.len() - 1) * p / 100] as f64 / 1e6;
+        let over_16 = totals.iter().filter(|&&ns| ns >= 16_666_667).count();
+        let over_33 = totals.iter().filter(|&&ns| ns >= 33_333_333).count();
+        println!(
+            "frame_times p50 {:.2} p95 {:.2} p99 {:.2} max {:.2} over_16ms {} over_33ms {}",
+            pct(50),
+            pct(95),
+            pct(99),
+            *totals.last().unwrap_or(&0) as f64 / 1e6,
+            over_16,
+            over_33
+        );
+        let mut slowest: Vec<&FrameSample> = self.samples.iter().collect();
+        slowest.sort_by(|a, b| b.total_ns.cmp(&a.total_ns));
+        for s in slowest.into_iter().take(12) {
+            println!(
+                "slow_frame {} total_ms {:.2} run_ms {:.2} pic_ms {:.2} rdp_record_ms {:.2} rdp_submit_ms {:.2} rdp_wait_ms {:.2} rdp_pic_ms {:.2}",
+                s.frame,
+                s.total_ns as f64 / 1e6,
+                s.run_ns as f64 / 1e6,
+                s.pic_ns as f64 / 1e6,
+                s.record_ns as f64 / 1e6,
+                s.submit_ns as f64 / 1e6,
+                s.wait_ns as f64 / 1e6,
+                s.rdp_pic_ns as f64 / 1e6
+            );
+        }
     }
 }
 
