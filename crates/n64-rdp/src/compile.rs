@@ -59,6 +59,11 @@ impl Shader {
                 | Shader::ScaledExtract(..)
         )
     }
+
+    /// Whether this is a specialized rasterizer for an upscaled target (`scale > 1`).
+    fn is_scaled_rasterizer(self) -> bool {
+        matches!(self, Shader::Rasterizer(state) if ((state[4] >> S_UPSCALING_SHIFT) & 3) != 0)
+    }
 }
 
 /// How many squares of work an upscaled batch has room for. More than that only spoils the upscaled picture.
@@ -66,10 +71,9 @@ pub(crate) fn scaled_instances(log2: u32) -> usize {
     TILE_INSTANCES << (2 * log2).min(3)
 }
 
-/// What every game uses, compiled as soon as an RDP is made. The 1x ubershader (`RasterizerUber(0)`) is compiled
-/// immediately alongside the core draw passes so no first-use rasterizer compile ever stalls a frame; common 1x VI
-/// stages (including `bug: true` when `y_add < 1024`, 32-bit, and non-AA modes) follow so frame 1 presents cleanly.
-pub(crate) fn always() -> Vec<Shader> {
+/// Essential 1x passes needed immediately for frame 1: the 1x ubershader (`RasterizerUber(0)`),
+/// core draw passes, and the primary 16-bit AA + dither filter VI pipeline.
+pub(crate) fn always_core() -> Vec<Shader> {
     let fill = Shader::Rasterizer([0, 0, 0, 0, 0x1000, 0, 0, 0]);
     vec![
         Shader::ClearCounts,
@@ -80,12 +84,19 @@ pub(crate) fn always() -> Vec<Shader> {
         Shader::Blender(2, false, 0),
         Shader::Blender(2, true, 0),
         fill,
-        Shader::Blender(4, false, 0),
         // Primary 16-bit AA + dither filter VI pipeline (SM64, OoT, etc.).
         Shader::Vi(Stage::Extract { status: 0x2_0002 }),
         Shader::Vi(Stage::Fetch { status: 0x3_0000, bug: false }),
         Shader::Vi(Stage::Divot { bug: false }),
         Shader::Vi(Stage::Scale { status: 0x6_0004, bug: false }),
+    ]
+}
+
+/// Speculative 1x fallback passes (32-bit framebuffer and uncommon VI mode combinations) compiled
+/// only after core passes, active frame shaders, and any preloaded shader list finish.
+pub(crate) fn always_speculative() -> Vec<Shader> {
+    vec![
+        Shader::Blender(4, false, 0),
         // Common additional 1x VI modes (fetch bug, 32-bit, no-AA/point, gamma on/off).
         Shader::Vi(Stage::Divot { bug: true }),
         Shader::Vi(Stage::Extract { status: 0x0_0002 }),
@@ -108,8 +119,9 @@ pub(crate) fn always() -> Vec<Shader> {
     ]
 }
 
-/// What an upscaled picture at `1 << log2` uses, compiled as soon as [`crate::Rdp::set_render_scale`] turns it on.
-pub(crate) fn always_scaled(log2: u32) -> Vec<Shader> {
+/// Essential upscaled passes at `1 << log2`, compiled at highest priority as soon as
+/// [`crate::Rdp::set_render_scale`] turns upscaling on.
+pub(crate) fn always_scaled_core(log2: u32) -> Vec<Shader> {
     let fill = Shader::Rasterizer([0, 0, 0, 0, 0x1000 | log2 << S_UPSCALING_SHIFT, 0, 0, 0]);
     vec![
         Shader::RasterizerUber(log2),
@@ -119,9 +131,16 @@ pub(crate) fn always_scaled(log2: u32) -> Vec<Shader> {
         Shader::ScaledBinning(log2),
         Shader::ScaledBlender(2, false, log2),
         Shader::ScaledBlender(2, true, log2),
-        Shader::ScaledBlender(4, false, log2),
         fill,
         Shader::ScaledExtract(0x2_0002, log2),
+    ]
+}
+
+/// Less-common upscaled passes at `1 << log2` (32-bit blender and alternate extract modes),
+/// queued at speculative priority so they do not delay active scaled rasterizers.
+pub(crate) fn always_scaled_speculative(log2: u32) -> Vec<Shader> {
+    vec![
+        Shader::ScaledBlender(4, false, log2),
         Shader::ScaledExtract(0x0_0002, log2),
         Shader::ScaledExtract(0x2_0003, log2),
         Shader::ScaledExtract(0x0_0003, log2),
@@ -257,9 +276,28 @@ pub(crate) fn build(gpu: &Gpu, size: u32, shader: Shader) -> Result<Arc<Pipeline
     }
 }
 
+/// Compilation priority tiers, drained in ascending order by background workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    /// Core startup passes and ubershaders needed immediately for frame 1.
+    Core = 0,
+    /// Specialized scaled (`scale > 1`) rasterizers actively drawn right now (4x–16x pixel payoff).
+    ActiveScaled = 1,
+    /// Specialized 1x rasterizers actively drawn right now.
+    Active = 2,
+    /// Game-specific shaders from [`crate::Rdp::compile_ahead`] (scaled rasterizers before 1x).
+    Preload = 3,
+    /// Speculative fallback VI and 32-bit/alternate modes compiled only after higher-priority work.
+    Speculative = 4,
+}
+
+impl Priority {
+    const COUNT: usize = 5;
+}
+
 enum Slot {
-    /// Waiting for a thread.
-    Queued,
+    /// Waiting for a thread in `State::queues[priority]`.
+    Queued(Priority),
     /// Somebody compiles it now.
     Running,
     Done(Result<Arc<Pipeline>, Error>),
@@ -268,7 +306,7 @@ enum Slot {
 #[derive(Default)]
 struct State {
     slots: HashMap<Shader, Slot>,
-    queue: VecDeque<Shader>,
+    queues: [VecDeque<Shader>; Priority::COUNT],
     /// What [`Compiler::get`] or [`Compiler::try_get_or_queue`] was asked for, in the order of the first time.
     /// The list for a front end.
     used: Vec<Shader>,
@@ -281,6 +319,64 @@ impl State {
     fn record_used(&mut self, shader: Shader) {
         if shader.is_recorded() && self.used_set.insert(shader) {
             self.used.push(shader);
+        }
+    }
+
+    fn queued_len(&self) -> usize {
+        self.queues.iter().map(VecDeque::len).sum()
+    }
+
+    fn pop_next(&mut self) -> Option<Shader> {
+        self.queues.iter_mut().find_map(VecDeque::pop_front)
+    }
+
+    /// Enqueues `shader` at `priority` (back of that tier), or promotes it if it is currently queued
+    /// at a lower priority. Returns `true` if `shader` was newly added or moved.
+    fn enqueue_or_promote(&mut self, shader: Shader, priority: Priority) -> bool {
+        match self.slots.entry(shader) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Slot::Queued(priority));
+                self.queues[priority as usize].push_back(shader);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => match *slot.get() {
+                Slot::Queued(current) if priority < current => {
+                    self.queues[current as usize].retain(|queued| *queued != shader);
+                    slot.insert(Slot::Queued(priority));
+                    self.queues[priority as usize].push_back(shader);
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Enqueues `shaders` at the front of `priority` (preserving their order), promoting any that
+    /// were already queued at the same or lower priority.
+    fn enqueue_front(&mut self, shaders: impl IntoIterator<Item = Shader>, priority: Priority) {
+        let mut prioritized = Vec::new();
+        for shader in shaders {
+            if prioritized.contains(&shader) {
+                continue;
+            }
+            match self.slots.entry(shader) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(Slot::Queued(priority));
+                    prioritized.push(shader);
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => match *slot.get() {
+                    Slot::Queued(current) if priority <= current => {
+                        self.queues[current as usize].retain(|queued| *queued != shader);
+                        slot.insert(Slot::Queued(priority));
+                        prioritized.push(shader);
+                    }
+                    _ => {}
+                },
+            }
+        }
+        let queue = &mut self.queues[priority as usize];
+        for shader in prioritized.into_iter().rev() {
+            queue.push_front(shader);
         }
     }
 }
@@ -335,7 +431,7 @@ impl Compiler {
     }
 
     fn spawn_workers(&self, state: &mut State) {
-        let wanted = state.queue.len().min(self.most_threads);
+        let wanted = state.queued_len().min(self.most_threads);
         while state.threads < wanted {
             let (shared, gpu, size) = (self.shared.clone(), self.gpu.clone(), self.size);
             let started = std::thread::Builder::new()
@@ -349,62 +445,70 @@ impl Compiler {
         }
     }
 
-    /// Has these compiled by threads, those that are not there or on their way.
-    pub(crate) fn ahead(&self, shaders: impl IntoIterator<Item = Shader>) {
+    fn queue_at(&self, shaders: impl IntoIterator<Item = Shader>, priority: Priority) {
         let mut state = self.shared.lock();
         for shader in shaders {
-            if let std::collections::hash_map::Entry::Vacant(slot) = state.slots.entry(shader) {
-                slot.insert(Slot::Queued);
-                state.queue.push_back(shader);
-            }
+            state.enqueue_or_promote(shader, priority);
         }
         self.spawn_workers(&mut state);
         drop(state);
         self.shared.changed.notify_all();
     }
 
-    /// Like [`Compiler::ahead`], but places newly queued or still-queued shaders at the front of the
-    /// queue (preserving their order) so they compile ahead of lower-priority precompiled lists.
-    pub(crate) fn ahead_front(&self, shaders: impl IntoIterator<Item = Shader>) {
+    /// Queues core startup passes at highest priority.
+    pub(crate) fn ahead_core(&self, shaders: impl IntoIterator<Item = Shader>) {
+        self.queue_at(shaders, Priority::Core);
+    }
+
+    /// Places core passes (e.g. `always_scaled_core`) at the very front of the core queue,
+    /// preserving their order so ubershaders and scaled fixed passes compile immediately.
+    pub(crate) fn ahead_core_front(&self, shaders: impl IntoIterator<Item = Shader>) {
         let mut state = self.shared.lock();
-        let mut prioritized = Vec::new();
-        for shader in shaders {
-            if prioritized.contains(&shader) {
-                continue;
-            }
-            match state.slots.entry(shader) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(Slot::Queued);
-                    prioritized.push(shader);
-                }
-                std::collections::hash_map::Entry::Occupied(slot)
-                    if matches!(slot.get(), Slot::Queued) =>
-                {
-                    state.queue.retain(|queued| *queued != shader);
-                    prioritized.push(shader);
-                }
-                std::collections::hash_map::Entry::Occupied(_) => {}
-            }
-        }
-        for shader in prioritized.into_iter().rev() {
-            state.queue.push_front(shader);
-        }
+        state.enqueue_front(shaders, Priority::Core);
         self.spawn_workers(&mut state);
         drop(state);
         self.shared.changed.notify_all();
+    }
+
+    /// Queues speculative fallback shaders compiled only after core, active, and preloaded work.
+    pub(crate) fn ahead_speculative(&self, shaders: impl IntoIterator<Item = Shader>) {
+        self.queue_at(shaders, Priority::Speculative);
+    }
+
+    /// Has these compiled by threads at preload priority, those that are not there or on their way.
+    pub(crate) fn ahead(&self, shaders: impl IntoIterator<Item = Shader>) {
+        self.queue_at(shaders, Priority::Preload);
+    }
+
+    /// Preloads a game's shader list ahead of speculative startup shaders, prioritizing scaled
+    /// rasterizers and fixed passes before 1x rasterizers (since upscaled rasterizers shade 4x–16x
+    /// more pixels per batch).
+    pub(crate) fn preload(&self, shaders: Vec<Shader>) {
+        let mut high = Vec::new();
+        let mut raster_1x = Vec::new();
+        for shader in shaders {
+            if matches!(shader, Shader::Rasterizer(_)) && !shader.is_scaled_rasterizer() {
+                raster_1x.push(shader);
+            } else {
+                high.push(shader);
+            }
+        }
+        self.queue_at(high.into_iter().chain(raster_1x), Priority::Preload);
     }
 
     /// Non-blocking lookup for `shader`: returns `Some` if it has already finished compiling,
-    /// or queues it at the front of the background queue and returns `None` without waiting.
+    /// or queues/promotes it into the active tier (scaled rasterizers ahead of 1x) without waiting.
     pub(crate) fn try_get_or_queue(&self, shader: Shader) -> Option<Result<Arc<Pipeline>, Error>> {
         let mut state = self.shared.lock();
         state.record_used(shader);
+        let priority =
+            if shader.is_scaled_rasterizer() { Priority::ActiveScaled } else { Priority::Active };
         match state.slots.get(&shader) {
             Some(Slot::Done(made)) => Some(made.clone()),
-            Some(Slot::Running | Slot::Queued) => None,
-            None => {
-                state.slots.insert(shader, Slot::Queued);
-                state.queue.push_front(shader);
+            Some(Slot::Running) => None,
+            Some(Slot::Queued(current)) if *current <= priority => None,
+            Some(Slot::Queued(_)) | None => {
+                state.enqueue_or_promote(shader, priority);
                 self.spawn_workers(&mut state);
                 drop(state);
                 self.shared.changed.notify_all();
@@ -423,8 +527,14 @@ impl Compiler {
                 Some(Slot::Running) => {
                     state = self.shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
                 }
-                Some(Slot::Queued) | None => {
-                    state.queue.retain(|queued| *queued != shader);
+                Some(Slot::Queued(priority)) => {
+                    let priority = *priority;
+                    state.queues[priority as usize].retain(|queued| *queued != shader);
+                    state.slots.insert(shader, Slot::Running);
+                    drop(state);
+                    return self.shared.compile(&self.gpu, self.size, shader);
+                }
+                None => {
                     state.slots.insert(shader, Slot::Running);
                     drop(state);
                     return self.shared.compile(&self.gpu, self.size, shader);
@@ -446,7 +556,7 @@ fn work(shared: &Shared, gpu: &Gpu, size: u32) {
         if state.stop {
             return;
         }
-        let Some(shader) = state.queue.pop_front() else {
+        let Some(shader) = state.pop_next() else {
             state = shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
             continue;
         };
@@ -558,27 +668,64 @@ mod tests {
 
     #[test]
     fn always_and_always_scaled_include_ubershaders_and_fixed_passes() {
-        let base = always();
-        assert!(base.contains(&Shader::RasterizerUber(0)));
-        assert!(base.contains(&Shader::ClearCounts));
-        assert!(base.contains(&Shader::SpanSetup));
-        assert!(base.contains(&Shader::Load));
-        assert!(base.contains(&Shader::Vi(Stage::Divot { bug: false })));
-        assert!(base.contains(&Shader::Vi(Stage::Divot { bug: true })));
+        let base_core = always_core();
+        let base_spec = always_speculative();
+        assert!(base_core.contains(&Shader::RasterizerUber(0)));
+        assert!(base_core.contains(&Shader::ClearCounts));
+        assert!(base_core.contains(&Shader::SpanSetup));
+        assert!(base_core.contains(&Shader::Load));
+        assert!(base_core.contains(&Shader::Vi(Stage::Divot { bug: false })));
+        assert!(base_spec.contains(&Shader::Vi(Stage::Divot { bug: true })));
         // Ubershaders are always precompiled and never serialized into `shader_list`.
         assert!(!Shader::RasterizerUber(0).is_recorded());
         assert_eq!(parse(&list(&[Shader::RasterizerUber(0), Shader::RasterizerUber(1)])), []);
 
         for log2 in [1, 2] {
-            let scaled = always_scaled(log2);
-            assert_eq!(scaled[0], Shader::RasterizerUber(log2));
-            assert!(scaled.contains(&Shader::UpscaleSync(log2, 0)));
-            assert!(scaled.contains(&Shader::UpscaleSync(log2, 1)));
-            assert!(scaled.contains(&Shader::ScaledSpanSetup(log2)));
-            assert!(scaled.contains(&Shader::ScaledBinning(log2)));
-            assert!(scaled.contains(&Shader::ScaledBlender(2, false, log2)));
-            assert!(scaled.contains(&Shader::ScaledBlender(2, true, log2)));
-            assert!(scaled.contains(&Shader::ScaledExtract(0x2_0002, log2)));
+            let scaled_core = always_scaled_core(log2);
+            let scaled_spec = always_scaled_speculative(log2);
+            assert_eq!(scaled_core[0], Shader::RasterizerUber(log2));
+            assert!(scaled_core.contains(&Shader::UpscaleSync(log2, 0)));
+            assert!(scaled_core.contains(&Shader::UpscaleSync(log2, 1)));
+            assert!(scaled_core.contains(&Shader::ScaledSpanSetup(log2)));
+            assert!(scaled_core.contains(&Shader::ScaledBinning(log2)));
+            assert!(scaled_core.contains(&Shader::ScaledBlender(2, false, log2)));
+            assert!(scaled_core.contains(&Shader::ScaledBlender(2, true, log2)));
+            assert!(scaled_core.contains(&Shader::ScaledExtract(0x2_0002, log2)));
+            assert!(scaled_spec.contains(&Shader::ScaledBlender(4, false, log2)));
         }
+    }
+
+    #[test]
+    fn priority_queue_promotes_active_scaled_and_preloaded_shaders_ahead_of_speculative() {
+        let mut state = State::default();
+        let core_1x = Shader::SpanSetup;
+        let core_2x = Shader::RasterizerUber(1);
+        let spec_vi = Shader::Vi(Stage::Divot { bug: true });
+        let r1x_a = Shader::Rasterizer([1, 0, 0, 0, 0, 0, 0, 0]);
+        let r1x_b = Shader::Rasterizer([2, 0, 0, 0, 0, 0, 0, 0]);
+        let r2x_a = Shader::Rasterizer([1, 0, 0, 0, 1 << S_UPSCALING_SHIFT, 0, 0, 0]);
+        let r2x_b = Shader::Rasterizer([2, 0, 0, 0, 1 << S_UPSCALING_SHIFT, 0, 0, 0]);
+
+        // Startup queues core + speculative; set_render_scale pushes scaled core to front of Core.
+        assert!(state.enqueue_or_promote(core_1x, Priority::Core));
+        assert!(state.enqueue_or_promote(spec_vi, Priority::Speculative));
+        state.enqueue_front([core_2x], Priority::Core);
+
+        // Preload queues game shaders into Preload (including promoting a speculative VI shader).
+        for shader in [r2x_a, r2x_b, spec_vi, r1x_a, r1x_b] {
+            state.enqueue_or_promote(shader, Priority::Preload);
+        }
+
+        // Active frame promotes r1x_b to Active and r2x_b to ActiveScaled (even though already queued!).
+        assert!(state.enqueue_or_promote(r1x_b, Priority::Active));
+        assert!(state.enqueue_or_promote(r2x_b, Priority::ActiveScaled));
+        // Repeated promotion at the same priority is a no-op.
+        assert!(!state.enqueue_or_promote(r2x_b, Priority::ActiveScaled));
+
+        let mut drained = Vec::new();
+        while let Some(shader) = state.pop_next() {
+            drained.push(shader);
+        }
+        assert_eq!(drained, vec![core_2x, core_1x, r2x_b, r1x_b, r2x_a, spec_vi, r1x_a]);
     }
 }

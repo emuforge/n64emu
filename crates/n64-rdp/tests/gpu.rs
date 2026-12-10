@@ -1560,3 +1560,125 @@ fn the_ubershader_gives_the_same_bytes_and_pictures_as_specialized_shaders() {
         }
     }
 }
+
+#[test]
+fn upscaled_dirty_sync_tracks_cpu_writes_overlapping_passes_and_loads() {
+    for (name, _, gpu) in gpus() {
+        let fb = 0x10_0000u32;
+        let (width, height) = (64u32, 64u32);
+        let regs = n64_rdp::ViRegisters(lists::registers(
+            2 | 1 << 4 | 1 << 16,
+            fb,
+            width,
+            height,
+            false,
+            0,
+        ));
+        let fresh_scaled_checksum = |bytes: &[u8], ninth: &[u8]| {
+            let (mut r, mut m) = Rdp::new(&gpu, 0x40_0000).unwrap();
+            r.set_render_scale(2).unwrap();
+            m.write(0..0x40_0000).copy_from_slice(bytes);
+            m.write_ninth(0..0x40_0000 / 8).copy_from_slice(ninth);
+            let mut rgba = Vec::new();
+            r.picture_scaled(&regs, 0, &mut m, &mut rgba).unwrap();
+            checksum(&rgba)
+        };
+
+        let run_sequence = |copy_all: bool| {
+            let (mut rdp, mut memory) = Rdp::new(&gpu, 0x40_0000).unwrap();
+            rdp.copy_all(copy_all);
+            rdp.set_render_scale(2).unwrap();
+            let mut rgba = Vec::new();
+
+            // 1. Fill framebuffer blue via RDP (`63*4 + 3` covers all 128 subpixel columns at 2x).
+            let mut list = List::default();
+            list.color_image(0, 2, u64::from(width), fb)
+                .depth_image(0x20_0000)
+                .scissor(0, 0, u64::from(width) * 4, u64::from(height) * 4, 0, 0)
+                .modes(&Modes { cycle: 3, ..Modes::default() })
+                .fill_color(0x003F_003F)
+                .fill_rectangle(0, 0, u64::from(width - 1) * 4 + 3, u64::from(height - 1) * 4 + 3)
+                .sync_full();
+            rdp.commands(&list.words, &mut memory).unwrap();
+            rdp.picture_scaled(&regs, 0, &mut memory, &mut rgba).unwrap();
+            let pic1 = checksum(&rgba);
+
+            // 2. Partial-row draw (top = 20, height = 40, no depth update).
+            let mut list = List::default();
+            list.color_image(0, 2, u64::from(width), fb)
+                .depth_image(0x20_0000)
+                .scissor(0, 0, u64::from(width) * 4, u64::from(height) * 4, 0, 0)
+                .modes(&Modes { cycle: 3, ..Modes::default() })
+                .fill_color(0xF801_F801)
+                .fill_rectangle(0, 20 * 4, u64::from(width - 1) * 4 + 3, 39 * 4 + 3)
+                .sync_full();
+            rdp.commands(&list.words, &mut memory).unwrap();
+            rdp.picture_scaled(&regs, 0, &mut memory, &mut rgba).unwrap();
+            let pic2 = checksum(&rgba);
+            assert_ne!(pic2, pic1, "{name}: partial-row draw did not update scaled picture");
+
+            // 3. CPU write into rows 10..20 (after finish so CPU owns the bytes) must appear in scaled picture.
+            rdp.finish(&mut memory).unwrap();
+            for pixel in
+                memory.write(fb + 10 * width * 2..fb + 20 * width * 2).as_chunks_mut::<2>().0
+            {
+                *pixel = [0x07, 0xC1]; // green in RGBA5551
+            }
+            rdp.picture_scaled(&regs, 0, &mut memory, &mut rgba).unwrap();
+            let pic3 = checksum(&rgba);
+            assert_ne!(pic3, pic2, "{name}: CPU write was missed by dirty upscale_sync");
+            assert_eq!(
+                pic3,
+                fresh_scaled_checksum(memory.bytes(), memory.ninth()),
+                "{name}: scaled picture after CPU write differs from fresh sync"
+            );
+
+            // 4. Overlapping color & depth at different addresses (`passes = [1, 2]`, un-upscaled): must mark dirty and show up.
+            let mut list = List::default();
+            list.color_image(0, 2, u64::from(width), fb)
+                .depth_image(fb + 0x40)
+                .scissor(0, 0, u64::from(width) * 4, u64::from(height) * 4, 0, 0)
+                .modes(&Modes { cycle: 3, ..Modes::default() })
+                .fill_color(0xFFFF_FFFF)
+                .fill_rectangle(0, 40 * 4, u64::from(width - 1) * 4 + 3, 55 * 4 + 3)
+                .sync_full();
+            rdp.commands(&list.words, &mut memory).unwrap();
+            rdp.finish(&mut memory).unwrap();
+            rdp.picture_scaled(&regs, 0, &mut memory, &mut rgba).unwrap();
+            let pic4 = checksum(&rgba);
+            assert_ne!(
+                pic4, pic3,
+                "{name}: un-upscaled overlap pass was missed by dirty upscale_sync"
+            );
+            assert_eq!(
+                pic4,
+                fresh_scaled_checksum(memory.bytes(), memory.ninth()),
+                "{name}: scaled picture after overlap pass differs from fresh sync"
+            );
+
+            // 5. Save/load resets GPU memory and must re-sync all dirty pages.
+            let state = rdp.save(&mut memory).unwrap();
+            for pixel in memory.write(fb..fb + width * height * 2).as_chunks_mut::<2>().0 {
+                *pixel = [0xFF, 0xC1]; // yellow
+            }
+            rdp.load(&state, &mut memory).unwrap();
+            rdp.picture_scaled(&regs, 0, &mut memory, &mut rgba).unwrap();
+            let pic5 = checksum(&rgba);
+            assert_ne!(pic5, pic4, "{name}: Rdp::load did not mark upscaled pages dirty");
+            assert_eq!(
+                pic5,
+                fresh_scaled_checksum(memory.bytes(), memory.ninth()),
+                "{name}: scaled picture after Rdp::load differs from fresh sync"
+            );
+
+            [pic1, pic2, pic3, pic4, pic5]
+        };
+
+        // Dirty-range sync (`copy_all = false`) must match full-range sync (`copy_all = true`) at every step.
+        assert_eq!(
+            run_sequence(false),
+            run_sequence(true),
+            "{name}: dirty upscale_sync differs from full upscale_sync"
+        );
+    }
+}

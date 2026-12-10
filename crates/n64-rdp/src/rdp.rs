@@ -678,7 +678,7 @@ impl Rdp {
     /// wait for it. **It changes no result,** only when the work is done: a shader that is not ready yet is waited for, as without a list.
     /// Bytes that are no such list, or entries of another version, are ignored.
     pub fn compile_ahead(&mut self, list: &[u8]) {
-        self.renderer.compiler.ahead(crate::compile::parse(list));
+        self.renderer.compiler.preload(crate::compile::parse(list));
     }
 
     /// **For developers:** starts (and empties) or stops measuring the GPU's time in each pass, with timestamps. It changes no result. A device

@@ -31,7 +31,7 @@ use std::sync::Arc;
 use crate::batch::wrapped;
 use crate::compile::Shader;
 use crate::memory::Rdram;
-use crate::renderer::{Renderer, bytes, pages};
+use crate::renderer::{Renderer, pages};
 use crate::vulkan::{Buffer, Groups, Part, Pipeline, Semaphore};
 use crate::{Error, Gpu, Parity, Picture, ViRegisters, shaders};
 
@@ -260,7 +260,12 @@ pub(crate) fn build(gpu: &Gpu, size: u32, stage: Stage) -> Result<Arc<Pipeline>,
 pub(crate) struct Vi {
     /// The images between the stages, and the last one.
     images: Vec<Arc<Buffer>>,
+    /// Device-local lines buffer (used on non-unified GPUs or when poison testing is active).
     lines: Option<Arc<Buffer>>,
+    /// Reusable unified-memory host storage buffers for per-frame VI line descriptors.
+    lines_host: Vec<Arc<Buffer>>,
+    /// Static `GAMMA_TABLE`, uploaded once per `Vi`.
+    gamma: Option<Arc<Buffer>>,
     /// Where the GPU puts a picture for this process, in each [`Slot`]. They are no host buffers of the renderer's, so nothing else uses them.
     result: [Option<Arc<Buffer>>; 2],
     /// The picture of each slot that was started last and not taken, with its bytes in `result`.
@@ -319,6 +324,38 @@ impl Vi {
                 Ok(made)
             }
         }
+    }
+
+    /// Returns the static gamma table buffer, uploading it once on first use.
+    fn gamma(
+        &mut self,
+        renderer: &mut Renderer,
+        recorder: &mut crate::vulkan::Recorder,
+    ) -> Result<Arc<Buffer>, Error> {
+        if let Some(there) = &self.gamma {
+            return Ok(there.clone());
+        }
+        let made = if renderer.gpu().unified() {
+            let buf = renderer.gpu().buffer(GAMMA_TABLE.len(), true)?;
+            buf.with(0..GAMMA_TABLE.len(), |dst| dst.copy_from_slice(&GAMMA_TABLE))?;
+            buf
+        } else {
+            let buf = renderer.gpu().buffer(GAMMA_TABLE.len(), false)?;
+            renderer.copy_up(recorder, &crate::renderer::Upload::default(), &GAMMA_TABLE, &buf)?;
+            buf
+        };
+        Ok(self.gamma.insert(made).clone())
+    }
+
+    /// Returns a free unified-memory storage buffer for one frame's VI line descriptors.
+    fn lines_host(&mut self, renderer: &mut Renderer) -> Result<Arc<Buffer>, Error> {
+        renderer.reclaim()?;
+        if let Some(free) = self.lines_host.iter().find(|buf| buf.is_free()) {
+            return Ok(free.clone());
+        }
+        let made = renderer.gpu().buffer(ROWS * 32, true)?;
+        self.lines_host.push(made.clone());
+        Ok(made)
     }
 
     /// The picture that [`Vi::start`] would make now, without its rows: `None` when the VI shows nothing. Interlaced, it has only one field's rows.
@@ -380,28 +417,36 @@ impl Vi {
         let raw = self.image(renderer, 0, pixels(raw_size))?;
         let aa = self.image(renderer, 1, pixels(aa_size) * layers)?;
         let divot = self.image(renderer, 2, pixels(divot_size) * layers)?;
-        // A shared picture goes straight into its buffer.
+        let unified = renderer.gpu().unified();
+        let direct_host = unified && slot.is_some();
+        // A shared picture goes straight into its buffer; on unified memory, a host picture writes straight into `result[slot]`.
         let result = match &out {
+            Out::Host(s) if unified => {
+                let idx = *s as usize;
+                match &self.result[idx] {
+                    Some(there) if there.size() >= last * 4 => there.clone(),
+                    _ => self.result[idx]
+                        .insert(renderer.gpu().buffer((last * 4).next_power_of_two(), true)?)
+                        .clone(),
+                }
+            }
             Out::Host(_) => self.image(renderer, 3, last)?,
             Out::Shared(shared) => shared.buffer.clone(),
         };
 
-        // The lines, and then the gamma table.
-        let table = &GAMMA_TABLE;
-        let mut data = vec![0; ROWS * 32];
-        for row in frame.area[1]..frame.area[1] + frame.area[3] {
+        let fill_lines = |dst: &mut [u8]| {
+            dst.fill(0);
             let mut line = frame.line;
             for i in [0, 1, 2, 3, 5] {
                 line[i] <<= log2;
             }
-            data[row as usize * 32..][..32].copy_from_slice(&bytes(&line.map(|v| v as u32)));
-        }
-        let start = data.len().next_multiple_of(renderer.gpu().alignment());
-        data.resize(start, 0);
-        data.extend(table);
-        let lines = match &self.lines {
-            Some(there) => there.clone(),
-            None => self.lines.insert(renderer.gpu().buffer(data.len(), false)?).clone(),
+            let mut packed = [0u8; 32];
+            for (chunk, word) in packed.as_chunks_mut::<4>().0.iter_mut().zip(line) {
+                *chunk = (word as u32).to_le_bytes();
+            }
+            for row in frame.area[1]..frame.area[1] + frame.area[3] {
+                dst[row as usize * 32..][..32].copy_from_slice(&packed);
+            }
         };
 
         let needed: Vec<_> = wrapped(&frame.reads(renderer.size()), renderer.size()).collect();
@@ -412,16 +457,32 @@ impl Vi {
         if let Out::Shared(shared) = &out {
             recorder.acquire(shared.buffer, shared.released)?;
         }
-        if let Some(value) = renderer.poison {
-            for buffer in [&raw, &aa, &divot, &result, &lines] {
-                recorder.fill(buffer, value)?;
+        let gamma = self.gamma(renderer, &mut recorder)?;
+        let lines = if unified && renderer.poison.is_none() {
+            let lines = self.lines_host(renderer)?;
+            lines.with(0..ROWS * 32, fill_lines)?;
+            renderer.copy_upload(&mut recorder, &upload)?;
+            lines
+        } else {
+            let mut data = vec![0u8; ROWS * 32];
+            fill_lines(&mut data);
+            let lines = match &self.lines {
+                Some(there) => there.clone(),
+                None => self.lines.insert(renderer.gpu().buffer(ROWS * 32, false)?).clone(),
+            };
+            if let Some(value) = renderer.poison {
+                for buffer in [&raw, &aa, &divot, &result, &lines] {
+                    recorder.fill(buffer, value)?;
+                }
+                recorder.barrier();
             }
-            recorder.barrier();
-        }
-        renderer.copy_up(&mut recorder, &upload, &data, &lines)?;
-        if let Some(up) = &up {
-            renderer.sync_scaled(&mut recorder, up, &[frame.reads(renderer.size())], 0)?;
-            recorder.barrier();
+            renderer.copy_up(&mut recorder, &upload, &data, &lines)?;
+            lines
+        };
+        if let Some(up) = &up
+            && renderer.sync_scaled(&mut recorder, up, &[frame.reads(renderer.size())], 0)?
+        {
+            recorder.compute_barrier();
         }
         recorder.mark("vi_upload");
 
@@ -460,19 +521,19 @@ impl Vi {
         };
         let sets = [all(&raw), all(from), all(hidden)];
         recorder.run(&stage, &[&sets], &push, groups(raw_size, 16))?;
-        recorder.barrier();
+        recorder.compute_barrier();
         recorder.mark("vi_extract");
 
         let stage = fetch;
         let push = numbers(&[2, 2, raw_size[0], raw_size[1], aa_size[0], aa_size[1]]);
         recorder.run(&stage, &[&[all(&raw), all(&aa)]], &push, groups(aa_size, 8))?;
-        recorder.barrier();
+        recorder.compute_barrier();
         recorder.mark("vi_fetch");
 
         let (source, source_size) = if let Some(stage) = divot_stage {
             let push = numbers(&[aa_size[0], aa_size[1], divot_size[0], divot_size[1]]);
             recorder.run(&stage, &[&[all(&aa), all(&divot)]], &push, groups(divot_size, 8))?;
-            recorder.barrier();
+            recorder.compute_barrier();
             recorder.mark("vi_divot");
             (&divot, divot_size)
         } else {
@@ -517,15 +578,8 @@ impl Vi {
             Out::Shared(shared) => shared.last.clone(),
             Out::Host(_) => result.clone(),
         };
-        let sets = [
-            all(source),
-            Part(&lines, 0..ROWS * 32),
-            Part(&lines, start..start + table.len()),
-            all(&result),
-            all(&kept),
-        ];
+        let sets = [all(source), Part(&lines, 0..ROWS * 32), all(&gamma), all(&result), all(&kept)];
         recorder.run(&stage, &[&sets], &push, groups([shown[2], shown[3]], 8))?;
-        recorder.barrier();
         recorder.mark("vi_scale");
 
         let picture = frame.picture(log2);
@@ -536,13 +590,15 @@ impl Vi {
             renderer.give_back(recorder);
             return renderer.submit();
         };
-        let host = match &self.result[slot] {
-            Some(there) if there.size() >= last * 4 => there.clone(),
-            _ => self.result[slot].insert(renderer.gpu().buffer(last * 4, true)?).clone(),
-        };
-        recorder.copy(&result, 0, &host, 0, last * 4)?;
-        recorder.barrier();
-        recorder.mark("vi_copy");
+        if !direct_host {
+            let host = match &self.result[slot] {
+                Some(there) if there.size() >= last * 4 => there.clone(),
+                _ => self.result[slot].insert(renderer.gpu().buffer(last * 4, true)?).clone(),
+            };
+            recorder.compute_to_transfer_barrier();
+            recorder.copy(&result, 0, &host, 0, last * 4)?;
+            recorder.mark("vi_copy");
+        }
         renderer.give_back(recorder);
         renderer.submit()?;
         self.started[slot] = Some((picture, last * 4));

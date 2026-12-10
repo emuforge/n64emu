@@ -95,6 +95,43 @@ impl PageSet {
         self.0.fill(0);
     }
 
+    /// Marks every page of `size` bytes of RDRAM as present.
+    pub(crate) fn fill_all(&mut self, size: u32) {
+        let count = (size / PAGE) as usize;
+        if count > 0 {
+            self.add_pages(0, count - 1);
+        }
+    }
+
+    /// Removes all pages overlapping `ranges` from `self` and returns the removed pages as
+    /// coalesced whole-page byte ranges in ascending order.
+    pub(crate) fn take_overlapping(&mut self, ranges: &[Range<u32>], size: u32) -> Vec<Range<u32>> {
+        let mut taken: Option<Vec<u64>> = None;
+        for range in ranges {
+            for part in crate::batch::wrapped(range, size) {
+                let (first, last) =
+                    ((part.start / PAGE) as usize, ((part.end - 1) / PAGE) as usize);
+                for word in first / 64..=last / 64 {
+                    let low = if word == first / 64 { first % 64 } else { 0 };
+                    let high = if word == last / 64 { last % 64 } else { 63 };
+                    let mask = (u64::MAX >> (63 - high)) & (u64::MAX << low);
+                    if let Some(bits) = self.0.get_mut(word) {
+                        let hit = *bits & mask;
+                        if hit != 0 {
+                            *bits &= !hit;
+                            taken.get_or_insert_with(|| vec![0u64; self.0.len()])[word] |= hit;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(taken) = taken else { return Vec::new() };
+        let taken = PageSet(taken);
+        let mut out = Vec::new();
+        taken.ranges(&taken, &mut out);
+        out
+    }
+
     /// Adds the pages from `first` up to and with `last`.
     fn add_pages(&mut self, first: usize, last: usize) {
         for word in first / 64..=last / 64 {
@@ -351,5 +388,23 @@ mod tests {
         }
         assert_eq!(marked(&mut memory.changed), [], "an empty range changes nothing");
         assert_eq!(marked(&mut memory.changed_ninth), []);
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn take_overlapping_clears_and_coalesces_dirty_pages_including_wraps() {
+        let mut set = PageSet::new(SIZE);
+        set.fill_all(SIZE);
+        // Taking a wrapped range clears both tail and head pages, and leaves middle pages dirty.
+        let taken = set.take_overlapping(&[SIZE - 100..SIZE + 500], SIZE);
+        assert_eq!(taken, [0..PAGE, SIZE - PAGE..SIZE]);
+        // Repeating the same query finds nothing dirty now.
+        assert_eq!(set.take_overlapping(&[SIZE - 100..SIZE + 500], SIZE), []);
+        // Adjacent middle pages are still dirty and coalesce cleanly.
+        let mid = set.take_overlapping(&[PAGE + 10..PAGE * 3 + 5], SIZE);
+        assert_eq!(mid, [PAGE..PAGE * 4]);
+        // Re-adding one page makes only that page appear again.
+        set.add(&(PAGE * 2 + 17..PAGE * 2 + 18), SIZE);
+        assert_eq!(set.take_overlapping(&[PAGE..PAGE * 4], SIZE), [PAGE * 2..PAGE * 3]);
     }
 }

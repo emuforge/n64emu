@@ -9,7 +9,7 @@
 //! - **The shaders are trusted.** They are this crate's own, and their indices have to stay inside of what is bound.
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -347,6 +347,8 @@ struct Inner {
     device: ash::Device,
     parts: Parts,
     memory: vk::PhysicalDeviceMemoryProperties,
+    /// Whether the device exposes unified (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) memory.
+    unified: bool,
     /// Where a range of a storage buffer can start.
     alignment: u64,
     cache: vk::PipelineCache,
@@ -486,6 +488,13 @@ impl Gpu {
             return Err(misuse("the device cannot give a shader enough storage buffers"));
         }
         let alignment = limits.min_storage_buffer_offset_alignment.max(16);
+        let unified_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::HOST_CACHED;
+        let unified = memory.memory_types[..memory.memory_type_count as usize]
+            .iter()
+            .any(|kind| kind.property_flags.contains(unified_flags));
         // SAFETY: the physical device is this instance's.
         let families =
             unsafe { instance.get_physical_device_queue_family_properties(parts.physical) };
@@ -503,6 +512,7 @@ impl Gpu {
             device,
             parts,
             memory,
+            unified,
             alignment,
             cache,
             shaders: Mutex::default(),
@@ -552,6 +562,11 @@ impl Gpu {
         self.0.alignment as usize
     }
 
+    /// Whether the device has cached, coherent, device-local unified memory (`MTLStorageModeShared` on Apple silicon).
+    pub(crate) fn unified(&self) -> bool {
+        self.0.unified
+    }
+
     fn lock_queue(&self) -> std::sync::MutexGuard<'_, ()> {
         // The lock protects no data, so a panic of somebody who held it left nothing half done.
         self.0.parts.lock.lock().unwrap_or_else(PoisonError::into_inner)
@@ -580,10 +595,14 @@ impl Gpu {
         let needs = unsafe { d.get_buffer_memory_requirements(buffer) };
         type Flags = vk::MemoryPropertyFlags;
         let coherent = Flags::HOST_VISIBLE | Flags::HOST_COHERENT;
-        let wanted = if host {
-            [coherent | Flags::HOST_CACHED, coherent]
+        let wanted: &[Flags] = if host {
+            &[
+                Flags::DEVICE_LOCAL | coherent | Flags::HOST_CACHED,
+                coherent | Flags::HOST_CACHED,
+                coherent,
+            ]
         } else {
-            [Flags::DEVICE_LOCAL, Flags::empty()]
+            &[Flags::DEVICE_LOCAL, Flags::empty()]
         };
         let kinds = &self.0.memory.memory_types[..self.0.memory.memory_type_count as usize];
         let kind = wanted
@@ -1019,6 +1038,9 @@ pub(crate) enum Groups<'a> {
 /// How many storage buffers the shader with the most of them has.
 const BUFFERS: u32 = 24;
 
+/// Maximum number of descriptor sets any compute shader in this crate binds.
+const MAX_SETS: usize = 4;
+
 /// How many descriptor sets one pool has.
 const SETS: u32 = 256;
 
@@ -1029,7 +1051,11 @@ struct Used {
     fence: vk::Fence,
     descriptors: Vec<vk::DescriptorPool>,
     buffers: Vec<Arc<Buffer>>,
+    /// Deduplication set of `Arc::as_ptr` addresses in `buffers`, cleared on reuse.
+    buffer_ptrs: HashSet<usize>,
     pipelines: Vec<Arc<Pipeline>>,
+    /// Deduplication set of `Arc::as_ptr` addresses in `pipelines`, cleared on reuse.
+    pipeline_ptrs: HashSet<usize>,
     /// The GPU can still be using them.
     running: bool,
     /// Timestamps, when passes are measured: the pool and the name of each one after the first. A name is the pass before it.
@@ -1125,6 +1151,8 @@ pub(crate) struct Recorder {
     /// How many of `used.descriptors` gave sets. The last of them gives them now, and those after it are empty, from an earlier use of
     /// the same objects.
     pools_begun: usize,
+    /// Whether compute dispatches have been recorded since the last transfer-visible barrier.
+    has_compute: bool,
 }
 
 /// The objects of a submission that the GPU is done with, emptied, for the next [`Recorder`]: making a command pool, a descriptor pool
@@ -1143,7 +1171,9 @@ impl Recorder {
             fence: vk::Fence::null(),
             descriptors: Vec::new(),
             buffers: Vec::new(),
+            buffer_ptrs: HashSet::new(),
             pipelines: Vec::new(),
+            pipeline_ptrs: HashSet::new(),
             running: false,
             queries: vk::QueryPool::null(),
             labels: Vec::new(),
@@ -1176,7 +1206,8 @@ impl Recorder {
                 .map_err(|e| error("beginning a command buffer", e))?;
             commands
         };
-        let mut recorder = Recorder { used, commands, sets_left: 0, pools_begun: 0 };
+        let mut recorder =
+            Recorder { used, commands, sets_left: 0, pools_begun: 0, has_compute: false };
         recorder.mark("start");
         Ok(recorder)
     }
@@ -1190,7 +1221,8 @@ impl Recorder {
         // only this recorder uses it.
         unsafe { used.gpu.0.device.begin_command_buffer(commands, &begin) }
             .map_err(|e| error("beginning a command buffer", e))?;
-        let mut recorder = Recorder { used, commands, sets_left: 0, pools_begun: 0 };
+        let mut recorder =
+            Recorder { used, commands, sets_left: 0, pools_begun: 0, has_compute: false };
         recorder.mark("start");
         Ok(recorder)
     }
@@ -1233,11 +1265,18 @@ impl Recorder {
         if !Arc::ptr_eq(&buffer.gpu.0, &self.used.gpu.0) {
             return Err(misuse("a buffer is another device's"));
         }
-        if !self.used.buffers.iter().any(|kept| Arc::ptr_eq(kept, buffer)) {
+        if self.used.buffer_ptrs.insert(Arc::as_ptr(buffer) as usize) {
             buffer.lock().users += 1;
             self.used.buffers.push(buffer.clone());
         }
         Ok(())
+    }
+
+    /// Keeps a pipeline until the work is done.
+    fn keep_pipeline(&mut self, pipeline: &Arc<Pipeline>) {
+        if self.used.pipeline_ptrs.insert(Arc::as_ptr(pipeline) as usize) {
+            self.used.pipelines.push(pipeline.clone());
+        }
     }
 
     /// Copies bytes between two buffers. Starts and lengths are multiples of 4.
@@ -1297,23 +1336,89 @@ impl Recorder {
 
     /// Everything before this is done, and can be seen by everything after it.
     pub(crate) fn barrier(&mut self) {
-        self.barrier_to(
+        self.has_compute = false;
+        self.memory_barrier(
             vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_WRITE,
             vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
         );
     }
 
-    fn barrier_to(&mut self, stage: vk::PipelineStageFlags, access: vk::AccessFlags) {
-        let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(access)];
+    /// Narrow barrier between consecutive compute passes: stays inside one Metal compute encoder on MoltenVK.
+    pub(crate) fn compute_barrier(&mut self) {
+        self.memory_barrier(
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+        );
+    }
+
+    /// Barrier from compute writes (e.g. binning indirect counts + work lists) to compute and indirect dispatch reads.
+    pub(crate) fn compute_indirect_barrier(&mut self) {
+        self.memory_barrier(
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::INDIRECT_COMMAND_READ,
+        );
+    }
+
+    /// Barrier after indirect compute dispatches before subsequent compute passes (including clearing indirect counts).
+    pub(crate) fn compute_after_indirect_barrier(&mut self) {
+        self.memory_barrier(
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+        );
+    }
+
+    /// Synchronizes prior compute passes with upcoming buffer copies, if any compute ran since the last transfer barrier.
+    pub(crate) fn compute_to_transfer_barrier(&mut self) {
+        if !self.has_compute {
+            return;
+        }
+        self.has_compute = false;
+        self.memory_barrier(
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+        );
+    }
+
+    /// Makes buffer copies visible to subsequent compute shaders and transfers.
+    pub(crate) fn transfer_to_compute_barrier(&mut self) {
+        self.memory_barrier(
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::TRANSFER_READ
+                | vk::AccessFlags::TRANSFER_WRITE,
+        );
+    }
+
+    fn memory_barrier(
+        &mut self,
+        src_stage: vk::PipelineStageFlags,
+        dst_stage: vk::PipelineStageFlags,
+        src_access: vk::AccessFlags,
+        dst_access: vk::AccessFlags,
+    ) {
+        let barrier =
+            [vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(dst_access)];
         // SAFETY: the command buffer is being recorded, outside of a render pass, and the masks are allowed for these stages.
         unsafe {
-            let all = vk::PipelineStageFlags::ALL_COMMANDS;
             self.used.gpu.0.device.cmd_pipeline_barrier(
                 self.commands,
-                all,
-                stage,
+                src_stage,
+                dst_stage,
                 vk::DependencyFlags::empty(),
                 &barrier,
                 &[],
@@ -1391,43 +1496,16 @@ impl Recorder {
         }
     }
 
-    /// Runs a shader. `sets` are its buffers, set by set and from binding 0 on.
-    pub(crate) fn run(
+    /// Allocates descriptor sets matching `layouts` directly into `out` without heap allocation.
+    fn alloc_sets(
         &mut self,
-        pipeline: &Arc<Pipeline>,
-        sets: &[&[Part<'_>]],
-        push: &[u8],
-        groups: Groups<'_>,
+        layouts: &[vk::DescriptorSetLayout],
+        out: &mut [vk::DescriptorSet],
     ) -> Result<(), Error> {
-        let gpu = self.used.gpu.clone();
-        let d = &gpu.0.device;
-        let same = pipeline.bindings.len() == sets.len()
-            && pipeline.bindings.iter().zip(sets).all(|(count, set)| *count as usize == set.len());
-        if !same || push.len() != pipeline.push || !Arc::ptr_eq(&pipeline.gpu.0, &gpu.0) {
-            return Err(misuse("a shader was given what it does not take"));
-        }
-        for Part(buffer, range) in sets.iter().copied().flatten() {
-            if range.start >= range.end
-                || range.end > buffer.size
-                || range.start % gpu.alignment() != 0
-            {
-                return Err(misuse(
-                    "a shader was given a range that is outside of its buffer, or that starts at the wrong place",
-                ));
-            }
-            self.keep(buffer)?;
-        }
-        if let Groups::Indirect(buffer, start) = &groups {
-            if start % 4 != 0 || start.checked_add(12).is_none_or(|end| end > buffer.size) {
-                return Err(misuse("the size of a dispatch is outside of its buffer"));
-            }
-            self.keep(buffer)?;
-        }
-        if !self.used.pipelines.iter().any(|kept| Arc::ptr_eq(kept, pipeline)) {
-            self.used.pipelines.push(pipeline.clone());
-        }
-
-        if self.sets_left < sets.len() as u32 {
+        debug_assert_eq!(layouts.len(), out.len());
+        let count = layouts.len() as u32;
+        let d = &self.used.gpu.0.device;
+        if self.sets_left < count {
             // The next pool: an empty one that is there from an earlier use, or a new one.
             if self.pools_begun == self.used.descriptors.len() {
                 let sizes = [vk::DescriptorPoolSize::default()
@@ -1443,50 +1521,105 @@ impl Recorder {
             self.pools_begun += 1;
             self.sets_left = SETS;
         }
-        self.sets_left -= sets.len() as u32;
+        self.sets_left -= count;
         let Some(pool) =
             self.pools_begun.checked_sub(1).and_then(|at| self.used.descriptors.get(at)).copied()
         else {
             return Err(misuse("there is no descriptor pool"));
         };
-        let info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pool)
-            .set_layouts(&pipeline.sets);
-        // SAFETY: the layouts are kept, and the pool is only used here. It has room: `SETS` sets with 16 buffers each, and no set has more.
-        let made = unsafe { d.allocate_descriptor_sets(&info) }
-            .map_err(|e| error("making descriptor sets", e))?;
-        let infos: Vec<Vec<_>> = sets
-            .iter()
-            .map(|set| {
-                let one = |Part(buffer, range): &Part<'_>| {
-                    [vk::DescriptorBufferInfo::default()
-                        .buffer(buffer.buffer)
-                        .offset(range.start as u64)
-                        .range(range.len() as u64)]
-                };
-                set.iter().map(one).collect()
-            })
-            .collect();
-        let writes: Vec<_> = infos
-            .iter()
-            .zip(&made)
-            .flat_map(|(set, handle)| {
-                set.iter().enumerate().map(|(binding, info)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(*handle)
-                        .dst_binding(binding as u32)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(info)
-                })
-            })
-            .collect();
-        // SAFETY: the sets are new, so nothing uses them. All buffers and the pipeline are this device's and are kept. Their ranges were checked, and
-        // each binding is in its layout. The numbers of an indirect dispatch come from this crate's own shaders.
+        let info =
+            vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(layouts);
+        // SAFETY: `layouts` stay alive in `Inner::shaders`, `out` has `layouts.len()` elements, and `pool`
+        // is only used here with room for `SETS` sets of up to 16 storage buffers each.
+        let result =
+            unsafe { (d.fp_v1_0().allocate_descriptor_sets)(d.handle(), &info, out.as_mut_ptr()) };
+        result.result().map_err(|e| error("making descriptor sets", e))
+    }
+
+    /// Validates a buffer binding range and retains the buffer for this submission.
+    fn check_and_keep(&mut self, Part(buffer, range): &Part<'_>) -> Result<(), Error> {
+        if range.start >= range.end
+            || range.end > buffer.size
+            || range.start % self.used.gpu.alignment() != 0
+        {
+            return Err(misuse(
+                "a shader was given a range that is outside of its buffer, or that starts at the wrong place",
+            ));
+        }
+        self.keep(buffer)
+    }
+
+    /// Runs a shader. `sets` are its buffers, set by set and from binding 0 on.
+    pub(crate) fn run(
+        &mut self,
+        pipeline: &Arc<Pipeline>,
+        sets: &[&[Part<'_>]],
+        push: &[u8],
+        groups: Groups<'_>,
+    ) -> Result<(), Error> {
+        let same = sets.len() <= MAX_SETS
+            && pipeline.bindings.len() == sets.len()
+            && pipeline.bindings.iter().zip(sets).all(|(count, set)| *count as usize == set.len());
+        if !same || push.len() != pipeline.push || !Arc::ptr_eq(&pipeline.gpu.0, &self.used.gpu.0) {
+            return Err(misuse("a shader was given what it does not take"));
+        }
+        let mut total_bindings = 0usize;
+        for part in sets.iter().copied().flatten() {
+            self.check_and_keep(part)?;
+            total_bindings += 1;
+        }
+        if total_bindings > BUFFERS as usize {
+            return Err(misuse("a shader was given more storage buffers than supported"));
+        }
+        if let Groups::Indirect(buffer, start) = &groups {
+            if start % 4 != 0 || start.checked_add(12).is_none_or(|end| end > buffer.size) {
+                return Err(misuse("the size of a dispatch is outside of its buffer"));
+            }
+            self.keep(buffer)?;
+        }
+        self.keep_pipeline(pipeline);
+
+        let mut made = [vk::DescriptorSet::null(); MAX_SETS];
+        self.alloc_sets(&pipeline.sets, &mut made[..sets.len()])?;
+
+        let mut infos = [vk::DescriptorBufferInfo::default(); BUFFERS as usize];
+        let mut idx = 0usize;
+        for set in sets {
+            for Part(buffer, range) in *set {
+                infos[idx] = vk::DescriptorBufferInfo::default()
+                    .buffer(buffer.buffer)
+                    .offset(range.start as u64)
+                    .range(range.len() as u64);
+                idx += 1;
+            }
+        }
+        let mut writes = [vk::WriteDescriptorSet::default(); BUFFERS as usize];
+        let mut idx = 0usize;
+        for (set, &handle) in sets.iter().zip(&made[..sets.len()]) {
+            for binding in 0..set.len() {
+                writes[idx] = vk::WriteDescriptorSet::default()
+                    .dst_set(handle)
+                    .dst_binding(binding as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&infos[idx]));
+                idx += 1;
+            }
+        }
+        let d = &self.used.gpu.0.device;
+        // SAFETY: the sets are new, so nothing uses them. `infos` outlives `update_descriptor_sets`. All buffers and the pipeline are this
+        // device's and are kept. Their ranges were checked, and each binding is in its layout. Indirect counts come from this crate's shaders.
         unsafe {
             let compute = vk::PipelineBindPoint::COMPUTE;
-            d.update_descriptor_sets(&writes, &[]);
+            d.update_descriptor_sets(&writes[..idx], &[]);
             d.cmd_bind_pipeline(self.commands, compute, pipeline.pipeline);
-            d.cmd_bind_descriptor_sets(self.commands, compute, pipeline.layout, 0, &made, &[]);
+            d.cmd_bind_descriptor_sets(
+                self.commands,
+                compute,
+                pipeline.layout,
+                0,
+                &made[..sets.len()],
+                &[],
+            );
             if !push.is_empty() {
                 d.cmd_push_constants(
                     self.commands,
@@ -1497,6 +1630,7 @@ impl Recorder {
                 );
             }
             self.used.dispatches += 1;
+            self.has_compute = true;
             match groups {
                 Groups::Direct([x, y, z]) => d.cmd_dispatch(self.commands, x, y, z),
                 Groups::Indirect(buffer, start) => {
@@ -1507,10 +1641,144 @@ impl Recorder {
         Ok(())
     }
 
+    /// Runs multiple compute dispatches sharing the same pipeline layout and descriptor sets 0 and 2,
+    /// varying only the pipeline, set 1 (one storage buffer), and dispatch groups. Allocates and binds
+    /// sets 0 and 2 once across the whole loop.
+    pub(crate) fn run_shared_sets_0_2(
+        &mut self,
+        set0: &[Part<'_>],
+        set2: &[Part<'_>],
+        dispatches: &[(&Arc<Pipeline>, Part<'_>, Groups<'_>)],
+    ) -> Result<(), Error> {
+        let Some((first_pipeline, _, _)) = dispatches.first() else {
+            return Ok(());
+        };
+        let shared_layout = first_pipeline.layout;
+        let expected_bindings = [set0.len() as u32, 1, set2.len() as u32];
+        if set0.len() + set2.len() > BUFFERS as usize {
+            return Err(misuse("a shader was given more storage buffers than supported"));
+        }
+        for part in set0.iter().chain(set2.iter()) {
+            self.check_and_keep(part)?;
+        }
+        for (pipeline, set1, groups) in dispatches {
+            if pipeline.bindings != expected_bindings
+                || pipeline.push != 0
+                || pipeline.layout != shared_layout
+                || !Arc::ptr_eq(&pipeline.gpu.0, &self.used.gpu.0)
+            {
+                return Err(misuse("a shader was given what it does not take"));
+            }
+            self.check_and_keep(set1)?;
+            if let Groups::Indirect(buffer, start) = groups {
+                if start % 4 != 0 || start.checked_add(12).is_none_or(|end| end > buffer.size) {
+                    return Err(misuse("the size of a dispatch is outside of its buffer"));
+                }
+                self.keep(buffer)?;
+            }
+            self.keep_pipeline(pipeline);
+        }
+
+        // Allocate, populate, and bind sets 0 and 2 once for all dispatches in this loop.
+        let mut shared_sets = [vk::DescriptorSet::null(); 2];
+        self.alloc_sets(&[first_pipeline.sets[0], first_pipeline.sets[2]], &mut shared_sets)?;
+        let mut infos = [vk::DescriptorBufferInfo::default(); BUFFERS as usize];
+        for (idx, Part(buffer, range)) in set0.iter().chain(set2.iter()).enumerate() {
+            infos[idx] = vk::DescriptorBufferInfo::default()
+                .buffer(buffer.buffer)
+                .offset(range.start as u64)
+                .range(range.len() as u64);
+        }
+        let mut writes = [vk::WriteDescriptorSet::default(); BUFFERS as usize];
+        let mut w = 0usize;
+        for binding in 0..set0.len() {
+            writes[w] = vk::WriteDescriptorSet::default()
+                .dst_set(shared_sets[0])
+                .dst_binding(binding as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&infos[w]));
+            w += 1;
+        }
+        for binding in 0..set2.len() {
+            writes[w] = vk::WriteDescriptorSet::default()
+                .dst_set(shared_sets[1])
+                .dst_binding(binding as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&infos[w]));
+            w += 1;
+        }
+        let compute = vk::PipelineBindPoint::COMPUTE;
+        // SAFETY: `shared_sets` are newly allocated, `infos` outlives `update_descriptor_sets`, all buffers
+        // are kept, and every pipeline in `dispatches` shares `shared_layout` so sets 0 and 2 remain bound.
+        unsafe {
+            let d = &self.used.gpu.0.device;
+            d.update_descriptor_sets(&writes[..w], &[]);
+            d.cmd_bind_descriptor_sets(
+                self.commands,
+                compute,
+                shared_layout,
+                0,
+                &shared_sets[0..1],
+                &[],
+            );
+            d.cmd_bind_descriptor_sets(
+                self.commands,
+                compute,
+                shared_layout,
+                2,
+                &shared_sets[1..2],
+                &[],
+            );
+        }
+
+        let set1_layout = [first_pipeline.sets[1]];
+        let mut bound_pipeline = vk::Pipeline::null();
+        for (pipeline, Part(buf1, range1), groups) in dispatches {
+            let mut set1_ds = [vk::DescriptorSet::null(); 1];
+            self.alloc_sets(&set1_layout, &mut set1_ds)?;
+            let info1 = [vk::DescriptorBufferInfo::default()
+                .buffer(buf1.buffer)
+                .offset(range1.start as u64)
+                .range(range1.len() as u64)];
+            let write1 = [vk::WriteDescriptorSet::default()
+                .dst_set(set1_ds[0])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&info1)];
+            let d = &self.used.gpu.0.device;
+            // SAFETY: `set1_ds` is newly allocated, all buffers and `pipeline` are kept for this submission,
+            // `shared_layout` matches `pipeline.layout`, and sets 0 and 2 were already bound above.
+            unsafe {
+                d.update_descriptor_sets(&write1, &[]);
+                if pipeline.pipeline != bound_pipeline {
+                    d.cmd_bind_pipeline(self.commands, compute, pipeline.pipeline);
+                    bound_pipeline = pipeline.pipeline;
+                }
+                d.cmd_bind_descriptor_sets(self.commands, compute, shared_layout, 1, &set1_ds, &[]);
+                self.used.dispatches += 1;
+                self.has_compute = true;
+                match groups {
+                    Groups::Direct([x, y, z]) => d.cmd_dispatch(self.commands, *x, *y, *z),
+                    Groups::Indirect(buffer, start) => {
+                        d.cmd_dispatch_indirect(self.commands, buffer.buffer, *start as u64)
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Gives the work to the GPU.
     pub(crate) fn submit(mut self) -> Result<Submitted, Error> {
-        self.barrier();
-        self.barrier_to(vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
+        self.has_compute = false;
+        self.memory_barrier(
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+            vk::AccessFlags::MEMORY_WRITE,
+            vk::AccessFlags::MEMORY_READ
+                | vk::AccessFlags::MEMORY_WRITE
+                | vk::AccessFlags::HOST_READ,
+        );
         self.mark("rest");
         let gpu = self.used.gpu.clone();
         let commands = [self.commands];
@@ -1568,7 +1836,9 @@ impl Submitted {
         for buffer in std::mem::take(&mut used.buffers) {
             buffer.lock().users -= 1;
         }
+        used.buffer_ptrs.clear();
         used.pipelines.clear();
+        used.pipeline_ptrs.clear();
         used.waits.clear();
         used.signals.clear();
         used.labels.clear();
