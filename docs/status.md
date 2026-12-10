@@ -47,8 +47,8 @@ guess. **What games do is in [the compatibility database](https://emuforge.org/e
 
 ## The app
 
-`apps/n64emu` is forge's standalone app (`forge-app`, at a pinned commit) with a thin layer of ours. **It builds for Linux on x86-64 and for Android on AArch64,**
-and was tried on Linux: on Android, only that it starts was seen ([development](development.md)).
+`apps/n64emu` is forge's standalone app (`forge-app`, at a pinned commit) with a thin layer of ours. **It builds for Linux on x86-64, macOS on Apple silicon (arm64) and Android on AArch64,**
+and was tried on Linux and macOS (Apple M2 through MoltenVK, bundled in `n64emu.app`): on Android, only that it starts was seen ([development](development.md)).
 
 - **The controller:** the stick is the gamepad's left stick and W A S D. A key pushes it 80 of the 127 of each way, which is a guess. The C buttons
   are the right stick and I J K L, and the D-pad is the gamepad's and the arrows. All can be changed in Controls.
@@ -66,7 +66,7 @@ and was tried on Linux: on Android, only that it starts was seen ([development](
 - **Each game's hot code and its list of the RDP's shaders** are kept in the data folder, and compiled before the first frame, so that a game
   that ran before compiles nothing while it is played.
 - **The picture is shown one frame late,** so the console does not wait for the GPU. When the RDP is on the GPU that the window's OpenGL draws
-  with, the picture is not copied. Otherwise it is read back once.
+  with, the picture is not copied. Otherwise (including on macOS, where the window draws with Metal) it is read back once.
 - **When the GPU fails,** forge says why, runs no more frames and writes no state, until a state is loaded or the game is reset.
 
 **The libretro core** (`apps/n64emu-libretro`) is the same core with forge's adapter ([using it](overview.md#in-a-libretro-front-end)). forge's

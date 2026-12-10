@@ -6,7 +6,7 @@ n64emu plays Nintendo 64 games from `.z64`, `.n64` and `.v64` files, also in ZIP
 ## In a libretro front end
 
 n64emu is also a libretro core, for RetroArch and other libretro front ends. It is the library beside the program
-(`libn64emu_libretro.so` on Linux), and this puts it, with its `.info`, in the front end's folder of cores:
+(`libn64emu_libretro.so` on Linux, `libn64emu_libretro.dylib` on macOS), and this puts it, with its `.info`, in the front end's folder of cores:
 
 ```
 n64emu --install-libretro ~/.config/retroarch/cores

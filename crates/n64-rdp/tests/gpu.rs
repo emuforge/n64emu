@@ -993,7 +993,10 @@ fn a_front_end_s_own_device_draws_the_same_and_stays_the_front_end_s() {
         return;
     }
     // SAFETY: this loads the system's Vulkan loader, as the crate does, and keeps it until the end of the test.
-    let entry = unsafe { ash::Entry::load() }.unwrap();
+    let Ok(entry) = (unsafe { ash::Entry::load() }) else {
+        println!("no system Vulkan loader, so the front end's own device was not tested");
+        return;
+    };
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
     // SAFETY: the structure lives until the call is over.
     let instance = unsafe {

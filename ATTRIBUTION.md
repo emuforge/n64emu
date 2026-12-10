@@ -66,3 +66,9 @@ credits.
 | [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-sweep`, `forge-state`, `forge-jit-memory`, `forge-libretro`) | emuforge | MPL-2.0. `forge-libretro` has libretro's types and numbers from `libretro.h` (MIT, the RetroArch team) | the app, the lab, how state is saved, the memory that the recompiler's code runs from, and the libretro core |
 | [Cranelift](https://github.com/bytecodealliance/wasmtime) (`cranelift-codegen`, `cranelift-frontend`, `cranelift-native`), 0.128.4 | the Cranelift Project Developers, of the Bytecode Alliance | Apache-2.0 WITH LLVM-exception | machine code for the RSP's recompiler, in `n64-jit` |
 | [ash](https://github.com/ash-rs/ash) | Maik Klein, Benjamin Saunders, Marijn Suijten and others | MIT or Apache-2.0 | Vulkan, for the RDP |
+
+## Shipped beside the binary
+
+| What | Where | License |
+|---|---|---|
+| [MoltenVK](https://github.com/KhronosGroup/MoltenVK) (Vulkan on Metal), Homebrew's build | `n64emu.app/Contents/Frameworks` in the macOS app, its license in `Contents/Resources/licenses` | Apache-2.0 |

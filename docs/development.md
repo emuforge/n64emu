@@ -1,7 +1,6 @@
 # Development
 
-You need the Rust toolchain that `rust-toolchain.toml` names. **n64emu builds for Linux on x86-64 and for Android on AArch64,** and is
-built and tested on Linux. The recompilers' code heap (`n64-jit`) is forge's `forge-jit-memory`, which also knows macOS on AArch64; on a
+You need the Rust toolchain that `rust-toolchain.toml` names. **n64emu builds for Linux on x86-64, macOS on Apple silicon (arm64) and Android on AArch64.** The recompilers' code heap (`n64-jit`) is forge's `forge-jit-memory`, which knows Linux and Android on x86-64 and AArch64 and macOS on AArch64; on a
 host that it does not know, the recompilers are off and the interpreters run alone.
 
 ```
@@ -35,9 +34,12 @@ else the CPU's device. The core reads no environment variable. These are for who
 
 - **A real GPU** is chosen by its name, or a part of it that only one device has: `GPU` in the app's menu, `gpu =` in its `settings.txt`, or
   `--gpu NAME` in the developer program. The name that is wrong says which devices there are.
+- **On macOS (Apple silicon),** the RDP runs through MoltenVK (Vulkan on Metal). The packaged `n64emu.app` carries `libMoltenVK.dylib` in
+  `Contents/Frameworks`, which `n64-rdp` loads before any system Vulkan loader. When running binaries directly from `target/`, install Homebrew's
+  `molten-vk` (and optionally `vulkan-loader`).
 - **Pictures with no copy** need the RDP and the window's OpenGL on the same device and driver, with `VK_KHR_external_memory_fd` and
   `VK_KHR_external_semaphore_fd` there and `GL_EXT_memory_object_fd` and `GL_EXT_semaphore_fd` in OpenGL ([the RDP](hw/rdp.md)). llvmpipe
-  cannot share, so on it, and under Xvfb, the picture is read back once.
+  cannot share, and macOS's window draws with Metal, so there and under Xvfb the picture is read back once.
 
 ## The app
 
@@ -139,6 +141,19 @@ its own. `identify` gives the line's first field: the SHA-1 of the game's data i
 the files' names. **Its RDP runs on the machine's GPU** (a discrete one,
 else an integrated one), and on a device of the CPU type only when there is none, as a sweep there takes many times as long. Set
 `MESA_SHADER_CACHE_DIR` as for the tests. With one GPU, 8 jobs keep it busy without crowding it.
+
+## The macOS app
+
+`n64emu.app` targets Apple silicon (`arm64`) on macOS 12 and later. It bundles Homebrew's `libMoltenVK.dylib` in `Contents/Frameworks` (with its
+Apache-2.0 license in `Contents/Resources/licenses/MoltenVK-LICENSE`) and `libn64emu_libretro.dylib` beside the binary in `Contents/MacOS`. The
+window draws with Metal (`forge-app`). To build the archive locally on an Apple silicon Mac with Homebrew's `molten-vk` installed:
+
+```sh
+ARCHS=arm64 MOLTENVK=brew ../forge/release/build-macos.sh .
+```
+
+The archive is written to `target/release-macos/dist/n64emu-<commit>-local-arm64-macos.zip`, signed ad hoc. A release signed with a Developer ID
+and the hardened runtime needs `packaging/macos/n64emu.entitlements` (`com.apple.security.cs.allow-jit` for the RSP recompiler).
 
 ## The Android app
 

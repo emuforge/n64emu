@@ -61,20 +61,90 @@ impl std::fmt::Debug for Device {
     }
 }
 
+/// Where the Vulkan library is looked for on macOS, in order: first a MoltenVK bundled in the app
+/// (`Contents/Frameworks/libMoltenVK.dylib`, beside `Contents/MacOS`), then the system's loader and Homebrew's installations.
+#[cfg(target_os = "macos")]
+fn vulkan_libraries_for(exe: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(contents) = exe.and_then(|exe| exe.parent().and_then(std::path::Path::parent)) {
+        paths.push(contents.join("Frameworks/libMoltenVK.dylib"));
+    }
+    paths.extend(
+        [
+            "libvulkan.1.dylib",
+            "libvulkan.dylib",
+            "/opt/homebrew/lib/libvulkan.1.dylib",
+            "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
+            "/usr/local/lib/libvulkan.1.dylib",
+            "/usr/local/lib/libMoltenVK.dylib",
+        ]
+        .map(std::path::PathBuf::from),
+    );
+    paths
+}
+
+/// Loads the Vulkan library. On macOS, a bundled MoltenVK in an app bundle (`Contents/Frameworks/libMoltenVK.dylib`, beside the
+/// binary's `Contents/MacOS`) is tried first, as it needs no Vulkan loader; then the system's loader and Homebrew's installations.
+fn load_entry() -> Result<ash::Entry, Error> {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().ok();
+        let mut last = None;
+        for path in vulkan_libraries_for(exe.as_deref()) {
+            // A path in a bundle or prefix that is not there is skipped without asking the dynamic linker to search for a bare name.
+            if path.is_absolute() && !path.exists() {
+                continue;
+            }
+            // SAFETY: this loads a trusted Vulkan loader or MoltenVK from the app bundle or standard system locations.
+            // `Instance` keeps it loaded for as long as the instance exists.
+            match unsafe { ash::Entry::load_from(&path) } {
+                Ok(entry) => return Ok(entry),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(misuse(&match last {
+            Some(e) => format!("there is no Vulkan loader or MoltenVK: {e}"),
+            None => "there is no Vulkan loader or MoltenVK".into(),
+        }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // SAFETY: this loads the system's Vulkan loader, which the process trusts. `Instance` keeps it loaded.
+        unsafe { ash::Entry::load() }
+            .map_err(|e| misuse(&format!("there is no Vulkan loader: {e}")))
+    }
+}
+
 impl Device {
     /// All devices, in the loader's order. This opens the Vulkan loader and makes an instance, and no logical device.
     ///
     /// # Errors
     /// There is no Vulkan 1.1 loader, or it failed.
     pub fn all() -> Result<Vec<Device>, Error> {
-        // SAFETY: this loads the system's Vulkan loader, which the process trusts. `Instance` keeps it loaded.
-        let entry = unsafe { ash::Entry::load() }
-            .map_err(|e| misuse(&format!("there is no Vulkan loader: {e}")))?;
+        let entry = load_entry()?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"n64emu")
             .api_version(vk::API_VERSION_1_1);
-        let info = vk::InstanceCreateInfo::default().application_info(&app);
-        // SAFETY: `info` and what it points to live until the call is over, and no extension or layer is named.
+        // Enable portability enumeration when the loader offers it, so portability drivers (such as MoltenVK on macOS) are listed.
+        // SAFETY: the entry is valid, and no layer is named.
+        let portability =
+            unsafe { entry.enumerate_instance_extension_properties(None) }.is_ok_and(|exts| {
+                exts.iter().any(|e| {
+                    e.extension_name_as_c_str() == Ok(ash::khr::portability_enumeration::NAME)
+                })
+            });
+        let extensions = if portability {
+            vec![ash::khr::portability_enumeration::NAME.as_ptr()]
+        } else {
+            Vec::new()
+        };
+        let mut info = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_extension_names(&extensions);
+        if portability {
+            info = info.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+        }
+        // SAFETY: `info` and what it points to live until the call is over; any enabled extension was just listed by this loader.
         let instance = unsafe { entry.create_instance(&info, None) }
             .map_err(|e| error("making an instance", e))?;
         let instance = Arc::new(Instance { instance, _entry: entry });
@@ -175,6 +245,11 @@ impl Device {
         let mut names = vec![bit8.as_ptr()];
         if small_types {
             names.push(small.as_ptr());
+        }
+        // Vulkan requires enabling VK_KHR_portability_subset whenever the physical device exposes it (such as MoltenVK).
+        let portability = ash::khr::portability_subset::NAME;
+        if has(portability) {
+            names.push(portability.as_ptr());
         }
         // For pictures that a front end reads from the GPU's memory (`Rdp::share`), when the device has them. Vulkan 1.1 has the rest of both.
         let external = [ash::khr::external_memory_fd::NAME, ash::khr::external_semaphore_fd::NAME];
@@ -1451,5 +1526,26 @@ impl Submitted {
             reset
         };
         Ok(reset.ok().map(|()| Spare { used, commands }))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::vulkan_libraries_for;
+
+    #[test]
+    fn macos_prefers_bundled_moltenvk_before_system_and_homebrew_loaders() {
+        let exe = Path::new("/Applications/n64emu.app/Contents/MacOS/n64emu");
+        let paths = vulkan_libraries_for(Some(exe));
+        assert_eq!(
+            paths[0],
+            PathBuf::from("/Applications/n64emu.app/Contents/Frameworks/libMoltenVK.dylib")
+        );
+        assert!(paths.contains(&PathBuf::from("libvulkan.1.dylib")));
+        assert!(
+            paths.contains(&PathBuf::from("/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib"))
+        );
     }
 }
