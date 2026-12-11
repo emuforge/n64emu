@@ -89,8 +89,11 @@ pub(crate) struct Vi {
     v_video: u32,
     /// The field of the last picture that ended: its number, which of two it is, and its VI_V_VIDEO.
     shown: (u64, bool, u32),
+    /// Optional counter-factor override (`2` = stock hardware, `1` = faster CPU per VI frame, `3`/`4` = slower).
+    /// Not part of savestate.
+    count_per_op: u32,
 }
-state_struct!(Vi { registers, line, odd, leap, began, next, fields, v_video, shown });
+state_struct!(Vi { registers, line, odd, leap, began, next, fields, v_video, shown } skip { count_per_op });
 
 /// What happens as a line begins.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -118,6 +121,7 @@ impl Vi {
             fields: 0,
             v_video: 0,
             shown: (0, false, 0),
+            count_per_op: 2,
         };
         new.next = clock.after(new.began, new.length());
         new
@@ -140,6 +144,11 @@ impl Vi {
         if self.odd && self.halves() { half_lines / 2 } else { half_lines.div_ceil(2) }.max(1)
     }
 
+    /// Sets the counter-factor timing override (`2` = stock, `1` = 2x CPU time per VI line, `3`/`4` = slower).
+    pub(crate) fn set_count_per_op(&mut self, factor: u32) {
+        self.count_per_op = factor.clamp(1, 4);
+    }
+
     /// How many clocks this line has. **Guesses:** the second line of a field is the one that the leap makes longer (the page
     /// says that it is vsync's second line), its pattern begins with the lowest bit, and a value below H_TOTAL, which
     /// the page says has odd effects, changes nothing.
@@ -149,7 +158,11 @@ impl Vi {
         if self.line == 1 && self.on() {
             length = length.max(self.leaps(self.leap));
         }
-        (u64::from(length) + 1).max(SHORTEST_LINE)
+        let base = (u64::from(length) + 1).max(SHORTEST_LINE);
+        if self.count_per_op == 2 {
+            return base;
+        }
+        (base * 2 / u64::from(self.count_per_op)).max(SHORTEST_LINE)
     }
 
     /// Which length the leap pattern has at a place.

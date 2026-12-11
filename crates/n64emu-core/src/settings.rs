@@ -19,16 +19,15 @@ pub struct Setting {
 
 /// Where the settings are.
 pub(crate) const PAK: usize = 0;
-pub(crate) const REGION: usize = 1;
-pub(crate) const MEMORY: usize = 2;
+pub(crate) const MEMORY: usize = 1;
+pub(crate) const REGION: usize = 2;
 pub(crate) const SAVE: usize = 3;
 pub(crate) const CIC: usize = 4;
 pub(crate) const OWN_START: usize = 5;
-/// **How many of [`SETTINGS`] a player sees,** from the first: the rest are for developers (`n64emu-dev` sets them by their ids), and keep
-/// their defaults in the app: the region, the save and the security chip are found from the game, and the memory has the Expansion
-/// Pak. Our own start is one: it is always used for 6105 games, whose own boot code cannot run here, and only a
-/// developer compares a game's own boot code with it.
-pub const PLAYER_SETTINGS: usize = REGION;
+/// **How many of [`SETTINGS`] a player sees,** from the first: all settings are exposed in the
+/// flat settings list, ordered from the most-used player options down to the rarer cartridge and
+/// boot options.
+pub const PLAYER_SETTINGS: usize = SETTINGS.len();
 
 /// All settings, in their order. [`Console::set`](crate::Console::set) takes a place in this list.
 pub const SETTINGS: &[Setting] = &[
@@ -41,18 +40,18 @@ pub const SETTINGS: &[Setting] = &[
         restart: false,
     },
     Setting {
-        id: "region",
-        name: "Region",
-        help: "Which console it is. A game for another one can refuse to run",
-        values: &[("auto", "As the game says"), ("ntsc", "NTSC"), ("pal", "PAL"), ("mpal", "MPAL")],
-        default: 0,
-        restart: true,
-    },
-    Setting {
         id: "memory",
         name: "Memory",
         help: "With the Expansion Pak, the console has 8 MB",
         values: &[("8mb", "8 MB (Expansion Pak)"), ("4mb", "4 MB")],
+        default: 0,
+        restart: true,
+    },
+    Setting {
+        id: "region",
+        name: "Region",
+        help: "Which console it is. A game for another one can refuse to run",
+        values: &[("auto", "As the game says"), ("ntsc", "NTSC"), ("pal", "PAL"), ("mpal", "MPAL")],
         default: 0,
         restart: true,
     },
@@ -152,8 +151,9 @@ mod tests {
             assert!(setting.default < setting.values.len(), "{}", setting.id);
             assert!(SETTINGS[..at].iter().all(|other| other.id != setting.id), "{}", setting.id);
         }
-        let places = [PAK, REGION, MEMORY, SAVE, CIC, OWN_START].map(|place| SETTINGS[place].id);
-        assert_eq!(places, ["pak", "region", "memory", "save", "cic", "own_start"]);
+        let places = [PAK, MEMORY, REGION, SAVE, CIC, OWN_START].map(|place| SETTINGS[place].id);
+        assert_eq!(places, ["pak", "memory", "region", "save", "cic", "own_start"]);
+        assert_eq!(PLAYER_SETTINGS, SETTINGS.len());
     }
 
     #[test]

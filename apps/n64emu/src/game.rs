@@ -26,23 +26,73 @@ use forge_app::files::{game_id, replace};
 use forge_app::screen::Screen;
 #[cfg(unix)]
 use forge_app::screen::{SharedBuffer, SharedPicture};
+#[cfg(feature = "hd_textures")]
+use forge_app::standalone::CompanionFiles;
 use forge_app::standalone::{AXES, Axis, Console as App, Input, PLAYERS, Start};
+#[cfg(feature = "aa")]
+use forge_extra_aa::{AaMode, FxaaScratch};
+#[cfg(feature = "overscan")]
+use forge_extra_overscan::{OverscanPreset, crop_rgba};
+#[cfg(feature = "speed")]
+use forge_extra_speed::CountPerOp;
 use forge_state::{StateIo, Stateful};
 use n64_cart::Rom;
 use n64emu_core::{
-    Console, LocalTime, Options, PLAYER_SETTINGS, Pad, Picture, SETTINGS, SOUND_RATE, StartError,
-    Weaver,
+    Console, LocalTime, Options, Pad, Picture, SETTINGS, SOUND_RATE, StartError, Weaver,
 };
+#[cfg(feature = "hd_textures")]
+use n64emu_hd_textures::HdTextures;
 
-use crate::{BEST, CORE, DEVICES, GPU, SCALE, SCALES};
+#[cfg(feature = "aa")]
+use crate::AA;
+#[cfg(feature = "speed")]
+use crate::COUNT_PER_OP;
+#[cfg(feature = "hd_textures")]
+use crate::HD_TEXTURES;
+#[cfg(feature = "overscan")]
+use crate::OVERSCAN;
+#[cfg(feature = "widescreen")]
+use crate::WIDESCREEN;
+use crate::{
+    BEST, CIC_IDX, CORE_CIC, CORE_MEMORY, CORE_OWN_START, CORE_REGION, CORE_SAVE,
+    DEFAULT_STICK_DEADZONE, DEFAULT_STICK_RANGE, DEVICES, GPU, MEMORY_IDX, OWN_START_IDX, PAK_1,
+    PAK_2, PAK_3, PAK_4, REGION_IDX, SAVE_IDX, SCALE, SCALES, STICK_DEADZONE, STICK_RANGE,
+};
+#[cfg(feature = "vi_filters")]
+use crate::{DEINTERLACE, VI_DEBLUR};
 
-/// The N64's stick from forge's axis, which is -32767 to 32767: 256 of forge's are one of the N64's. **The N64's range is -128 to 127**
-/// (n64brew, Joybus Protocol). This gives -127 to 127, the same for both ways, so -128 is never given.
+/// The N64's raw stick from forge's axis, which is -32767 to 32767: 256 of forge's are one of the N64's.
+#[cfg(test)]
 pub(crate) fn stick(axis: i16) -> i8 {
     (axis / 256) as i8
 }
 
-/// The core's controller from what forge holds for one player. The buttons are in the core's order already ([`crate::BUTTONS`]).
+/// Maps a forge axis (`-32767..=32767`) onto the N64 stick (`-127..=127`) with a configurable
+/// inner deadzone (`0..=35%`) and outer range cap (`60..=127`).
+pub(crate) fn calibrate_stick(axis: i16, deadzone_pct: i32, range: i32) -> i8 {
+    let deadzone = f64::from(deadzone_pct.clamp(0, 35)) / 100.0;
+    let max_out = f64::from(range.clamp(60, 127));
+    let raw = (f64::from(axis) / f64::from(i16::MAX)).clamp(-1.0, 1.0);
+    let mag = raw.abs();
+    if mag <= deadzone {
+        return 0;
+    }
+    let scaled = (mag - deadzone) / (1.0 - deadzone);
+    let out = (scaled * max_out).round().clamp(0.0, 127.0) as i8;
+    if raw < 0.0 { -out } else { out }
+}
+
+/// The core's controller from what forge holds for one player with stick calibration applied.
+pub(crate) fn pad_calibrated(input: &Input, deadzone_pct: i32, range: i32) -> Pad {
+    Pad {
+        buttons: input.buttons as u16,
+        x: calibrate_stick(input.axes[0], deadzone_pct, range),
+        y: calibrate_stick(input.axes[1], deadzone_pct, range),
+    }
+}
+
+/// The core's controller from what forge holds for one player without calibration.
+#[cfg(test)]
 pub(crate) fn pad(input: &Input) -> Pad {
     Pad { buttons: input.buttons as u16, x: stick(input.axes[0]), y: stick(input.axes[1]) }
 }
@@ -151,6 +201,39 @@ pub(crate) struct Game {
     hot: Option<(PathBuf, Vec<u8>)>,
     /// Where the RDP's list of shaders is kept, and the bytes that were read from there.
     shaders: Option<(PathBuf, Vec<u8>)>,
+    /// Whether host gamepad rumble output is enabled by the app.
+    rumble_allowed: bool,
+    /// Analog stick inner deadzone percentage (`0..=35`).
+    stick_deadzone: i32,
+    /// Analog stick outer range cap (`60..=127`).
+    stick_range: i32,
+    /// When enabled, use Bob deinterlacing instead of Weave.
+    #[cfg(feature = "vi_filters")]
+    bob_deinterlace: bool,
+    /// Selected post-process anti-aliasing mode (zero cost when `Off`).
+    #[cfg(feature = "aa")]
+    aa: AaMode,
+    /// Reusable scratch buffer for FXAA (allocated only when FXAA is active).
+    #[cfg(feature = "aa")]
+    fxaa: FxaaScratch,
+    /// Reusable RGBA buffer for CPU post-processing (allocated only when FXAA is active).
+    #[cfg(feature = "aa")]
+    post_buf: Vec<u8>,
+    /// When enabled, present at 16:9 widescreen aspect ratio.
+    #[cfg(feature = "widescreen")]
+    widescreen: bool,
+    /// Selected overscan crop preset (zero cost when `Off`).
+    #[cfg(feature = "overscan")]
+    overscan: OverscanPreset,
+    /// Reusable RGBA buffer for overscan cropping (allocated only when overscan is active).
+    #[cfg(feature = "overscan")]
+    crop_buf: Vec<u8>,
+    /// Companion files mounted alongside the ROM (for lazy HD texture pack loading).
+    #[cfg(feature = "hd_textures")]
+    companions: CompanionFiles,
+    /// Optional high-resolution texture pack controller (zero cost when Off).
+    #[cfg(feature = "hd_textures")]
+    hd_textures: HdTextures,
 }
 
 impl Game {
@@ -163,8 +246,16 @@ impl Game {
         options.power_on.time = Some(LocalTime(local_time().try_into().unwrap_or(i64::MAX)));
         let id = options.game.clone();
         let mut game = Self::with(file, data, options, start)?;
-        let scale = start.settings().get(SCALE).copied().unwrap_or(0);
-        game.set_scale(scale);
+        let initial = start.settings();
+        for (idx, &value) in initial.iter().enumerate() {
+            game.apply_setting(idx, value);
+        }
+        // Apply per-port pak defaults if `start.settings()` was shorter than the pak indices.
+        for (port, idx) in [PAK_1, PAK_2, PAK_3, PAK_4].into_iter().enumerate() {
+            if idx >= initial.len() {
+                let _ = game.console.set_port_pak(port, 0);
+            }
+        }
         match start.folder(HOT) {
             Ok(folder) => game.read_hot(hot_path(&folder, &id)),
             Err(why) => log::warn!(target: "core", "the hot code is not kept: {why}"),
@@ -291,7 +382,130 @@ impl Game {
             let_go: false,
             hot: None,
             shaders: None,
+            rumble_allowed: true,
+            stick_deadzone: DEFAULT_STICK_DEADZONE,
+            stick_range: DEFAULT_STICK_RANGE,
+            #[cfg(feature = "vi_filters")]
+            bob_deinterlace: false,
+            #[cfg(feature = "aa")]
+            aa: AaMode::Off,
+            #[cfg(feature = "aa")]
+            fxaa: FxaaScratch::new(),
+            #[cfg(feature = "aa")]
+            post_buf: Vec::new(),
+            #[cfg(feature = "widescreen")]
+            widescreen: false,
+            #[cfg(feature = "overscan")]
+            overscan: OverscanPreset::Off,
+            #[cfg(feature = "overscan")]
+            crop_buf: Vec::new(),
+            #[cfg(feature = "hd_textures")]
+            companions: start.companions().clone(),
+            #[cfg(feature = "hd_textures")]
+            hd_textures: HdTextures::new(),
         })
+    }
+
+    /// Whether any active CPU pixel post-pass requires reading back into memory instead of using
+    /// zero-copy shared GPU buffers. Always `false` under default stock settings.
+    fn needs_cpu_post(&self) -> bool {
+        #[cfg(feature = "aa")]
+        if self.aa.is_fxaa() {
+            return true;
+        }
+        #[cfg(feature = "overscan")]
+        if !self.overscan.is_off() {
+            return true;
+        }
+        false
+    }
+
+    /// Whether Bob deinterlacing is active (instead of stock Weave).
+    fn bob_deinterlace(&self) -> bool {
+        #[cfg(feature = "vi_filters")]
+        {
+            self.bob_deinterlace
+        }
+        #[cfg(not(feature = "vi_filters"))]
+        {
+            false
+        }
+    }
+
+    /// Applies one live setting by its index in [`crate::settings`].
+    fn apply_setting(&mut self, setting: usize, value: i32) {
+        if setting == SCALE {
+            self.set_scale(value);
+            return;
+        }
+        if setting == STICK_DEADZONE {
+            self.stick_deadzone = value.clamp(0, 35);
+            return;
+        }
+        if setting == STICK_RANGE {
+            self.stick_range = value.clamp(60, 127);
+            return;
+        }
+        if (PAK_1..=PAK_4).contains(&setting) {
+            if let Ok(kind) = usize::try_from(value) {
+                let _ = self.console.set_port_pak(setting - PAK_1, kind);
+            }
+            return;
+        }
+        #[cfg(feature = "vi_filters")]
+        if setting == VI_DEBLUR {
+            self.console.set_vi_filter(value.clamp(0, 2) as u8);
+            return;
+        }
+        #[cfg(feature = "vi_filters")]
+        if setting == DEINTERLACE {
+            self.bob_deinterlace = value == 1;
+            if self.bob_deinterlace {
+                self.weaver.forget();
+            }
+            return;
+        }
+        #[cfg(feature = "aa")]
+        if setting == AA {
+            self.aa = usize::try_from(value).map_or(AaMode::Off, AaMode::from_post_index);
+            return;
+        }
+        #[cfg(feature = "widescreen")]
+        if setting == WIDESCREEN {
+            self.widescreen = value != 0;
+            return;
+        }
+        #[cfg(feature = "overscan")]
+        if setting == OVERSCAN {
+            self.overscan = usize::try_from(value)
+                .map_or(OverscanPreset::Off, OverscanPreset::from_standard_index);
+            return;
+        }
+        #[cfg(feature = "speed")]
+        if setting == COUNT_PER_OP {
+            let mode = usize::try_from(value).map_or(CountPerOp::Auto, CountPerOp::from_index);
+            self.console.set_count_per_op(mode.resolve(2));
+            return;
+        }
+        #[cfg(feature = "hd_textures")]
+        if setting == HD_TEXTURES {
+            let enabled = value != 0;
+            let companions = &self.companions;
+            self.hd_textures.set_enabled(
+                enabled,
+                || companions.list(),
+                |name| companions.read(name).map(|bytes| bytes.to_vec()),
+            );
+            if self.hd_textures.is_active()
+                && let Some(pack) = self.hd_textures.pack()
+            {
+                log::info!(
+                    target: "video",
+                    "HD texture pack active ({} textures indexed)",
+                    pack.textures.len()
+                );
+            }
+        }
     }
 
     /// Sets the render scale by the setting's value. One that the RDP cannot draw is logged, and the scale stays.
@@ -379,8 +593,44 @@ impl Game {
             self.console.previous_picture(&mut self.field)?
         };
         self.shape = shape(&picture);
+        if self.bob_deinterlace() {
+            self.weaver.forget();
+        }
+        let cpu_post = self.needs_cpu_post();
         let (woven, (width, height)) = self.weaver.weave(picture, of_frame, &self.field);
-        screen.pixels(width, height).copy_from_slice(woven);
+        if !cpu_post {
+            screen.pixels(width, height).copy_from_slice(woven);
+            return Ok(());
+        }
+
+        #[cfg(feature = "aa")]
+        let src: &[u8] = if self.aa.is_fxaa() {
+            self.post_buf.clear();
+            self.post_buf.extend_from_slice(woven);
+            self.fxaa.apply_mode(self.aa, &mut self.post_buf, width as usize, height as usize);
+            &self.post_buf
+        } else {
+            woven
+        };
+        #[cfg(not(feature = "aa"))]
+        let src: &[u8] = woven;
+
+        #[cfg(feature = "overscan")]
+        if !self.overscan.is_off() {
+            let crop = self.overscan.crop();
+            let (new_w, new_h) =
+                crop_rgba(src, width as usize, height as usize, crop, &mut self.crop_buf);
+            if new_w > 0 && new_h > 0 {
+                if width > 0 && height > 0 {
+                    self.shape *=
+                        (new_w as f64 / f64::from(width)) / (new_h as f64 / f64::from(height));
+                }
+                screen.pixels(new_w as u32, new_h as u32).copy_from_slice(&self.crop_buf);
+                return Ok(());
+            }
+        }
+
+        screen.pixels(width, height).copy_from_slice(src);
         Ok(())
     }
 
@@ -418,16 +668,20 @@ impl Drop for Game {
     }
 }
 
-/// The core's options from the values of the app's settings: the GPU, and then the core's in their order.
+/// The core's options from the values of the app's settings.
 pub(crate) fn options(settings: &[i32]) -> Options {
     let mut options = Options::default();
-    // Only those that a player sees are in the app's list; the others keep their defaults
-    for (at, value) in options.settings.iter_mut().enumerate() {
-        *value = settings
-            .get(at + CORE)
-            .filter(|_| at < PLAYER_SETTINGS)
+    for (app_idx, core_idx) in [
+        (MEMORY_IDX, CORE_MEMORY),
+        (REGION_IDX, CORE_REGION),
+        (SAVE_IDX, CORE_SAVE),
+        (CIC_IDX, CORE_CIC),
+        (OWN_START_IDX, CORE_OWN_START),
+    ] {
+        options.settings[core_idx] = settings
+            .get(app_idx)
             .and_then(|&value| usize::try_from(value).ok())
-            .unwrap_or(SETTINGS[at].default);
+            .unwrap_or(SETTINGS[core_idx].default);
     }
     // 0 is Automatic, 1 the CPU's device, and from 2 on each device by its name
     options.graphics.device = match settings.get(GPU).copied().unwrap_or(0) {
@@ -459,7 +713,10 @@ impl App for Game {
     }
 
     fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
-        let ran = self.console.run_frame(input.each_ref().map(pad), true);
+        let deadzone = self.stick_deadzone;
+        let range = self.stick_range;
+        let pads = input.each_ref().map(|i| pad_calibrated(i, deadzone, range));
+        let ran = self.console.run_frame(pads, true);
         self.sound.clear();
         self.sound.extend_from_slice(self.console.sound());
         self.frame += 1;
@@ -479,14 +736,14 @@ impl App for Game {
         true
     }
 
-    /// What is plugged into the controllers follows the app's Rumble setting ([`Console::set_rumble`]).
+    /// Enables or silences host gamepad rumble output without replacing per-port paks.
     fn set_rumble(&mut self, on: bool) {
-        self.console.set_rumble(on);
+        self.rumble_allowed = on;
     }
 
     /// All of the way while a Rumble Pak's motor runs: it is on or off.
     fn rumble(&self, player: usize) -> f32 {
-        if self.console.rumbles(player) { 1.0 } else { 0.0 }
+        if self.rumble_allowed && self.console.rumbles(player) { 1.0 } else { 0.0 }
     }
 
     fn plug(&mut self, player: usize, plugged: bool) {
@@ -505,9 +762,11 @@ impl App for Game {
     /// **It is not copied** where the RDP's GPU is OpenGL's ([`Console::shared_picture`](n64emu_core::Console::shared_picture)).
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         let of_frame = std::mem::replace(&mut self.picture_frame, self.frame);
-        let follows = !std::mem::take(&mut self.forgot) && of_frame.wrapping_add(1) == self.frame;
+        let follows = !std::mem::take(&mut self.forgot)
+            && !self.bob_deinterlace()
+            && of_frame.wrapping_add(1) == self.frame;
         #[cfg(unix)]
-        if self.shares(screen) && self.present_shared(screen, follows)? {
+        if !self.needs_cpu_post() && self.shares(screen) && self.present_shared(screen, follows)? {
             return Ok(());
         }
         #[cfg(not(unix))]
@@ -515,10 +774,22 @@ impl App for Game {
         self.present_pixels(screen, of_frame)
     }
 
-    /// **The picture is only what the VI shows** ([`Picture::whole`]), in a television's 4:3 dots, so its shape is that of the last
-    /// picture.
+    /// **The picture is only what the VI shows** ([`Picture::whole`]), in a television's 4:3 dots,
+    /// or 16:9 when widescreen framing is enabled.
     fn square(&self) -> f64 {
+        #[cfg(feature = "widescreen")]
+        if self.widescreen {
+            return 16.0 / 9.0;
+        }
         self.shape
+    }
+
+    fn preferred_shape(&self) -> Option<f64> {
+        #[cfg(feature = "widescreen")]
+        if self.widescreen {
+            return Some(16.0 / 9.0);
+        }
+        None
     }
 
     fn sound(&self) -> &[i16] {
@@ -534,16 +805,15 @@ impl App for Game {
         frames as f64 / seconds.max(1) as f64
     }
 
-    /// The render scale and the paks change while the game runs. The others wait for a reset.
+    /// Live settings (render scale, VI/post filters, paks, stick calibration, speed, HD textures)
+    /// change immediately; hardware configuration settings wait for a reset.
     fn set(&mut self, setting: usize, value: i32) {
-        if setting == SCALE {
-            return self.set_scale(value);
-        }
-        // The GPU waits for a restart, so only the core's come here
-        if let (Some(setting), Ok(value)) = (setting.checked_sub(CORE), usize::try_from(value)) {
-            self.console.set(setting, value);
-        }
+        self.apply_setting(setting, value);
         self.keep(true);
+    }
+
+    fn system_ram(&mut self) -> Option<&mut [u8]> {
+        Some(self.console.memory_mut())
     }
 
     fn save(&mut self) -> Result<Vec<u8>, String> {

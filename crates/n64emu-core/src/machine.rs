@@ -41,6 +41,29 @@ pub(crate) struct Machine<P: Parts> {
     pub(crate) processor: P::Processor,
     pub(crate) bus: Bus<P>,
     reset: Boot,
+    /// Optional VI presentation filter override (`0` = authentic, `1` = deblur, `2` = unfiltered).
+    /// Changes only what is sent to the RDP's VI pass; never mutates the console's own VI registers.
+    vi_filter: u8,
+}
+
+/// Applies the optional display-only VI deblur / unfiltered override to a local copy of the VI
+/// registers before handing them to the RDP. Zero-cost no-op when `mode == 0`.
+fn filter_vi(registers: &mut [u32; 14], mode: u8) {
+    const GAMMA_DITHER: u32 = 1 << 2;
+    const GAMMA: u32 = 1 << 3;
+    const DIVOT: u32 = 1 << 4;
+    const DITHER_FILTER: u32 = 1 << 16;
+    const NO_AA_OR_SCALE: u32 = 3 << 8;
+    match mode {
+        // Deblur: disable VI AA, bilinear scale, divot, and dedither filter.
+        1 => registers[0] = (registers[0] & !(DIVOT | DITHER_FILTER)) | NO_AA_OR_SCALE,
+        // Unfiltered: also disable gamma and gamma dither.
+        2 => {
+            registers[0] =
+                (registers[0] & !(GAMMA_DITHER | GAMMA | DIVOT | DITHER_FILTER)) | NO_AA_OR_SCALE;
+        }
+        _ => {}
+    }
 }
 
 /// What a state says about the console that it is from. It has to be the same one.
@@ -60,7 +83,7 @@ impl<P: Parts> Machine<P> {
         let Set { processor, rsp, mut rdp, cartridge, pif, region, size, fill, boot, reset } = set;
         rdp.write(0..size).fill(fill);
         let rcp = Rcp::new(region, size, rdp, cartridge, pif);
-        let mut new = Self { processor, bus: Bus::new(rsp, rcp), reset };
+        let mut new = Self { processor, bus: Bus::new(rsp, rcp), reset, vi_filter: 0 };
         new.start(&boot, false);
         new
     }
@@ -309,7 +332,8 @@ impl<P: Parts> Machine<P> {
         // The RDP makes it from all commands that have started, and finishes them only where it has to (`n64-rdp`'s `picture`).
         rcp.memory.hand_over();
         rcp.memory.counts.pictures += 1;
-        let (registers, field) = rcp.devices.vi.for_picture();
+        let (mut registers, field) = rcp.devices.vi.for_picture();
+        filter_vi(&mut registers, self.vi_filter);
         if let Some(why) = rcp.memory.error() {
             return Err(why.into());
         }
@@ -350,7 +374,8 @@ impl<P: Parts> Machine<P> {
             Ok(_) if on => {
                 rcp.memory.hand_over();
                 rcp.memory.counts.pictures += 1;
-                let (registers, field) = rcp.devices.vi.for_picture();
+                let (mut registers, field) = rcp.devices.vi.for_picture();
+                filter_vi(&mut registers, self.vi_filter);
                 match rcp.memory.error() {
                     Some(why) => Err(why.to_string()),
                     None if scaled => rcp.memory.rdp.start_picture_scaled(&registers, field),
@@ -389,7 +414,8 @@ impl<P: Parts> Machine<P> {
             rcp.memory.hand_over();
             rcp.memory.counts.pictures += 1;
         }
-        let (registers, field) = rcp.devices.vi.for_picture();
+        let (mut registers, field) = rcp.devices.vi.for_picture();
+        filter_vi(&mut registers, self.vi_filter);
         if let Some(why) = rcp.memory.error() {
             return Err(why.to_string());
         }
@@ -565,5 +591,21 @@ impl<P: Parts> Machine<P> {
         self.bus.rcp.memory.finish();
         self.bus.rcp.memory.user = crate::memory::User::Processor;
         self.bus.rcp.memory.rdp.bytes()
+    }
+
+    pub(crate) fn memory_mut(&mut self) -> &mut [u8] {
+        self.bus.rcp.memory.user = crate::memory::User::State;
+        self.bus.rcp.memory.finish();
+        self.bus.rcp.memory.user = crate::memory::User::Processor;
+        let size = self.bus.rcp.memory.size();
+        self.bus.rcp.memory.rdp.write(0..size)
+    }
+
+    pub(crate) fn set_vi_filter(&mut self, mode: u8) {
+        self.vi_filter = mode.min(2);
+    }
+
+    pub(crate) fn set_count_per_op(&mut self, factor: u32) {
+        self.bus.rcp.devices.vi.set_count_per_op(factor);
     }
 }

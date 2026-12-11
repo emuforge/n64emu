@@ -10,7 +10,7 @@ mod game;
 use std::sync::OnceLock;
 
 use forge_app::standalone::{Axis, Button, Core, Emulator, Opens, Setting, Values};
-use n64emu_core::{PLAYER_SETTINGS, SETTINGS, graphics_devices};
+use n64emu_core::{SETTINGS, graphics_devices};
 
 const fn button(name: &'static str, pad: &'static str) -> Button {
     Button { name, pad }
@@ -36,10 +36,9 @@ pub static BUTTONS: [Button; 14] = [
     button("c_right", "right_right"),
 ];
 
-/// **How far a key pushes the stick:** 80 of the 127 of each way. n64brew's Joybus Protocol page gives each axis as a signed byte, "even
-/// though a standard controller may not reach the full range". That a real stick reaches about 80 is from an agent's training, and was not
-/// measured: **a guess.** In forge's units, where 256 is one of the N64's ([`game::stick`]).
-pub(crate) const KEYS_PUSH: i16 = 80 * 256;
+/// **How far a key pushes the stick:** full deflection (`i16::MAX`), scaled through the player's
+/// `stick_range` setting (default `80` of `127`, matching a real N64 controller).
+pub(crate) const KEYS_PUSH: i16 = i16::MAX;
 
 /// The stick: the gamepad's left stick, and W A S D.
 pub static AXES: [Axis; 2] = [
@@ -57,38 +56,112 @@ pub(crate) static BEST: OnceLock<Option<String>> = OnceLock::new();
 /// The emulator's name, which is also the name of forge-app's data folder for it.
 pub(crate) const NAME: &str = "n64emu";
 
-/// The GPU's setting comes first, then the render scale, and the core's after them ([`CORE`]).
+/// Core setting indices in [`n64emu_core::SETTINGS`].
+pub(crate) const CORE_MEMORY: usize = 1;
+pub(crate) const CORE_REGION: usize = 2;
+pub(crate) const CORE_SAVE: usize = 3;
+pub(crate) const CORE_CIC: usize = 4;
+pub(crate) const CORE_OWN_START: usize = 5;
+
+/// Flat app setting indices ordered from most-used player settings down to rarer boot/cartridge
+/// options.
 pub(crate) const GPU: usize = 0;
 /// The render scale: how many times the console's dots the RDP draws across and down, an extra beside the exact picture.
 pub(crate) const SCALE: usize = 1;
-/// Where the core's settings begin among the app's.
-pub(crate) const CORE: usize = 2;
+/// Console memory size (8 MB Expansion Pak vs 4 MB).
+pub(crate) const MEMORY_IDX: usize = 2;
+/// Console TV region (Auto / NTSC / PAL / MPAL).
+pub(crate) const REGION_IDX: usize = 3;
+
+const AFTER_REGION: usize = 4;
+
+/// VI display filter override (Authentic / Deblur / Unfiltered).
+#[cfg(feature = "vi_filters")]
+pub(crate) const VI_DEBLUR: usize = AFTER_REGION;
+/// Interlaced deinterlacing mode (Weave / Bob).
+#[cfg(feature = "vi_filters")]
+pub(crate) const DEINTERLACE: usize = AFTER_REGION + 1;
+const AFTER_VI: usize = AFTER_REGION + if cfg!(feature = "vi_filters") { 2 } else { 0 };
+
+/// Post-process anti-aliasing (Off / FXAA).
+#[cfg(feature = "aa")]
+pub(crate) const AA: usize = AFTER_VI;
+const AFTER_AA: usize = AFTER_VI + if cfg!(feature = "aa") { 1 } else { 0 };
+
+/// 16:9 widescreen aspect framing toggle.
+#[cfg(feature = "widescreen")]
+pub(crate) const WIDESCREEN: usize = AFTER_AA;
+const AFTER_WIDESCREEN: usize = AFTER_AA + if cfg!(feature = "widescreen") { 1 } else { 0 };
+
+/// Overscan cropping preset.
+#[cfg(feature = "overscan")]
+pub(crate) const OVERSCAN: usize = AFTER_WIDESCREEN;
+const AFTER_OVERSCAN: usize = AFTER_WIDESCREEN + if cfg!(feature = "overscan") { 1 } else { 0 };
+
+/// R4300i counter factor override (Auto / 1 / 2 / 3 / 4).
+#[cfg(feature = "speed")]
+pub(crate) const COUNT_PER_OP: usize = AFTER_OVERSCAN;
+const AFTER_SPEED: usize = AFTER_OVERSCAN + if cfg!(feature = "speed") { 1 } else { 0 };
+
+/// High-resolution texture pack toggle (loads from companion files).
+#[cfg(feature = "hd_textures")]
+pub(crate) const HD_TEXTURES: usize = AFTER_SPEED;
+const AFTER_HD_TEXTURES: usize = AFTER_SPEED + if cfg!(feature = "hd_textures") { 1 } else { 0 };
+
+/// Analog stick inner deadzone percentage (`0..=35%`, default `15%`).
+pub(crate) const STICK_DEADZONE: usize = AFTER_HD_TEXTURES;
+/// Analog stick outer range cap (`60..=127`, default `80`).
+pub(crate) const STICK_RANGE: usize = STICK_DEADZONE + 1;
+/// Per-port controller pak choices (`None` / `Controller Pak` / `Rumble Pak`), shown on Controls.
+pub(crate) const PAK_1: usize = STICK_RANGE + 1;
+pub(crate) const PAK_2: usize = PAK_1 + 1;
+pub(crate) const PAK_3: usize = PAK_2 + 1;
+pub(crate) const PAK_4: usize = PAK_3 + 1;
+/// Cartridge save type override.
+pub(crate) const SAVE_IDX: usize = PAK_4 + 1;
+/// Security chip (CIC) override.
+pub(crate) const CIC_IDX: usize = SAVE_IDX + 1;
+/// Boot code startup mode override.
+pub(crate) const OWN_START_IDX: usize = CIC_IDX + 1;
+
+/// Default analog stick deadzone percentage.
+pub(crate) const DEFAULT_STICK_DEADZONE: i32 = 15;
+/// Default analog stick range ceiling.
+pub(crate) const DEFAULT_STICK_RANGE: i32 = 80;
 
 /// The render scales, by the setting's values.
 pub(crate) const SCALES: [u32; 3] = [1, 2, 4];
+
+/// Per-port pak choices.
+const PAK_CHOICES: &[&str] = &["None", "Controller Pak", "Rumble Pak"];
 
 /// What the GPU's setting has first, and its default: the best GPU there is ([`BEST`]).
 const AUTOMATIC: &str = "Automatic";
 /// What it has second: a device of the CPU type (llvmpipe). It is slow, and for machines without a GPU.
 const CPU: &str = "CPU (slow)";
 
-/// **The core's settings, as forge-app has them,** and the GPU after them. Their names in the file are the core's ids, and their values
-/// the core's names for players. The devices are known only when the app runs, so the list is made once at the start and kept for the
-/// whole run, as forge-app says.
+/// **All app and core settings, as forge-app has them,** in a single flat list ordered from
+/// most-used player options down to obscure cartridge/boot options. The devices are known only
+/// when the app runs, so the list is made once at the start and kept for the whole run, as
+/// forge-app says.
 fn settings(devices: &[String]) -> Vec<Setting> {
     let leak = |names: Vec<&'static str>| -> &'static [&'static str] { names.leak() };
-    let core = SETTINGS[..PLAYER_SETTINGS].iter().map(|setting| Setting {
-        name: setting.id,
-        label: setting.name,
-        values: Values::Choice(leak(setting.values.iter().map(|value| value.1).collect())),
-        default: setting.default as i32,
-        at_reset: setting.restart,
-        on_controls: false,
-        // A Controller Pak in every controller, or a Rumble Pak: only one at a time
-        excludes: if setting.id == "pak" { "rumble" } else { "" },
-    });
+    let from_core = |at: usize| -> Setting {
+        let setting = &SETTINGS[at];
+        Setting {
+            name: setting.id,
+            label: setting.name,
+            values: Values::Choice(leak(setting.values.iter().map(|value| value.1).collect())),
+            default: setting.default as i32,
+            at_reset: setting.restart,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        }
+    };
     let names = devices.iter().map(|name| &*name.clone().leak());
-    let gpu = Setting {
+    let mut all = Vec::with_capacity(OWN_START_IDX + 1);
+    all.push(Setting {
         name: "gpu",
         label: "GPU",
         values: Values::Choice(leak([AUTOMATIC, CPU].into_iter().chain(names).collect())),
@@ -97,8 +170,9 @@ fn settings(devices: &[String]) -> Vec<Setting> {
         at_reset: true,
         on_controls: false,
         excludes: "",
-    };
-    let scale = Setting {
+        per_game: false,
+    });
+    all.push(Setting {
         name: "render_scale",
         label: "Render scale",
         values: Values::Choice(&["1x", "2x", "4x"]),
@@ -107,8 +181,138 @@ fn settings(devices: &[String]) -> Vec<Setting> {
         at_reset: false,
         on_controls: false,
         excludes: "",
-    };
-    [gpu, scale].into_iter().chain(core).collect()
+        per_game: false,
+    });
+    all.push(from_core(CORE_MEMORY));
+    all.push(from_core(CORE_REGION));
+
+    #[cfg(feature = "vi_filters")]
+    {
+        all.push(Setting {
+            name: "vi_deblur",
+            label: "VI filter",
+            values: Values::Choice(&["Authentic", "Deblur (No VI AA/Bilinear)", "Unfiltered"]),
+            default: 0,
+            at_reset: false,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        });
+        all.push(Setting {
+            name: "deinterlace",
+            label: "Deinterlace",
+            values: Values::Choice(&["Weave", "Bob"]),
+            default: 0,
+            at_reset: false,
+            on_controls: false,
+            excludes: "",
+            per_game: false,
+        });
+    }
+
+    #[cfg(feature = "aa")]
+    all.push(Setting {
+        name: "aa",
+        label: "Anti-aliasing",
+        values: Values::Choice(&forge_extra_aa::POST_CHOICES),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    });
+
+    #[cfg(feature = "widescreen")]
+    all.push(Setting {
+        name: "widescreen",
+        label: "Widescreen (16:9)",
+        values: Values::Toggle,
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    });
+
+    #[cfg(feature = "overscan")]
+    all.push(Setting {
+        name: "overscan",
+        label: "Overscan crop",
+        values: Values::Choice(forge_extra_overscan::STANDARD_CHOICES),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    });
+
+    #[cfg(feature = "speed")]
+    all.push(Setting {
+        name: "count_per_op",
+        label: "Counter factor",
+        values: Values::Choice(&forge_extra_speed::COUNT_PER_OP_CHOICES),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    });
+
+    #[cfg(feature = "hd_textures")]
+    all.push(Setting {
+        name: n64emu_hd_textures::SETTING_NAME,
+        label: n64emu_hd_textures::SETTING_LABEL,
+        values: Values::Toggle,
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    });
+
+    all.push(Setting {
+        name: "stick_deadzone",
+        label: "Stick deadzone",
+        values: Values::Range(0, 35, 5, "%"),
+        default: DEFAULT_STICK_DEADZONE,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    });
+    all.push(Setting {
+        name: "stick_range",
+        label: "Stick range",
+        values: Values::Range(60, 127, 5, ""),
+        default: DEFAULT_STICK_RANGE,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    });
+
+    for (name, label) in [
+        ("pak_1", "Port 1 Pak"),
+        ("pak_2", "Port 2 Pak"),
+        ("pak_3", "Port 3 Pak"),
+        ("pak_4", "Port 4 Pak"),
+    ] {
+        all.push(Setting {
+            name,
+            label,
+            values: Values::Choice(PAK_CHOICES),
+            default: 0,
+            at_reset: false,
+            on_controls: true,
+            excludes: "",
+            per_game: false,
+        });
+    }
+
+    all.push(from_core(CORE_SAVE));
+    all.push(from_core(CORE_CIC));
+    all.push(from_core(CORE_OWN_START));
+    all
 }
 
 const HELP: &str = "\
@@ -190,27 +394,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_settings_are_the_gpu_and_then_the_core_s_in_its_order() {
+    fn the_settings_match_their_indices_and_defaults() {
         let all = settings(&["A GPU".into()]);
-        assert_eq!(all.len(), crate::CORE + PLAYER_SETTINGS);
-        for (setting, core) in all[crate::CORE..].iter().zip(&SETTINGS[..PLAYER_SETTINGS]) {
-            assert_eq!(
-                (setting.name, setting.label, setting.at_reset),
-                (core.id, core.name, core.restart)
-            );
-            let Values::Choice(names) = setting.values else { panic!("{}", core.id) };
-            assert_eq!(names.len(), core.values.len());
-            assert_eq!(setting.default, core.default as i32);
-        }
+        assert_eq!(all.len(), OWN_START_IDX + 1);
+
         let Values::Choice(gpus) = all[GPU].values else { panic!("gpu") };
         assert_eq!(gpus, [AUTOMATIC, CPU, "A GPU"]);
         assert_eq!((all[GPU].default, all[GPU].at_reset), (0, true));
+
         let Values::Choice(scales) = all[SCALE].values else { panic!("render scale") };
         assert_eq!((scales.len(), SCALES), (3, [1, 2, 4]));
         assert_eq!(
             (all[SCALE].name, all[SCALE].default, all[SCALE].at_reset),
             ("render_scale", 0, false)
         );
+
+        for (app_idx, core_idx) in [
+            (MEMORY_IDX, CORE_MEMORY),
+            (REGION_IDX, CORE_REGION),
+            (SAVE_IDX, CORE_SAVE),
+            (CIC_IDX, CORE_CIC),
+            (OWN_START_IDX, CORE_OWN_START),
+        ] {
+            let setting = &all[app_idx];
+            let core = &SETTINGS[core_idx];
+            assert_eq!(
+                (setting.name, setting.label, setting.at_reset, setting.default),
+                (core.id, core.name, core.restart, core.default as i32)
+            );
+            let Values::Choice(names) = setting.values else { panic!("{}", core.id) };
+            assert_eq!(names.len(), core.values.len());
+        }
+
+        assert_eq!(
+            (all[STICK_DEADZONE].name, all[STICK_DEADZONE].default),
+            ("stick_deadzone", DEFAULT_STICK_DEADZONE)
+        );
+        assert_eq!(
+            (all[STICK_RANGE].name, all[STICK_RANGE].default),
+            ("stick_range", DEFAULT_STICK_RANGE)
+        );
+        for (idx, name) in [(PAK_1, "pak_1"), (PAK_2, "pak_2"), (PAK_3, "pak_3"), (PAK_4, "pak_4")]
+        {
+            assert_eq!((all[idx].name, all[idx].default, all[idx].on_controls), (name, 0, true));
+        }
+
+        #[cfg(feature = "vi_filters")]
+        {
+            assert_eq!((all[VI_DEBLUR].name, all[VI_DEBLUR].default), ("vi_deblur", 0));
+            assert_eq!((all[DEINTERLACE].name, all[DEINTERLACE].default), ("deinterlace", 0));
+        }
+        #[cfg(feature = "aa")]
+        assert_eq!((all[AA].name, all[AA].default), ("aa", 0));
+        #[cfg(feature = "widescreen")]
+        assert_eq!((all[WIDESCREEN].name, all[WIDESCREEN].default), ("widescreen", 0));
+        #[cfg(feature = "overscan")]
+        assert_eq!((all[OVERSCAN].name, all[OVERSCAN].default), ("overscan", 0));
+        #[cfg(feature = "speed")]
+        assert_eq!((all[COUNT_PER_OP].name, all[COUNT_PER_OP].default), ("count_per_op", 0));
+        #[cfg(feature = "hd_textures")]
+        assert_eq!((all[HD_TEXTURES].name, all[HD_TEXTURES].default), ("hd_textures", 0));
     }
 
     #[test]

@@ -20,9 +20,9 @@ fn cpu_device() -> bool {
 fn game() -> Game {
     let made = file(&end_boot());
     let mut options = options(&[]);
-    // 4 MiB, and the first security chip: settings that a player does not see, by their places
-    options.settings[2] = 1;
-    options.settings[4] = 1;
+    // 4 MiB, and the first security chip (6102)
+    options.settings[CORE_MEMORY] = 1;
+    options.settings[CORE_CIC] = 1;
     options.power_on.time = Some(LocalTime(0));
     let data = Rom::from_file(made.clone()).unwrap().data().to_vec();
     Game::with(&made, data, options, &Start::for_tests(&[])).unwrap()
@@ -32,20 +32,41 @@ fn game() -> Game {
 fn the_stick_is_the_n64_s_at_its_edges_and_centre_and_a_key_pushes_it_to_80() {
     assert_eq!([i16::MAX, -i16::MAX, 0].map(stick), [127, -127, 0]);
     assert_eq!([255, -255, 256, -256].map(stick), [0, 0, 1, -1]);
-    assert_eq!([KEYS_PUSH, -KEYS_PUSH].map(stick), [80, -80]);
+    assert_eq!(calibrate_stick(0, DEFAULT_STICK_DEADZONE, DEFAULT_STICK_RANGE), 0);
+    assert_eq!(calibrate_stick(4000, DEFAULT_STICK_DEADZONE, DEFAULT_STICK_RANGE), 0);
+    assert_eq!(calibrate_stick(KEYS_PUSH, DEFAULT_STICK_DEADZONE, DEFAULT_STICK_RANGE), 80);
+    assert_eq!(calibrate_stick(-KEYS_PUSH, DEFAULT_STICK_DEADZONE, DEFAULT_STICK_RANGE), -80);
+    assert_eq!(calibrate_stick(i16::MAX, 0, 127), 127);
+    assert_eq!(calibrate_stick(-i16::MAX, 0, 127), -127);
     let input =
         Input { buttons: 0b10_0000_0001, axes: [KEYS_PUSH, -i16::MAX, 5, 6], ..Input::default() };
-    assert_eq!(pad(&input), Pad { buttons: 0b10_0000_0001, x: 80, y: -127 });
+    assert_eq!(pad(&input), Pad { buttons: 0b10_0000_0001, x: 127, y: -127 });
+    assert_eq!(
+        pad_calibrated(&input, DEFAULT_STICK_DEADZONE, DEFAULT_STICK_RANGE),
+        Pad { buttons: 0b10_0000_0001, x: 80, y: -80 }
+    );
 }
 
 #[test]
-fn the_settings_are_the_core_s_in_their_order_and_those_not_given_are_their_defaults() {
-    // A value that a setting does not have is the core's to refuse: it takes the default then
-    let options = options(&[0, 0, 1]);
-    assert_eq!(options.settings[..1], [1]);
-    let defaults: Vec<usize> = SETTINGS[1..].iter().map(|setting| setting.default).collect();
-    assert_eq!(options.settings[1..], defaults);
-    assert_eq!(options.graphics.device, None, "the first value of the GPU is a CPU device");
+fn the_settings_are_mapped_to_core_options_and_omitted_ones_take_defaults() {
+    let mut vals = vec![0i32; OWN_START_IDX + 1];
+    vals[GPU] = 1;
+    vals[MEMORY_IDX] = 1;
+    vals[REGION_IDX] = 2;
+    vals[SAVE_IDX] = 4;
+    vals[CIC_IDX] = 3;
+    vals[OWN_START_IDX] = 2;
+    let opts = options(&vals);
+    assert_eq!(opts.settings[CORE_MEMORY], 1);
+    assert_eq!(opts.settings[CORE_REGION], 2);
+    assert_eq!(opts.settings[CORE_SAVE], 4);
+    assert_eq!(opts.settings[CORE_CIC], 3);
+    assert_eq!(opts.settings[CORE_OWN_START], 2);
+    assert_eq!(opts.graphics.device, None, "value 1 of GPU is a CPU device");
+
+    let empty = options(&[]);
+    let defaults: Vec<usize> = SETTINGS.iter().map(|setting| setting.default).collect();
+    assert_eq!(empty.settings, defaults);
 }
 
 #[test]
@@ -108,9 +129,9 @@ fn a_controller_pak_is_the_player_s_and_a_rumble_pak_is_still_until_its_motor_ru
     }
     let mut game = game();
     assert_eq!(game.card(0), None, "a Rumble Pak, and no Controller Pak before");
-    game.set(CORE, 1);
+    game.set(PAK_1, 1);
     assert!(game.card(0).is_some_and(|pak| pak.len() == 32 * 1024));
-    game.set(CORE, 0);
+    game.set(PAK_1, 2);
     game.plug(1, true);
     game.step(&[Input::default(); PLAYERS]).unwrap();
     assert!(game.rumbles());

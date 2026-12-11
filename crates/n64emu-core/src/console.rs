@@ -399,6 +399,47 @@ impl Console {
         (0..4).all(|port| self.set_pak(port).is_ok())
     }
 
+    /// Sets the pak plugged into a single controller port (`0..4`):
+    /// `0` = None, `1` = Controller Pak (preserving the player's saved pak bytes), `2` = Rumble Pak.
+    ///
+    /// Returns `true` when the port and kind are valid and the pak was applied.
+    pub fn set_port_pak(&mut self, port: usize, kind: usize) -> bool {
+        if port >= 4 || kind > 2 {
+            return false;
+        }
+        let has_memory = self.machine.bus.rcp.pif_pak(port).is_some();
+        if kind == 1 && has_memory {
+            return true;
+        }
+        let pak = match kind {
+            1 => Pak::Memory(self.paks[port].clone().unwrap_or_default()),
+            2 => Pak::Rumble,
+            _ => Pak::None,
+        };
+        match self.machine.insert(port, pak) {
+            Ok(Some(data)) => {
+                self.paks[port] = Some(data);
+                true
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Sets the optional VI display filter override (`0` = Authentic, `1` = Deblur, `2` = Unfiltered).
+    ///
+    /// Changes only what is sent to the RDP's VI display pass; memory, states, sound, and gameplay
+    /// stay identical.
+    pub fn set_vi_filter(&mut self, mode: u8) {
+        self.machine.set_vi_filter(mode);
+    }
+
+    /// Sets the optional counter-factor timing override (`2` = stock hardware, `1` = faster CPU per
+    /// VI frame, `3`/`4` = slower). Not stored in savestates.
+    pub fn set_count_per_op(&mut self, factor: u32) {
+        self.machine.set_count_per_op(factor);
+    }
+
     /// **The app's Rumble setting:** on, every controller without a Controller Pak has a Rumble Pak; off, it has nothing. It is on
     /// until the app says otherwise. The app turns the setting `pak` off when Rumble is turned on, and the other way round.
     pub fn set_rumble(&mut self, on: bool) {
@@ -492,6 +533,11 @@ impl Console {
     /// The main memory, for tools.
     pub fn memory(&mut self) -> &[u8] {
         self.machine.memory()
+    }
+
+    /// Mutable access to main RDRAM (for cheat engines and memory tools).
+    pub fn memory_mut(&mut self) -> &mut [u8] {
+        self.machine.memory_mut()
     }
 
     /// How often the processor had to stop, and for what. It is for work on speed, and starts at 0 with the console.
