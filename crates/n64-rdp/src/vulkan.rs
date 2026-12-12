@@ -306,6 +306,7 @@ struct Parts {
     queue: vk::Queue,
     family: u32,
     small_types: bool,
+    #[cfg_attr(not(unix), allow(dead_code))]
     external_fd: bool,
     lock: Arc<Mutex<()>>,
 }

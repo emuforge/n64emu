@@ -273,6 +273,7 @@ pub(crate) struct Vi {
 }
 
 /// Where a picture goes.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum Out<'a> {
     /// To this process, by [`Vi::take`].
     Host(Slot),
@@ -281,6 +282,7 @@ pub(crate) enum Out<'a> {
 }
 
 /// A shared buffer for a picture, and how the picture is put there.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Shared<'a> {
     pub(crate) buffer: &'a Arc<Buffer>,
     /// What the front end signals when it gave the buffer back, or nothing when this is its first use.
@@ -359,6 +361,7 @@ impl Vi {
     }
 
     /// The picture that [`Vi::start`] would make now, without its rows: `None` when the VI shows nothing. Interlaced, it has only one field's rows.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn shape(
         renderer: &Renderer,
         registers: &ViRegisters,

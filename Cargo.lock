@@ -816,7 +816,7 @@ source = "git+https://github.com/emuforge/forge?rev=aa763e82de217eb328910a21fc2a
 [[package]]
 name = "forge-jit-memory"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=aa763e82de217eb328910a21fc2ad2e3eea65808#aa763e82de217eb328910a21fc2ad2e3eea65808"
+source = "git+https://github.com/emuforge/forge?rev=4d1b870b942dd84d0352a4fef204fc3bd84ff7f4#4d1b870b942dd84d0352a4fef204fc3bd84ff7f4"
 dependencies = [
  "libc",
 ]

@@ -165,6 +165,7 @@ pub(crate) fn saves(
 }
 
 /// Whether pictures are shared with forge-app's OpenGL.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sharing {
     /// Not known yet: there is no window, or no picture was given since there is one.
@@ -193,6 +194,7 @@ pub(crate) struct Game {
     /// The render scale.
     scale: u32,
     /// Whether the pictures are shared with forge-app's OpenGL.
+    #[cfg_attr(not(unix), allow(dead_code))]
     sharing: Sharing,
     /// The last picture's width for its height ([`App::square`]).
     shape: f64,
@@ -536,6 +538,7 @@ impl Game {
     }
 
     /// Whether pictures are shared with forge-app's OpenGL: it is found out once there is a window, and then stays.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn shares(&mut self, screen: &Screen<'_>) -> bool {
         if self.sharing != Sharing::Unknown {
             return self.sharing == Sharing::On;

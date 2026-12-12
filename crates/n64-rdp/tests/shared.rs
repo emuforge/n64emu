@@ -1,6 +1,8 @@
 //! Pictures in shared buffers (`Rdp::share`), read by a front end of the tests' own: a second Vulkan instance and device that imports the
 //! exported memory and semaphores. [`device`] says which devices these tests may use. **One quick check only:** one image in five pictures (`docs/hw/rdp.md`).
 
+#![cfg(unix)]
+
 mod device;
 mod importer;
 mod lists;

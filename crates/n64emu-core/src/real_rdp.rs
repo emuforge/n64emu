@@ -101,6 +101,7 @@ pub(crate) struct RealRdp {
     blank: RdpState,
     /// The render scale and whether pictures are shared, which an RDP that is made again after an error gets too.
     scale: u32,
+    #[cfg_attr(not(unix), allow(dead_code))]
     sharing: bool,
     /// The first error. From then on, every call fails with it.
     failed: Option<Error>,
