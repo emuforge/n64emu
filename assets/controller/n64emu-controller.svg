@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 260" aria-label="Nintendo 64 controller">
+  <defs>
+    <linearGradient id="n64Body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#A3B0C0"/>
+      <stop offset="65%" stop-color="#7B8899"/>
+      <stop offset="100%" stop-color="#606D7E"/>
+    </linearGradient>
+    <clipPath id="bottomCut">
+      <rect x="0" y="0" width="400" height="248"/>
+    </clipPath>
+  </defs>
+
+  <!-- Rear Z trigger callout above center bridge -->
+  <rect x="176" y="14" width="48" height="20" rx="7" fill="#334155" stroke="#94A3B8" stroke-width="1.8"/>
+  <line x1="200" y1="34" x2="200" y2="56" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="3 2.5"/>
+
+  <g clip-path="url(#bottomCut)">
+    <!-- Curved L & R shoulder bumpers -->
+    <path d="M56 76 C70 54 108 48 138 56 L136 69 C110 63 80 67 66 84 Z" fill="#475569" stroke="#CBD5E1" stroke-width="1.8"/>
+    <path d="M344 76 C330 54 292 48 262 56 L264 69 C290 63 320 67 334 84 Z" fill="#475569" stroke="#CBD5E1" stroke-width="1.8"/>
+
+    <!-- Authentic N64 3-prong proportions extending cleanly to straight bottom cutoff at y=248 -->
+    <path d="M74 74
+             C114 55 286 55 326 74
+             C354 90 364 134 352 216
+             L346 266 L284 266
+             L276 218
+             C272 192 246 192 238 218
+             L232 266 L168 266
+             L162 218
+             C154 192 128 192 124 218
+             L116 266 L54 266
+             L48 216
+             C36 134 46 90 74 74 Z"
+          fill="url(#n64Body)" stroke="#E2E8F0" stroke-width="2.2" stroke-linejoin="round"/>
+
+    <!-- Subtle upper molded face ridge -->
+    <path d="M148 72 C176 66 224 66 252 72" fill="none" stroke="#CBD5E1" stroke-width="1.4" opacity="0.5"/>
+
+    <!-- Left lobe D-Pad recess and cross -->
+    <circle cx="94" cy="128" r="32" fill="#525F70" stroke="#94A3B8" stroke-width="1.4" opacity="0.65"/>
+    <path d="M85 101 H103 V119 H121 V137 H103 V155 H85 V137 H67 V119 H85 Z"
+          fill="#222833" stroke="#CBD5E1" stroke-width="1.6" stroke-linejoin="round"/>
+    <circle cx="94" cy="128" r="5" fill="#323A49"/>
+
+    <!-- Center red Start button -->
+    <circle cx="200" cy="126" r="10.5" fill="#EF4444" stroke="#991B1B" stroke-width="2"/>
+
+    <!-- Center octagonal-gated gray Analog Stick -->
+    <polygon points="189,160 211,160 226,175 226,197 211,212 189,212 174,197 174,175"
+             fill="#334155" stroke="#CBD5E1" stroke-width="1.8"/>
+    <circle cx="200" cy="186" r="17" fill="#E2E8F0" stroke="#475569" stroke-width="2"/>
+    <circle cx="200" cy="186" r="9" fill="#CBD5E1" stroke="#64748B" stroke-width="1.4"/>
+
+    <!-- Right lobe: 4 yellow C-buttons with subtle directional triangles -->
+    <circle cx="312" cy="96" r="8.8" fill="#FACC15" stroke="#854D0E" stroke-width="1.7"/>
+    <polygon points="312,91.5 308.5,98 315.5,98" fill="#854D0E" opacity="0.75"/>
+
+    <circle cx="312" cy="130" r="8.8" fill="#FACC15" stroke="#854D0E" stroke-width="1.7"/>
+    <polygon points="312,134.5 308.5,128 315.5,128" fill="#854D0E" opacity="0.75"/>
+
+    <circle cx="295" cy="113" r="8.8" fill="#FACC15" stroke="#854D0E" stroke-width="1.7"/>
+    <polygon points="290.5,113 297,109.5 297,116.5" fill="#854D0E" opacity="0.75"/>
+
+    <circle cx="329" cy="113" r="8.8" fill="#FACC15" stroke="#854D0E" stroke-width="1.7"/>
+    <polygon points="333.5,113 327,109.5 327,116.5" fill="#854D0E" opacity="0.75"/>
+
+    <!-- Right lobe: Green B and Blue A in authentic diagonal angle -->
+    <circle cx="274" cy="144" r="11.5" fill="#22C55E" stroke="#14532D" stroke-width="2"/>
+    <circle cx="294" cy="166" r="11.5" fill="#3B82F6" stroke="#1E3A8A" stroke-width="2"/>
+  </g>
+
+  <!-- Crisp straight horizontal cutoff edge across the 3 lower handles -->
+  <line x1="50" y1="248" x2="119" y2="248" stroke="#E2E8F0" stroke-width="2"/>
+  <line x1="166" y1="248" x2="234" y2="248" stroke="#E2E8F0" stroke-width="2"/>
+  <line x1="281" y1="248" x2="350" y2="248" stroke="#E2E8F0" stroke-width="2"/>
+</svg>

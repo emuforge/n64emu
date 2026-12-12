@@ -1,0 +1,218 @@
+version = 1
+emulator = "n64emu"
+viewbox = [400, 260]
+
+[[control]]
+id = "up"
+label = "D-Up"
+group = "dpad"
+default_pad = "up"
+shape = "dpad_arm"
+x = 0.2350
+y = 0.4192
+r = 0.0288
+analog = false
+
+[[control]]
+id = "down"
+label = "D-Down"
+group = "dpad"
+default_pad = "down"
+shape = "dpad_arm"
+x = 0.2350
+y = 0.5654
+r = 0.0288
+analog = false
+
+[[control]]
+id = "left"
+label = "D-Left"
+group = "dpad"
+default_pad = "left"
+shape = "dpad_arm"
+x = 0.1875
+y = 0.4923
+r = 0.0288
+analog = false
+
+[[control]]
+id = "right"
+label = "D-Right"
+group = "dpad"
+default_pad = "right"
+shape = "dpad_arm"
+x = 0.2825
+y = 0.4923
+r = 0.0288
+analog = false
+
+[[control]]
+id = "l"
+label = "L"
+group = "shoulder"
+default_pad = "l1"
+shape = "pill"
+x = 0.2450
+y = 0.2308
+r = 0.0500
+w = 0.1600
+h = 0.0600
+analog = false
+
+[[control]]
+id = "r"
+label = "R"
+group = "shoulder"
+default_pad = "r1"
+shape = "pill"
+x = 0.7550
+y = 0.2308
+r = 0.0500
+w = 0.1600
+h = 0.0600
+analog = false
+
+[[control]]
+id = "z"
+label = "Z Trigger"
+group = "trigger"
+default_pad = "l2"
+shape = "trigger"
+x = 0.5000
+y = 0.0923
+r = 0.0500
+w = 0.1200
+h = 0.0769
+analog = false
+
+[[control]]
+id = "start"
+label = "Start"
+group = "center"
+default_pad = "start"
+shape = "circle"
+x = 0.5000
+y = 0.4846
+r = 0.0313
+analog = false
+
+[[control]]
+id = "a"
+label = "A"
+group = "face"
+default_pad = "south"
+shape = "circle"
+x = 0.7350
+y = 0.6385
+r = 0.0338
+analog = false
+
+[[control]]
+id = "b"
+label = "B"
+group = "face"
+default_pad = "west"
+shape = "circle"
+x = 0.6850
+y = 0.5538
+r = 0.0338
+analog = false
+
+[[control]]
+id = "c_up"
+label = "C-Up"
+group = "face"
+default_pad = "right_up"
+shape = "circle"
+x = 0.7800
+y = 0.3692
+r = 0.0263
+analog = false
+
+[[control]]
+id = "c_down"
+label = "C-Down"
+group = "face"
+default_pad = "right_down"
+shape = "circle"
+x = 0.7800
+y = 0.5000
+r = 0.0263
+analog = false
+
+[[control]]
+id = "c_left"
+label = "C-Left"
+group = "face"
+default_pad = "right_left"
+shape = "circle"
+x = 0.7375
+y = 0.4346
+r = 0.0263
+analog = false
+
+[[control]]
+id = "c_right"
+label = "C-Right"
+group = "face"
+default_pad = "right_right"
+shape = "circle"
+x = 0.8225
+y = 0.4346
+r = 0.0263
+analog = false
+
+[[control]]
+id = "stick_up"
+label = "Stick Up"
+group = "left_stick"
+default_pad = "left_up"
+shape = "stick"
+x = 0.5000
+y = 0.6462
+r = 0.0250
+analog = false
+
+[[control]]
+id = "stick_down"
+label = "Stick Down"
+group = "left_stick"
+default_pad = "left_down"
+shape = "stick"
+x = 0.5000
+y = 0.7846
+r = 0.0250
+analog = false
+
+[[control]]
+id = "stick_left"
+label = "Stick Left"
+group = "left_stick"
+default_pad = "left_left"
+shape = "stick"
+x = 0.4550
+y = 0.7154
+r = 0.0250
+analog = false
+
+[[control]]
+id = "stick_right"
+label = "Stick Right"
+group = "left_stick"
+default_pad = "left_right"
+shape = "stick"
+x = 0.5450
+y = 0.7154
+r = 0.0250
+analog = false
+
+[[stick]]
+id = "left"
+label = "Control Stick"
+x_axis = ["stick_left", "stick_right"]
+y_axis = ["stick_down", "stick_up"]
+press = ""
+x = 0.5000
+y = 0.7154
+r = 0.0625
+gate = "octagon"
