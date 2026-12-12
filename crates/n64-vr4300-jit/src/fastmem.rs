@@ -10,7 +10,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
 
 use crate::Error;
-use n64_vr4300::recompile::{Instruction, KSEG0_BASE, Layout, MODE_FR, MODE_WIDE_ADDR, layout};
+use n64_vr4300::recompile::{
+    HleBusEvent, Instruction, KSEG0_BASE, Layout, MODE_FR, MODE_WIDE_ADDR, layout,
+};
 use n64_vr4300::{Bus, Vr4300};
 
 use crate::plan::{is_likely_branch, is_unconditional, static_target};
@@ -128,7 +130,7 @@ struct FastHelpers {
     float_op: unsafe extern "C" fn(*mut Vr4300, u32),
     mult_div: unsafe extern "C" fn(*mut Vr4300, u32),
     smc_inval: unsafe extern "C" fn(*mut c_void, u32),
-    icache_inval: unsafe extern "C" fn(*mut c_void, u64),
+    icache_inval: unsafe extern "C" fn(*mut c_void, *mut Vr4300, u64, u32),
     limit_trampoline: *const u8,
     mem_slow_trampoline: *const u8,
     exit_trampoline: *const u8,
@@ -157,6 +159,7 @@ struct FastCtx {
     expected_mode: u64,
     jit_ptr: *mut c_void,
     rdram_ptr: *mut u8,
+    rdp_write_mask: u64,
     dirty_pages: [u64; 32],
     code_pages: [u64; 32],
 }
@@ -168,8 +171,9 @@ const CTX_BUS: i32 = 24;
 const CTX_HELPERS: i32 = 32;
 const CTX_EXIT: i32 = 40;
 const CTX_JIT_PTR: i32 = 64;
-const CTX_DIRTY: i32 = 80;
-const CTX_CODE: i32 = 80 + 256;
+const CTX_RDP_WRITE_MASK: i32 = 80;
+const CTX_DIRTY: i32 = 88;
+const CTX_CODE: i32 = 88 + 256;
 
 const _: () = {
     assert!(std::mem::offset_of!(FastCtx, limit) == CTX_LIMIT as usize);
@@ -179,6 +183,7 @@ const _: () = {
     assert!(std::mem::offset_of!(FastCtx, helpers) == CTX_HELPERS as usize);
     assert!(std::mem::offset_of!(FastCtx, exit) == CTX_EXIT as usize);
     assert!(std::mem::offset_of!(FastCtx, jit_ptr) == CTX_JIT_PTR as usize);
+    assert!(std::mem::offset_of!(FastCtx, rdp_write_mask) == CTX_RDP_WRITE_MASK as usize);
     assert!(std::mem::offset_of!(FastCtx, dirty_pages) == CTX_DIRTY as usize);
     assert!(std::mem::offset_of!(FastCtx, code_pages) == CTX_CODE as usize);
 };
@@ -201,12 +206,25 @@ unsafe extern "C" fn helper_smc_inval(jit_ptr: *mut c_void, page: u32) {
     jit.invalidate_page(page as usize);
 }
 
-unsafe extern "C" fn helper_icache_inval(jit_ptr: *mut c_void, addr: u64) {
-    // SAFETY: valid pointer to live `FastmemJit`.
-    let jit = unsafe { &mut *jit_ptr.cast::<FastmemJit>() };
-    let off = (addr.wrapping_sub(KSEG0_BASE)) & !0x2000_0000;
-    if off < u64::from(jit.rdram_size) {
-        jit.invalidate_page((off >> 12) as usize);
+unsafe extern "C" fn helper_icache_inval(
+    jit_ptr: *mut c_void,
+    cpu: *mut Vr4300,
+    addr: u64,
+    cache_op: u32,
+) {
+    // SAFETY: valid pointers to live `FastmemJit` and `Vr4300`.
+    let (jit, cpu) = unsafe { (&mut *jit_ptr.cast::<FastmemJit>(), &mut *cpu) };
+    cpu.hle_clear_icache();
+    if cache_op == 0x10 {
+        // Hit_Invalidate_I: invalidate the specific virtual address's 4 KiB page.
+        if let Some(phys) = cpu.hle_code_phys(addr & !3, jit.rdram_size) {
+            jit.invalidate_page((phys >> 12) as usize);
+        }
+    } else {
+        // Index_Invalidate_I (`0x00`, used by libultra `osInvalICache` for >=16 KiB overlays)
+        // and Fill_I (`0x14`) can invalidate any physical line regardless of `addr` tags:
+        // hash-verify all compiled code pages written since the last I-cache invalidation.
+        jit.invalidate_written_code_pages();
     }
 }
 
@@ -226,10 +244,14 @@ unsafe extern "C" fn helper_hle_limit<B: Bus>(
         unsafe { std::slice::from_raw_parts(jit.ctx.rdram_ptr, jit.rdram_size as usize) };
     let keep = cpu.hle_attend(bus, jit.ctx.until, pc, cpu.now(), rdram_slice);
     jit.sync_dma_dirty(bus);
+    jit.ctx.rdp_write_mask = bus.fastmem_rdp_write_mask();
     if !keep {
         return 0;
     }
-    bus.fastmem_prepare_rdp();
+    if jit.lockstep {
+        bus.fastmem_prepare_rdp();
+        return 0;
+    }
     if !cpu.hle_can_enter() || u64::from(cpu.hle_mode()) != jit.ctx.expected_mode {
         return 0;
     }
@@ -255,6 +277,12 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
     // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus` for this call.
     let rdram_slice =
         unsafe { std::slice::from_raw_parts_mut(jit.ctx.rdram_ptr, jit.rdram_size as usize) };
+    let bus_log = jit.lockstep.then_some(&mut jit.lockstep_bus_log);
+    let op = Instruction(word).opcode();
+    let is_write = matches!(
+        op,
+        0x28 | 0x29 | 0x2A | 0x2B | 0x2C | 0x2D | 0x2E | 0x38 | 0x39 | 0x3C | 0x3D | 0x3F
+    );
     let status = cpu.hle_mem_slow(
         bus,
         word,
@@ -264,9 +292,24 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
         is_delay_slot != 0,
         rdram_slice,
         &mut jit.ctx.dirty_pages,
+        bus_log,
     );
-    if status == 1 {
+    if is_write && status == 0 {
+        // KUSEG / KSEG1 / partial RDRAM store: invalidate any compiled code page that was overwritten.
+        if let Some(phys) = cpu.hle_code_phys(addr & !3, jit.rdram_size) {
+            let page = (phys >> 12) as usize;
+            if page < 2048 && (jit.ctx.code_pages[page >> 6] & (1u64 << (page & 63))) != 0 {
+                jit.invalidate_page(page);
+            }
+        }
+    }
+    if !jit.lockstep && status == 0 {
         jit.sync_dma_dirty(bus);
+    }
+    if status == 1 {
+        if !jit.lockstep {
+            jit.sync_dma_dirty(bus);
+        }
         // Refresh limit from bus & timer; if interrupts changed or limit <= now, force immediate re-sync.
         let stop = bus.stop_at().min(jit.ctx.until);
         if bus.interrupts() != 0 {
@@ -275,6 +318,7 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
             jit.ctx.limit = stop.min(cpu.limit());
         }
     }
+    jit.ctx.rdp_write_mask = bus.fastmem_rdp_write_mask();
     status
 }
 
@@ -362,10 +406,41 @@ fn hash_rdram_words(rdram: &[u8], phys: u32, len_words: usize) -> u64 {
     h
 }
 
+/// Maps `cpu.hle_mode()` (`MODE_WIDE_ADDR`, `MODE_FR`) to a dense `0..4` cache slot.
+#[inline(always)]
+const fn mode_index(mode: u8) -> usize {
+    let wide = if mode & MODE_WIDE_ADDR != 0 { 1 } else { 0 };
+    let fr = if mode & MODE_FR != 0 { 2 } else { 0 };
+    wide | fr
+}
+
+/// Compiled block lookup tables and patch links for one `(wide_addr, fr)` CPU mode combination.
+struct ModeCache {
+    pc_table: PcTable,
+    /// Compiled blocks per 4 KiB RDRAM page (`0..2048`) for O(touched) content-verified invalidation.
+    page_pcs: Vec<Vec<CompiledBlockMeta>>,
+    /// Separate map for TLB-mapped KUSEG code (e.g. GoldenEye `0x7000_xxxx`) so virtual PCs never collide with KSEG0 `pc_table`.
+    kuseg_blocks: HashMap<(u64, u32), *const u8, BuildPhysHasher>,
+    /// Direct `jmp rel32` patch sites keyed by target physical address (KSEG0/KSEG1 only).
+    incoming_links: HashMap<u32, Vec<(*mut u8, *const u8)>, BuildPhysHasher>,
+}
+
+impl ModeCache {
+    fn new() -> Option<Self> {
+        Some(Self {
+            pc_table: PcTable::new()?,
+            page_pcs: vec![Vec::new(); 2048],
+            kuseg_blocks: HashMap::default(),
+            incoming_links: HashMap::default(),
+        })
+    }
+}
+
 /// Fast HLE direct-RDRAM native x86_64 dynarec.
 pub struct FastmemJit {
     heap: DualCodeHeap,
-    pc_table: PcTable,
+    /// Per-`(wide_addr, fr)` block caches so games toggling `Status.FR` or `KX/UX` per thread never thrash the JIT cache.
+    modes: [Option<Box<ModeCache>>; 4],
     trampoline: FastTrampolineFn,
     limit_trampoline: *const u8,
     mem_slow_trampoline: *const u8,
@@ -374,14 +449,26 @@ pub struct FastmemJit {
     ctx: Box<FastCtx>,
     rdram_size: u32,
     active_mode: u8,
+    active_mode_idx: usize,
     dcache_flushed: bool,
-    /// Compiled blocks per 4 KiB RDRAM page (`0..2048`) for O(touched) content-verified invalidation.
-    page_pcs: Vec<Vec<CompiledBlockMeta>>,
-    /// Separate map for TLB-mapped KUSEG code (e.g. GoldenEye `0x7000_xxxx`) so virtual PCs never collide with KSEG0 `pc_table`.
-    kuseg_blocks: HashMap<(u64, u32), *const u8, BuildPhysHasher>,
-    /// Direct `jmp rel32` patch sites keyed by target physical address (KSEG0/KSEG1 only).
-    incoming_links: HashMap<u32, Vec<(*mut u8, *const u8)>, BuildPhysHasher>,
+    /// Bitmap of 4 KiB RDRAM pages that had compiled code and were written by CPU JIT stores since
+    /// the last `Index_Invalidate_I` (`osInvalICache` >=16 KiB overlay flush).
+    written_code_pages: [u64; 32],
     counts: FastCounts,
+    /// When true, exits after every single basic block and compares all registers & memory against LLE interpreter.
+    lockstep: bool,
+    /// First lockstep divergence observed, if any.
+    lockstep_error: Option<String>,
+    /// Number of basic blocks verified cleanly in lockstep mode.
+    lockstep_checked_blocks: u64,
+    /// Pre-block shadow copy of RDRAM used by lockstep replay.
+    lockstep_shadow_rdram: Vec<u8>,
+    /// Whether `lockstep_shadow_rdram` needs a full sync from RDRAM before the next checked block.
+    lockstep_shadow_dirty: bool,
+    /// Bus (MMIO/ROM) reads and writes observed during the currently checked block.
+    lockstep_bus_log: Vec<HleBusEvent>,
+    /// Block metadata `(words, ends_with_branch)` keyed by compiled code pointer address (lockstep only).
+    lockstep_blocks: HashMap<usize, (Vec<u32>, bool)>,
 }
 
 impl std::fmt::Debug for FastmemJit {
@@ -397,7 +484,8 @@ impl FastmemJit {
     /// Returns [`Error`] if executable code memory or the flat PC table cannot be mapped.
     pub fn new() -> Result<Self, Error> {
         let mut heap = DualCodeHeap::new(FAST_HEAP_BYTES).ok_or(Error::NoMemory)?;
-        let pc_table = PcTable::new().ok_or(Error::NoMemory)?;
+        let default_mode = ModeCache::new().ok_or(Error::NoMemory)?;
+        let default_pc_table_ptr = default_mode.pc_table.ptr;
         let mut asm = Asm::new();
         let l = layout();
 
@@ -548,7 +636,7 @@ impl FastmemJit {
 
         let ctx = Box::new(FastCtx {
             limit: 0,
-            pc_table: pc_table.ptr,
+            pc_table: default_pc_table_ptr,
             rdram_size: 0,
             bus: std::ptr::null_mut(),
             helpers: std::ptr::null(),
@@ -557,13 +645,14 @@ impl FastmemJit {
             expected_mode: 0,
             jit_ptr: std::ptr::null_mut(),
             rdram_ptr: std::ptr::null_mut(),
+            rdp_write_mask: 0,
             dirty_pages: [0; 32],
             code_pages: [0; 32],
         });
 
         Ok(Self {
             heap,
-            pc_table,
+            modes: [Some(Box::new(default_mode)), None, None, None],
             trampoline,
             limit_trampoline,
             mem_slow_trampoline,
@@ -572,12 +661,41 @@ impl FastmemJit {
             ctx,
             rdram_size: 0,
             active_mode: u8::MAX,
+            active_mode_idx: 0,
             dcache_flushed: false,
-            page_pcs: vec![Vec::new(); 2048],
-            kuseg_blocks: HashMap::default(),
-            incoming_links: HashMap::default(),
+            written_code_pages: [0; 32],
             counts: FastCounts::default(),
+            lockstep: false,
+            lockstep_error: None,
+            lockstep_checked_blocks: 0,
+            lockstep_shadow_rdram: Vec::new(),
+            lockstep_shadow_dirty: true,
+            lockstep_bus_log: Vec::new(),
+            lockstep_blocks: HashMap::new(),
         })
+    }
+
+    /// Creates a fast HLE dynarec in block-by-block lockstep mode, comparing every compiled block's registers,
+    /// exceptions, bus writes, and RDRAM writes against the LLE VR4300 interpreter.
+    ///
+    /// # Errors
+    /// Returns [`Error`] if executable code memory or the flat PC table cannot be mapped.
+    pub fn new_lockstep() -> Result<Self, Error> {
+        let mut jit = Self::new()?;
+        jit.lockstep = true;
+        Ok(jit)
+    }
+
+    /// First lockstep divergence reported, if any.
+    #[must_use]
+    pub fn lockstep_error(&self) -> Option<&str> {
+        self.lockstep_error.as_deref()
+    }
+
+    /// Number of compiled basic blocks verified cleanly in lockstep mode.
+    #[must_use]
+    pub const fn lockstep_checked_blocks(&self) -> u64 {
+        self.lockstep_checked_blocks
     }
 
     /// Clears all compiled code mappings (e.g. after loading a savestate or mode change).
@@ -590,25 +708,29 @@ impl FastmemJit {
     }
 
     fn clear_all_blocks(&mut self) {
-        self.kuseg_blocks.clear();
-        for page in 0..2048 {
-            let bit = 1u64 << (page & 63);
-            if self.ctx.code_pages[page >> 6] & bit == 0 {
-                continue;
-            }
-            self.ctx.code_pages[page >> 6] &= !bit;
-            for meta in self.page_pcs[page].drain(..) {
-                self.pc_table.clear_entry(meta.phys);
-                if let Some(links) = self.incoming_links.get(&meta.phys) {
-                    for &(site, miss) in links {
-                        // SAFETY: `site` and `miss` live in our `DualCodeHeap`.
-                        unsafe {
-                            patch_rel32(site, miss);
+        self.lockstep_blocks.clear();
+        for mc in self.modes.iter_mut().flatten() {
+            mc.kuseg_blocks.clear();
+            for page in 0..2048 {
+                let bit = 1u64 << (page & 63);
+                if self.ctx.code_pages[page >> 6] & bit == 0 {
+                    continue;
+                }
+                for meta in mc.page_pcs[page].drain(..) {
+                    mc.pc_table.clear_entry(meta.phys);
+                    if let Some(links) = mc.incoming_links.get(&meta.phys) {
+                        for &(site, miss) in links {
+                            // SAFETY: `site` and `miss` live in our `DualCodeHeap`.
+                            unsafe {
+                                patch_rel32(site, miss);
+                            }
                         }
                     }
                 }
             }
         }
+        self.ctx.code_pages = [0; 32];
+        self.written_code_pages = [0; 32];
     }
 
     /// Snapshot of diagnostic counters.
@@ -630,47 +752,82 @@ impl FastmemJit {
         let rdram =
             unsafe { std::slice::from_raw_parts(self.ctx.rdram_ptr, self.rdram_size as usize) };
         let mut invalidated_any = false;
-        let pc_table = &mut self.pc_table;
-        let incoming = &self.incoming_links;
-        self.page_pcs[page].retain(|meta| {
-            let cur_hash = hash_rdram_words(rdram, meta.phys, usize::from(meta.len_words));
-            if cur_hash == meta.hash {
-                return true;
-            }
-            invalidated_any = true;
-            pc_table.clear_entry(meta.phys);
-            if let Some(links) = incoming.get(&meta.phys) {
-                for &(site, miss) in links {
-                    // SAFETY: `site` and `miss` live in our `DualCodeHeap`.
-                    unsafe {
-                        patch_rel32(site, miss);
+        let mut still_has_code = false;
+        for mc in self.modes.iter_mut().flatten() {
+            let pc_table = &mut mc.pc_table;
+            let kuseg_blocks = &mut mc.kuseg_blocks;
+            let incoming = &mc.incoming_links;
+            mc.page_pcs[page].retain(|meta| {
+                let cur_hash = hash_rdram_words(rdram, meta.phys, usize::from(meta.len_words));
+                if cur_hash == meta.hash {
+                    return true;
+                }
+                invalidated_any = true;
+                pc_table.clear_entry(meta.phys);
+                if !kuseg_blocks.is_empty() {
+                    kuseg_blocks.retain(|&(_, phys), _| phys != meta.phys);
+                }
+                if let Some(links) = incoming.get(&meta.phys) {
+                    for &(site, miss) in links {
+                        // SAFETY: `site` and `miss` live in our `DualCodeHeap`.
+                        unsafe {
+                            patch_rel32(site, miss);
+                        }
                     }
                 }
+                false
+            });
+            if !mc.page_pcs[page].is_empty() {
+                still_has_code = true;
             }
-            false
-        });
+        }
         if invalidated_any {
             self.counts.page_invalidations += 1;
-            let page_u32 = page as u32;
-            self.kuseg_blocks.retain(|&(_, phys), _| (phys >> 12) != page_u32);
         }
-        if self.page_pcs[page].is_empty() {
+        if !still_has_code {
             self.ctx.code_pages[page >> 6] &= !bit;
+        }
+        self.written_code_pages[page >> 6] &= !bit;
+    }
+
+    /// Hash-verifies and invalidates any compiled code pages written by CPU stores since the last
+    /// full I-cache invalidation (e.g. `osInvalICache` looping `CACHE 0x00` for >=16 KiB overlays).
+    fn invalidate_written_code_pages(&mut self) {
+        for chunk_idx in 0..32 {
+            let mut bits = (self.written_code_pages[chunk_idx] | self.ctx.dirty_pages[chunk_idx])
+                & self.ctx.code_pages[chunk_idx];
+            self.written_code_pages[chunk_idx] = 0;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.invalidate_page(chunk_idx * 64 + b);
+            }
         }
     }
 
     #[inline]
     fn commit_dirty<B: Bus>(&mut self, bus: &mut B) {
-        if self.ctx.dirty_pages.iter().any(|&w| w != 0) {
+        let mut any = false;
+        for i in 0..32 {
+            let d = self.ctx.dirty_pages[i];
+            if d != 0 {
+                any = true;
+                self.written_code_pages[i] |= d & self.ctx.code_pages[i];
+            }
+        }
+        if any {
             bus.fastmem_commit_dirty(&mut self.ctx.dirty_pages);
         }
     }
 
     #[inline]
-    fn sync_dma_dirty<B: Bus>(&mut self, bus: &mut B) {
+    fn sync_dma_dirty<B: Bus>(&mut self, bus: &mut B) -> [u64; 32] {
         let Some(dirty) = bus.fastmem_take_dma_dirty() else {
-            return;
+            return [0; 32];
         };
+        if self.lockstep && dirty.iter().any(|&w| w != 0) {
+            self.lockstep_shadow_dirty = true;
+        }
         for (chunk_idx, bits_ref) in dirty.into_iter().enumerate() {
             let mut bits = bits_ref & self.ctx.code_pages[chunk_idx];
             while bits != 0 {
@@ -679,6 +836,7 @@ impl FastmemJit {
                 self.invalidate_page(chunk_idx * 64 + b);
             }
         }
+        dirty
     }
 
     /// Runs `cpu` until `until` or `bus.stop_at()` using the fast HLE direct-RDRAM dynarec.
@@ -701,10 +859,22 @@ impl FastmemJit {
         if !self.dcache_flushed {
             cpu.flush_and_clear_dcache(bus);
             self.dcache_flushed = true;
+            self.lockstep_shadow_dirty = true;
         }
 
+        if self.lockstep {
+            bus.fastmem_prepare_rdp();
+        }
         self.sync_dma_dirty(bus);
-        bus.fastmem_prepare_rdp();
+
+        if self.lockstep {
+            if self.lockstep_error.is_some() {
+                return;
+            }
+            if self.lockstep_shadow_rdram.len() != self.rdram_size as usize {
+                self.lockstep_shadow_dirty = true;
+            }
+        }
 
         let helpers = FastHelpers {
             hle_limit: helper_hle_limit::<B>,
@@ -721,10 +891,13 @@ impl FastmemJit {
         loop {
             if !cpu.hle_can_enter() || cpu.hle_code_phys(cpu.pc(), self.rdram_size).is_none() {
                 self.commit_dirty(bus);
-                if !cpu.hle_step_interp(bus, until) {
+                let (keep, dirty_dc) = cpu.hle_step_interp(bus, until);
+                if !keep {
                     return;
                 }
-                self.dcache_flushed = false;
+                if dirty_dc {
+                    self.dcache_flushed = false;
+                }
                 self.sync_dma_dirty(bus);
                 self.counts.interp_steps += 1;
                 continue;
@@ -733,6 +906,8 @@ impl FastmemJit {
             if !self.dcache_flushed {
                 cpu.flush_and_clear_dcache(bus);
                 self.dcache_flushed = true;
+                self.lockstep_shadow_dirty = true;
+                self.sync_dma_dirty(bus);
             }
 
             // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus` for this call.
@@ -744,8 +919,10 @@ impl FastmemJit {
                 if !cpu.hle_attend(bus, until, pc, cpu.now(), rdram_slice) {
                     return;
                 }
+                if self.lockstep {
+                    bus.fastmem_prepare_rdp();
+                }
                 self.sync_dma_dirty(bus);
-                bus.fastmem_prepare_rdp();
                 if !cpu.hle_can_enter() {
                     continue;
                 }
@@ -753,9 +930,30 @@ impl FastmemJit {
 
             let pc = cpu.pc();
             let mode = cpu.hle_mode();
+            let mode_idx = mode_index(mode);
             if self.active_mode != mode {
-                self.clear_all_blocks();
+                if self.modes[mode_idx].is_none() {
+                    if let Some(mc) = ModeCache::new() {
+                        self.modes[mode_idx] = Some(Box::new(mc));
+                    } else {
+                        self.commit_dirty(bus);
+                        let (keep, dirty_dc) = cpu.hle_step_interp(bus, until);
+                        if !keep {
+                            return;
+                        }
+                        if dirty_dc {
+                            self.dcache_flushed = false;
+                        }
+                        self.sync_dma_dirty(bus);
+                        self.counts.interp_steps += 1;
+                        continue;
+                    }
+                }
                 self.active_mode = mode;
+                self.active_mode_idx = mode_idx;
+                if let Some(mc) = self.modes[mode_idx].as_ref() {
+                    self.ctx.pc_table = mc.pc_table.ptr;
+                }
             }
 
             let Some(phys) = cpu.hle_code_phys(pc, self.rdram_size) else {
@@ -764,10 +962,14 @@ impl FastmemJit {
 
             let is_direct_pc = pc.wrapping_sub(KSEG0_BASE) < u64::from(self.rdram_size)
                 || pc.wrapping_sub(KSEG0_BASE + 0x2000_0000) < u64::from(self.rdram_size);
-            let existing = if is_direct_pc {
-                self.pc_table.get(phys)
+            let existing = if let Some(mc) = self.modes[self.active_mode_idx].as_ref() {
+                if is_direct_pc {
+                    mc.pc_table.get(phys)
+                } else {
+                    mc.kuseg_blocks.get(&(pc, phys)).copied()
+                }
             } else {
-                self.kuseg_blocks.get(&(pc, phys)).copied()
+                None
             };
             let code = if let Some(c) = existing {
                 c
@@ -776,10 +978,13 @@ impl FastmemJit {
             } else {
                 // Non-compiled instruction at `pc` (COP0, TLB, ERET, SYSCALL, CTC1, etc.): step 1 insn in interpreter.
                 self.commit_dirty(bus);
-                if !cpu.hle_step_interp(bus, until) {
+                let (keep, dirty_dc) = cpu.hle_step_interp(bus, until);
+                if !keep {
                     return;
                 }
-                self.dcache_flushed = false;
+                if dirty_dc {
+                    self.dcache_flushed = false;
+                }
                 self.sync_dma_dirty(bus);
                 self.counts.interp_steps += 1;
                 continue;
@@ -793,6 +998,29 @@ impl FastmemJit {
             self.ctx.until = until;
             self.ctx.expected_mode = u64::from(mode);
             self.ctx.jit_ptr = (self as *mut Self).cast::<c_void>();
+            self.ctx.rdp_write_mask = bus.fastmem_rdp_write_mask();
+
+            let lockstep_before = if self.lockstep {
+                self.commit_dirty(bus);
+                bus.fastmem_prepare_rdp();
+                self.sync_dma_dirty(bus);
+                self.lockstep_bus_log.clear();
+                if self.lockstep_shadow_dirty {
+                    // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus`.
+                    let rdram = unsafe {
+                        std::slice::from_raw_parts(self.ctx.rdram_ptr, self.rdram_size as usize)
+                    };
+                    if self.lockstep_shadow_rdram.len() != rdram.len() {
+                        self.lockstep_shadow_rdram = rdram.to_vec();
+                    } else {
+                        self.lockstep_shadow_rdram.copy_from_slice(rdram);
+                    }
+                    self.lockstep_shadow_dirty = false;
+                }
+                Some(cpu.clone())
+            } else {
+                None
+            };
 
             let before_insns = cpu.instructions();
             self.counts.entries += 1;
@@ -801,11 +1029,72 @@ impl FastmemJit {
             unsafe {
                 (self.trampoline)(code, cpu as *mut Vr4300, ctx_ptr);
             }
-            self.counts.compiled_instructions += cpu.instructions().saturating_sub(before_insns);
+            let ran_insns = cpu.instructions().saturating_sub(before_insns);
+            self.counts.compiled_instructions += ran_insns;
+
+            if let Some(mut before_cpu) = lockstep_before {
+                let mid_block_dma = self.sync_dma_dirty(bus);
+                let is_exception = exit.kind == EXIT_REENTER && exit.next_pc == 0;
+                let mid_block_stop =
+                    exit.kind == EXIT_INTERP || (exit.kind == EXIT_REENTER && exit.next_pc != 0);
+                if exit.kind != EXIT_LIMIT
+                    && (ran_insns > 0 || is_exception)
+                    && let Some((b_words, b_branch)) =
+                        self.lockstep_blocks.get(&(code as usize)).cloned()
+                {
+                    // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus`.
+                    let actual_rdram = unsafe {
+                        std::slice::from_raw_parts(self.ctx.rdram_ptr, self.rdram_size as usize)
+                    };
+                    if let Err(why) = Vr4300::hle_lockstep_compare(
+                        &mut before_cpu,
+                        cpu,
+                        exit.next_pc,
+                        pc,
+                        &b_words,
+                        b_branch,
+                        mid_block_stop,
+                        is_exception,
+                        &mut self.lockstep_shadow_rdram,
+                        actual_rdram,
+                        &self.ctx.dirty_pages,
+                        &mid_block_dma,
+                        &self.lockstep_bus_log,
+                    ) {
+                        self.lockstep_error = Some(why);
+                        self.commit_dirty(bus);
+                        return;
+                    }
+                    self.lockstep_checked_blocks += 1;
+                    // `hle_lockstep_compare` already synced `mid_block_dma` pages into `lockstep_shadow_rdram`.
+                    self.lockstep_shadow_dirty = false;
+                    // Keep shadow RDRAM coherent for any pages written by JIT or MMIO DMA.
+                    if self.lockstep_bus_log.iter().any(|ev| ev.write) {
+                        self.lockstep_shadow_rdram.copy_from_slice(actual_rdram);
+                    } else {
+                        for chunk in 0..32 {
+                            let mut bits = self.ctx.dirty_pages[chunk];
+                            while bits != 0 {
+                                let b = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let start = (chunk * 64 + b) * 4096;
+                                let end = (start + 4096).min(actual_rdram.len());
+                                if start < end {
+                                    self.lockstep_shadow_rdram[start..end]
+                                        .copy_from_slice(&actual_rdram[start..end]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Sync `pipe.pc` to `exit.next_pc` unless exception handler already set it.
             match exit.kind {
                 EXIT_LIMIT => {
+                    if self.lockstep {
+                        self.lockstep_shadow_dirty = true;
+                    }
                     self.commit_dirty(bus);
                     return;
                 }
@@ -832,15 +1121,20 @@ impl FastmemJit {
                         return;
                     }
                     self.commit_dirty(bus);
-                    if !cpu.hle_step_interp(bus, until) {
+                    let (keep, dirty_dc) = cpu.hle_step_interp(bus, until);
+                    if !keep {
                         return;
                     }
-                    self.dcache_flushed = false;
+                    if dirty_dc {
+                        self.dcache_flushed = false;
+                    }
                     self.sync_dma_dirty(bus);
                     self.counts.interp_steps += 1;
+                    self.lockstep_shadow_dirty = true;
                 }
                 EXIT_REENTER => {
                     self.sync_dma_dirty(bus);
+                    self.lockstep_shadow_dirty = true;
                     if exit.next_pc != 0 {
                         // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus`.
                         let rdram_slice = unsafe {
@@ -934,6 +1228,7 @@ impl FastmemJit {
             rdram_size: self.rdram_size,
             words: &words,
             ends_with_branch,
+            lockstep: self.lockstep,
             cu1_checked: false,
             rax_holds_gpr: None,
             stubs: Vec::new(),
@@ -942,9 +1237,11 @@ impl FastmemJit {
         let (code, links) = match self.heap.commit(&mut self.asm) {
             Some(pair) => pair,
             None => {
-                // Code heap full: clear all blocks and re-commit into a fresh arena!
+                // Code heap full: clear all blocks across all modes and re-commit into a fresh arena!
                 self.clear_all_blocks();
-                self.incoming_links.clear();
+                for mc in self.modes.iter_mut().flatten() {
+                    mc.incoming_links.clear();
+                }
                 self.heap.reset_blocks();
                 self.heap.commit(&mut self.asm)?
             }
@@ -956,25 +1253,29 @@ impl FastmemJit {
         let block_hash = hash_rdram_words(rdram, start_phys, words.len());
         let meta =
             CompiledBlockMeta { phys: start_phys, len_words: words.len() as u16, hash: block_hash };
+        if self.lockstep {
+            self.lockstep_blocks.insert(code as usize, (words.clone(), ends_with_branch));
+        }
+        let mc = self.modes[self.active_mode_idx].as_mut()?;
         if is_direct_pc {
-            self.pc_table.set(start_phys, code);
+            mc.pc_table.set(start_phys, code);
         } else {
-            self.kuseg_blocks.insert((start_pc, start_phys), code);
+            mc.kuseg_blocks.insert((start_pc, start_phys), code);
         }
         let last_phys = start_phys.wrapping_add(((words.len() - 1) as u32) * 4);
         let p0 = (start_phys >> 12) as usize;
         let p1 = (last_phys >> 12) as usize;
         for pg in p0..=p1.min(2047) {
             self.ctx.code_pages[pg >> 6] |= 1u64 << (pg & 63);
-            if let Some(existing) = self.page_pcs[pg].iter_mut().find(|m| m.phys == start_phys) {
+            if let Some(existing) = mc.page_pcs[pg].iter_mut().find(|m| m.phys == start_phys) {
                 *existing = meta;
             } else {
-                self.page_pcs[pg].push(meta);
+                mc.page_pcs[pg].push(meta);
             }
         }
 
         // Patch any existing incoming direct links targeting `start_phys` (KSEG0/KSEG1 only)!
-        if is_direct_pc && let Some(in_list) = self.incoming_links.get(&start_phys) {
+        if is_direct_pc && let Some(in_list) = mc.incoming_links.get(&start_phys) {
             for &(site, _) in in_list {
                 // SAFETY: `site` and `code` live in our `DualCodeHeap`.
                 unsafe {
@@ -986,13 +1287,13 @@ impl FastmemJit {
         // Link outgoing direct jumps from this new block!
         for link in links {
             let target_phys = link.target_key as u32;
-            if let Some(target_code) = self.pc_table.get(target_phys) {
+            if let Some(target_code) = mc.pc_table.get(target_phys) {
                 // SAFETY: `link.patch_site` and `target_code` live in our `DualCodeHeap`.
                 unsafe {
                     patch_rel32(link.patch_site, target_code);
                 }
             }
-            self.incoming_links
+            mc.incoming_links
                 .entry(target_phys)
                 .or_default()
                 .push((link.patch_site, link.miss_target));
@@ -1071,7 +1372,10 @@ const fn classify_fast(word: u32) -> FastOp {
         0x29 => FastOp::Store(2),
         0x2B => FastOp::Store(4),
         0x3F => FastOp::Store(8),
-        0x2F => FastOp::CacheOp,
+        0x2F => {
+            // `Index_Load_Tag_I` (0x04) / `Index_Load_Tag_D` (0x05) write `CP0 TagLo`; route to interpreter.
+            if matches!(i.rt(), 0x04 | 0x05) { FastOp::Interp } else { FastOp::CacheOp }
+        }
         0x31 => FastOp::FloatLoad(4),
         0x35 => FastOp::FloatLoad(8),
         0x39 => FastOp::FloatStore(4),
@@ -1140,6 +1444,7 @@ struct FastCompiler<'a> {
     rdram_size: u32,
     words: &'a [u32],
     ends_with_branch: bool,
+    lockstep: bool,
     cu1_checked: bool,
     rax_holds_gpr: Option<usize>,
     stubs: Vec<FastStub>,
@@ -1344,7 +1649,7 @@ impl FastCompiler<'_> {
     fn emit_static_chain(&mut self, target_pc: u64, target_phys: u32) {
         let l_miss = self.a.label();
         self.stubs.push(FastStub::Exit { label: l_miss, kind: EXIT_MISS_PC, next_pc: target_pc });
-        if target_phys < self.rdram_size && (target_pc & 3) == 0 {
+        if !self.lockstep && target_phys < self.rdram_size && (target_pc & 3) == 0 {
             self.a.jmp_link(u64::from(target_phys), l_miss);
         } else {
             self.a.jmp(l_miss);
@@ -1355,6 +1660,10 @@ impl FastCompiler<'_> {
     fn emit_dynamic_chain(&mut self, target: Reg) {
         let l_miss = self.a.label();
         self.stubs.push(FastStub::ExitDynamic { label: l_miss, kind: EXIT_MISS_PC });
+        if self.lockstep {
+            self.a.jmp(l_miss);
+            return;
+        }
         self.a.mov32_rr(Reg::Rcx, target);
         self.a.and32_ri(Reg::Rcx, 0xDFFF_FFFC_u32 as i32);
         self.a.xor32_ri(Reg::Rcx, 0x8000_0000_u32 as i32);
@@ -1429,8 +1738,13 @@ impl FastCompiler<'_> {
                 let i = Instruction(word);
                 // Only I-cache invalidation (rt & 3 == 0) matters; D-cache ops are 0-cost no-ops!
                 if (i.rt() & 3) == 0 {
-                    self.calc_addr(Reg::Rsi, i.rs(), i.signed());
+                    self.calc_addr(Reg::Rdx, i.rs(), i.signed());
+                    if !self.wide_addr {
+                        self.a.movsxd(Reg::Rdx, Reg::Rdx);
+                    }
+                    self.a.mov64_rr(Reg::Rsi, CPU);
                     self.a.mov64_rm(Reg::Rdi, CTX, CTX_JIT_PTR);
+                    self.a.mov32_ri(Reg::Rcx, i.rt() as u32);
                     self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
                     self.a.call_rm64(Reg::Rax, HLP_ICACHE_INVAL);
                     self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
@@ -1550,6 +1864,14 @@ impl FastCompiler<'_> {
             }
         }
 
+        // 1b. If the RDP has pending GPU writes to this 128 KiB RDRAM region, route through `l_slow`
+        // so `Memory::prepare` finishes the GPU pass once before the CPU reads/writes framebuffer memory.
+        self.a.mov64_rm(Reg::R9, CTX, CTX_RDP_WRITE_MASK);
+        self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
+        self.a.shr32_imm(Reg::Rdx, 17);
+        self.a.bt64_rr(Reg::R9, Reg::Rdx);
+        self.a.jcc(Cc::B, l_slow);
+
         // 2. Direct host-memory access on `[RDRAM + rcx]` (big-endian RDRAM -> bswap)!
         if is_store {
             if is_float {
@@ -1654,6 +1976,51 @@ impl FastCompiler<'_> {
     fn emit_sse2_float(&mut self, word: u32) {
         let i = Instruction(word);
         let fmt = i.rs();
+        let func = i.function();
+        // Rounding-sensitive SSE2 ops assume IEEE round-to-nearest (`FCR31.RM == 0`). When a game sets a
+        // non-default rounding mode via `CTC1`, fall through to exact `helper_float_op` without flushing JIT code.
+        let rm_sensitive = matches!(
+            (fmt, func),
+            (16 | 17, 0x00..=0x04 | 0x20 | 0x21 | 0x24) | (20 | 21, 0x20 | 0x21)
+        );
+        let l_fallback = self.a.label();
+        let l_done = self.a.label();
+        if rm_sensitive {
+            self.a.mov32_rm(Reg::Rcx, CPU, self.l.cop1_control as i32);
+            self.a.test32_ri(Reg::Rcx, 3);
+            self.a.jcc(Cc::NE, l_fallback);
+        }
+        if self.emit_sse2_float_fast(word) {
+            if rm_sensitive {
+                self.a.jmp(l_done);
+                self.a.bind(l_fallback);
+                self.emit_float_helper_call(word);
+                self.a.bind(l_done);
+                self.rax_holds_gpr = None;
+            }
+            return;
+        }
+        if rm_sensitive {
+            self.a.bind(l_fallback);
+        }
+        self.emit_float_helper_call(word);
+    }
+
+    fn emit_float_helper_call(&mut self, word: u32) {
+        self.a.mov64_mr(CPU, self.l.now as i32, NOW);
+        self.a.mov64_rr(Reg::Rdi, CPU);
+        self.a.mov32_ri(Reg::Rsi, word);
+        self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+        self.a.call_rm64(Reg::Rax, HLP_FLOAT_OP);
+        self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
+        self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+        self.rax_holds_gpr = None;
+    }
+
+    fn emit_sse2_float_fast(&mut self, word: u32) -> bool {
+        let i = Instruction(word);
+        let fmt = i.rs();
         let ft = i.rt();
         let fs = i.rd();
         let fd = i.sa() as usize;
@@ -1670,34 +2037,34 @@ impl FastCompiler<'_> {
                     self.a.movss_xm(0, CPU, fs_off);
                     self.a.addss_xm(0, CPU, ft_off);
                     self.a.movss_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x01 => {
                     // SUB.S
                     self.a.movss_xm(0, CPU, fs_off);
                     self.a.subss_xm(0, CPU, ft_off);
                     self.a.movss_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x02 => {
                     // MUL.S
                     self.a.movss_xm(0, CPU, fs_off);
                     self.a.mulss_xm(0, CPU, ft_off);
                     self.a.movss_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x03 => {
                     // DIV.S
                     self.a.movss_xm(0, CPU, fs_off);
                     self.a.divss_xm(0, CPU, ft_off);
                     self.a.movss_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x04 => {
                     // SQRT.S
                     self.a.sqrtss_xm(0, CPU, fs_off);
                     self.a.movss_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x05 => {
                     // ABS.S
@@ -1705,14 +2072,14 @@ impl FastCompiler<'_> {
                     self.a.mov32_rm(Reg::Rax, CPU, fs_off);
                     self.a.and32_ri(Reg::Rax, 0x7FFF_FFFF);
                     self.a.mov32_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x06 => {
                     // MOV.S
                     self.rax_holds_gpr = None;
                     self.a.mov32_rm(Reg::Rax, CPU, fs_off);
                     self.a.mov32_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x07 => {
                     // NEG.S
@@ -1720,41 +2087,41 @@ impl FastCompiler<'_> {
                     self.a.mov32_rm(Reg::Rax, CPU, fs_off);
                     self.a.xor32_ri(Reg::Rax, 0x8000_0000_u32 as i32);
                     self.a.mov32_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x0C => {
                     // ROUND.W.S
                     self.rax_holds_gpr = None;
                     self.a.cvtss2si_r32m(Reg::Rax, CPU, fs_off);
                     self.a.mov32_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x0D => {
                     // TRUNC.W.S
                     self.rax_holds_gpr = None;
                     self.a.cvttss2si_r32m(Reg::Rax, CPU, fs_off);
                     self.a.mov32_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x21 => {
                     // CVT.D.S
                     self.a.cvtss2sd_xm(0, CPU, fs_off);
                     self.a.movsd_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x24 => {
                     // CVT.W.S (default round-to-nearest matches SSE2 cvtss2si!)
                     self.rax_holds_gpr = None;
                     self.a.cvtss2si_r32m(Reg::Rax, CPU, fs_off);
                     self.a.mov32_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x30..=0x3F => {
                     // C.cond.S
                     self.a.movss_xm(0, CPU, fs_off);
                     self.a.ucomiss_xm(0, CPU, ft_off);
                     self.emit_fp_cond_write(func & 7);
-                    return;
+                    return true;
                 }
                 _ => {}
             }
@@ -1765,30 +2132,30 @@ impl FastCompiler<'_> {
                     self.a.movsd_xm(0, CPU, fs_off);
                     self.a.addsd_xm(0, CPU, ft_off);
                     self.a.movsd_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x01 => {
                     self.a.movsd_xm(0, CPU, fs_off);
                     self.a.subsd_xm(0, CPU, ft_off);
                     self.a.movsd_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x02 => {
                     self.a.movsd_xm(0, CPU, fs_off);
                     self.a.mulsd_xm(0, CPU, ft_off);
                     self.a.movsd_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x03 => {
                     self.a.movsd_xm(0, CPU, fs_off);
                     self.a.divsd_xm(0, CPU, ft_off);
                     self.a.movsd_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x04 => {
                     self.a.sqrtsd_xm(0, CPU, fs_off);
                     self.a.movsd_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x05 => {
                     // ABS.D
@@ -1797,14 +2164,14 @@ impl FastCompiler<'_> {
                     self.a.mov64_ri(Reg::Rcx, 0x7FFF_FFFF_FFFF_FFFF);
                     self.a.and64_rr(Reg::Rax, Reg::Rcx);
                     self.a.mov64_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x06 => {
                     // MOV.D
                     self.rax_holds_gpr = None;
                     self.a.mov64_rm(Reg::Rax, CPU, fs_off);
                     self.a.mov64_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x07 => {
                     // NEG.D
@@ -1813,37 +2180,37 @@ impl FastCompiler<'_> {
                     self.a.mov64_ri(Reg::Rcx, 0x8000_0000_0000_0000);
                     self.a.xor64_rr(Reg::Rax, Reg::Rcx);
                     self.a.mov64_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x0C => {
                     self.rax_holds_gpr = None;
                     self.a.cvtsd2si_r32m(Reg::Rax, CPU, fs_off);
                     self.a.mov32_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x0D => {
                     self.rax_holds_gpr = None;
                     self.a.cvttsd2si_r32m(Reg::Rax, CPU, fs_off);
                     self.a.mov32_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x20 => {
                     // CVT.S.D
                     self.a.cvtsd2ss_xm(0, CPU, fs_off);
                     self.a.movss_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x24 => {
                     self.rax_holds_gpr = None;
                     self.a.cvtsd2si_r32m(Reg::Rax, CPU, fs_off);
                     self.a.mov32_mr(CPU, fd_off, Reg::Rax);
-                    return;
+                    return true;
                 }
                 0x30..=0x3F => {
                     self.a.movsd_xm(0, CPU, fs_off);
                     self.a.ucomisd_xm(0, CPU, ft_off);
                     self.emit_fp_cond_write(func & 7);
-                    return;
+                    return true;
                 }
                 _ => {}
             }
@@ -1853,12 +2220,12 @@ impl FastCompiler<'_> {
                 0x20 => {
                     self.a.cvtsi2ss_xm32(0, CPU, fs_off);
                     self.a.movss_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x21 => {
                     self.a.cvtsi2sd_xm32(0, CPU, fs_off);
                     self.a.movsd_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 _ => {}
             }
@@ -1868,27 +2235,17 @@ impl FastCompiler<'_> {
                 0x20 => {
                     self.a.cvtsi2ss_xm64(0, CPU, fs_off);
                     self.a.movss_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 0x21 => {
                     self.a.cvtsi2sd_xm64(0, CPU, fs_off);
                     self.a.movsd_mx(CPU, fd_off, 0);
-                    return;
+                    return true;
                 }
                 _ => {}
             }
         }
-
-        // Fallback for rare CP1 ops (CEIL/FLOOR/CVT.L.*): call `helper_float_op`!
-        self.a.mov64_mr(CPU, self.l.now as i32, NOW);
-        self.a.mov64_rr(Reg::Rdi, CPU);
-        self.a.mov32_ri(Reg::Rsi, word);
-        self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
-        self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
-        self.a.call_rm64(Reg::Rax, HLP_FLOAT_OP);
-        self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
-        self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
-        self.rax_holds_gpr = None;
+        false
     }
 
     /// Updates FCR31 bit 23 from x86 EFLAGS after `ucomiss` / `ucomisd` (`cond_bits = func & 7 = (lt<<2)|(eq<<1)|un`).
@@ -2953,5 +3310,116 @@ const fn invert_cc(cc: Cc) -> Cc {
         Cc::GE => Cc::L,
         Cc::LE => Cc::G,
         Cc::G => Cc::LE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use n64_vr4300::Size;
+
+    struct RamBus {
+        ram: Vec<u8>,
+    }
+
+    impl RamBus {
+        fn new(size: usize) -> Self {
+            Self { ram: vec![0; size] }
+        }
+        fn write_word(&mut self, phys: usize, word: u32) {
+            self.ram[phys..phys + 4].copy_from_slice(&word.to_be_bytes());
+        }
+    }
+
+    impl Bus for RamBus {
+        fn read(&mut self, _at: u64, address: u32, size: Size) -> (u64, u32) {
+            let p = address as usize;
+            let v = match size {
+                Size::Byte => u64::from(self.ram[p]),
+                Size::Half => u64::from(u16::from_be_bytes([self.ram[p], self.ram[p + 1]])),
+                Size::Word => u64::from(u32::from_be_bytes([
+                    self.ram[p],
+                    self.ram[p + 1],
+                    self.ram[p + 2],
+                    self.ram[p + 3],
+                ])),
+                Size::Double => u64::from_be_bytes(self.ram[p..p + 8].try_into().unwrap()),
+            };
+            (v, 0)
+        }
+        fn write(&mut self, _at: u64, address: u32, size: Size, value: u64) -> u32 {
+            let p = address as usize;
+            match size {
+                Size::Byte => self.ram[p] = value as u8,
+                Size::Half => self.ram[p..p + 2].copy_from_slice(&(value as u16).to_be_bytes()),
+                Size::Word => self.ram[p..p + 4].copy_from_slice(&(value as u32).to_be_bytes()),
+                Size::Double => self.ram[p..p + 8].copy_from_slice(&value.to_be_bytes()),
+            }
+            0
+        }
+        fn write_masked(&mut self, _at: u64, _address: u32, _value: u64, _mask: u8) -> u32 {
+            0
+        }
+        fn read_line(&mut self, _at: u64, address: u32, line: &mut [u32]) -> u32 {
+            let base = address as usize;
+            for (i, w) in line.iter_mut().enumerate() {
+                let o = base + i * 4;
+                *w = u32::from_be_bytes([
+                    self.ram[o],
+                    self.ram[o + 1],
+                    self.ram[o + 2],
+                    self.ram[o + 3],
+                ]);
+            }
+            0
+        }
+        fn write_line(&mut self, _at: u64, address: u32, line: &[u32; 4]) -> u32 {
+            let base = address as usize;
+            for (i, &w) in line.iter().enumerate() {
+                self.ram[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+            0
+        }
+        fn stop_at(&self) -> u64 {
+            u64::MAX
+        }
+        fn interrupts(&self) -> u8 {
+            0
+        }
+        fn fastmem_rdram(&mut self) -> Option<(*mut u8, u32)> {
+            Some((self.ram.as_mut_ptr(), self.ram.len() as u32))
+        }
+    }
+
+    #[test]
+    fn fastmem_lockstep_matches_lle_under_non_default_fcr31_rounding_mode() {
+        let mut bus = RamBus::new(0x10000);
+        // Program at KSEG0 0x8000_0000:
+        //   0x00: ADD.S $f6, $f2, $f4  (0x4604_1180)
+        //   0x04: BEQ $zero, $zero, 0x00 (self-loop, 0x1000_FFFF)
+        //   0x08: NOP
+        bus.write_word(0x00, 0x4604_1180);
+        bus.write_word(0x04, 0x1000_FFFF);
+        bus.write_word(0x08, 0x0000_0000);
+
+        let mut cpu = Vr4300::new();
+        cpu.set_system(12, 0x2400_0000); // CU1 enabled, ERL=0, FR=0
+        // Set FCR31 RM = 3 (round toward -inf) via CTC1-equivalent state.
+        // 1.0f (0x3F800000) + -1e-8f (0xB22BCC77): under RN gives 0x3F800000, under RM=3 gives 0x3F7FFFFF.
+        cpu.set_float(2, u64::from(0x3F80_0000u32));
+        cpu.set_float(4, u64::from(0xB22B_CC77u32));
+        // Execute `CTC1 $t0, $31` first so FCR31.RM = 3.
+        bus.write_word(0x00, 0x3408_0003); // ORI $t0, $zero, 3
+        bus.write_word(0x04, 0x44C8_F800); // CTC1 $t0, $31
+        bus.write_word(0x08, 0x4604_1180); // ADD.S $f6, $f2, $f4
+        bus.write_word(0x0C, 0x1000_FFFF); // BEQ $zero, $zero, .
+        bus.write_word(0x10, 0x0000_0000); // NOP
+        cpu.set_pc(KSEG0_BASE);
+
+        let mut jit = FastmemJit::new_lockstep().expect("lockstep jit");
+        jit.run(&mut cpu, &mut bus, 40);
+        assert_eq!(jit.lockstep_error(), None);
+        assert!(jit.lockstep_checked_blocks() >= 2);
+        assert_eq!(cpu.float(6) as u32, 0x3F7F_FFFF);
     }
 }

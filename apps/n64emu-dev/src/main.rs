@@ -21,6 +21,7 @@
 //! | `--hashes` | prints the hashes of the memory, the sound, the state and the picture, with the picture's size, after each frame |
 //! | `--accesses N` | prints the first N accesses of the processor before the game ends its boot, to devices, the PIF and RDRAM's registers: the time, the address, the size, whether it is a write, and for RDRAM which chip the model chose (`chip 0`, `chip all`, `chip none`). For RDRAM's registers, also which register the model reaches (`register Delay`), and the MI's modes then (`modes repeat+upper`) |
 //! | `--press FRAME:BUTTON` | holds a button (an id of the core's `BUTTONS`, such as `start` or `a`) on the first controller for 5 frames from that frame, for a test program's menus. Each run without it presses nothing |
+//! | `--stick FROM-TO:X,Y` | holds controller 1's analog stick at `(X, Y)` (`-127..=127`) for frames `FROM..=TO`, for reproducing gameplay bugs from a savestate |
 //! | `--accesses-after N` | the same for the first N accesses after the boot ended, printed at the end as `after_boot_access` lines, to see where a game waits. With `--accesses-memory`, also those to RDRAM itself |
 //! | `--accesses-memory` | the same list also has the accesses to RDRAM itself |
 //! | `--registers-without-chip zero\|hang` | what a read of an RDRAM chip's register gives that no chip answers. `zero` is the default, from what the pages make likelier |
@@ -39,7 +40,8 @@
 //! | `--no-rsp-jit` | runs the RSP's interpreter alone. **The RSP's recompiler (`n64-rsp-jit`) is on by default,** and at the end the lines `rsp_jit` (its counters) and `rsp_accesses` (what the program accessed of the RSP's and the RDP's registers, and the RSP's cycles between its calls of the rest of the console) are printed; only the speed may differ. `--rsp-jit` is still taken, and changes nothing |
 //! | `--rsp-jit-lockstep` | the same, and each block of compiled code is compared with the interpreter (much slower). A difference ends the run with `result rsp-jit-differs`, and a fault of the recompiler (such as a full code heap) with `result rsp-jit-failed` |
 //! | `--no-rsp-jit` | runs the RSP's interpreter alone |
-//! | `--cpu-jit-lockstep` | compares every compiled VR4300 block against the interpreter (much slower) |
+//! | `--cpu-hle`, `--rsp-hle`, `--hle` | enables the optional fast HLE CPU dynarec, RSP microcode HLE, or both |
+//! | `--cpu-hle-lockstep` | compares every compiled fast HLE VR4300 block against the LLE interpreter (`result cpu-hle-differs` on the first mismatch; alias `--cpu-jit-lockstep`) |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--state FILE` | starts from a savestate of the app (a slot's `.state` file), after the console was made with the other options. Frames and presses count from there |
 //! | `--save-state FRAME:PATH` | after that frame, writes the core's state (not the app's file) to PATH, for `--state` |
@@ -107,6 +109,8 @@ struct Run {
     each_rsp_step: bool,
     /// `--rsp-jit`: 1, `--rsp-jit-lockstep`: 2.
     rsp_jit: u8,
+    /// `--cpu-hle-lockstep` / `--cpu-jit-lockstep`.
+    cpu_hle_lockstep: bool,
     exact_waits: bool,
     quantum: u64,
     no_lead: bool,
@@ -126,6 +130,8 @@ struct Run {
     screenshots: Vec<(u64, String)>,
     /// `--press`: from which frame, and the bit of the button.
     presses: Vec<(u64, u16)>,
+    /// `--stick FROM-TO:X,Y`: holds controller 1's analog stick at `(x, y)` for `from..=to`.
+    sticks: Vec<(u64, u64, i8, i8)>,
     shader_list: Option<String>,
     hot: Option<String>,
     scale: u32,
@@ -137,6 +143,7 @@ struct Run {
     frame_times: bool,
     scaled_pictures: bool,
     scaled_screenshots: Vec<(u64, String)>,
+    audio_pcm: Option<String>,
 }
 
 fn usage() -> String {
@@ -176,6 +183,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         calls: false,
         each_rsp_step: false,
         rsp_jit: 0,
+        cpu_hle_lockstep: false,
         exact_waits: false,
         quantum: 0,
         no_lead: false,
@@ -194,6 +202,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         entry: false,
         screenshots: Vec::new(),
         presses: Vec::new(),
+        sticks: Vec::new(),
         shader_list: None,
         hot: None,
         scale: 1,
@@ -205,6 +214,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         frame_times: false,
         scaled_pictures: false,
         scaled_screenshots: Vec::new(),
+        audio_pcm: None,
     };
     let mut at = 0;
     let value = |at: &mut usize, name: &str| {
@@ -246,6 +256,9 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
                     run.options.settings[idx] = 1;
                 }
             }
+            "--cpu-hle-lockstep" | "--cpu-jit-lockstep" => {
+                run.cpu_hle_lockstep = true;
+            }
             "--rsp-hle" => {
                 if let Some(idx) = SETTINGS.iter().position(|s| s.id == "rsp_hle") {
                     run.options.settings[idx] = 1;
@@ -285,6 +298,9 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
                 let (frame, path) = given.split_once(':').ok_or("FRAME:PATH")?;
                 run.screenshots.push((number(frame)?, path.into()));
             }
+            "--audio-pcm" => {
+                run.audio_pcm = Some(value(&mut at, argument)?);
+            }
             "--press" => {
                 let given = value(&mut at, argument)?;
                 let (frame, id) = given.split_once(':').ok_or("FRAME:BUTTON")?;
@@ -293,6 +309,15 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
                     .position(|button| button.id == id)
                     .ok_or_else(|| format!("no button {id}"))?;
                 run.presses.push((number(frame)?, 1 << bit));
+            }
+            "--stick" => {
+                let given = value(&mut at, argument)?;
+                let (range, xy) = given.split_once(':').ok_or("FROM-TO:X,Y")?;
+                let (from, to) = range.split_once('-').ok_or("FROM-TO:X,Y")?;
+                let (x, y) = xy.split_once(',').ok_or("FROM-TO:X,Y")?;
+                let x: i8 = x.parse().map_err(|_| format!("bad stick x {x}"))?;
+                let y: i8 = y.parse().map_err(|_| format!("bad stick y {y}"))?;
+                run.sticks.push((number(from)?, number(to)?, x, y));
             }
             "--own-start-try" => {
                 let given = value(&mut at, argument)?;
@@ -746,6 +771,12 @@ fn main() -> ExitCode {
         println!("result rsp-jit {why}");
         return ExitCode::from(1);
     }
+    if run.cpu_hle_lockstep
+        && let Err(why) = console.use_cpu_hle_lockstep()
+    {
+        println!("result cpu-hle {why}");
+        return ExitCode::from(1);
+    }
     console.count_rsp(run.rsp_counts);
     console.count_calls(run.calls);
     console.stop_for_each_rsp_step(run.each_rsp_step);
@@ -772,6 +803,8 @@ fn main() -> ExitCode {
     let began = Instant::now();
     let mut boot_ended = false;
     let mut result = "frames".to_string();
+    let mut audio_out: Vec<u8> = Vec::new();
+    let collect_audio = run.audio_pcm.is_some();
     let mut frames = 0;
     let mut rgba = Vec::new();
     let mut late: Option<String> = None;
@@ -786,9 +819,20 @@ fn main() -> ExitCode {
                 pads[0].buttons |= bit;
             }
         }
+        for &(from, to, x, y) in &run.sticks {
+            if (from..=to).contains(&(frames + 1)) {
+                pads[0].x = x;
+                pads[0].y = y;
+            }
+        }
         let frame_start = run.frame_times.then(Instant::now);
         if let Err(why) = console.run_frame(pads, true) {
             result = format!("error {why}");
+            break;
+        }
+        if console.cpu_hle_lockstep_error().is_some() {
+            frames += 1;
+            result = "cpu-hle-differs".into();
             break;
         }
         let run_nanos = frame_start.map_or(0, |t| t.elapsed().as_nanos() as u64);
@@ -872,6 +916,11 @@ fn main() -> ExitCode {
                 console.cycle()
             );
         }
+        if collect_audio {
+            for &sample in console.sound() {
+                audio_out.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
         if run.hashes {
             let sound = sound_hash(console.sound());
             let memory = hash(console.memory());
@@ -902,6 +951,12 @@ fn main() -> ExitCode {
             if let Some(early) = due.checked_sub(began.elapsed()) {
                 std::thread::sleep(early);
             }
+        }
+    }
+    if let Some(path) = &run.audio_pcm {
+        match std::fs::write(path, &audio_out) {
+            Ok(()) => println!("audio_pcm samples {} {path}", audio_out.len() / 2),
+            Err(why) => println!("audio_pcm failed {why}"),
         }
     }
     if let Some(line) = late.take() {
@@ -1056,6 +1111,10 @@ fn main() -> ExitCode {
     }
     if let Some(report) = console.cpu_recompiler_report() {
         print!("{report}");
+    }
+    if console.cpu_hle_lockstep_error().is_some() {
+        println!("result cpu-hle-differs");
+        return ExitCode::from(1);
     }
     if let Some(report) = console.rsp_hle_report() {
         print!("{report}");

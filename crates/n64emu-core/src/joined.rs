@@ -583,6 +583,12 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
     fn fastmem_prepare_rdp(&mut self) {
         Self::fastmem_prepare_rdp(self);
     }
+    fn fastmem_rdp_write_mask(&self) -> u64 {
+        Self::fastmem_rdp_write_mask(self)
+    }
+    fn fastmem_prepare_rdp_range(&mut self, phys: u32, len: u32, write: bool) {
+        Self::fastmem_prepare_rdp_range(self, phys, len, write);
+    }
     fn fastmem_commit_dirty(&mut self, dirty_pages: &mut [u64; 32]) {
         Self::fastmem_commit_dirty(self, dirty_pages);
     }
@@ -631,13 +637,16 @@ impl<P: Parts> n64_vr4300::Bus for Waiting<'_, P> {
 
 // The RSP
 
-/// Pending async completion timestamps for an RSP HLE task so `SP_INTR` and `DP_INTR` arrive
-/// in realistic hardware order after `osSpTaskStartGo` returns.
-#[derive(Clone, Copy, Debug)]
-struct HlePending {
-    sp_at: Option<u64>,
-    dp_at: Option<u64>,
+/// HLE graphics task paused because the CPU had `DPC_STATUS.FREEZE` set when the task started.
+/// Resumes when the CPU clears `DPC_FREEZE` (matching real F3DEX/F3DEX2 FIFO hardware behavior).
+#[derive(Debug)]
+struct FrozenGfx {
     done_status: u32,
+    sp_delay: u64,
+    dp_extra: u64,
+    full_sync: bool,
+    rdp_words: Vec<u64>,
+    rdp_lens: Vec<u8>,
 }
 
 /// The real RSP, keeping its attached recompiler and optional HLE engine across [`Kept::replace`].
@@ -646,37 +655,73 @@ pub(crate) struct KeptRsp {
     pub(crate) rsp: RealRsp,
     /// Optional high-level RSP task executor (audio & graphics microcodes feeding `RealRdp`).
     pub(crate) hle: Option<n64_rsp_hle::RspHle>,
-    pending: Option<HlePending>,
+    /// Pending async `SP_INTR` completion `(at_rcp_cycle, done_status)` for the active HLE task.
+    pending_sp: Option<(u64, u32)>,
+    /// Pending async `DP_INTR` completion timestamp (independent of subsequent audio HLE tasks).
+    pending_dp: Option<u64>,
+    /// Whether `pending_dp` should raise `DP_INTR` (`hle_rdp_full_sync`) after flushing commands.
+    pending_dp_sync: bool,
+    /// Deferred 64-bit RDP command words held until `pending_dp` fires so double-buffered
+    /// framebuffers are not overwritten while VI is still scanning out the previous frame.
+    pending_dp_words: Vec<u64>,
+    /// Command word lengths corresponding to `pending_dp_words`.
+    pending_dp_lens: Vec<u8>,
+    /// HLE graphics task waiting for the CPU to clear `DPC_FREEZE`.
+    frozen_gfx: Option<FrozenGfx>,
     /// Tracks `SP_STATUS_BROKE` (bit 1) after an HLE task finishes, since `SP_STATUS` has no write bit to set it.
     hle_broke: bool,
 }
 
 impl KeptRsp {
     pub(crate) fn new(rsp: RealRsp) -> Self {
-        Self { rsp, hle: None, pending: None, hle_broke: false }
+        Self {
+            rsp,
+            hle: None,
+            pending_sp: None,
+            pending_dp: None,
+            pending_dp_sync: false,
+            pending_dp_words: Vec::new(),
+            pending_dp_lens: Vec::new(),
+            frozen_gfx: None,
+            hle_broke: false,
+        }
+    }
+
+    fn flush_pending_dp<P: Parts>(&mut self, bus: &mut Rcp<P>) {
+        if !self.pending_dp_lens.is_empty() {
+            let mut off = 0usize;
+            for &len in &self.pending_dp_lens {
+                let n = usize::from(len);
+                bus.hle_emit_rdp(&self.pending_dp_words[off..off + n]);
+                off += n;
+            }
+            self.pending_dp_words.clear();
+            self.pending_dp_lens.clear();
+        }
+        if self.pending_dp_sync {
+            self.pending_dp_sync = false;
+            bus.hle_rdp_full_sync();
+        }
     }
 
     fn flush_pending<P: Parts>(&mut self, at: u64, bus: &mut Rcp<P>) {
-        let Some(mut p) = self.pending else { return };
-        if let Some(sp_at) = p.sp_at
+        if let Some((sp_at, done_status)) = self.pending_sp
             && at >= sp_at
         {
-            p.sp_at = None;
+            self.pending_sp = None;
             self.hle_broke = true;
-            self.rsp.write(sp_at, 0x0404_0010, p.done_status, bus);
+            self.rsp.write(sp_at, 0x0404_0010, done_status, bus);
         }
-        if let Some(dp_at) = p.dp_at
+        if let Some(dp_at) = self.pending_dp
             && at >= dp_at
         {
-            p.dp_at = None;
-            bus.hle_rdp_full_sync();
+            self.pending_dp = None;
+            self.flush_pending_dp(bus);
         }
-        self.pending = if p.sp_at.is_some() || p.dp_at.is_some() { Some(p) } else { None };
     }
 
     fn next_pending(&self) -> Option<u64> {
-        let p = self.pending?;
-        match (p.sp_at, p.dp_at) {
+        match (self.pending_sp.map(|(t, _)| t), self.pending_dp) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
@@ -686,7 +731,17 @@ impl KeptRsp {
 
 impl Clone for KeptRsp {
     fn clone(&self) -> Self {
-        Self { rsp: self.rsp.clone(), hle: None, pending: None, hle_broke: false }
+        Self {
+            rsp: self.rsp.clone(),
+            hle: None,
+            pending_sp: None,
+            pending_dp: None,
+            pending_dp_sync: false,
+            pending_dp_words: Vec::new(),
+            pending_dp_lens: Vec::new(),
+            frozen_gfx: None,
+            hle_broke: false,
+        }
     }
 }
 
@@ -721,7 +776,12 @@ impl parts::Kept for KeptRsp {
         if let Some(hle) = self.hle.as_mut() {
             hle.reset();
         }
-        self.pending = None;
+        self.pending_sp = None;
+        self.pending_dp = None;
+        self.pending_dp_sync = false;
+        self.pending_dp_words.clear();
+        self.pending_dp_lens.clear();
+        self.frozen_gfx = None;
         self.hle_broke = false;
         load.failed().map_or(Ok(()), |why| Err(why.into()))
     }
@@ -730,6 +790,8 @@ impl parts::Kept for KeptRsp {
 struct RcpHleBus<'a, P: Parts> {
     rcp: &'a mut Rcp<P>,
     full_sync: bool,
+    rdp_words: Vec<u64>,
+    rdp_lens: Vec<u8>,
 }
 
 impl<P: Parts> n64_rsp_hle::HleBus for RcpHleBus<'_, P> {
@@ -740,10 +802,10 @@ impl<P: Parts> n64_rsp_hle::HleBus for RcpHleBus<'_, P> {
         self.rcp.hle_rdram_write(addr, src);
     }
     fn emit_rdp(&mut self, words: &[u64]) {
-        self.rcp.hle_emit_rdp(words);
+        self.rdp_words.extend_from_slice(words);
+        self.rdp_lens.push(words.len() as u8);
     }
     fn rdp_full_sync(&mut self) {
-        self.rcp.memory.hand_over();
         self.full_sync = true;
     }
 }
@@ -792,7 +854,7 @@ impl<P: Parts> Rsp<P> for KeptRsp {
         self.rsp.run_to_call(at, bus)
     }
     fn mark(&mut self) -> bool {
-        if self.pending.is_some() {
+        if self.pending_sp.is_some() || self.pending_dp.is_some() || self.frozen_gfx.is_some() {
             return false;
         }
         self.rsp.mark();
@@ -828,8 +890,8 @@ impl<P: Parts> Rsp<P> for KeptRsp {
         self.flush_pending(at, bus);
         let mut val = self.rsp.read(at, address, bus);
         if (address & 0x000F_FFFF) == 0x0004_0010 {
-            if self.pending.is_some_and(|p| p.sp_at.is_some()) {
-                // Report RSP running (HALT=0, BROKE=0) until `sp_at` delivers completion.
+            if self.pending_sp.is_some() || self.frozen_gfx.is_some() {
+                // Report RSP running (HALT=0, BROKE=0) until `pending_sp` delivers completion.
                 val &= !3;
             } else if self.hle_broke {
                 val |= 2;
@@ -839,15 +901,27 @@ impl<P: Parts> Rsp<P> for KeptRsp {
     }
     fn write(&mut self, at: u64, address: u32, value: u32, bus: &mut Rcp<P>) {
         self.flush_pending(at, bus);
-        if (address & 0x000F_FFFF) == 0x0004_0010 && (value & (1 << 2)) != 0 {
-            self.hle_broke = false;
+        if (address & 0x000F_FFFF) == 0x0004_0010 {
+            if (value & (1 << 2)) != 0 {
+                self.hle_broke = false;
+            }
+            // If `osSpTaskYield` (`SP_SET_SIG0`) arrives while a long HLE Gfx task is pacing its SP_INTR,
+            // finish `pending_sp` promptly so the scheduler can run audio immediately while `pending_dp`
+            // preserves RDP frame pacing.
+            if (value & (1 << 10)) != 0
+                && let Some((sp_at, done_status)) = self.pending_sp
+                && sp_at > at + 1_000
+            {
+                self.pending_sp = Some((at + 1_000, done_status));
+            }
         }
         // Intercept `SP_STATUS` (`0x0404_0010`) clear-halt when RSP HLE is active and no SP DMA is in flight.
         if (address & 0x000F_FFFF) == 0x0004_0010
             && (value & 1) != 0
             && (value & 2) == 0
             && (self.rsp.status() & 1) != 0
-            && self.pending.is_none()
+            && self.pending_sp.is_none()
+            && self.frozen_gfx.is_none()
             && !self.rsp.dma.is_busy()
             && self.hle.is_some()
         {
@@ -858,17 +932,25 @@ impl<P: Parts> Rsp<P> for KeptRsp {
                 *chunk = self.rsp.read(at, addr, bus).to_be_bytes();
             }
             let task = n64_rsp_hle::OsTask::from_bytes(&raw);
-            let (outcome, full_sync) = if let Some(hle) = self.hle.as_mut() {
-                bus.hle_begin_task(task.task_type == 1);
-                let mut hle_bus = RcpHleBus { rcp: bus, full_sync: false };
+            let (outcome, full_sync, rdp_words, rdp_lens) = if let Some(hle) = self.hle.as_mut() {
+                bus.hle_begin_task();
+                let mut hle_bus = RcpHleBus {
+                    rcp: bus,
+                    full_sync: false,
+                    rdp_words: Vec::new(),
+                    rdp_lens: Vec::new(),
+                };
                 let out = hle.try_execute(&task, &mut hle_bus);
-                (out, hle_bus.full_sync)
+                (out, hle_bus.full_sync, hle_bus.rdp_words, hle_bus.rdp_lens)
             } else {
-                (n64_rsp_hle::TaskOutcome::Fallback, false)
+                (n64_rsp_hle::TaskOutcome::Fallback, false, Vec::new(), Vec::new())
             };
             if outcome == n64_rsp_hle::TaskOutcome::Handled {
                 // Apply initial SP_STATUS flag clears (keeping RealRsp halted) and schedule SP_INTR + DP_INTR
-                // cleanly after `osSpTaskStartGo` returns.
+                // cleanly after `osSpTaskStartGo` returns. Keep `pending_dp` independent of subsequent audio
+                // tasks, hold deferred RDP commands until `pending_dp` fires so double-buffered framebuffers
+                // are not overwritten while VI scans out the prior frame, and respect `DPC_FREEZE` just like
+                // real F3DEX/F3DEX2 FIFO microcode (pausing until the CPU writes `DPC_CLR_FREEZE`).
                 let intr_on_break = ((self.rsp.status() & (1 << 6)) != 0
                     || (value & (1 << 8)) != 0)
                     && (value & (1 << 7)) == 0;
@@ -878,12 +960,62 @@ impl<P: Parts> Rsp<P> for KeptRsp {
                 if intr_on_break {
                     done_status |= 1 << 4; // SET_INTR
                 }
-                self.pending = Some(HlePending {
-                    sp_at: Some(at + 1000),
-                    dp_at: full_sync.then_some(at + 2000),
-                    done_status,
-                });
+                let rdp_cmds = rdp_lens.len() as u64;
+                let (sp_delay, dp_extra) = if task.task_type == 1 {
+                    let sp = (4_000 + rdp_cmds.saturating_mul(100)).min(120_000);
+                    let rdp_cycles = bus.devices.dpc.estimate_hle_cycles(&rdp_words, &rdp_lens);
+                    let dp = rdp_cycles.saturating_sub(sp).max(2_000);
+                    (sp, dp)
+                } else {
+                    (2_000, 2_000)
+                };
+                if task.task_type == 1 && (full_sync || !rdp_lens.is_empty()) {
+                    if self.pending_dp.is_some() {
+                        self.pending_dp = None;
+                        self.flush_pending_dp(bus);
+                    }
+                    if bus.hle_setup_dpc_fifo(task.output_buff) {
+                        self.frozen_gfx = Some(FrozenGfx {
+                            done_status,
+                            sp_delay,
+                            dp_extra,
+                            full_sync,
+                            rdp_words,
+                            rdp_lens,
+                        });
+                        return;
+                    }
+                }
+                self.pending_sp = Some((at + sp_delay, done_status));
+                if full_sync {
+                    if self.pending_dp.is_some() {
+                        self.pending_dp = None;
+                        self.flush_pending_dp(bus);
+                    }
+                    if !rdp_lens.is_empty() {
+                        self.pending_dp_words = rdp_words;
+                        self.pending_dp_lens = rdp_lens;
+                    }
+                    self.pending_dp_sync = true;
+                    self.pending_dp = Some(at + sp_delay + dp_extra);
+                } else if !rdp_lens.is_empty() {
+                    if self.pending_dp.is_some() {
+                        self.pending_dp = None;
+                        self.flush_pending_dp(bus);
+                    }
+                    let mut off = 0usize;
+                    for &len in &rdp_lens {
+                        let n = usize::from(len);
+                        bus.hle_emit_rdp(&rdp_words[off..off + n]);
+                        off += n;
+                    }
+                }
                 return;
+            }
+            // Flush any deferred HLE RDP commands before handing a fallback graphics task to LLE RSP.
+            if task.task_type == 1 && self.pending_dp.is_some() {
+                self.pending_dp = None;
+                self.flush_pending_dp(bus);
             }
         }
         self.rsp.write(at, address, value, bus);
@@ -903,10 +1035,58 @@ impl<P: Parts> Rsp<P> for KeptRsp {
     }
     /// Bit 0 of SP_STATUS (n64brew, Reality Signal Processor/Interface).
     fn halted(&self) -> bool {
-        self.pending.is_none() && (self.rsp.status() & 1 != 0)
+        self.pending_sp.is_none()
+            && self.pending_dp.is_none()
+            && self.frozen_gfx.is_none()
+            && (self.rsp.status() & 1 != 0)
     }
-    fn dpc_changed(&mut self) {
+    fn dpc_changed(&mut self, at: u64, dpc_frozen: bool) {
         self.rsp.dpc_changed();
+        if !dpc_frozen && let Some(fg) = self.frozen_gfx.take() {
+            // If the CPU sent `osSpTaskYield` (`SP_SET_SIG0`, readback bit 7) while the task was
+            // paused on `DPC_FREEZE`, complete `pending_sp` promptly on thaw (mirroring real
+            // F3DEX2 exiting its `DPC_STATUS` spinloop and immediately checking `SIG0`) while
+            // keeping `pending_dp` paced for RDP completion.
+            let sig0_set = (self.rsp.status() & (1 << 7)) != 0;
+            let sp_delay = if sig0_set { fg.sp_delay.min(1_000) } else { fg.sp_delay };
+            self.pending_sp = Some((at + sp_delay, fg.done_status));
+            if fg.full_sync {
+                self.pending_dp_words = fg.rdp_words;
+                self.pending_dp_lens = fg.rdp_lens;
+                self.pending_dp_sync = true;
+                self.pending_dp = Some(at + fg.sp_delay + fg.dp_extra);
+            } else if !fg.rdp_lens.is_empty() {
+                self.pending_dp_words = fg.rdp_words;
+                self.pending_dp_lens = fg.rdp_lens;
+                self.pending_dp_sync = false;
+                self.pending_dp = Some(at + 1);
+            }
+        }
+    }
+    fn drain_hle(&mut self, at: u64, bus: &mut Rcp<P>) {
+        if let Some(fg) = self.frozen_gfx.take() {
+            bus.hle_clear_dpc_freeze();
+            self.hle_broke = true;
+            self.rsp.write(at, 0x0404_0010, fg.done_status, bus);
+            if !fg.rdp_lens.is_empty() {
+                let mut off = 0usize;
+                for &len in &fg.rdp_lens {
+                    let n = usize::from(len);
+                    bus.hle_emit_rdp(&fg.rdp_words[off..off + n]);
+                    off += n;
+                }
+            }
+            if fg.full_sync {
+                bus.hle_rdp_full_sync();
+            }
+        }
+        if let Some((_, done_status)) = self.pending_sp.take() {
+            self.hle_broke = true;
+            self.rsp.write(at, 0x0404_0010, done_status, bus);
+        }
+        if self.pending_dp.take().is_some() {
+            self.flush_pending_dp(bus);
+        }
     }
 }
 

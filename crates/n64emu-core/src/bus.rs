@@ -659,6 +659,18 @@ impl<P: Parts> Bus<P> {
         self.rcp.memory.fastmem_prepare_rdp();
     }
 
+    /// Bitmask of 128 KiB RDRAM regions that may have pending RDP GPU writes.
+    #[inline]
+    pub(crate) fn fastmem_rdp_write_mask(&self) -> u64 {
+        self.rcp.memory.fastmem_rdp_write_mask()
+    }
+
+    /// Ensures any pending RDP GPU writes overlapping `[phys, phys + len)` have finished into RDRAM.
+    #[inline]
+    pub(crate) fn fastmem_prepare_rdp_range(&mut self, phys: u32, len: u32, write: bool) {
+        self.rcp.memory.fastmem_prepare_rdp_range(phys, len, write);
+    }
+
     /// Marks the 4 KiB RDRAM pages set in `dirty_pages` as CPU-written for RDP coherence and clears `dirty_pages`.
     #[inline]
     pub(crate) fn fastmem_commit_dirty(&mut self, dirty_pages: &mut [u64; 32]) {
@@ -938,7 +950,7 @@ impl<P: Parts> Bus<P> {
                 }
                 self.rcp.write_dpc(cycle, register, word, &dmem);
                 // What the RSP was told of the registers can be wrong now
-                self.rsp.dpc_changed();
+                self.rsp.dpc_changed(cycle, self.rcp.devices.dpc.is_frozen());
                 self.look_at_rsp();
             }
             0x043 => {
@@ -1150,7 +1162,7 @@ impl<P: Parts> Bus<P> {
         self.rsp_ran = 0;
         self.lead = None;
         self.rcp.find_events();
-        self.rsp.dpc_changed();
+        self.rsp.dpc_changed(self.rcp.cycle(), self.rcp.devices.dpc.is_frozen());
         self.look_at_rsp();
     }
 }

@@ -650,6 +650,25 @@ impl Console {
         Ok(())
     }
 
+    /// Enables fast HLE CPU mode in block-by-block lockstep verification against the LLE VR4300 interpreter.
+    ///
+    /// # Errors
+    /// The fast HLE dynarec cannot run on this host.
+    pub fn use_cpu_hle_lockstep(&mut self) -> Result<(), String> {
+        let fastmem = n64_vr4300_jit::FastmemJit::new_lockstep().map_err(|why| why.to_string())?;
+        self.machine.bus.rcp.memory.hle = true;
+        self.machine.bus.quantum = 4096;
+        self.machine.bus.look_at_rsp();
+        self.machine.processor.fastmem = Some(fastmem);
+        Ok(())
+    }
+
+    /// **For developers:** first CPU HLE lockstep divergence observed, if any.
+    #[must_use]
+    pub fn cpu_hle_lockstep_error(&self) -> Option<&str> {
+        self.machine.processor.fastmem.as_ref()?.lockstep_error()
+    }
+
     /// Toggles fast HLE CPU mode live at runtime.
     ///
     /// # Errors
@@ -674,6 +693,14 @@ impl Console {
                 self.machine.bus.rsp.hle = Some(n64_rsp_hle::RspHle::new());
             }
         } else {
+            self.machine.bus.catch_up();
+            let cycle = self.machine.bus.rcp.cycle();
+            crate::parts::Rsp::drain_hle(
+                &mut self.machine.bus.rsp,
+                cycle,
+                &mut self.machine.bus.rcp,
+            );
+            self.machine.bus.look_at_rsp();
             self.machine.bus.rsp.hle = None;
         }
     }
@@ -689,7 +716,7 @@ impl Console {
     pub fn cpu_recompiler_report(&self) -> Option<String> {
         let fm = self.machine.processor.fastmem.as_ref()?;
         let c = fm.counts();
-        Some(format!(
+        let mut out = format!(
             "cpu_hle runs {} entries {} compiled_insns {} interp_steps {} blocks_compiled {} page_invals {} limit_hits {} mem_slow {} compile_ms {:.1} code_bytes {}\n",
             c.runs,
             c.entries,
@@ -701,7 +728,15 @@ impl Console {
             c.mem_slow_calls,
             c.compile_nanos as f64 / 1e6,
             c.code_bytes,
-        ))
+        );
+        if fm.lockstep_checked_blocks() > 0 || fm.lockstep_error().is_some() {
+            out.push_str(&format!(
+                "cpu_hle_lockstep checked {} error {}\n",
+                fm.lockstep_checked_blocks(),
+                fm.lockstep_error().unwrap_or("none"),
+            ));
+        }
+        Some(out)
     }
 
     /// **For developers:** counts how often the RSP would stop the processor with each of its bounds, from now on. It makes the console slower,

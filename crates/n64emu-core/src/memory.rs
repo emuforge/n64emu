@@ -511,6 +511,20 @@ impl<R: Rdp> Memory<R> {
     fn finish_for(&mut self, why: usize) {
         self.hand_over();
         if !self.quiet && self.error.is_none() {
+            if self.hle {
+                // Record RDP-written RDRAM pages in `dma_dirty` before `finish()` clears
+                // `pending_writes()`, so fast HLE invalidates JIT code and lockstep shadow pages.
+                for range in self.rdp.pending_writes() {
+                    if range.start < range.end {
+                        let first = (range.start >> 12) as usize;
+                        let last = (((range.end - 1) >> 12) as usize).min(2047);
+                        for page in first..=last {
+                            self.dma_dirty[page >> 6] |= 1u64 << (page & 63);
+                        }
+                        self.dma_dirty_any = true;
+                    }
+                }
+            }
             self.counts.finishes[self.user as usize][why] += 1;
             let before = self.rdp.waited_nanos();
             match self.rdp.finish() {
@@ -754,11 +768,27 @@ impl<R: Rdp> Memory<R> {
         if bytes.len() == self.size as usize { Some((bytes.as_mut_ptr(), self.size)) } else { None }
     }
 
-    /// Ensures the RDP has finished any pending RDRAM writes before fast HLE CPU accesses RDRAM.
-    /// In fast HLE mode, per-page `mark_written_fast` and `picture` synchronize the GPU on demand
-    /// instead of stalling on every CPU slice.
+    /// Ensures the RDP has finished any pending RDRAM writes (used by lockstep verification).
     #[inline]
-    pub(crate) fn fastmem_prepare_rdp(&mut self) {}
+    pub(crate) fn fastmem_prepare_rdp(&mut self) {
+        if !self.quiet || !self.started.is_empty() {
+            self.finish();
+        }
+    }
+
+    /// Bitmask of 128 KiB RDRAM regions that may have pending RDP GPU writes (`pending_write_mask | bounds.write_mask`).
+    #[inline]
+    pub(crate) fn fastmem_rdp_write_mask(&self) -> u64 {
+        self.pending_write_mask | self.bounds.write_mask
+    }
+
+    /// Ensures any pending RDP GPU writes overlapping `[phys, phys + len)` have finished into RDRAM.
+    #[inline]
+    pub(crate) fn fastmem_prepare_rdp_range(&mut self, phys: u32, len: u32, write: bool) {
+        if let Some(range) = self.range(phys, len as usize) {
+            self.prepare(&range, write);
+        }
+    }
 
     /// Marks the 4 KiB RDRAM pages set in `dirty_pages` as CPU-written for RDP coherence without copying bytes.
     pub(crate) fn mark_written_fast(&mut self, dirty_pages: &mut [u64; 32]) {

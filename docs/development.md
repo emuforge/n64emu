@@ -96,6 +96,7 @@ the core's own test programs, and `-` reads the game from standard input. The op
 | `--hashes`, `--screenshot FRAME:PATH` | comparing two builds frame by frame, and a picture for a person to look at |
 | `--region`, `--memory`, `--save`, `--cic`, `--own_start` | the core's settings for developers, by the ids of their values |
 | `--no-rsp-jit`, `--rsp-jit-lockstep` | the RSP's interpreter alone, or each block of its recompiler compared with the interpreter. Only the speed may differ |
+| `--cpu-hle`, `--rsp-hle`, `--hle`, `--cpu-hle-lockstep` | optional fast HLE CPU dynarec (`n64-vr4300-jit`) and RSP microcode HLE (`n64-rsp-hle`), plus block-by-block CPU HLE lockstep verification against the LLE VR4300 interpreter ([verifying HLE](#verifying-hle-against-lle)) |
 | `--exact-waits`, `--each-rsp-step`, `--no-lead` | the exact way, without passing the processor's waits, without the RSP's lead, or with a stop at each of the RSP's steps. Only the speed may differ, and a check compares them |
 | `--quantum N` | **inexact:** longer pieces for the RSP, to measure what they could give |
 | `--calls`, `--rsp-counts`, `--rsp-spins`, `--rdp-waits`, `--gpu-times`, `--frame-times` | counters and per-frame timings for speed work ([the scheduler](hw/scheduler.md)). They change nothing that comes out |
@@ -126,6 +127,42 @@ PIF, or an instruction, and neither may any other tool or log for this work: a v
 again after N frames. `--own-start-wait CYCLES` sets how long our start waits, so that `--hashes` of the two can be compared frame by frame.
 
 `--screenshot FRAME:PATH` writes the picture after a frame as a PNG file, for a person to look at.
+
+### Verifying HLE against LLE
+
+Because `n64emu-dev` contains both the LLE VR4300 interpreter / LLE RSP and the optional HLE modes (`--cpu-hle`, `--rsp-hle`, `--hle`) in the same binary, HLE changes are verified in two complementary layers:
+
+1. **Block-level CPU lockstep (`--cpu-hle-lockstep`, alias `--cpu-jit-lockstep`):** disables inter-block chaining in `FastmemJit`, snapshots CPU state and shadow RDRAM before each compiled block, replays the exact same instructions in the LLE VR4300 interpreter (draining the LLE write buffer and D-cache), and stops immediately with `result cpu-hle-differs` on the first differing GPR, HI/LO, FPR, `FCR31.C`, PC, CP0 exception register, MMIO bus access, or dirty 4 KiB RDRAM page. Because the replay starts from the same pre-block state, HLE cycle-timing drift does not cause false positives, and mismatches report only PCs, opcode/funct pairs, addresses, and XOR `diff_bits` (never raw game values).
+
+   Run lockstep in two phases: from frame 0 to verify boot/IPL3 and early OS init, and from an `Accurate`-mode savestate (`--save-state` + `--state`) around frame 240 to exercise live 3D loops, FPU rounding modes, KUSEG TLB mappings, and exception handlers:
+
+   ```sh
+   # Cold boot lockstep
+   n64emu-dev --gpu Arc --frames 90 --seconds 15 --cpu-hle-lockstep GAME.z64
+
+   # Post-boot lockstep from an Accurate savestate
+   n64emu-dev --gpu Arc --frames 240 --save-state 240:mid.state GAME.z64
+   n64emu-dev --gpu Arc --state mid.state --frames 15 --seconds 10 --cpu-hle-lockstep GAME.z64
+   ```
+
+   Lockstep applies four targeted architectural tolerances where fastmem intentionally differs from a cycle-exact cache/FPU pipeline: `FCR31` IEEE sticky flags (`0x0003_F07C`) when a block executes `CFC1 $31` (inline SSE2 does not update sticky flags), `CACHE 0x0D` (`Create_Dirty_Exclusive_D`, which allocates an uninitialized dirty D-cache line), cached write-allocate refills past RDRAM end (`>= rdram_size`), and 4 KiB pages written asynchronously mid-block by RCP/DMA (for example, RSP `lead()` DMA triggered inside an MMIO read). When a game passes `--cpu-hle-lockstep` cleanly yet hangs in `--cpu-hle`, use `--compare cpu_hle=on --compare-frames N` to inspect whether it relies on D-cache coherency or cycle-exact timing.
+
+2. **Library sweeps (`Accurate` vs `--cpu-hle` vs `--rsp-hle`):** because HLE intentionally changes CPU/RSP cycle timing, raw end-of-run RDRAM hashes differ even on working games. Instead, sweep a library in parallel (8 to 10 workers run cleanly on a discrete Vulkan GPU) over an intro/title window (for example 450 frames) and compare:
+   - Liveness counters (`rdp_full_syncs`, `rsp_tasks`, `pi_dmas`, `si_reads_of_64_bytes`, `bad_addresses`) and wall-clock time.
+   - Sliding-window screenshot MAE/PSNR (`--screenshot` across a small frame window such as `[-30..+20]` around the target frame in `Accurate`, matched against the single target frame in `--cpu-hle` / `--rsp-hle` to tolerate small timing offsets without hiding real visual bugs).
+   - End-of-run `cpu_hle`, `rsp_hle`, and `rsp_hle_ucode` diagnostic lines (which group microcode banners, hashes, fallback counts, and unknown GBI opcodes across the library so fixes can be ranked by game impact).
+
+3. **Investigating a gameplay savestate (`--state`, LLE vs HLE):** fixed-frame intro sweeps cannot reach mid-game effects (camera/HUD readbacks, boss shaders, late microcode switches). When a player reports a gameplay bug and provides a `.state` file (never modify or copy the player's ROM or savestate files), isolate the subsystem in four short runs from the same `--state`:
+
+   ```sh
+   n64emu-dev --gpu Arc --state slot0.state --frames 30 --screenshot 30:acc.png --audio-pcm acc.pcm GAME.z64
+   n64emu-dev --gpu Arc --state slot0.state --frames 30 --screenshot 30:cpu.png --cpu-hle GAME.z64
+   n64emu-dev --gpu Arc --state slot0.state --frames 30 --screenshot 30:rsp.png --audio-pcm rsp.pcm --rsp-hle GAME.z64
+   n64emu-dev --gpu Arc --state slot0.state --frames 30 --screenshot 30:hle.png --hle GAME.z64
+   n64emu-dev --gpu Arc --state slot0.state --frames 20 --seconds 20 --cpu-hle-lockstep GAME.z64
+   ```
+
+   Compare `cpu.png` and `rsp.png` against `acc.png` (amplified pixel diff heatmaps, bounding box of differing pixels, `rdp_commands` counts, and `rsp_hle` / `rsp_hle_ucode` lines), and compare `rsp.pcm` against `acc.pcm` (signed 16-bit LE stereo PCM: RMS amplitude ratio and FFT cross-correlation lag) to verify audio HLE accuracy quantitatively. If `cpu.png` differs while `--cpu-hle-lockstep` reports `error none`, the divergence is a timing, D-cache coherency, or CPU-to-RDP framebuffer synchronization issue rather than a CPU instruction bug; if only `rsp.png` differs, inspect the `rsp_hle` unknown-opcode / RDP command delta and zoomed region crops against `acc.png`.
 
 ## The lab
 

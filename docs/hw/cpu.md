@@ -230,9 +230,18 @@ commit `bae7f7d`. What it was, and what was learned:
 `FastmemJit` on x86-64 Unix hosts and can be toggled live while a game runs. On other host architectures or OSes it falls back to the interpreter.
 
 - **Direct RDRAM and flat dispatch:** compiles MIPS III basic blocks directly to x86-64 machine code using a contiguous pointer to RDRAM
-  (eliminating per-load cache-tag checks), a demand-paged 16 MiB PC-to-code pointer table covering all 8 MiB of RDRAM at 4-byte granularity,
-  inline SSE2 single- and double-precision floating-point ops, and pinned host callee-saved registers (`$sp`, `$v0`, `$ra`, cycle counter, RDRAM base).
-- **Coherency and accuracy tradeoffs:** tracks modified 4 KiB RDRAM pages via bitmaps for self-modifying code and DMA invalidation, delegates
-  MMIO, ROM, TLB misses, partial loads/stores (`LWL`/`LWR`/`SWL`/`SWR`), and CP0/system instructions to `n64-vr4300`, and charges a fixed
-  2 cycles per guest instruction with coarse RCP synchronization. It trades away cycle-exact cache-tag and pipeline stall timing in exchange for
-  low host CPU overhead; games that depend on exact CPU timing can switch `CPU mode` back to `Accurate` at any time.
+  (eliminating per-load cache-tag checks), per-`(wide_addr, FR)` demand-paged 16 MiB PC-to-code pointer tables covering all 8 MiB of RDRAM at
+  4-byte granularity (so games that toggle `Status.FR` or wide addressing across threads and interrupts, such as Donkey Kong 64 and Banjo-Tooie,
+  switch modes in O(1) without flushing compiled code), inline SSE2 single- and double-precision floating-point ops, and pinned host callee-saved
+  registers (`$sp`, `$v0`, `$ra`, cycle counter, RDRAM base).
+- **Coherency and accuracy tradeoffs:** tracks modified 4 KiB RDRAM pages via bitmaps for self-modifying code, RDP, DMA, and I-cache invalidation
+  (accumulating CPU-written code pages in `written_code_pages` so `CACHE 0x00` `Index_Invalidate_I` loops from `osInvalICache` on >=16 KiB
+  decompressed overlays hash-verify and invalidate only overwritten code pages without flushing the rest of the JIT cache), checks a
+  64-bit `rdp_write_mask` (1 bit per 128 KiB) inline on fastmem loads and stores so CPU framebuffer/Z-buffer reads or writes flush pending GPU
+  renders once on demand without stalling normal memory traffic, delegates MMIO, ROM, TLB misses, partial loads/stores (`LWL`/`LWR`/`SWL`/`SWR`),
+  `CACHE Index_Load_Tag`, and CP0/system instructions to `n64-vr4300`, guards inline SSE2 floating-point ops with a runtime `FCR31.RM != 0` fallback
+  to exact `n64-vr4300` rounding, and charges a fixed 2 cycles per guest instruction with coarse RCP synchronization. It trades away cycle-exact
+  cache-tag and pipeline stall timing in exchange for low host CPU overhead; games that depend on exact CPU timing or D-cache coherency can switch
+  `CPU mode` back to `Accurate` at any time.
+- **Lockstep verification:** `n64emu-dev --cpu-hle-lockstep` verifies every compiled block against the LLE VR4300 interpreter on GPRs, HI/LO,
+  FPRs, `FCR31.C`, PC, CP0 exception state, MMIO bus events, and dirty 4 KiB RDRAM pages ([verifying HLE](../development.md#verifying-hle-against-lle)).

@@ -189,7 +189,10 @@ pub(crate) trait Rsp<P: Parts>: Kept {
     }
     /// **The RDP's registers changed otherwise than [`RspBus::dpc_steady_until`] foresaw,** as the processor wrote one, or a state was loaded.
     /// It has been run up to then, and its signal is looked at again after this.
-    fn dpc_changed(&mut self) {}
+    fn dpc_changed(&mut self, _at: u64, _dpc_frozen: bool) {}
+    /// Completes any deferred HLE task state into hardware registers and `RealRdp` before saving a
+    /// state or leaving HLE mode, so the hardware state is self-contained in both HLE and LLE.
+    fn drain_hle(&mut self, _at: u64, _bus: &mut Rcp<P>) {}
 }
 
 /// What [`Rsp::run_to_counted`] counted: the RSP's cycles, and how often the processor would have stopped with each of its bounds.

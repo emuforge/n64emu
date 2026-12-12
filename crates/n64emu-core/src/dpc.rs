@@ -415,6 +415,27 @@ enum Step {
 }
 
 impl Dpc {
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen()
+    }
+
+    /// Estimates RDP execution cycles for an HLE-emitted command stream using the same [`Drawing`]
+    /// model as [`Dpc`], keeping scissor and cycle-type state in sync with the stream.
+    pub(crate) fn estimate_hle_cycles(&mut self, words: &[u64], lens: &[u8]) -> u64 {
+        let mut total = 0u64;
+        let mut off = 0usize;
+        for &len in lens {
+            let n = usize::from(len);
+            if let Some(cmd) = words.get(off..off + n)
+                && !cmd.is_empty()
+            {
+                total = total.saturating_add(self.drawing.time(cmd).0);
+            }
+            off += n;
+        }
+        total
+    }
+
     fn frozen(&self) -> bool {
         self.modes & FREEZE != 0
     }

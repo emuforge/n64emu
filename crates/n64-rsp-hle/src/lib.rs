@@ -121,12 +121,18 @@ pub enum UcodeKind {
     AudioAbi1,
     /// Audio ABI 2 (`n_aspMain` / `aspMain` 2.0+: OoT, MM, Banjo-Kazooie, DK64, F-Zero X).
     AudioAbi2,
-    /// Graphics Fast3D (GBI 0: SM64, MK64, Wave Race, Pilotwings).
+    /// Graphics Fast3D (GBI 0: SM64, MK64, Pilotwings).
     GfxFast3D,
+    /// Graphics Wave Race 64 `F3DWRUS` (Fast3D variant with 32-vertex cache, stride-5 indices, and `G_QUAD`).
+    GfxF3dWrus,
     /// Graphics F3DEX (GBI 1: Star Fox 64, Banjo-Kazooie, DKR, Mario Kart 64 variants).
     GfxF3dex,
+    /// Graphics F3DEX with near-plane clipping disabled (`.NoN` / `.Rej` variants).
+    GfxF3dexNoN,
     /// Graphics F3DEX2 (GBI 2: Ocarina of Time, Majora's Mask, Paper Mario, Smash Bros).
     GfxF3dex2,
+    /// Graphics F3DEX2 with near-plane clipping disabled (`.NoN` / `.Rej` variants).
+    GfxF3dex2NoN,
     /// Unrecognized microcode (fall back to LLE RSP).
     Unknown,
 }
@@ -212,8 +218,19 @@ impl RspHle {
             UcodeKind::AudioAbi1 => audio::run_abi1(&mut self.audio, task, bus),
             UcodeKind::AudioAbi2 => audio::run_abi2(&mut self.audio, task, bus),
             UcodeKind::GfxFast3D => gfx::run_fast3d(&mut self.gfx, task, bus, &mut self.counts),
-            UcodeKind::GfxF3dex => gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts),
-            UcodeKind::GfxF3dex2 => gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts),
+            UcodeKind::GfxF3dWrus => gfx::run_f3dwrus(&mut self.gfx, task, bus, &mut self.counts),
+            UcodeKind::GfxF3dex => {
+                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, false)
+            }
+            UcodeKind::GfxF3dexNoN => {
+                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true)
+            }
+            UcodeKind::GfxF3dex2 => {
+                gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, false)
+            }
+            UcodeKind::GfxF3dex2NoN => {
+                gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, true)
+            }
             UcodeKind::Unknown => false,
         };
 
@@ -257,6 +274,7 @@ impl RspHle {
         let mut code_buf = [0u8; 4096];
         bus.rdram_read(code_addr, &mut code_buf[..code_len]);
         let code_hash = fnv1a_32(&code_buf[..code_len]);
+        let code_hash_2k = fnv1a_32(&code_buf[..code_len.min(2048)]);
 
         let key = (task.task_type, code_addr, code_hash);
         if let Some(&cached) = self.cache.get(&key) {
@@ -270,11 +288,15 @@ impl RspHle {
         let data_hash = fnv1a_32(&data_buf[..data_len]);
 
         let banner = extract_banner(&data_buf[..data_len]);
-        let kind = classify_ucode(task.task_type, &banner, data_hash, code_hash);
+        let kind = classify_ucode(task.task_type, &banner, data_hash, code_hash, code_hash_2k);
 
         self.cache.insert(key, kind);
         if self.seen.len() < 32
-            && !self.seen.iter().any(|s| s.task_type == task.task_type && s.code_hash == code_hash)
+            && !self.seen.iter().any(|s| {
+                s.task_type == task.task_type
+                    && (s.code_hash == code_hash
+                        || (s.banner.is_empty() && s.data_hash == data_hash))
+            })
         {
             self.seen.push(SeenUcode {
                 task_type: task.task_type,
@@ -310,25 +332,64 @@ fn extract_banner(data: &[u8]) -> String {
 }
 
 /// Classifies an N64 RSP microcode from its `task_type`, `ucode_data` banner string, and hashes.
-fn classify_ucode(task_type: u32, banner: &str, _data_hash: u32, code_hash: u32) -> UcodeKind {
+fn classify_ucode(
+    task_type: u32,
+    banner: &str,
+    _data_hash: u32,
+    code_hash: u32,
+    code_hash_2k: u32,
+) -> UcodeKind {
     match task_type {
         1 => {
-            if banner.contains("F3DEX2") || banner.contains("F3DZEX") || banner.contains("F3DLX2") {
-                UcodeKind::GfxF3dex2
+            if banner.contains("S2DEX")
+                || banner.contains("L3DEX")
+                || banner.contains("ZSort")
+                || banner.contains("F3DEXBG")
+                || banner.contains("F3DAM")
+            {
+                UcodeKind::Unknown
+            } else if banner.contains("F3DEX2")
+                || banner.contains("F3DZEX")
+                || banner.contains("F3DLX2")
+                || ((banner.contains("F3DEX")
+                    || banner.contains("F3DLX")
+                    || banner.contains("F3DLP"))
+                    && (banner.contains("fifo 2.")
+                        || banner.contains("xbus 2.")
+                        || banner.contains(" 2.")))
+            {
+                if banner.contains(".NoN") || banner.contains(".Rej") {
+                    UcodeKind::GfxF3dex2NoN
+                } else {
+                    UcodeKind::GfxF3dex2
+                }
             } else if banner.contains("F3DEX")
                 || banner.contains("F3DLX")
                 || banner.contains("F3DLP")
             {
-                UcodeKind::GfxF3dex
+                if banner.contains(".NoN") || banner.contains(".Rej") {
+                    UcodeKind::GfxF3dexNoN
+                } else {
+                    UcodeKind::GfxF3dex
+                }
+            } else if code_hash == 0x4c28_3670 {
+                UcodeKind::GfxF3dWrus
             } else if banner.contains("RSP SW Version: 2.0") || banner.contains("Fast3D") {
                 UcodeKind::GfxFast3D
             } else {
                 UcodeKind::Unknown
             }
         }
-        2 => match code_hash {
-            // Verified classic `aspMain` ABI 1 microcodes (Super Mario 64, Mario Kart 64).
-            0x2c96_f03d | 0x820f_a656 => UcodeKind::AudioAbi1,
+        2 => match (code_hash, code_hash_2k) {
+            // Verified classic `aspMain` ABI 1 microcodes (2 KiB prefix avoids trailing linker data).
+            (0x2c96_f03d | 0x820f_a656 | 0xf445_f9aa, _) | (_, 0x2c96_f03d | 0xa46e_9c86) => {
+                UcodeKind::AudioAbi1
+            }
+            // Verified `n_aspMain` (N-Audio `n_abi.h`) microcodes (184-sample fixed frame ABI).
+            (
+                _,
+                0x4826_369b | 0xabcd_6c51 | 0x0fad_3060 | 0x43ed_f0a1 | 0x04c0_f88c | 0x29bf_893c,
+            ) => UcodeKind::AudioAbi2,
             _ if banner.contains("RSP SW Version: 2.0D")
                 || banner.contains("RSP SW Version: 2.0E")
                 || banner.contains("RSP SW Version: 2.0F")
@@ -567,5 +628,219 @@ mod tests {
         // XH = 160.25 - 0.5 * 0.5 = 160.0, XM = 160.25 - 0.5 * (-1.0) = 160.75.
         assert!((xh - 160.0).abs() < 1e-3, "expected xh=160.0, got {xh}");
         assert!((xm - 160.75).abs() < 1e-3, "expected xm=160.75, got {xm}");
+    }
+
+    #[test]
+    fn classify_ucode_routes_f3dex_2_0x_banners_to_f3dex2_and_keeps_custom_unknown() {
+        assert_eq!(
+            classify_ucode(
+                1,
+                "RSP Gfx ucode F3DEX       fifo 2.08  Yoshitaka Yasumoto 1999 Nintendo.",
+                0,
+                0,
+                0
+            ),
+            UcodeKind::GfxF3dex2
+        );
+        assert_eq!(
+            classify_ucode(
+                1,
+                "RSP Gfx ucode F3DEX.NoN   fifo 2.04H Yoshitaka Yasumoto 1998 Nintendo.",
+                0,
+                0,
+                0
+            ),
+            UcodeKind::GfxF3dex2NoN
+        );
+        assert_eq!(
+            classify_ucode(
+                1,
+                "RSP Gfx ucode F3DLX.Rej   xbus 2.08  Yoshitaka Yasumoto 1999 Nintendo.",
+                0,
+                0,
+                0
+            ),
+            UcodeKind::GfxF3dex2NoN
+        );
+        assert_eq!(
+            classify_ucode(
+                1,
+                "RSP Gfx ucode F3DEX         1.23 Yoshitaka Yasumoto Nintendo.",
+                0,
+                0,
+                0
+            ),
+            UcodeKind::GfxF3dex
+        );
+        assert_eq!(
+            classify_ucode(
+                1,
+                "RSP Gfx ucode F3DEX         0.95 Yoshitaka Yasumoto Nintendo.",
+                0,
+                0,
+                0
+            ),
+            UcodeKind::GfxF3dex
+        );
+        assert_eq!(
+            classify_ucode(1, "RSP SW Version: 2.0H, 02-12-97", 0, 0, 0),
+            UcodeKind::GfxFast3D
+        );
+        assert_eq!(
+            classify_ucode(
+                1,
+                "RSP Gfx ucode F3DEXBG.NoN fifo 2.08  Yoshitaka Yasumoto 1999 Nintendo.",
+                0,
+                0,
+                0
+            ),
+            UcodeKind::Unknown
+        );
+        assert_eq!(
+            classify_ucode(
+                1,
+                "RSP Gfx ucode S2DEX       fifo 2.08  Yoshitaka Yasumoto 1999 Nintendo.",
+                0,
+                0,
+                0
+            ),
+            UcodeKind::Unknown
+        );
+        assert_eq!(
+            classify_ucode(
+                1,
+                "RSP Gfx ucode L3DEX       fifo 2.08  Yoshitaka Yasumoto 1999 Nintendo.",
+                0,
+                0,
+                0
+            ),
+            UcodeKind::Unknown
+        );
+    }
+
+    #[test]
+    fn f3dex2_ignores_spnoop_and_keeps_rdphalf_2_out_of_rdp_stream() {
+        let mut bus = TestBus::new(0x10000);
+        // F3DEX2 DL at 0x2000: G_SPNOOP (0xE0), G_RDPHALF_2 (0xF1), G_RDPFULLSYNC (0xE9), G_ENDDL (0xDF).
+        let dl: [u64; 4] = [
+            0xE000_0000_0000_0000,
+            0xF100_0000_1234_5678,
+            0xE900_0000_0000_0000,
+            0xDF00_0000_0000_0000,
+        ];
+        for (i, &c) in dl.iter().enumerate() {
+            bus.write_u64(0x2000 + i * 8, c);
+        }
+        let task = OsTask {
+            task_type: 1,
+            data_ptr: 0x2000,
+            data_size: (dl.len() * 8) as u32,
+            ..OsTask::default()
+        };
+        let mut state = gfx::GfxState::default();
+        let mut counts = HleCounts::default();
+        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false));
+        assert_eq!(counts.unknown_gfx_ops, 0);
+        assert_eq!(bus.synced, 1);
+        assert_eq!(bus.rdp.len(), 1); // Only SyncFull; 0xF1 must not be emitted to RDP.
+    }
+
+    #[test]
+    fn classify_ucode_identifies_f3dwrus_and_2k_audio_prefixes() {
+        assert_eq!(
+            classify_ucode(1, "RSP SW Version: 2.0D, 04-01-96", 0, 0x4c28_3670, 0),
+            UcodeKind::GfxF3dWrus
+        );
+        assert_eq!(classify_ucode(2, "", 0, 0xdead_beef, 0xa46e_9c86), UcodeKind::AudioAbi1);
+        assert_eq!(classify_ucode(2, "", 0, 0xdead_beef, 0x2c96_f03d), UcodeKind::AudioAbi1);
+        assert_eq!(classify_ucode(2, "", 0, 0xdead_beef, 0x4826_369b), UcodeKind::AudioAbi2);
+        assert_eq!(classify_ucode(2, "", 0, 0xdead_beef, 0xabcd_6c51), UcodeKind::AudioAbi2);
+    }
+
+    #[test]
+    fn f3dex2_modifyvtx_xyscreen_and_self_branch_fallback() {
+        let mut bus = TestBus::new(0x10000);
+        // Load 3 zero vertices at 0x1000, set screen XY via G_MODIFYVTX (0x02, 0x18), draw G_TRI1 (0x05), G_ENDDL.
+        let dl: [u64; 6] = [
+            0x0100_3006_0000_1000, // G_VTX: n=3, end=3 (v0=0), addr=0x1000
+            0x0218_0000_0040_0040, // G_MODIFYVTX v0: x=16.0 (0x40), y=16.0 (0x40)
+            0x0218_0002_0140_0040, // G_MODIFYVTX v1: x=80.0 (0x140), y=16.0
+            0x0218_0004_0040_0140, // G_MODIFYVTX v2: x=16.0, y=80.0
+            0x0500_0204_0000_0000, // G_TRI1 (0, 1, 2)
+            0xDF00_0000_0000_0000, // G_ENDDL
+        ];
+        for (i, &c) in dl.iter().enumerate() {
+            bus.write_u64(0x2000 + i * 8, c);
+        }
+        let task = OsTask { task_type: 1, data_ptr: 0x2000, ..OsTask::default() };
+        let mut state = gfx::GfxState::default();
+        let mut counts = HleCounts::default();
+        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false));
+        assert_eq!(bus.rdp.len(), 1); // 1 emitted triangle from modified screen XY.
+
+        // Self-branching G_DL (`0xDE01_0000` -> self) must discard buffered RDP cmds and fall back.
+        bus.rdp.clear();
+        bus.write_u64(0x3000, 0xE900_0000_0000_0000); // G_RDPFULLSYNC
+        bus.write_u64(0x3008, 0xDE01_0000_0000_3008); // G_DL branch to self (0x3008)
+        let loop_task = OsTask { task_type: 1, data_ptr: 0x3000, ..OsTask::default() };
+        assert!(!gfx::run_f3dex2(&mut state, &loop_task, &mut bus, &mut counts, false));
+        assert!(bus.rdp.is_empty());
+    }
+
+    #[test]
+    fn f3dex2_non_disables_near_plane_clip() {
+        let mut bus = TestBus::new(0x10000);
+        // 3 vertices with z = -2.0 (behind near plane z = -w when w = 1.0), spanning visible XY.
+        let write_vtx = |bus: &mut TestBus, idx: usize, x: i16, y: i16, z: i16| {
+            let base = 0x1000 + idx * 16;
+            bus.ram[base..base + 2].copy_from_slice(&x.to_be_bytes());
+            bus.ram[base + 2..base + 4].copy_from_slice(&y.to_be_bytes());
+            bus.ram[base + 4..base + 6].copy_from_slice(&z.to_be_bytes());
+        };
+        write_vtx(&mut bus, 0, 0, 0, -2);
+        write_vtx(&mut bus, 1, 1, 0, -2);
+        write_vtx(&mut bus, 2, 0, 1, -2);
+        bus.write_u64(0x2000, 0x0100_3006_0000_1000); // G_VTX n=3
+        bus.write_u64(0x2008, 0x0500_0204_0000_0000); // G_TRI1
+        bus.write_u64(0x2010, 0xDF00_0000_0000_0000); // G_ENDDL
+        let task = OsTask { task_type: 1, data_ptr: 0x2000, ..OsTask::default() };
+        let mut state = gfx::GfxState::default();
+        let mut counts = HleCounts::default();
+        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false));
+        assert!(bus.rdp.is_empty()); // Standard mode clips z < -w.
+        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, true));
+        assert_eq!(bus.rdp.len(), 1); // .NoN mode keeps z < -w and clamps screen Z.
+    }
+
+    #[test]
+    fn audio_abi2_interleaves_and_saves_stereo_frame() {
+        let mut bus = TestBus::new(0x10000);
+        // Place constant L=0x1000 at 0x1000 and R=0x2000 at 0x1200 (184 samples = 0x170 bytes each).
+        for i in 0..184 {
+            bus.ram[0x1000 + i * 2..0x1000 + i * 2 + 2].copy_from_slice(&0x1000i16.to_be_bytes());
+            bus.ram[0x1200 + i * 2..0x1200 + i * 2 + 2].copy_from_slice(&0x2000i16.to_be_bytes());
+        }
+        // N-Audio list at 0x2000: Load L -> 0x4e0, Load R -> 0x650, Interleave -> 0x000, Save 0x2e0 -> 0x3000.
+        let cmds: [u64; 4] = [
+            0x0417_04E0_0000_1000,
+            0x0417_0650_0000_1200,
+            0x0D00_0000_0000_0000,
+            0x062E_0000_0000_3000,
+        ];
+        for (i, &c) in cmds.iter().enumerate() {
+            bus.write_u64(0x2000 + i * 8, c);
+        }
+        let task = OsTask {
+            task_type: 2,
+            data_ptr: 0x2000,
+            data_size: (cmds.len() * 8) as u32,
+            ..OsTask::default()
+        };
+        let mut state = audio::AudioState::default();
+        assert!(audio::run_abi2(&mut state, &task, &mut bus));
+        assert_eq!(i16::from_be_bytes([bus.ram[0x3000], bus.ram[0x3001]]), 0x1000);
+        assert_eq!(i16::from_be_bytes([bus.ram[0x3002], bus.ram[0x3003]]), 0x2000);
+        assert_eq!(i16::from_be_bytes([bus.ram[0x32DC], bus.ram[0x32DD]]), 0x1000);
+        assert_eq!(i16::from_be_bytes([bus.ram[0x32DE], bus.ram[0x32DF]]), 0x2000);
     }
 }

@@ -163,6 +163,14 @@ pub trait Bus {
     /// Ensures the RDP has finished any pending RDRAM writes before fast HLE CPU execution reads or writes RDRAM.
     fn fastmem_prepare_rdp(&mut self) {}
 
+    /// Bitmask of 128 KiB RDRAM regions that currently have pending RDP GPU writes (1 bit per 128 KiB).
+    fn fastmem_rdp_write_mask(&self) -> u64 {
+        0
+    }
+
+    /// Ensures any pending RDP GPU writes overlapping `[phys, phys + len)` have completed in RDRAM.
+    fn fastmem_prepare_rdp_range(&mut self, _phys: u32, _len: u32, _write: bool) {}
+
     /// Marks the 4 KiB RDRAM pages set in `dirty_pages` as written by the CPU (for RDP coherence) and clears `dirty_pages`.
     fn fastmem_commit_dirty(&mut self, _dirty_pages: &mut [u64; 32]) {}
 

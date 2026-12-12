@@ -491,6 +491,9 @@ impl<P: Parts> Machine<P> {
 
     pub(crate) fn state(&mut self, io: &mut StateIo) {
         self.bus.catch_up();
+        let cycle = self.bus.rcp.cycle();
+        self.bus.rsp.drain_hle(cycle, &mut self.bus.rcp);
+        self.bus.look_at_rsp();
         self.bus.rcp.memory.user = crate::memory::User::State;
         self.bus.rcp.memory.finish();
         self.bus.rcp.memory.user = crate::memory::User::Processor;

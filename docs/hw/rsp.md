@@ -182,16 +182,40 @@ targets of JR that are not in the unit and at branches into another piece.
 clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, and can be toggled live while a game runs.
 
 - **Task interception and transparent fallback:** when the processor clears `SP_STATUS` halt with no SP DMA in flight, `KeptRsp` reads the
-  64-byte `OSTask` header from `DMEM[0xFC0..0x1000]` and classifies the microcode by its `ucode_data` banner and code hash. Unrecognized
-  microcodes return `TaskOutcome::Fallback` and run bit-exactly on LLE `n64-rsp` / `n64-rsp-jit` without changing game behavior.
-- **Graphics HLE (`Fast3D`, `F3DEX`, `F3DEX2`):** executes display lists natively in Rust (matrix stacks, directional lighting, clip-plane
-  clipping, 1/4-pixel quantized RDP edge setup, perspective-correct `S/T/W` and `Z` plane gradients) and emits authentic 64-bit RDP commands
-  directly to `n64-rdp`, preserving full RDP accuracy and upscaling.
-- **Audio HLE (`AudioAbi1`):** executes classic `aspMain` ABI 1 command lists (VADPCM decode with 32-byte history prefix, pitch resampling,
-  exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) directly against RDRAM. Audio ABI 2 and custom audio
-  microcodes currently fall back to LLE.
-- **Timing tradeoff:** handled tasks complete natively and raise `SP_INTR` (and `DP_INTR` on `SyncFull`) on a fixed short delay rather than
-  after exact RSP cycle counts.
+  64-byte `OSTask` header from `DMEM[0xFC0..0x1000]` and classifies the microcode by its `ucode_data` banner, full 4 KiB code hash, and
+  2 KiB code prefix hash (which ignores trailing linker padding past the end of `aspMain` / `n_aspMain`). Standard F3DEX2 microcodes carry
+  `"F3DEX"` banners with `"2.0x"` versions (`fifo 2.` / `xbus 2.`) and route to `GfxF3dex2` (or `GfxF3dex2NoN` for `.NoN` / `.Rej`), while
+  custom or specialized variants (`S2DEX`, `L3DEX`, `ZSort`, `F3DEXBG`, `F3DAM`) and unrecognized microcodes return `TaskOutcome::Fallback`
+  and run bit-exactly on LLE `n64-rsp` / `n64-rsp-jit` without changing game behavior.
+- **Graphics HLE (`Fast3D`, `F3DWRUS`, `F3DEX`, `F3DEX2`):** executes display lists natively in Rust (matrix stacks, `G_MV_MATRIX` /
+  `G_MW_FORCEMTX`, `G_MODIFYVTX` `RGBA`/`ST`/`XYSCREEN`/`ZSCREEN`, directional lighting, spherical and linear `G_TEXTURE_GEN`, frustum
+  clipping with optional `.NoN` / `.Rej` near-plane bypass, 1/4-pixel quantized RDP edge setup, perspective-correct `S/T/W` and `Z` plane
+  gradients) and buffers RDP commands atomically per task before emitting authentic 64-bit commands directly to `n64-rdp`, preserving full
+  RDP accuracy and upscaling. Light and `LookAt` directions are transformed into model space via the upper-left 3x3 of `MV` and normalized
+  (matching real RSP behavior under non-uniformly scaled modelview matrices, without re-normalizing signed-byte vertex normals),
+  `G_TEXTURE_GEN` / `G_TEXTURE_GEN_LINEAR` (`0.5 + asin(dot) / pi`) map `[0, 1]` to `tex_scale * 1024` texels (`32768 / 32`), and GBI 0/1
+  tasks initialize the static DMEM defaults (`G_MV_LOOKATY = (1, 0, 0)`, `G_MV_LOOKATX = (0, 1, 0)`, `G_MV_L0 = (255, 0, 0)`) relied on by
+  titles that omit `gSPLookAt` (such as Mario Kart 64's spinning Nintendo logo). Tasks encountering `G_LOAD_UCODE` (`0xDD` / `0xAF`),
+  `G_SPRITE2D_BASE` (`0x09`), `G_SPECIAL_1` (`0xD5`), or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
+  buffered commands and fall back cleanly to LLE `n64-rsp`.
+- **Audio HLE (`AudioAbi1` & `AudioAbi2`):** executes classic `aspMain` ABI 1 (VADPCM decode with 32-byte history prefix, 64-phase 4-tap
+  Kaiser-windowed sinc polyphase resampling, exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) and
+  `n_aspMain` N-Audio ABI 2 (fixed 184-sample frames, packed `n_aResample` `(flags<<30)|(pitch<<14)|(in_dmem<<2)|out_sel` where bit 0
+  routes reverb taps to `0x0170`, linear signed 16.16 envelope ramping with fractional persistence, and Q15 order-1 `n_aPoleFilter`)
+  directly against RDRAM, covering 249 of 267 audio-active USA titles (~93%) verified against LLE PCM output. Proprietary DSPs (Factor 5
+  MusyX) and custom EAD audio microcodes fall back cleanly to LLE.
+- **Timing and `DPC_FREEZE` pacing:** handled tasks complete natively and schedule `SP_INTR` and `DP_INTR` independently so `osSpTaskStartGo`
+  and OS schedulers observe authentic completion ordering. Audio tasks complete in `2,000` RCP cycles. Graphics tasks mirror real
+  `F3DEX`/`F3DEX2` FIFO microcode: they clear `DPC_XBUS` (leaving `DPC_FREEZE` untouched), and if the processor had set `DPC_FREEZE` (as
+  Rareware's engine does in Donkey Kong 64, Banjo-Kazooie, and Banjo-Tooie to pace frames across VI interrupts), `KeptRsp` stages a
+  zero-length `DPC_START`/`DPC_END` pair so `DPC_STATUS` reads `FREEZE | CBUF_READY | END_VALID | START_VALID` (`0x682`) and pauses the task
+  until the processor writes `DPC_CLR_FREEZE`. Once unfrozen, `SP_INTR` paces by `4,000 + 100 * rdp_cmds` (capped at `120,000` RCP cycles),
+  `DP_INTR` paces by `Dpc::estimate_hle_cycles` (the same `Dpc::Drawing` rasterization and texture-load model used in accurate mode, at least
+  `+2,000` cycles after `SP_INTR`), and deferred RDP commands flush when `DP_INTR` fires so double-buffered framebuffers are not overwritten
+  while VI scans out the prior frame. If the processor writes `SP_SET_SIG0` (`osSpTaskYield`) while a graphics task is pacing its `SP_INTR`
+  (or queued before thaw), `SP_INTR` completes promptly (`+1,000` cycles after yield/thaw) so audio tasks are never delayed while `DP_INTR`
+  preserves RDP frame pacing. Before saving a state or switching back to LLE mode live, `KeptRsp::drain_hle` flushes any paused or pending
+  HLE task into hardware registers and `RealRdp` so the state remains self-contained and resumable in both HLE and LLE.
 
 ## How it was checked
 

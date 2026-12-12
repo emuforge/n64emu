@@ -575,15 +575,35 @@ impl<P: Parts> Rcp<P> {
     }
 
     /// Prepares RDP and AI once before executing an HLE RSP task.
-    pub(crate) fn hle_begin_task(&mut self, clear_dpc_freeze: bool) {
+    pub(crate) fn hle_begin_task(&mut self) {
         self.run_rdp();
         self.run_ai();
-        if clear_dpc_freeze {
-            let cycle = self.cycle();
-            // Clear XBUS (bit 0), FREEZE (bit 2), and FLUSH (bit 4) just like F3DEX/F3DEX2 FIFO ucodes do.
-            self.devices.dpc.write::<Commands<P::Rdp>>(cycle, 3, 0x15, &[0; 4096]);
-            self.look_at(Event::Rdp);
+    }
+
+    /// Mirrors an F3DEX/F3DEX2 FIFO microcode's initial `DPC` setup: clears `XBUS` (leaving
+    /// `FREEZE` untouched, as only the CPU clears it), and when `DPC_FREEZE` is set, stages a
+    /// zero-length `DPC_START`/`DPC_END` transfer so `DPC_STATUS` reports `START_VALID | END_VALID`
+    /// (`0x682`) just like real FIFO microcode waiting for `DPC_CLR_FREEZE`.
+    /// Returns `true` when `DPC_FREEZE` is active and the HLE task must pause until thaw.
+    pub(crate) fn hle_setup_dpc_fifo(&mut self, output_buff: u32) -> bool {
+        let cycle = self.cycle();
+        // Real F3DEX/F3DEX2 FIFO microcode clears XBUS (bit 0) and leaves FREEZE (bit 2) untouched.
+        self.devices.dpc.write::<Commands<P::Rdp>>(cycle, 3, 0x01, &[0; 4096]);
+        let frozen = self.devices.dpc.is_frozen();
+        if frozen {
+            let addr = output_buff & 0x00FF_FFF8;
+            self.devices.dpc.write::<Commands<P::Rdp>>(cycle, 0, addr, &[0; 4096]);
+            self.devices.dpc.write::<Commands<P::Rdp>>(cycle, 1, addr, &[0; 4096]);
         }
+        self.look_at(Event::Rdp);
+        frozen
+    }
+
+    /// Clears `DPC_FREEZE` when draining a paused HLE graphics task (before saving state or leaving HLE).
+    pub(crate) fn hle_clear_dpc_freeze(&mut self) {
+        let cycle = self.cycle();
+        self.devices.dpc.write::<Commands<P::Rdp>>(cycle, 3, 0x04, &[0; 4096]);
+        self.look_at(Event::Rdp);
     }
 
     /// Writes to RDRAM directly for RSP HLE, noting DMA-dirty pages so `FastmemJit` stays coherent.

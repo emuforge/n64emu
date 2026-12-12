@@ -73,6 +73,23 @@ impl FastmemJit {
         Err(Error::NoMemory)
     }
 
+    /// Returns [`Error::NoMemory`] on unsupported hosts.
+    pub fn new_lockstep() -> Result<Self, Error> {
+        Err(Error::NoMemory)
+    }
+
+    /// First lockstep divergence reported, if any.
+    #[must_use]
+    pub fn lockstep_error(&self) -> Option<&str> {
+        None
+    }
+
+    /// Number of compiled basic blocks verified cleanly in lockstep mode.
+    #[must_use]
+    pub const fn lockstep_checked_blocks(&self) -> u64 {
+        0
+    }
+
     /// Discards compiled blocks (no-op on unsupported hosts).
     pub fn forget(&mut self) {}
 

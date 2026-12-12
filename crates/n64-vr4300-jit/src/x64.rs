@@ -808,6 +808,14 @@ impl Asm {
         self.emit(8);
     }
 
+    /// Bit test in 64-bit register (`bt r/m64, r64`): sets CF to bit `(bit_reg & 63)` of `value`.
+    pub fn bt64_rr(&mut self, value: Reg, bit_reg: Reg) {
+        self.rex(true, bit_reg.hi(), false, value.hi(), false);
+        self.emit(0x0F);
+        self.emit(0xA3);
+        self.modrm_rr(bit_reg as u8, value);
+    }
+
     /// Bit test in memory (`bt dword [base + disp], bit_reg`): sets CF to bit value.
     pub fn bt32_mr(&mut self, base: Reg, disp: i32, bit_reg: Reg) {
         self.rex(false, bit_reg.hi(), false, base.hi(), false);
@@ -1317,6 +1325,14 @@ mod tests {
         a.bswap32(Reg::Rax);
         a.shl64_imm(Reg::R8, 32);
         a.or64_rr(Reg::Rax, Reg::R8);
+        // Also test `bt64_rr` on high bit 40 (`1 << 40`) -> sets bit 33 of return value.
+        a.mov64_ri(Reg::R9, 1u64 << 40);
+        a.mov32_ri(Reg::Rcx, 40);
+        a.bt64_rr(Reg::R9, Reg::Rcx);
+        a.setcc(Cc::B, Reg::R8);
+        a.movzx64_r8(Reg::R8, Reg::R8);
+        a.shl64_imm(Reg::R8, 33);
+        a.or64_rr(Reg::Rax, Reg::R8);
         a.ret();
 
         let code = mem.push_trampoline(a.finish()).expect("push");
@@ -1330,6 +1346,6 @@ mod tests {
         let out = unsafe { func(bits.as_mut_ptr(), fp.as_mut_ptr(), 0x1234_5678) };
         assert_eq!(bits[1], 1u64 << (75 - 64));
         assert!((fp[2] - 10.5).abs() < 1e-6);
-        assert_eq!(out, (1u64 << 32) | 0x7856_3412);
+        assert_eq!(out, (3u64 << 32) | 0x7856_3412);
     }
 }

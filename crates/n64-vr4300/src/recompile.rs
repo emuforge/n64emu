@@ -15,6 +15,19 @@ pub use crate::instruction::Instruction;
 /// Base virtual address of KSEG0 (`0xFFFF_FFFF_8000_0000`).
 pub const KSEG0_BASE: u64 = KSEG0;
 
+/// One bus (non-RDRAM) read or write observed during a single compiled fast HLE block, for lockstep replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HleBusEvent {
+    /// True for a bus write, false for a bus read.
+    pub write: bool,
+    /// Physical address accessed on the bus.
+    pub phys: u32,
+    /// Access width.
+    pub size: Size,
+    /// Value written (for writes) or returned by the bus (for reads).
+    pub value: u64,
+}
+
 /// Mode bit: 64-bit virtual addresses are active (`KX` in Kernel mode).
 pub const MODE_WIDE_ADDR: u8 = 1 << 0;
 /// Mode bit: 32 independent 64-bit FP registers (`Status.FR`).
@@ -89,6 +102,15 @@ impl Vr4300 {
             }
             self.data.tags[line] = 0;
         }
+        self.code.tags.fill(0);
+        self.scratch.fetch_line = u64::MAX;
+    }
+
+    /// Invalidates all interpreter instruction-cache tags so `Stage::Refill` / `Stage::Fetch` always reads fresh RDRAM.
+    #[inline]
+    pub fn hle_clear_icache(&mut self) {
+        self.code.tags.fill(0);
+        self.scratch.fetch_line = u64::MAX;
     }
 
     /// Whether the CPU is in a clean state eligible to run inside the fast HLE dynarec.
@@ -163,15 +185,23 @@ impl Vr4300 {
         self.pipe.filled_at = 0;
         self.scratch.fetch_line = u64::MAX;
         let rdram_len = rdram.len() as u32;
-        if let Some(p) = self.hle_code_phys(pc, rdram_len) {
-            let i = p as usize;
+        if let (Some(p0), Some(p1)) =
+            (self.hle_code_phys(pc, rdram_len), self.hle_code_phys(self.pipe.next, rdram_len))
+        {
+            let i0 = p0 as usize;
+            let i1 = p1 as usize;
+            self.pipe.stage = Stage::Start;
+            self.pipe.fault = Fault::None;
             self.pipe.word =
-                u32::from_be_bytes([rdram[i], rdram[i + 1], rdram[i + 2], rdram[i + 3]]);
-        }
-        if let Some(p) = self.hle_code_phys(self.pipe.next, rdram_len) {
-            let i = p as usize;
+                u32::from_be_bytes([rdram[i0], rdram[i0 + 1], rdram[i0 + 2], rdram[i0 + 3]]);
             self.pipe.next_word =
-                u32::from_be_bytes([rdram[i], rdram[i + 1], rdram[i + 2], rdram[i + 3]]);
+                u32::from_be_bytes([rdram[i1], rdram[i1 + 1], rdram[i1 + 2], rdram[i1 + 3]]);
+        } else {
+            // Unmapped KUSEG TLB page, unaligned PC, ROM, or SP IMEM/DMEM: let the exact interpreter
+            // refill `pipe.word` / `pipe.next_word` through the TLB and bus (raising TLBL/AdEL if needed).
+            self.code.tags.fill(0);
+            self.pipe.stage = Stage::Refill;
+            self.pipe.fault = Fault::None;
         }
         self.attend(bus, until)
     }
@@ -195,6 +225,7 @@ impl Vr4300 {
         is_delay_slot: bool,
         rdram: &mut [u8],
         dirty_pages: &mut [u64; 32],
+        bus_log: Option<&mut Vec<HleBusEvent>>,
     ) -> u32 {
         let i = Instruction(word);
         let op = i.opcode();
@@ -248,8 +279,11 @@ impl Vr4300 {
         };
         let fp_dbl_idx = |r: usize| if fr { r } else { r & 30 };
 
-        // Direct RDRAM hit (KSEG1 RDRAM, KUSEG TLB -> RDRAM, or LWL/LWR/SWL/SWR on RDRAM)!
+        // Direct RDRAM hit (KSEG1 RDRAM, KUSEG TLB -> RDRAM, RDP framebuffer overlap, or LWL/LWR/SWL/SWR on RDRAM)!
         if phys < rdram_len && (phys & !7) + 8 <= rdram_len {
+            if bus.fastmem_rdp_write_mask() != 0 {
+                bus.fastmem_prepare_rdp_range(phys & !7, 8, is_write);
+            }
             let p = phys as usize;
             let mark_dirty = |dirty: &mut [u64; 32], pa: u32| {
                 let page = (pa >> 12) as usize;
@@ -447,6 +481,9 @@ impl Vr4300 {
                 0x3D => self.cop1.registers[fp_dbl_idx(i.rt())],
                 _ => self.get(i.rt()),
             };
+            if let Some(log) = bus_log {
+                log.push(HleBusEvent { write: true, phys, size, value: val });
+            }
             let _ = bus.write(at, phys, size, val);
             // Any MMIO write can trigger interrupts, DMA, or move `stop_at()` earlier.
             return 1;
@@ -456,6 +493,9 @@ impl Vr4300 {
             self.is_stopped = true;
             self.pipe.pc = pc;
             return 3;
+        }
+        if let Some(log) = bus_log {
+            log.push(HleBusEvent { write: false, phys, size, value: raw });
         }
         match op {
             0x20 => self.set(i.rt(), i64::from(raw as i8) as u64),
@@ -486,6 +526,7 @@ impl Vr4300 {
         self.pipe.delayed = is_delay_slot;
         self.pipe.stage = Stage::Start;
         if let Some(a) = bad_addr {
+            self.scratch.bad_address = a;
             self.cop0.bad_vaddr = a;
         }
         self.end(Halt::Raised(ex));
@@ -519,14 +560,646 @@ impl Vr4300 {
     }
 
     /// Executes a single non-fastmem instruction (COP0, TLB, ERET, SYSCALL, CTC1, LL/SC, etc.) via the exact
-    /// interpreter without flushing D-cache on every step (caller flushes once before re-entering fastmem).
+    /// interpreter without flushing D-cache on every step.
+    ///
+    /// Returns `(keep_running, touched_dcache)` so the caller only flushes D-cache when the stepped instruction
+    /// could have populated or dirtied D-cache lines (never for `MFC0`/`MTC0`/`CTC1`/`ERET`/`TLB*`/`SYSCALL`).
     #[inline(never)]
-    pub fn hle_step_interp<B: Bus>(&mut self, bus: &mut B, until: u64) -> bool {
+    pub fn hle_step_interp<B: Bus>(&mut self, bus: &mut B, until: u64) -> (bool, bool) {
+        let refill_or_fetch = matches!(self.pipe.stage, Stage::Refill | Stage::Fetch);
+        if refill_or_fetch {
+            self.code.tags.fill(0);
+        }
+        let op = Instruction(self.pipe.word).opcode();
+        let may_touch_dcache =
+            !matches!(self.pipe.stage, Stage::Start) || matches!(op, 0x1A | 0x1B | 0x20..=0x3F);
         self.scratch.fetch_line = u64::MAX;
         if self.now >= self.scratch.limit && !self.attend(bus, until) {
-            return false;
+            return (false, may_touch_dcache);
         }
         self.step(bus);
-        true
+        (true, may_touch_dcache)
+    }
+
+    /// Replays one compiled fast HLE block from `before` against `shadow_rdram` using the exact LLE interpreter
+    /// and verifies bit-exact equality of GPRs, HI/LO, FPRs, FCR31 condition bit, next PC, exception state,
+    /// RDRAM writes, and bus writes against `after_jit`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string naming the block PC, instruction words, and the exact differing state.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn hle_lockstep_compare(
+        before: &mut Self,
+        after_jit: &Self,
+        jit_next_pc: u64,
+        block_pc: u64,
+        block_words: &[u32],
+        ends_with_branch: bool,
+        mid_block_stop: bool,
+        is_exception: bool,
+        shadow_rdram: &mut [u8],
+        actual_rdram: &[u8],
+        jit_dirty_pages: &[u64; 32],
+        mid_block_dma_pages: &[u64; 32],
+        mmio_log: &[HleBusEvent],
+    ) -> Result<(), String> {
+        struct ReplayBus<'a> {
+            rdram: &'a mut [u8],
+            mmio_log: &'a [HleBusEvent],
+            log_idx: usize,
+            dirty_pages: [u64; 32],
+            wrote_ranges: Vec<(u32, u32)>,
+            mismatch: Option<String>,
+        }
+        impl ReplayBus<'_> {
+            fn mark_dirty(&mut self, addr: u32, len: u32) {
+                self.wrote_ranges.push((addr, addr.saturating_add(len)));
+                let page = (addr >> 12) as usize;
+                if page < 2048 {
+                    self.dirty_pages[page >> 6] |= 1u64 << (page & 63);
+                }
+            }
+            fn read_rdram(&self, addr: u32, size: Size) -> u64 {
+                let p = addr as usize;
+                match size {
+                    Size::Byte => u64::from(self.rdram[p]),
+                    Size::Half => u64::from(u16::from_be_bytes([self.rdram[p], self.rdram[p + 1]])),
+                    Size::Word => u64::from(u32::from_be_bytes([
+                        self.rdram[p],
+                        self.rdram[p + 1],
+                        self.rdram[p + 2],
+                        self.rdram[p + 3],
+                    ])),
+                    Size::Double => u64::from_be_bytes(self.rdram[p..p + 8].try_into().unwrap()),
+                }
+            }
+            fn write_rdram(&mut self, addr: u32, size: Size, value: u64) {
+                let p = addr as usize;
+                let len = match size {
+                    Size::Byte => {
+                        self.rdram[p] = value as u8;
+                        1
+                    }
+                    Size::Half => {
+                        self.rdram[p..p + 2].copy_from_slice(&(value as u16).to_be_bytes());
+                        2
+                    }
+                    Size::Word => {
+                        self.rdram[p..p + 4].copy_from_slice(&(value as u32).to_be_bytes());
+                        4
+                    }
+                    Size::Double => {
+                        self.rdram[p..p + 8].copy_from_slice(&value.to_be_bytes());
+                        8
+                    }
+                };
+                self.mark_dirty(addr, len);
+            }
+        }
+        impl Bus for ReplayBus<'_> {
+            fn read(&mut self, _at: u64, address: u32, size: Size) -> (u64, u32) {
+                let len = match size {
+                    Size::Byte => 1,
+                    Size::Half => 2,
+                    Size::Word => 4,
+                    Size::Double => 8,
+                };
+                if (address as usize) + len <= self.rdram.len() {
+                    return (self.read_rdram(address, size), 0);
+                }
+                if let Some(ev) = self.mmio_log.get(self.log_idx)
+                    && !ev.write
+                    && ev.phys == address
+                    && ev.size == size
+                {
+                    self.log_idx += 1;
+                    return (ev.value, 0);
+                }
+                if self.mismatch.is_none() {
+                    self.mismatch = Some(format!(
+                        "bus read mismatch at phys={address:#010x} size={size:?} (log_idx={}/{})",
+                        self.log_idx,
+                        self.mmio_log.len()
+                    ));
+                }
+                (0, 0)
+            }
+            fn write(&mut self, _at: u64, address: u32, size: Size, value: u64) -> u32 {
+                let len = match size {
+                    Size::Byte => 1,
+                    Size::Half => 2,
+                    Size::Word => 4,
+                    Size::Double => 8,
+                };
+                if (address as usize) + len <= self.rdram.len() {
+                    self.write_rdram(address, size, value);
+                    return 0;
+                }
+                let mask = match size {
+                    Size::Byte => 0xFF,
+                    Size::Half => 0xFFFF,
+                    Size::Word => 0xFFFF_FFFF,
+                    Size::Double => u64::MAX,
+                };
+                if let Some(ev) = self.mmio_log.get(self.log_idx)
+                    && ev.write
+                    && ev.phys == address
+                    && ev.size == size
+                    && (ev.value & mask) == (value & mask)
+                {
+                    self.log_idx += 1;
+                    return 0;
+                }
+                if self.mismatch.is_none() {
+                    self.mismatch = Some(format!(
+                        "bus write mismatch at phys={address:#010x} size={size:?} (log_idx={}/{})",
+                        self.log_idx,
+                        self.mmio_log.len()
+                    ));
+                }
+                0
+            }
+            fn write_masked(&mut self, _at: u64, address: u32, value: u64, mask: u8) -> u32 {
+                let base = (address & !7) as usize;
+                if base + 8 <= self.rdram.len() {
+                    let bytes = value.to_be_bytes();
+                    for i in 0..8 {
+                        if (mask & (1 << (7 - i))) != 0 {
+                            self.rdram[base + i] = bytes[i];
+                        }
+                    }
+                    self.mark_dirty(address & !7, 8);
+                    return 0;
+                }
+                if self.mismatch.is_none() {
+                    self.mismatch = Some(format!(
+                        "unexpected write_masked outside RDRAM at {address:#010x} mask={mask:#04x}"
+                    ));
+                }
+                0
+            }
+            fn read_line(&mut self, _at: u64, address: u32, words: &mut [u32]) -> u32 {
+                let base = address as usize;
+                let bytes = words.len() * 4;
+                if base + bytes <= self.rdram.len() {
+                    for (i, w) in words.iter_mut().enumerate() {
+                        let o = base + i * 4;
+                        *w = u32::from_be_bytes([
+                            self.rdram[o],
+                            self.rdram[o + 1],
+                            self.rdram[o + 2],
+                            self.rdram[o + 3],
+                        ]);
+                    }
+                    return 0;
+                }
+                // Cached KSEG0 access past RDRAM end (e.g. open bus at 0x0080_0000): the fast HLE
+                // JIT emits a single `hle_mem_slow` bus access rather than a 16-byte cache refill.
+                words.fill(0);
+                let line_end = address.saturating_add(bytes as u32);
+                let mut matched = false;
+                while self.log_idx < self.mmio_log.len() {
+                    let ev = self.mmio_log[self.log_idx];
+                    if !ev.write && ev.phys >= address && ev.phys < line_end {
+                        self.log_idx += 1;
+                        matched = true;
+                        let off = (ev.phys - address) as usize;
+                        let wi = off / 4;
+                        let bo = off % 4;
+                        match ev.size {
+                            Size::Byte if wi < words.len() => {
+                                let shift = (3 - bo) * 8;
+                                words[wi] = (words[wi] & !(0xFF << shift))
+                                    | (((ev.value as u32) & 0xFF) << shift);
+                            }
+                            Size::Half if wi < words.len() && bo <= 2 => {
+                                let shift = (2 - bo) * 8;
+                                words[wi] = (words[wi] & !(0xFFFF << shift))
+                                    | (((ev.value as u32) & 0xFFFF) << shift);
+                            }
+                            Size::Word if wi < words.len() => {
+                                words[wi] = ev.value as u32;
+                            }
+                            Size::Double if wi + 1 < words.len() => {
+                                words[wi] = (ev.value >> 32) as u32;
+                                words[wi + 1] = ev.value as u32;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if !matched {
+                    // On a write-allocate D-cache, a cached store (`SB`/`SH`/`SW`/`SD`) past RDRAM
+                    // end issues a `read_line` refill before the later `write_line` flush; accept
+                    // that refill if a logged write falls inside this line (leaving it for `write_line`).
+                    let has_write_in_line = self.mmio_log[self.log_idx..]
+                        .iter()
+                        .any(|ev| ev.write && ev.phys >= address && ev.phys < line_end);
+                    if !has_write_in_line && self.mismatch.is_none() {
+                        self.mismatch =
+                            Some(format!("unexpected read_line outside RDRAM at {address:#010x}"));
+                    }
+                }
+                0
+            }
+            fn write_line(&mut self, _at: u64, address: u32, words: &[u32; 4]) -> u32 {
+                let base = address as usize;
+                let bytes = words.len() * 4;
+                if base + bytes <= self.rdram.len() {
+                    for (i, &w) in words.iter().enumerate() {
+                        let o = base + i * 4;
+                        self.rdram[o..o + 4].copy_from_slice(&w.to_be_bytes());
+                    }
+                    self.mark_dirty(address, bytes as u32);
+                    return 0;
+                }
+                let line_end = address.saturating_add(bytes as u32);
+                let mut matched = false;
+                while self.log_idx < self.mmio_log.len() {
+                    let ev = self.mmio_log[self.log_idx];
+                    if ev.write && ev.phys >= address && ev.phys < line_end {
+                        self.log_idx += 1;
+                        matched = true;
+                    } else {
+                        break;
+                    }
+                }
+                if !matched && self.mismatch.is_none() {
+                    self.mismatch =
+                        Some(format!("unexpected write_line outside RDRAM at {address:#010x}"));
+                }
+                0
+            }
+            fn stop_at(&self) -> u64 {
+                u64::MAX
+            }
+            fn interrupts(&self) -> u8 {
+                0
+            }
+            fn pass_stop(&mut self, _waiting: bool) -> bool {
+                false
+            }
+        }
+
+        // Prepare `before` at `block_pc` with clean caches and empty write buffer so it reads strictly from `shadow_rdram`.
+        before.data.tags.fill(0);
+        before.code.tags.fill(0);
+        before.buffer = crate::buffer::Buffer::default();
+        before.scratch.fetch_line = u64::MAX;
+        before.scratch.limit = u64::MAX;
+        before.scratch.used_at = before.now;
+        before.pipe.pc = block_pc;
+        before.pipe.next = block_pc.wrapping_add(4);
+        before.pipe.delayed = false;
+        before.pipe.stage = Stage::Start;
+        before.pipe.fault = Fault::None;
+        before.pipe.needed = 0;
+        before.pipe.waited = 0;
+        before.pipe.waited_fetch = 0;
+        before.pipe.after_store = 0;
+        before.pipe.filled_at = 0;
+
+        let rdram_len = shadow_rdram.len() as u32;
+        if let Some(p) = before.hle_code_phys(block_pc, rdram_len) {
+            let i = p as usize;
+            before.pipe.word = u32::from_be_bytes([
+                shadow_rdram[i],
+                shadow_rdram[i + 1],
+                shadow_rdram[i + 2],
+                shadow_rdram[i + 3],
+            ]);
+        }
+        if let Some(p) = before.hle_code_phys(before.pipe.next, rdram_len) {
+            let i = p as usize;
+            before.pipe.next_word = u32::from_be_bytes([
+                shadow_rdram[i],
+                shadow_rdram[i + 1],
+                shadow_rdram[i + 2],
+                shadow_rdram[i + 3],
+            ]);
+        }
+
+        let mut rbus = ReplayBus {
+            rdram: shadow_rdram,
+            mmio_log,
+            log_idx: 0,
+            dirty_pages: [0; 32],
+            wrote_ranges: Vec::new(),
+            mismatch: None,
+        };
+
+        let before_exl = (before.cop0.status & status::EXL) != 0;
+        let jit_delta = after_jit.instructions.saturating_sub(before.instructions);
+        let max_steps = if is_exception {
+            block_words.len() as u64 + 1
+        } else if mid_block_stop {
+            jit_delta
+        } else {
+            block_words.len() as u64
+        };
+
+        let branch_pc = if ends_with_branch && block_words.len() >= 2 {
+            Some(block_pc.wrapping_add(((block_words.len() - 2) as u64) * 4))
+        } else {
+            None
+        };
+
+        let mut steps = 0u64;
+        let mut iters = 0u64;
+        let mut ran_branch = false;
+        let mut lle_exception = false;
+        while steps < max_steps && !before.is_stopped && iters < 20_000 {
+            iters += 1;
+            let cur_pc = before.pipe.pc;
+            let in_delay = before.pipe.delayed;
+            let prev_insns = before.instructions;
+            before.step(&mut rbus);
+
+            let now_exl = (before.cop0.status & status::EXL) != 0;
+            if (!before_exl && now_exl) || before.is_stopped {
+                lle_exception = true;
+                break;
+            }
+            if before.instructions == prev_insns {
+                continue;
+            }
+            steps += 1;
+            if !mid_block_stop && !is_exception {
+                if in_delay && ran_branch {
+                    break;
+                }
+                if branch_pc == Some(cur_pc) {
+                    ran_branch = true;
+                    if !before.pipe.delayed {
+                        // Branch-likely not taken: delay slot was nullified, block ends now!
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Drain LLE write buffer and flush LLE D-cache back into `shadow_rdram` so we compare memory & bus writes directly.
+        while before.buffer.count > 0 {
+            let w = before.buffer.pop();
+            match w.kind {
+                crate::buffer::Kind::Byte => {
+                    let _ = rbus.write(before.now, w.address, Size::Byte, w.data[0]);
+                }
+                crate::buffer::Kind::Half => {
+                    let _ = rbus.write(before.now, w.address, Size::Half, w.data[0]);
+                }
+                crate::buffer::Kind::Word => {
+                    let _ = rbus.write(before.now, w.address, Size::Word, w.data[0]);
+                }
+                crate::buffer::Kind::Double => {
+                    let _ = rbus.write(before.now, w.address, Size::Double, w.data[0]);
+                }
+                crate::buffer::Kind::Part => {
+                    let _ = rbus.write_masked(before.now, w.address, w.data[0], w.mask);
+                }
+                crate::buffer::Kind::Line => {
+                    let words = [
+                        (w.data[0] >> 32) as u32,
+                        w.data[0] as u32,
+                        (w.data[1] >> 32) as u32,
+                        w.data[1] as u32,
+                    ];
+                    let _ = rbus.write_line(before.now, w.address, &words);
+                }
+            }
+        }
+        before.flush_and_clear_dcache(&mut rbus);
+
+        let fmt_block = || {
+            let ops: Vec<String> = block_words
+                .iter()
+                .map(|&w| {
+                    let i = Instruction(w);
+                    format!("{:02x}/{:02x}", i.opcode(), i.function())
+                })
+                .collect();
+            format!("pc={block_pc:#018x} insns={} ops=[{}]", block_words.len(), ops.join(" "))
+        };
+
+        if let Some(m) = rbus.mismatch {
+            return Err(format!("{} | {m}", fmt_block()));
+        }
+        if rbus.log_idx != mmio_log.len() {
+            return Err(format!(
+                "{} | unconsumed bus events: lle={} jit={}",
+                fmt_block(),
+                rbus.log_idx,
+                mmio_log.len()
+            ));
+        }
+
+        let expected_pc = if is_exception { after_jit.pipe.pc } else { jit_next_pc };
+        if before.pipe.pc != expected_pc {
+            return Err(format!(
+                "{} | PC mismatch: jit={expected_pc:#018x} lle={:#018x} (jit_ex={is_exception} lle_ex={lle_exception} jit_status={:#010x} lle_status={:#010x} jit_cause={:#010x} lle_cause={:#010x})",
+                fmt_block(),
+                before.pipe.pc,
+                after_jit.cop0.status,
+                before.cop0.status,
+                after_jit.cop0.cause,
+                before.cop0.cause,
+            ));
+        }
+        let has_cfc1_fcr31 = block_words.iter().any(|&w| (w & 0xFFE0_F83F) == 0x4440_F800);
+        for r in 0..32 {
+            let jv = after_jit.registers.general[r];
+            let lv = before.registers.general[r];
+            if jv != lv {
+                // Inline SSE2 FPU does not update FCR31 IEEE cause/flag sticky bits (`0x0003_F07C`);
+                // tolerate that bit-mask difference only when this block executes `CFC1 rt, $31`.
+                if has_cfc1_fcr31 && ((jv ^ lv) & !0x0003_F07C) == 0 {
+                    continue;
+                }
+                return Err(format!(
+                    "{} | GPR r{r} mismatch: diff_bits={:#018x}",
+                    fmt_block(),
+                    jv ^ lv,
+                ));
+            }
+        }
+        if after_jit.registers.hi != before.registers.hi {
+            return Err(format!(
+                "{} | HI mismatch: diff_bits={:#018x}",
+                fmt_block(),
+                after_jit.registers.hi ^ before.registers.hi,
+            ));
+        }
+        if after_jit.registers.lo != before.registers.lo {
+            return Err(format!(
+                "{} | LO mismatch: diff_bits={:#018x}",
+                fmt_block(),
+                after_jit.registers.lo ^ before.registers.lo,
+            ));
+        }
+        for f in 0..32 {
+            if after_jit.cop1.registers[f] != before.cop1.registers[f] {
+                return Err(format!(
+                    "{} | FPR f{f} mismatch: diff_bits={:#018x}",
+                    fmt_block(),
+                    after_jit.cop1.registers[f] ^ before.cop1.registers[f],
+                ));
+            }
+        }
+        let cond_mask = 1u32 << 23;
+        if (after_jit.cop1.control & cond_mask) != (before.cop1.control & cond_mask) {
+            return Err(format!(
+                "{} | FCR31.C mismatch: diff_bits={:#010x}",
+                fmt_block(),
+                after_jit.cop1.control ^ before.cop1.control,
+            ));
+        }
+        if (is_exception || lle_exception)
+            && (after_jit.cop0.status != before.cop0.status
+                || (after_jit.cop0.cause & 0x8000_007C) != (before.cop0.cause & 0x8000_007C)
+                || after_jit.cop0.epc != before.cop0.epc
+                || after_jit.cop0.bad_vaddr != before.cop0.bad_vaddr)
+        {
+            return Err(format!(
+                "{} | CP0 exception mismatch: jit(st={:#010x},cause={:#010x},epc={:#018x},bad={:#018x}) lle(st={:#010x},cause={:#010x},epc={:#018x},bad={:#018x})",
+                fmt_block(),
+                after_jit.cop0.status,
+                after_jit.cop0.cause,
+                after_jit.cop0.epc,
+                after_jit.cop0.bad_vaddr,
+                before.cop0.status,
+                before.cop0.cause,
+                before.cop0.epc,
+                before.cop0.bad_vaddr,
+            ));
+        }
+
+        // Compare every 4 KiB page dirtied by either JIT or LLE, excluding pages modified
+        // asynchronously mid-block by RCP/DMA (`mid_block_dma_pages`, e.g. RSP `lead()` DMA
+        // completing inside an MMIO read) and blocks using `CACHE 0x0D` (`Create_Dirty_Exclusive_D`,
+        // which allocates an uninitialized dirty D-cache line).
+        let has_create_dirty_excl = block_words.iter().any(|&w| (w & 0xFC1F_0000) == 0xBC0D_0000);
+        for chunk in 0..32 {
+            let dirty = jit_dirty_pages[chunk] | rbus.dirty_pages[chunk];
+            let skip = if has_create_dirty_excl { dirty } else { mid_block_dma_pages[chunk] };
+            let mut check_bits = dirty & !skip;
+            while check_bits != 0 {
+                let b = check_bits.trailing_zeros() as usize;
+                check_bits &= check_bits - 1;
+                let page = chunk * 64 + b;
+                let start = page * 4096;
+                let end = (start + 4096).min(actual_rdram.len()).min(rbus.rdram.len());
+                if start < end
+                    && actual_rdram[start..end] != rbus.rdram[start..end]
+                    && let Some(off) = actual_rdram[start..end]
+                        .iter()
+                        .zip(&rbus.rdram[start..end])
+                        .position(|(a, b)| a != b)
+                {
+                    let addr = start + off;
+                    let mmio0 = mmio_log
+                        .first()
+                        .map(|e| format!("{}:{:#010x}", if e.write { "W" } else { "R" }, e.phys))
+                        .unwrap_or_else(|| "none".into());
+                    return Err(format!(
+                        "{} | RDRAM mismatch at phys={addr:#010x}: diff_bits={:#04x} jit_dirty={} lle_dirty={} lle_wrote={:x?} mmio={}({}) next_pc={:#018x}",
+                        fmt_block(),
+                        actual_rdram[addr] ^ rbus.rdram[addr],
+                        (jit_dirty_pages[chunk] >> b) & 1,
+                        (rbus.dirty_pages[chunk] >> b) & 1,
+                        rbus.wrote_ranges,
+                        mmio_log.len(),
+                        mmio0,
+                        before.pipe.pc,
+                    ));
+                }
+            }
+            // Keep `shadow_rdram` coherent for any skipped (CDE or mid-block DMA) pages.
+            let mut resync_bits = skip | mid_block_dma_pages[chunk];
+            while resync_bits != 0 {
+                let b = resync_bits.trailing_zeros() as usize;
+                resync_bits &= resync_bits - 1;
+                let page = chunk * 64 + b;
+                let start = page * 4096;
+                let end = (start + 4096).min(actual_rdram.len()).min(rbus.rdram.len());
+                if start < end {
+                    rbus.rdram[start..end].copy_from_slice(&actual_rdram[start..end]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyBus;
+
+    impl Bus for DummyBus {
+        fn read(&mut self, _at: u64, _address: u32, _size: Size) -> (u64, u32) {
+            (0, 0)
+        }
+        fn write(&mut self, _at: u64, _address: u32, _size: Size, _value: u64) -> u32 {
+            0
+        }
+        fn write_masked(&mut self, _at: u64, _address: u32, _value: u64, _mask: u8) -> u32 {
+            0
+        }
+        fn read_line(&mut self, _at: u64, _address: u32, line: &mut [u32]) -> u32 {
+            line.fill(0);
+            0
+        }
+        fn write_line(&mut self, _at: u64, _address: u32, _line: &[u32; 4]) -> u32 {
+            0
+        }
+        fn stop_at(&self) -> u64 {
+            u64::MAX
+        }
+        fn interrupts(&self) -> u8 {
+            0
+        }
+    }
+
+    #[test]
+    fn hle_attend_raises_tlbl_when_pc_is_unmapped_in_rdram() {
+        let mut cpu = Vr4300::new();
+        let mut bus = DummyBus;
+        let rdram = vec![0u8; 4096];
+        cpu.set_system(12, 0); // Kernel mode, BEV=0, ERL=0 -> KUSEG goes through TLB (empty).
+        cpu.pipe.stage = Stage::Start;
+        // Unmapped KUSEG virtual address must force `Stage::Refill` so `attend` raises TLBL to 0x8000_0000.
+        let _ = cpu.hle_attend(&mut bus, 100, 0x0010_0000, 10, &rdram);
+        assert_eq!(cpu.pc(), 0xFFFF_FFFF_8000_0000);
+        assert_eq!(cpu.system(8), 0x0010_0000); // BadVAddr
+        assert_eq!(cpu.system(14), 0x0010_0000); // EPC
+        assert_eq!((cpu.system(13) >> 2) & 0x1F, 2); // Cause.ExcCode == TLBL
+    }
+
+    #[test]
+    fn hle_clear_icache_invalidates_stale_instruction_cache_tags() {
+        let mut cpu = Vr4300::new();
+        cpu.code.tags[0] = cache::VALID;
+        cpu.code.tags[12] = 0x0000_1000 | cache::VALID;
+        cpu.hle_clear_icache();
+        assert!(cpu.code.tags.iter().all(|&t| t == 0));
+    }
+
+    #[test]
+    fn hle_step_interp_marks_dcache_untouched_for_cop0_mfc0() {
+        let mut cpu = Vr4300::new();
+        let mut bus = DummyBus;
+        let rdram = vec![0u8; 4096];
+        // `MFC0 $v0, $9` (Count) at 0x8000_0000, followed by `NOP`.
+        let mut mem = rdram;
+        mem[0..4].copy_from_slice(&0x4002_4800u32.to_be_bytes());
+        cpu.cop0.status &= !status::ERL;
+        let _ = cpu.hle_attend(&mut bus, 100, KSEG0_BASE, 10, &mem);
+        let (keep, touched_dcache) = cpu.hle_step_interp(&mut bus, 100);
+        assert!(keep);
+        assert!(!touched_dcache);
     }
 }
