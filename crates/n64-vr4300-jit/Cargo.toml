@@ -1,0 +1,19 @@
+[package]
+name = "n64-vr4300-jit"
+description = "Fast HLE direct-RDRAM x86_64 dynarec for the N64 VR4300 processor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+n64-vr4300.workspace = true
+
+[target.'cfg(all(target_arch = "x86_64", unix))'.dependencies]
+libc = "0.2"

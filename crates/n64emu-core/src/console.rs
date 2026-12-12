@@ -7,7 +7,7 @@ use crate::{
     joined::{self, Joined},
     machine::{Batteries, Machine},
     parts::RspCounts,
-    settings::{MEMORY, PAK, REGION},
+    settings::{CPU_HLE, MEMORY, PAK, REGION, RSP_HLE},
 };
 
 pub use n64_pif::boot::{ChosenBy, Cic, KeptCic};
@@ -84,6 +84,16 @@ impl Options {
     /// How many bytes of memory it has.
     pub(crate) fn memory(&self) -> u32 {
         [8 << 20, 4 << 20][self.value(MEMORY)]
+    }
+
+    /// Whether fast HLE CPU mode (direct-RDRAM dynarec + coarse RCP sync) is enabled.
+    pub(crate) fn cpu_hle(&self) -> bool {
+        self.value(CPU_HLE) == 1
+    }
+
+    /// Whether fast HLE RSP mode (native audio & graphics microcode HLE feeding `RealRdp`) is enabled.
+    pub(crate) fn rsp_hle(&self) -> bool {
+        self.value(RSP_HLE) == 1
     }
 }
 
@@ -246,9 +256,15 @@ impl Console {
             rumble_on: true,
             hot: Vec::new(),
         };
-        // Where Cranelift cannot compile for the host, the interpreter runs alone
+        // Where Cranelift cannot compile for the host, the interpreters run alone
         if options.rsp_recompiler {
             let _ = new.use_rsp_recompiler(false);
+        }
+        if options.cpu_hle() {
+            let _ = new.use_cpu_hle();
+        }
+        if options.rsp_hle() {
+            new.set_rsp_hle(true);
         }
         new.plug(0, true);
         // All paks are looked at first, so that a bad one is not found after something has run
@@ -392,11 +408,21 @@ impl Console {
     /// keeps its data, and [`Console::pak`] still gives it.
     pub fn set(&mut self, setting: usize, value: usize) -> bool {
         let Some(of) = SETTINGS.get(setting) else { return false };
-        if of.restart || value >= of.values.len() || setting != PAK {
+        if of.restart || value >= of.values.len() {
             return false;
         }
-        self.pak_on = value == 1;
-        (0..4).all(|port| self.set_pak(port).is_ok())
+        match setting {
+            PAK => {
+                self.pak_on = value == 1;
+                (0..4).all(|port| self.set_pak(port).is_ok())
+            }
+            CPU_HLE => self.set_cpu_hle(value == 1).is_ok(),
+            RSP_HLE => {
+                self.set_rsp_hle(value == 1);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Sets the pak plugged into a single controller port (`0..4`):
@@ -605,6 +631,77 @@ impl Console {
     #[must_use]
     pub fn rsp_recompiler_report(&self) -> Option<String> {
         self.machine.bus.rsp.recompiler_report()
+    }
+
+    /// Enables fast HLE CPU mode: direct-RDRAM x86_64 dynarec, inline SSE2 FPU, and coarse RCP synchronization
+    /// (`quantum = 4096`), trading away cycle-exact cache timing for much lower CPU use.
+    ///
+    /// # Errors
+    /// The fast HLE dynarec cannot run on this host.
+    pub fn use_cpu_hle(&mut self) -> Result<(), String> {
+        if self.machine.processor.fastmem.is_some() {
+            return Ok(());
+        }
+        let fastmem = n64_vr4300_jit::FastmemJit::new().map_err(|why| why.to_string())?;
+        self.machine.bus.rcp.memory.hle = true;
+        self.machine.bus.quantum = 4096;
+        self.machine.bus.look_at_rsp();
+        self.machine.processor.fastmem = Some(fastmem);
+        Ok(())
+    }
+
+    /// Toggles fast HLE CPU mode live at runtime.
+    ///
+    /// # Errors
+    /// The fast HLE dynarec cannot run on this host.
+    pub fn set_cpu_hle(&mut self, on: bool) -> Result<(), String> {
+        if on {
+            self.use_cpu_hle()
+        } else {
+            self.machine.processor.fastmem = None;
+            self.machine.bus.rcp.memory.hle = false;
+            self.machine.bus.quantum = 0;
+            self.machine.bus.look_at_rsp();
+            Ok(())
+        }
+    }
+
+    /// Toggles fast HLE RSP mode live at runtime (standard audio/graphics microcodes run natively feeding `RealRdp`,
+    /// with automatic per-task fallback to LLE RSP for unrecognized microcodes).
+    pub fn set_rsp_hle(&mut self, on: bool) {
+        if on {
+            if self.machine.bus.rsp.hle.is_none() {
+                self.machine.bus.rsp.hle = Some(n64_rsp_hle::RspHle::new());
+            }
+        } else {
+            self.machine.bus.rsp.hle = None;
+        }
+    }
+
+    /// **For developers:** counters and observed microcodes for RSP HLE, if enabled.
+    #[must_use]
+    pub fn rsp_hle_report(&self) -> Option<String> {
+        Some(self.machine.bus.rsp.hle.as_ref()?.report())
+    }
+
+    /// **For developers:** counters for the VR4300 fast HLE dynarec, if enabled.
+    #[must_use]
+    pub fn cpu_recompiler_report(&self) -> Option<String> {
+        let fm = self.machine.processor.fastmem.as_ref()?;
+        let c = fm.counts();
+        Some(format!(
+            "cpu_hle runs {} entries {} compiled_insns {} interp_steps {} blocks_compiled {} page_invals {} limit_hits {} mem_slow {} compile_ms {:.1} code_bytes {}\n",
+            c.runs,
+            c.entries,
+            c.compiled_instructions,
+            c.interp_steps,
+            c.blocks_compiled,
+            c.page_invalidations,
+            c.limit_hits,
+            c.mem_slow_calls,
+            c.compile_nanos as f64 / 1e6,
+            c.code_bytes,
+        ))
     }
 
     /// **For developers:** counts how often the RSP would stop the processor with each of its bounds, from now on. It makes the console slower,

@@ -644,6 +644,33 @@ impl<P: Parts> Bus<P> {
         u8::from(self.rcp.devices.mi.line()) | u8::from(self.rcp.pif.warns_of_reset()) << 2
     }
 
+    /// Exposes a direct pointer to straight plain RDRAM for fast HLE mode.
+    pub(crate) fn fastmem_rdram(&mut self) -> Option<(*mut u8, u32)> {
+        if !self.rcp.devices.mi.plain() {
+            return None;
+        }
+        let Rcp { memory, devices, .. } = &mut self.rcp;
+        memory.fastmem_rdram(&devices.bank)
+    }
+
+    /// Ensures the RDP has finished any pending RDRAM writes before fast HLE CPU accesses RDRAM.
+    #[inline]
+    pub(crate) fn fastmem_prepare_rdp(&mut self) {
+        self.rcp.memory.fastmem_prepare_rdp();
+    }
+
+    /// Marks the 4 KiB RDRAM pages set in `dirty_pages` as CPU-written for RDP coherence and clears `dirty_pages`.
+    #[inline]
+    pub(crate) fn fastmem_commit_dirty(&mut self, dirty_pages: &mut [u64; 32]) {
+        self.rcp.memory.mark_written_fast(dirty_pages);
+    }
+
+    /// Returns and clears the bitmask of 4 KiB RDRAM pages written by DMA since the last check.
+    #[inline]
+    pub(crate) fn fastmem_take_dma_dirty(&mut self) -> Option<[u64; 32]> {
+        self.rcp.memory.take_dma_dirty()
+    }
+
     /// An access begins at this cycle of the processor. It gives the RCP's cycle: its clock is SysAD's.
     ///
     /// **Nothing is ever due here.** The processor only uses the bus at cycles before [`Bus::stop_at`], and such a

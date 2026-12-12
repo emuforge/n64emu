@@ -38,6 +38,8 @@
 //! | `--trace FROM-TO` | a hash of the RSP's calls, the processor's accesses and the events after each frame (`trace frame N count C hash H`), and for the RCP's cycles from FROM to before TO each of them as a line: its cycle, what it is, the place, a hash of its value, and the hash so far. No value |
 //! | `--no-rsp-jit` | runs the RSP's interpreter alone. **The RSP's recompiler (`n64-rsp-jit`) is on by default,** and at the end the lines `rsp_jit` (its counters) and `rsp_accesses` (what the program accessed of the RSP's and the RDP's registers, and the RSP's cycles between its calls of the rest of the console) are printed; only the speed may differ. `--rsp-jit` is still taken, and changes nothing |
 //! | `--rsp-jit-lockstep` | the same, and each block of compiled code is compared with the interpreter (much slower). A difference ends the run with `result rsp-jit-differs`, and a fault of the recompiler (such as a full code heap) with `result rsp-jit-failed` |
+//! | `--no-rsp-jit` | runs the RSP's interpreter alone |
+//! | `--cpu-jit-lockstep` | compares every compiled VR4300 block against the interpreter (much slower) |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--state FILE` | starts from a savestate of the app (a slot's `.state` file), after the console was made with the other options. Frames and presses count from there |
 //! | `--save-state FRAME:PATH` | after that frame, writes the core's state (not the app's file) to PATH, for `--state` |
@@ -239,6 +241,23 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--rsp-jit" => run.rsp_jit = 1,
             "--no-rsp-jit" => run.options.rsp_recompiler = false,
             "--rsp-jit-lockstep" => run.rsp_jit = 2,
+            "--cpu-hle" => {
+                if let Some(idx) = SETTINGS.iter().position(|s| s.id == "cpu_hle") {
+                    run.options.settings[idx] = 1;
+                }
+            }
+            "--rsp-hle" => {
+                if let Some(idx) = SETTINGS.iter().position(|s| s.id == "rsp_hle") {
+                    run.options.settings[idx] = 1;
+                }
+            }
+            "--hle" => {
+                for id in ["cpu_hle", "rsp_hle"] {
+                    if let Some(idx) = SETTINGS.iter().position(|s| s.id == id) {
+                        run.options.settings[idx] = 1;
+                    }
+                }
+            }
             "--exact-waits" => run.exact_waits = true,
             "--quantum" => run.quantum = number(&value(&mut at, argument)?)?,
             "--no-lead" => run.no_lead = true,
@@ -731,7 +750,9 @@ fn main() -> ExitCode {
     console.count_calls(run.calls);
     console.stop_for_each_rsp_step(run.each_rsp_step);
     console.pass_waits(!run.exact_waits);
-    console.set_quantum(run.quantum);
+    if run.quantum > 0 {
+        console.set_quantum(run.quantum);
+    }
     console.lead_rsp(!run.no_lead);
     if let Some(window) = run.trace {
         console.trace(window);
@@ -1032,6 +1053,12 @@ fn main() -> ExitCode {
             ended.reason,
             if ended.waits { " (it waits)" } else { "" }
         );
+    }
+    if let Some(report) = console.cpu_recompiler_report() {
+        print!("{report}");
+    }
+    if let Some(report) = console.rsp_hle_report() {
+        print!("{report}");
     }
     if let Some(report) = console.rsp_recompiler_report() {
         print!("{report}");

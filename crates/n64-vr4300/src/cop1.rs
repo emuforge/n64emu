@@ -21,6 +21,7 @@ const FLUSH: u32 = 1 << 24;
 
 /// The registers of the floating point unit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
 pub struct Cop1 {
     /// The registers. With FR = 0, an even one has its own 32 bits in the lower half, and those of the odd one after it in
     /// the upper half (17.3).

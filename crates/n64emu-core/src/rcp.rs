@@ -574,6 +574,55 @@ impl<P: Parts> Rcp<P> {
         }
     }
 
+    /// Prepares RDP and AI once before executing an HLE RSP task.
+    pub(crate) fn hle_begin_task(&mut self, clear_dpc_freeze: bool) {
+        self.run_rdp();
+        self.run_ai();
+        if clear_dpc_freeze {
+            let cycle = self.cycle();
+            // Clear XBUS (bit 0), FREEZE (bit 2), and FLUSH (bit 4) just like F3DEX/F3DEX2 FIFO ucodes do.
+            self.devices.dpc.write::<Commands<P::Rdp>>(cycle, 3, 0x15, &[0; 4096]);
+            self.look_at(Event::Rdp);
+        }
+    }
+
+    /// Writes to RDRAM directly for RSP HLE, noting DMA-dirty pages so `FastmemJit` stays coherent.
+    pub(crate) fn hle_rdram_write(&mut self, address: u32, data: &[u8]) {
+        self.before_write(address, data.len());
+        self.memory.user = User::RspDma;
+        self.memory.write(&mut self.devices.bank, address, data);
+        self.memory.user = User::Processor;
+    }
+
+    /// Reads from RDRAM directly for RSP HLE (assumes `hle_begin_task` already ran).
+    pub(crate) fn hle_rdram_read(&mut self, address: u32, data: &mut [u8]) {
+        if self.devices.bank.chips.straight() {
+            let mem = self.memory.rdp.bytes();
+            let start = address as usize;
+            let end = start.saturating_add(data.len());
+            if end <= mem.len() {
+                data.copy_from_slice(&mem[start..end]);
+                return;
+            }
+        }
+        self.memory.user = User::RspDma;
+        self.memory.read(&mut self.devices.bank, address, data);
+        self.memory.user = User::Processor;
+    }
+
+    /// Feeds a single 64-bit RDP command emitted by RSP HLE directly into `RealRdp`.
+    pub(crate) fn hle_emit_rdp(&mut self, words: &[u64]) {
+        self.memory.start(words);
+        self.activity.rdp_commands += 1;
+    }
+
+    /// Flushes batched RDP commands and raises `MI_INTR_DP` after an HLE-emitted `SyncFull`.
+    pub(crate) fn hle_rdp_full_sync(&mut self) {
+        self.memory.hand_over();
+        self.activity.full_syncs += 1;
+        self.devices.mi.set(Interrupt::Dp, true);
+    }
+
     pub(crate) fn read_memory(&mut self, address: u32, data: &mut [u8]) {
         self.run_rdp();
         self.memory.read(&mut self.devices.bank, address, data);

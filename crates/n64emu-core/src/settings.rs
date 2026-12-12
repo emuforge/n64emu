@@ -24,6 +24,8 @@ pub(crate) const REGION: usize = 2;
 pub(crate) const SAVE: usize = 3;
 pub(crate) const CIC: usize = 4;
 pub(crate) const OWN_START: usize = 5;
+pub(crate) const CPU_HLE: usize = 6;
+pub(crate) const RSP_HLE: usize = 7;
 /// **How many of [`SETTINGS`] a player sees,** from the first: all settings are exposed in the
 /// flat settings list, ordered from the most-used player options down to the rarer cartridge and
 /// boot options.
@@ -97,6 +99,22 @@ pub const SETTINGS: &[Setting] = &[
         ],
         default: 1,
         restart: true,
+    },
+    Setting {
+        id: "cpu_hle",
+        name: "CPU mode",
+        help: "Fast direct-RDRAM dynarec and coarse RCP sync for lower CPU use, trading away cycle-exact cache timing",
+        values: &[("off", "Accurate"), ("on", "Fast (HLE)")],
+        default: 0,
+        restart: false,
+    },
+    Setting {
+        id: "rsp_hle",
+        name: "RSP mode",
+        help: "High-level emulation of standard audio and graphics RSP microcodes feeding RealRdp, with automatic LLE fallback",
+        values: &[("off", "Accurate"), ("on", "Fast (HLE)")],
+        default: 0,
+        restart: false,
     },
 ];
 

@@ -176,6 +176,23 @@ against 1,762, and the whole run takes 103.6G instructions against 151.5G at bui
 of Time and GoldenEye 007 (USA). **What limits it now is the dispatcher:** units still leave about 17.5 million times in those frames, mostly at
 targets of JR that are not in the unit and at branches into another piece.
 
+## High-level emulation (`n64-rsp-hle`)
+
+**Off by default** (`RSP mode = Accurate`). Selecting `RSP mode = Fast (HLE)` in settings (or `--rsp-hle` / `--hle` in `n64emu-dev`) enables
+clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, and can be toggled live while a game runs.
+
+- **Task interception and transparent fallback:** when the processor clears `SP_STATUS` halt with no SP DMA in flight, `KeptRsp` reads the
+  64-byte `OSTask` header from `DMEM[0xFC0..0x1000]` and classifies the microcode by its `ucode_data` banner and code hash. Unrecognized
+  microcodes return `TaskOutcome::Fallback` and run bit-exactly on LLE `n64-rsp` / `n64-rsp-jit` without changing game behavior.
+- **Graphics HLE (`Fast3D`, `F3DEX`, `F3DEX2`):** executes display lists natively in Rust (matrix stacks, directional lighting, clip-plane
+  clipping, 1/4-pixel quantized RDP edge setup, perspective-correct `S/T/W` and `Z` plane gradients) and emits authentic 64-bit RDP commands
+  directly to `n64-rdp`, preserving full RDP accuracy and upscaling.
+- **Audio HLE (`AudioAbi1`):** executes classic `aspMain` ABI 1 command lists (VADPCM decode with 32-byte history prefix, pitch resampling,
+  exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) directly against RDRAM. Audio ABI 2 and custom audio
+  microcodes currently fall back to LLE.
+- **Timing tradeoff:** handled tasks complete natively and raise `SP_INTR` (and `DP_INTR` on `SyncFull`) on a fixed short delay rather than
+  after exact RSP cycle counts.
+
 ## How it was checked
 
 - **It was compared with ares's own RSP,** compiled by itself at the same commit, with nothing else of ares: one step at a

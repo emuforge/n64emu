@@ -163,7 +163,7 @@ Instructions:
 - **The CP0 bypass interlock** (4.6.9) needs an instruction that has raised an exception, and one right after it. The second one is always
   aborted, so there is nothing that could wait.
 - **Writes to the processor's interrupt register** from outside (14.5) are not there. The bus gives the pins instead.
-- **A recompiler.** One was built and taken out, as it was never faster ([below](#a-recompiler-that-was-tried)). The interpreter is the only way, and would stay the reference for a new one.
+- **Cycle-exact CPU recompiler.** An exact Cranelift recompiler was built and taken out, as it was never faster ([below](#a-recompiler-that-was-tried)). `Accurate` mode uses the interpreter; `Fast (HLE)` mode uses the optional `n64-vr4300-jit` dynarec ([below](#fast-hle-dynarec-n64-vr4300-jit)).
 
 ## How it is tested
 
@@ -223,3 +223,16 @@ commit `bae7f7d`. What it was, and what was learned:
 - **A new attempt starts from a written design,** with units that go on through jumps to registers, shared exits, a limit on the IR for each
   instruction, and a test on hot loops before it is joined. The interpreter, at 46 cycles for each instruction, is the cheaper place to
   start.
+
+## Fast HLE dynarec (`n64-vr4300-jit`)
+
+**Off by default** (`CPU mode = Accurate`). Selecting `CPU mode = Fast (HLE)` in settings (or `--cpu-hle` / `--hle` in `n64emu-dev`) enables
+`FastmemJit` on x86-64 Unix hosts and can be toggled live while a game runs. On other host architectures or OSes it falls back to the interpreter.
+
+- **Direct RDRAM and flat dispatch:** compiles MIPS III basic blocks directly to x86-64 machine code using a contiguous pointer to RDRAM
+  (eliminating per-load cache-tag checks), a demand-paged 16 MiB PC-to-code pointer table covering all 8 MiB of RDRAM at 4-byte granularity,
+  inline SSE2 single- and double-precision floating-point ops, and pinned host callee-saved registers (`$sp`, `$v0`, `$ra`, cycle counter, RDRAM base).
+- **Coherency and accuracy tradeoffs:** tracks modified 4 KiB RDRAM pages via bitmaps for self-modifying code and DMA invalidation, delegates
+  MMIO, ROM, TLB misses, partial loads/stores (`LWL`/`LWR`/`SWL`/`SWR`), and CP0/system instructions to `n64-vr4300`, and charges a fixed
+  2 cycles per guest instruction with coarse RCP synchronization. It trades away cycle-exact cache-tag and pipeline stall timing in exchange for
+  low host CPU overhead; games that depend on exact CPU timing can switch `CPU mode` back to `Accurate` at any time.

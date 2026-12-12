@@ -406,6 +406,11 @@ pub(crate) struct Memory<R> {
     pub(crate) picture_started: Option<bool>,
     /// Whether that picture is at the render scale.
     pub(crate) picture_scaled: bool,
+    /// Fast HLE mode: tracks DMA writes by 4 KiB page and skips per-word ninth-bit maintenance.
+    pub(crate) hle: bool,
+    /// Bitmask of 4 KiB RDRAM pages written via `Memory::write` (PI/SP/SI DMA) since last fastmem sync.
+    pub(crate) dma_dirty: [u64; 32],
+    pub(crate) dma_dirty_any: bool,
 }
 
 impl<R: Rdp> Memory<R> {
@@ -425,6 +430,9 @@ impl<R: Rdp> Memory<R> {
             counts: RdpCounts::default(),
             picture_started: None,
             picture_scaled: false,
+            hle: false,
+            dma_dirty: [0; 32],
+            dma_dirty_any: false,
         }
     }
 
@@ -720,6 +728,101 @@ impl<R: Rdp> Memory<R> {
         }
     }
 
+    /// Marks the 4 KiB RDRAM pages covered by `range` in `dma_dirty` for fast HLE code invalidation.
+    #[inline]
+    fn note_dma_dirty(&mut self, range: &Range<u32>) {
+        if range.start >= range.end {
+            return;
+        }
+        let first = (range.start >> 12) as usize;
+        let last = (((range.end - 1) >> 12) as usize).min(2047);
+        for page in first..=last {
+            self.dma_dirty[page >> 6] |= 1u64 << (page & 63);
+        }
+        self.dma_dirty_any = true;
+    }
+
+    /// Exposes a direct pointer to straight RDRAM for fast HLE mode, finishing any pending RDP work first.
+    pub(crate) fn fastmem_rdram(&mut self, bank: &Bank) -> Option<(*mut u8, u32)> {
+        if !bank.chips.straight() {
+            return None;
+        }
+        if !self.quiet || !self.started.is_empty() {
+            self.finish();
+        }
+        let bytes = self.rdp.write(0..self.size);
+        if bytes.len() == self.size as usize { Some((bytes.as_mut_ptr(), self.size)) } else { None }
+    }
+
+    /// Ensures the RDP has finished any pending RDRAM writes before fast HLE CPU accesses RDRAM.
+    /// In fast HLE mode, per-page `mark_written_fast` and `picture` synchronize the GPU on demand
+    /// instead of stalling on every CPU slice.
+    #[inline]
+    pub(crate) fn fastmem_prepare_rdp(&mut self) {}
+
+    /// Marks the 4 KiB RDRAM pages set in `dirty_pages` as CPU-written for RDP coherence without copying bytes.
+    pub(crate) fn mark_written_fast(&mut self, dirty_pages: &mut [u64; 32]) {
+        let mut cur_start: Option<u32> = None;
+        let mut cur_end: u32 = 0;
+        let size = self.size;
+        for (chunk_idx, word) in dirty_pages.iter_mut().enumerate() {
+            let mut bits = *word;
+            if bits == 0 {
+                if let Some(start) = cur_start.take() {
+                    let range = start..cur_end.min(size);
+                    if range.start < range.end {
+                        self.prepare(&range, true);
+                        let _ = self.rdp.write(range);
+                    }
+                }
+                continue;
+            }
+            *word = 0;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let page = (chunk_idx * 64 + bit) as u32;
+                let p_start = page << 12;
+                let p_end = p_start.saturating_add(4096);
+                match cur_start {
+                    Some(_) if p_start == cur_end => cur_end = p_end,
+                    Some(start) => {
+                        let range = start..cur_end.min(size);
+                        if range.start < range.end {
+                            self.prepare(&range, true);
+                            let _ = self.rdp.write(range);
+                        }
+                        cur_start = Some(p_start);
+                        cur_end = p_end;
+                    }
+                    None => {
+                        cur_start = Some(p_start);
+                        cur_end = p_end;
+                    }
+                }
+            }
+        }
+        if let Some(start) = cur_start {
+            let range = start..cur_end.min(size);
+            if range.start < range.end {
+                self.prepare(&range, true);
+                let _ = self.rdp.write(range);
+            }
+        }
+    }
+
+    /// Returns and clears the bitmask of 4 KiB pages written via `Memory::write` since the last check.
+    #[inline]
+    pub(crate) fn take_dma_dirty(&mut self) -> Option<[u64; 32]> {
+        if !self.dma_dirty_any {
+            return None;
+        }
+        self.dma_dirty_any = false;
+        let out = self.dma_dirty;
+        self.dma_dirty = [0; 32];
+        Some(out)
+    }
+
     /// Writes, and the ninth bits as [`crate::timing::NINTH_BITS`] says. Where no chip answers, it is lost.
     #[inline]
     pub(crate) fn write(&mut self, bank: &mut Bank, address: u32, data: &[u8]) {
@@ -728,12 +831,17 @@ impl<R: Rdp> Memory<R> {
         {
             self.prepare(&range, true);
             let first = range.start;
+            let end = range.end;
             self.counts.writes += 1;
-            self.counts.bytes += u64::from(range.end - range.start);
-            let bytes = self.rdp.write(range);
+            self.counts.bytes += u64::from(end - first);
+            let bytes = self.rdp.write(first..end);
             if bytes.len() == data.len() {
                 bytes.copy_from_slice(data);
-                self.write_ninth(first, data);
+                if self.hle {
+                    self.note_dma_dirty(&(first..end));
+                } else {
+                    self.write_ninth(first, data);
+                }
             }
             return;
         }

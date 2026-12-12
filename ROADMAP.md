@@ -18,7 +18,8 @@ Where n64emu is going. `docs/status.md` says where it is.
 6. **The lab and the first results.** The lab is there, and its list of games is empty.
 7. **Speed** on modest hardware: the core, measured on movies that stay in sync,
    and each mode in use, from the core to the screen. One command measures the
-   standard build against the standard in this repository. *Started:* waits are passed, and the RSP runs ahead of the processor.
+   standard build against the standard in this repository. *Started:* waits are passed, the RSP runs ahead of the processor, and optional live
+   `CPU mode` (`n64-vr4300-jit`) and `RSP mode` (`n64-rsp-hle`) HLE modes are available alongside `Accurate` mode.
 8. **More platforms.**
 
 It is complete when it keeps all of

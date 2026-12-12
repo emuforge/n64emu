@@ -24,8 +24,10 @@ guess. **What games do is in [the compatibility database](https://emuforge.org/e
 
 - **The processor's interpreter,** from NEC's manual: tested over every row of the manual's opcode tables, with its own programs, and with
   random programs cut into pieces in many ways, with the same result. Some of its guesses were measured on a console. What the manual does not say is a
-  [named guess](hw/cpu.md#what-is-a-guess), and the multiplication bug of early consoles is missing. **A recompiler for it was built, and
-  removed:** it was exact, and never faster than the interpreter ([the processor](hw/cpu.md#a-recompiler-that-was-tried)).
+  [named guess](hw/cpu.md#what-is-a-guess), and the multiplication bug of early consoles is missing. **An optional fast HLE dynarec (`n64-vr4300-jit`)**
+  is available on x86-64 Unix hosts via the live `CPU mode` setting (`Accurate` by default; `Fast (HLE)` trades cycle-exact cache-tag timing for
+  direct RDRAM access and coarse synchronization, [the processor](hw/cpu.md#fast-hle-dynarec-n64-vr4300-jit)). An earlier cycle-exact Cranelift
+  recompiler was removed because it was never faster than the interpreter ([the processor](hw/cpu.md#a-recompiler-that-was-tried)).
 - **Floating point arithmetic:** agrees with exact calculations. Nine rules that the manual leaves open were measured on a console, and
   n64emu gives the same. Two are still [guesses](hw/fpu.md#what-is-a-guess).
 - **The RSP,** a port: its interpreter agreed with ares wherever the two were compared. **Its recompiler (`n64-rsp-jit`, on Cranelift) is on
@@ -34,7 +36,11 @@ guess. **What games do is in [the compatibility database](https://emuforge.org/e
   (Super Mario 64 (USA), 900 frames, `n64emu-dev`, the computer's user cycles by `perf`, build `3bfbfb3`, with other work on the machine):
   in a second run, with its hot code compiled at the start, the RSP's own work in play took about 12.5 G cycles against the interpreter's
   21.9 G (sums of a profile's parts). The whole run took 41.7 G against 39.4 G, as compiling at the start took 2.25 s. So the run as a whole
-  was not faster yet then, and later builds were not timed.
+  was not faster yet then, and later builds were not timed. **An optional clean-room RSP HLE (`n64-rsp-hle`)** is available via the live `RSP mode`
+  setting (`Accurate` by default): it intercepts standard Audio ABI 1 and Fast3D/F3DEX/F3DEX2 graphics tasks, emits authentic 64-bit commands
+  to `n64-rdp`, and falls back transparently to LLE for unrecognized or Audio ABI 2 microcodes ([the RSP](hw/rsp.md#high-level-emulation-n64-rsp-hle)).
+  In 600 frames of Super Mario 64 (USA) in Peach's Castle at 4x render scale on an Arc A750 (`n64emu-dev`), wall time drops from 3.70 s
+  (`Accurate`) to 2.03 s (`CPU mode = Fast`), 1.65 s (`RSP mode = Fast`), and 0.74 s (both `Fast`, ~5.0x speedup).
 - **The RDP and the VI's filters,** a port, on Vulkan: the same bytes as the original in our own 63 lists of commands, but where the original
   has no defined result or its noise is not used, and the same on two drivers (an Intel Arc A750 and llvmpipe). 6,000 random and broken lists
   passed. Registers of the VI that change in the middle of a field are not ported ([the RDP](hw/rdp.md)).
@@ -52,8 +58,8 @@ and was tried on Linux and macOS (Apple M2 through MoltenVK, bundled in `n64emu.
 
 - **The controller:** the stick is the gamepad's left stick and W A S D. A key pushes it 80 of the 127 of each way, which is a guess. The C buttons
   are the right stick and I J K L, and the D-pad is the gamepad's and the arrows. All can be changed in Controls.
-- **The menu** has the GPU, the render scale, the Pak and Rumble, with forge's own settings. **The GPU** is Automatic (a discrete GPU, or else
-  an integrated one, or else the CPU), "CPU (slow)", or a device by its name. **Render scale** (1x, 2x, 4x) changes while a game runs.
+- **The menu** has the GPU, the render scale, `CPU mode`, `RSP mode`, the Pak and Rumble, with forge's own settings. **The GPU** is Automatic (a discrete GPU, or else
+  an integrated one, or else the CPU), "CPU (slow)", or a device by its name. **Render scale** (1x, 2x, 4x), **CPU mode** (`Accurate` / `Fast (HLE)`), and **RSP mode** (`Accurate` / `Fast (HLE)`) all change while a game runs.
 - **What is plugged in:** a Rumble Pak in each controller by default. **Pak** puts a Controller Pak in each instead, which turns Rumble off,
   and the other way round. Controllers are plugged in as forge has them: the first always, and the others while they have a gamepad.
 - **The region, the memory, the save chip and the security chip are found from the game,** and are not in the menu. The memory has the

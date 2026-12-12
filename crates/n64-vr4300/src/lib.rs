@@ -40,6 +40,7 @@ mod execute;
 mod instruction;
 mod memory;
 mod processor;
+pub mod recompile;
 mod space;
 mod state;
 #[cfg(test)]
@@ -152,5 +153,21 @@ pub trait Bus {
     /// A console that never answers with one leaves this out.
     fn failed(&mut self) -> bool {
         false
+    }
+
+    /// Direct contiguous RDRAM pointer and size in bytes for fast HLE mode, if straight plain RDRAM is active.
+    fn fastmem_rdram(&mut self) -> Option<(*mut u8, u32)> {
+        None
+    }
+
+    /// Ensures the RDP has finished any pending RDRAM writes before fast HLE CPU execution reads or writes RDRAM.
+    fn fastmem_prepare_rdp(&mut self) {}
+
+    /// Marks the 4 KiB RDRAM pages set in `dirty_pages` as written by the CPU (for RDP coherence) and clears `dirty_pages`.
+    fn fastmem_commit_dirty(&mut self, _dirty_pages: &mut [u64; 32]) {}
+
+    /// Returns and clears the bitmask of 4 KiB RDRAM pages written by DMA (PI/SP/SI) since the last call, if any.
+    fn fastmem_take_dma_dirty(&mut self) -> Option<[u64; 32]> {
+        None
     }
 }

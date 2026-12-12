@@ -51,12 +51,16 @@ fn the_stick_is_the_n64_s_at_its_edges_and_centre_and_a_key_pushes_it_to_80() {
 fn the_settings_are_mapped_to_core_options_and_omitted_ones_take_defaults() {
     let mut vals = vec![0i32; OWN_START_IDX + 1];
     vals[GPU] = 1;
+    vals[CPU_HLE_IDX] = 1;
+    vals[RSP_HLE_IDX] = 1;
     vals[MEMORY_IDX] = 1;
     vals[REGION_IDX] = 2;
     vals[SAVE_IDX] = 4;
     vals[CIC_IDX] = 3;
     vals[OWN_START_IDX] = 2;
     let opts = options(&vals);
+    assert_eq!(opts.settings[CORE_CPU_HLE], 1);
+    assert_eq!(opts.settings[CORE_RSP_HLE], 1);
     assert_eq!(opts.settings[CORE_MEMORY], 1);
     assert_eq!(opts.settings[CORE_REGION], 2);
     assert_eq!(opts.settings[CORE_SAVE], 4);

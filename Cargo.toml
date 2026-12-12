@@ -23,7 +23,9 @@ n64-pif = { path = "crates/n64-pif" }
 # The 6105's answer to a challenge, ported from X-Scale's algorithm (BSD-2-Clause).
 n64-cic-6105 = { path = "crates/n64-cic-6105" }
 n64-vr4300 = { path = "crates/n64-vr4300" }
+n64-vr4300-jit = { path = "crates/n64-vr4300-jit" }
 n64-rsp = { path = "crates/n64-rsp" }
+n64-rsp-hle = { path = "crates/n64-rsp-hle" }
 n64-rsp-jit = { path = "crates/n64-rsp-jit" }
 n64-rdp = { path = "crates/n64-rdp" }
 # The recompilers' framework, on Cranelift (Apache-2.0 WITH LLVM-exception).

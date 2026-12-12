@@ -1,0 +1,2957 @@
+//! **Fast HLE direct-RDRAM x86_64 dynarec (`FastmemJit`):** trades cycle-exact cache-tag simulation for a
+//! Pentium-era-overhead direct-RDRAM fast path, flat 16 MiB demand-paged PC->code pointer table, inline SSE2 FPU,
+//! 4 KiB dirty/SMC page bitmaps, and coarse RCP synchronization.
+
+#![cfg(all(target_arch = "x86_64", unix))]
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::time::Instant;
+
+use crate::Error;
+use n64_vr4300::recompile::{Instruction, KSEG0_BASE, Layout, MODE_FR, MODE_WIDE_ADDR, layout};
+use n64_vr4300::{Bus, Vr4300};
+
+use crate::plan::{is_likely_branch, is_unconditional, static_target};
+use crate::x64::{Asm, Cc, DualCodeHeap, Label, Reg, patch_rel32};
+
+/// Emulated VR4300 cycles charged per guest instruction in fast HLE mode (matches real hardware ~2 CPI average
+/// including cache misses, preventing audio/timer runaway and halving busy-wait iterations).
+const CYCLES_PER_INSN: i32 = 2;
+
+/// Maximum guest instructions per compiled fastmem basic block.
+const MAX_FAST_INSNS: usize = 32;
+
+/// Executable code heap reserved for fast HLE blocks (8 MiB hot THP + 24 MiB cold).
+const FAST_HEAP_BYTES: usize = 32 << 20;
+
+/// Flat PC->code table size: 2,097,152 entries * 8 bytes = 16 MiB virtual (covers full 8 MiB RDRAM at 4-byte granularity).
+const PC_TABLE_ENTRIES: usize = (8 << 20) / 4;
+const PC_TABLE_BYTES: usize = PC_TABLE_ENTRIES * std::mem::size_of::<*const u8>();
+
+// SysV callee-saved host registers pinned across ALL compiled blocks (survive C helper calls!):
+const CPU: Reg = Reg::Rbx; // *mut Vr4300
+const RDRAM: Reg = Reg::R15; // *mut u8 (direct contiguous RDRAM base)
+const NOW: Reg = Reg::R14; // live emulated cycle counter
+const GPR_SP: Reg = Reg::R12; // live Vr4300::general[29] ($sp)
+const GPR_V0: Reg = Reg::R13; // live Vr4300::general[2]  ($v0)
+const GPR_RA: Reg = Reg::Rbp; // live Vr4300::general[31] ($ra)
+
+// Live inter-block context registers (caller-saved; reloaded from [rsp + STK_CTX] after C calls!):
+const CTX: Reg = Reg::R10; // *mut FastCtx
+const LIMIT: Reg = Reg::R11; // live cycle limit
+
+const PINNED_GPRS: [(usize, Reg); 3] = [(29, GPR_SP), (2, GPR_V0), (31, GPR_RA)];
+
+#[inline(always)]
+const fn pinned_reg(r: usize) -> Option<Reg> {
+    match r {
+        29 => Some(GPR_SP),
+        2 => Some(GPR_V0),
+        31 => Some(GPR_RA),
+        _ => None,
+    }
+}
+
+// Stack slots relative to RSP inside compiled blocks (RSP % 16 == 0 everywhere!):
+// [rsp + 0] = return address back to entry trampoline
+const STK_CTX: i32 = 8; // *mut FastCtx
+const STK_TARGET_PC: i32 = 16; // branch target PC across delay slot
+
+// Exit reasons returned in `FastExit::kind`:
+const EXIT_LIMIT: u32 = 0; // reached `until` or bus stop
+const EXIT_MISS_PC: u32 = 1; // target PC not yet compiled (or outside RDRAM)
+const EXIT_INTERP: u32 = 2; // execute non-compiled instruction (COP0/TLB/ERET/etc.) via interpreter
+const EXIT_REENTER: u32 = 3; // exception/SMC/MMIO-sync occurred; re-dispatch at `exit.next_pc`
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PhysHasher(u64);
+
+impl Hasher for PhysHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type BuildPhysHasher = BuildHasherDefault<PhysHasher>;
+
+/// Diagnostic counters for [`FastmemJit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FastCounts {
+    /// Calls to [`FastmemJit::run`].
+    pub runs: u64,
+    /// Entries from Rust into native code.
+    pub entries: u64,
+    /// Basic blocks compiled.
+    pub blocks_compiled: u64,
+    /// 4 KiB code pages invalidated by DMA or `CACHE` ops.
+    pub page_invalidations: u64,
+    /// Guest VR4300 instructions executed inside compiled code.
+    pub compiled_instructions: u64,
+    /// Guest VR4300 instructions stepped via interpreter fallback.
+    pub interp_steps: u64,
+    /// In-JIT cycle-limit sync hits.
+    pub limit_hits: u64,
+    /// Slow memory helper calls (MMIO, ROM, TLB, partial loads/stores).
+    pub mem_slow_calls: u64,
+    /// Host nanoseconds spent compiling blocks.
+    pub compile_nanos: u64,
+    /// Bytes of hot machine code allocated.
+    pub code_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct FastExit {
+    kind: u32,
+    pad: u32,
+    next_pc: u64,
+}
+
+#[repr(C)]
+struct FastHelpers {
+    hle_limit: unsafe extern "C" fn(*mut c_void, *mut Vr4300, *mut c_void, u64) -> u32,
+    hle_mem_slow:
+        unsafe extern "C" fn(*mut c_void, *mut Vr4300, *mut c_void, u32, u64, u64, u64, u32) -> u32,
+    float_op: unsafe extern "C" fn(*mut Vr4300, u32),
+    mult_div: unsafe extern "C" fn(*mut Vr4300, u32),
+    smc_inval: unsafe extern "C" fn(*mut c_void, u32),
+    icache_inval: unsafe extern "C" fn(*mut c_void, u64),
+    limit_trampoline: *const u8,
+    mem_slow_trampoline: *const u8,
+    exit_trampoline: *const u8,
+}
+
+const HLP_LIMIT: i32 = 0;
+const HLP_MEM_SLOW: i32 = 8;
+const HLP_FLOAT_OP: i32 = 16;
+const HLP_MULT_DIV: i32 = 24;
+const HLP_SMC_INVAL: i32 = 32;
+const HLP_ICACHE_INVAL: i32 = 40;
+const HLP_LIMIT_TRAMP: i32 = 48;
+const HLP_MEM_TRAMP: i32 = 56;
+const HLP_EXIT_TRAMP: i32 = 64;
+
+/// Shared runtime context pointed to by `CTX` (`r10`) and `[rsp + STK_CTX]` during native execution.
+#[repr(C)]
+struct FastCtx {
+    limit: u64,
+    pc_table: *mut *const u8,
+    rdram_size: u64,
+    bus: *mut c_void,
+    helpers: *const FastHelpers,
+    exit: *mut FastExit,
+    until: u64,
+    expected_mode: u64,
+    jit_ptr: *mut c_void,
+    rdram_ptr: *mut u8,
+    dirty_pages: [u64; 32],
+    code_pages: [u64; 32],
+}
+
+const CTX_LIMIT: i32 = 0;
+const CTX_PC_TABLE: i32 = 8;
+const CTX_RDRAM_SIZE: i32 = 16;
+const CTX_BUS: i32 = 24;
+const CTX_HELPERS: i32 = 32;
+const CTX_EXIT: i32 = 40;
+const CTX_JIT_PTR: i32 = 64;
+const CTX_DIRTY: i32 = 80;
+const CTX_CODE: i32 = 80 + 256;
+
+const _: () = {
+    assert!(std::mem::offset_of!(FastCtx, limit) == CTX_LIMIT as usize);
+    assert!(std::mem::offset_of!(FastCtx, pc_table) == CTX_PC_TABLE as usize);
+    assert!(std::mem::offset_of!(FastCtx, rdram_size) == CTX_RDRAM_SIZE as usize);
+    assert!(std::mem::offset_of!(FastCtx, bus) == CTX_BUS as usize);
+    assert!(std::mem::offset_of!(FastCtx, helpers) == CTX_HELPERS as usize);
+    assert!(std::mem::offset_of!(FastCtx, exit) == CTX_EXIT as usize);
+    assert!(std::mem::offset_of!(FastCtx, jit_ptr) == CTX_JIT_PTR as usize);
+    assert!(std::mem::offset_of!(FastCtx, dirty_pages) == CTX_DIRTY as usize);
+    assert!(std::mem::offset_of!(FastCtx, code_pages) == CTX_CODE as usize);
+};
+
+type FastTrampolineFn = unsafe extern "C" fn(entry: *const u8, cpu: *mut Vr4300, ctx: *mut FastCtx);
+
+unsafe extern "C" fn helper_float_op(cpu: *mut Vr4300, word: u32) {
+    // SAFETY: valid pointer passed from `FastmemJit::run`.
+    unsafe { (*cpu).hle_float_op(word) }
+}
+
+unsafe extern "C" fn helper_mult_div(cpu: *mut Vr4300, word: u32) {
+    // SAFETY: valid pointer passed from `FastmemJit::run`.
+    unsafe { (*cpu).hle_mult_div(word) }
+}
+
+unsafe extern "C" fn helper_smc_inval(jit_ptr: *mut c_void, page: u32) {
+    // SAFETY: valid pointer to live `FastmemJit`.
+    let jit = unsafe { &mut *jit_ptr.cast::<FastmemJit>() };
+    jit.invalidate_page(page as usize);
+}
+
+unsafe extern "C" fn helper_icache_inval(jit_ptr: *mut c_void, addr: u64) {
+    // SAFETY: valid pointer to live `FastmemJit`.
+    let jit = unsafe { &mut *jit_ptr.cast::<FastmemJit>() };
+    let off = (addr.wrapping_sub(KSEG0_BASE)) & !0x2000_0000;
+    if off < u64::from(jit.rdram_size) {
+        jit.invalidate_page((off >> 12) as usize);
+    }
+}
+
+unsafe extern "C" fn helper_hle_limit<B: Bus>(
+    jit_ptr: *mut c_void,
+    cpu: *mut Vr4300,
+    bus_ptr: *mut c_void,
+    pc: u64,
+) -> u32 {
+    // SAFETY: valid pointers passed from `FastmemJit::run::<B>`.
+    let (jit, cpu, bus) =
+        unsafe { (&mut *jit_ptr.cast::<FastmemJit>(), &mut *cpu, &mut *bus_ptr.cast::<B>()) };
+    jit.counts.limit_hits += 1;
+    jit.commit_dirty(bus);
+    // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus` for this call.
+    let rdram_slice =
+        unsafe { std::slice::from_raw_parts(jit.ctx.rdram_ptr, jit.rdram_size as usize) };
+    let keep = cpu.hle_attend(bus, jit.ctx.until, pc, cpu.now(), rdram_slice);
+    jit.sync_dma_dirty(bus);
+    if !keep {
+        return 0;
+    }
+    bus.fastmem_prepare_rdp();
+    if !cpu.hle_can_enter() || u64::from(cpu.hle_mode()) != jit.ctx.expected_mode {
+        return 0;
+    }
+    jit.ctx.limit = cpu.limit();
+    1
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
+    jit_ptr: *mut c_void,
+    cpu: *mut Vr4300,
+    bus_ptr: *mut c_void,
+    word: u32,
+    addr: u64,
+    pc: u64,
+    target_pc: u64,
+    is_delay_slot: u32,
+) -> u32 {
+    // SAFETY: valid pointers passed from `FastmemJit::run::<B>`.
+    let (jit, cpu, bus) =
+        unsafe { (&mut *jit_ptr.cast::<FastmemJit>(), &mut *cpu, &mut *bus_ptr.cast::<B>()) };
+    jit.counts.mem_slow_calls += 1;
+    // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus` for this call.
+    let rdram_slice =
+        unsafe { std::slice::from_raw_parts_mut(jit.ctx.rdram_ptr, jit.rdram_size as usize) };
+    let status = cpu.hle_mem_slow(
+        bus,
+        word,
+        addr,
+        pc,
+        target_pc,
+        is_delay_slot != 0,
+        rdram_slice,
+        &mut jit.ctx.dirty_pages,
+    );
+    if status == 1 {
+        jit.sync_dma_dirty(bus);
+        // Refresh limit from bus & timer; if interrupts changed or limit <= now, force immediate re-sync.
+        let stop = bus.stop_at().min(jit.ctx.until);
+        if bus.interrupts() != 0 {
+            jit.ctx.limit = cpu.now();
+        } else {
+            jit.ctx.limit = stop.min(cpu.limit());
+        }
+    }
+    status
+}
+
+/// Demand-paged 16 MiB flat PC -> native code pointer table covering 8 MiB of RDRAM.
+struct PcTable {
+    ptr: *mut *const u8,
+}
+
+impl PcTable {
+    fn new() -> Option<Self> {
+        // SAFETY: anonymous RW mmap; zero-initialized lazily by kernel.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PC_TABLE_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        Some(Self { ptr: ptr.cast::<*const u8>() })
+    }
+
+    #[inline(always)]
+    fn get(&self, phys: u32) -> Option<*const u8> {
+        let idx = (phys >> 2) as usize;
+        if idx >= PC_TABLE_ENTRIES {
+            return None;
+        }
+        // SAFETY: bounds checked above.
+        let p = unsafe { *self.ptr.add(idx) };
+        if p.is_null() { None } else { Some(p) }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, phys: u32, code: *const u8) {
+        let idx = (phys >> 2) as usize;
+        if idx < PC_TABLE_ENTRIES {
+            // SAFETY: bounds checked above.
+            unsafe {
+                *self.ptr.add(idx) = code;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn clear_entry(&mut self, phys: u32) {
+        self.set(phys, std::ptr::null());
+    }
+}
+
+impl Drop for PcTable {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` came from `libc::mmap` with `PC_TABLE_BYTES`.
+        unsafe {
+            libc::munmap(self.ptr.cast::<libc::c_void>(), PC_TABLE_BYTES);
+        }
+    }
+}
+
+/// Metadata for one compiled block in a 4 KiB page so unchanged blocks survive DMA / `CACHE` sweeps.
+#[derive(Clone, Copy)]
+struct CompiledBlockMeta {
+    phys: u32,
+    len_words: u16,
+    hash: u64,
+}
+
+#[inline]
+fn hash_rdram_words(rdram: &[u8], phys: u32, len_words: usize) -> u64 {
+    let start = phys as usize;
+    let end = start + len_words * 4;
+    if end > rdram.len() {
+        return 0;
+    }
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for chunk in rdram[start..end].as_chunks::<4>().0 {
+        let w = u32::from_be_bytes(*chunk);
+        h = (h ^ u64::from(w)).wrapping_mul(0x100_0000_01B3);
+    }
+    h
+}
+
+/// Fast HLE direct-RDRAM native x86_64 dynarec.
+pub struct FastmemJit {
+    heap: DualCodeHeap,
+    pc_table: PcTable,
+    trampoline: FastTrampolineFn,
+    limit_trampoline: *const u8,
+    mem_slow_trampoline: *const u8,
+    exit_trampoline: *const u8,
+    asm: Asm,
+    ctx: Box<FastCtx>,
+    rdram_size: u32,
+    active_mode: u8,
+    dcache_flushed: bool,
+    /// Compiled blocks per 4 KiB RDRAM page (`0..2048`) for O(touched) content-verified invalidation.
+    page_pcs: Vec<Vec<CompiledBlockMeta>>,
+    /// Separate map for TLB-mapped KUSEG code (e.g. GoldenEye `0x7000_xxxx`) so virtual PCs never collide with KSEG0 `pc_table`.
+    kuseg_blocks: HashMap<(u64, u32), *const u8, BuildPhysHasher>,
+    /// Direct `jmp rel32` patch sites keyed by target physical address (KSEG0/KSEG1 only).
+    incoming_links: HashMap<u32, Vec<(*mut u8, *const u8)>, BuildPhysHasher>,
+    counts: FastCounts,
+}
+
+impl std::fmt::Debug for FastmemJit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastmemJit").field("counts", &self.counts()).finish_non_exhaustive()
+    }
+}
+
+impl FastmemJit {
+    /// Creates a new fast HLE direct-RDRAM dynarec.
+    ///
+    /// # Errors
+    /// Returns [`Error`] if executable code memory or the flat PC table cannot be mapped.
+    pub fn new() -> Result<Self, Error> {
+        let mut heap = DualCodeHeap::new(FAST_HEAP_BYTES).ok_or(Error::NoMemory)?;
+        let pc_table = PcTable::new().ok_or(Error::NoMemory)?;
+        let mut asm = Asm::new();
+        let l = layout();
+
+        let load_pinned = |a: &mut Asm, l: &Layout| {
+            for (gpr, reg) in PINNED_GPRS {
+                a.mov64_rm(reg, CPU, (l.general + 8 * gpr) as i32);
+            }
+        };
+        let flush_pinned = |a: &mut Asm, l: &Layout| {
+            for (gpr, reg) in PINNED_GPRS {
+                a.mov64_mr(CPU, (l.general + 8 * gpr) as i32, reg);
+            }
+        };
+
+        // 1. Entry trampoline: rdi = entry, rsi = cpu, rdx = ctx
+        asm.push(Reg::Rbx);
+        asm.push(Reg::Rbp);
+        asm.push(Reg::R12);
+        asm.push(Reg::R13);
+        asm.push(Reg::R14);
+        asm.push(Reg::R15);
+        // Entry rsp % 16 == 8; 6 pushes -> % 16 == 8; sub 32 -> % 16 == 8; `call rdi` pushes 8 -> % 16 == 0!
+        asm.sub64_ri(Reg::Rsp, 32);
+        asm.mov64_mr(Reg::Rsp, 0, Reg::Rdx); // -> [rsp + 8] = STK_CTX inside blocks!
+
+        asm.mov64_rr(CPU, Reg::Rsi);
+        asm.mov64_rr(CTX, Reg::Rdx);
+        asm.mov64_rm(RDRAM, CTX, std::mem::offset_of!(FastCtx, rdram_ptr) as i32);
+        asm.mov64_rm(NOW, CPU, l.now as i32);
+        asm.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+        load_pinned(&mut asm, &l);
+
+        asm.call_r(Reg::Rdi);
+
+        // Flush NOW and pinned GPRs on every exit back to Rust!
+        asm.mov64_mr(CPU, l.now as i32, NOW);
+        flush_pinned(&mut asm, &l);
+
+        asm.add64_ri(Reg::Rsp, 32);
+        asm.pop(Reg::R15);
+        asm.pop(Reg::R14);
+        asm.pop(Reg::R13);
+        asm.pop(Reg::R12);
+        asm.pop(Reg::Rbp);
+        asm.pop(Reg::Rbx);
+        asm.ret();
+
+        let ptr = heap.push_trampoline(asm.finish()).ok_or(Error::Full)?;
+        // SAFETY: `ptr` points to the valid SysV x86_64 trampoline emitted above.
+        let trampoline: FastTrampolineFn = unsafe { std::mem::transmute(ptr) };
+
+        // 2. Shared `exit_trampoline`: jumped to (`jmp`) for any exit!
+        //    Args: edi = exit_kind, rsi = next_pc.
+        asm.clear();
+        asm.mov64_rm(CTX, Reg::Rsp, STK_CTX);
+        asm.mov64_rm(Reg::Rdx, CTX, CTX_EXIT);
+        asm.mov32_mr(Reg::Rdx, 0, Reg::Rdi);
+        asm.mov64_mr(Reg::Rdx, 8, Reg::Rsi);
+        asm.ret();
+        let exit_trampoline = heap.push_trampoline(asm.finish()).ok_or(Error::Full)?;
+
+        // 3. Shared `limit_trampoline`: jumped to (`jmp`) when `NOW >= LIMIT`!
+        //    Args: rdi = pc.
+        asm.clear();
+        asm.mov64_mr(CPU, l.now as i32, NOW);
+        flush_pinned(&mut asm, &l);
+        // Save pc in rcx -> call helper_hle_limit(jit_ptr, cpu, bus, pc)
+        asm.mov64_rr(Reg::Rcx, Reg::Rdi);
+        asm.mov64_rm(CTX, Reg::Rsp, STK_CTX);
+        asm.mov64_rm(Reg::Rdi, CTX, CTX_JIT_PTR);
+        asm.mov64_rr(Reg::Rsi, CPU);
+        asm.mov64_rm(Reg::Rdx, CTX, CTX_BUS);
+        asm.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+        asm.call_rm64(Reg::Rax, HLP_LIMIT);
+
+        // Always reload pinned GPRs + NOW + CTX + LIMIT!
+        load_pinned(&mut asm, &l);
+        asm.mov64_rm(NOW, CPU, l.now as i32);
+        asm.mov64_rm(CTX, Reg::Rsp, STK_CTX);
+        asm.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+
+        let l_stop = asm.label();
+        asm.test32_ri(Reg::Rax, 1);
+        asm.jcc(Cc::E, l_stop);
+
+        // Resume straight into `pc_table[cpu.pipe.pc]`!
+        asm.mov64_rm(Reg::Rsi, CPU, l.pipe_pc as i32);
+        asm.mov32_rr(Reg::Rcx, Reg::Rsi);
+        asm.and32_ri(Reg::Rcx, 0xDFFF_FFFC_u32 as i32);
+        asm.xor32_ri(Reg::Rcx, 0x8000_0000_u32 as i32);
+        asm.cmp64_rm(Reg::Rcx, CTX, CTX_RDRAM_SIZE);
+        let l_miss = asm.label();
+        asm.jcc(Cc::AE, l_miss);
+        asm.mov64_rm(Reg::Rdx, CTX, CTX_PC_TABLE);
+        asm.mov64_rm_idx(Reg::Rax, Reg::Rdx, Reg::Rcx, 2, 0);
+        asm.test64_rr(Reg::Rax, Reg::Rax);
+        asm.jcc(Cc::E, l_miss);
+        asm.jmp_r(Reg::Rax);
+
+        asm.bind(l_miss);
+        asm.mov64_rm(Reg::Rdx, CTX, CTX_EXIT);
+        asm.mov32_mi(Reg::Rdx, 0, EXIT_MISS_PC);
+        asm.mov64_mr(Reg::Rdx, 8, Reg::Rsi);
+        asm.ret();
+
+        asm.bind(l_stop);
+        asm.mov64_rm(Reg::Rdx, CTX, CTX_EXIT);
+        asm.mov32_mi(Reg::Rdx, 0, EXIT_LIMIT);
+        asm.mov64_rm(Reg::Rsi, CPU, l.pipe_pc as i32);
+        asm.mov64_mr(Reg::Rdx, 8, Reg::Rsi);
+        asm.ret();
+        let limit_trampoline = heap.push_trampoline(asm.finish()).ok_or(Error::Full)?;
+
+        // 4. Shared `mem_slow_trampoline`: called via `call` from a block's cold mem-miss stub!
+        //    Args: ecx = word, r8 = addr, r9 = pc, eax = is_delay_slot (0 or 1).
+        //    Returns: eax = status (0=ok, 1=mmio_sync, 2=need_attend, 3=exception_exit).
+        //    Always reloads pinned GPRs, CTX, and LIMIT!
+        asm.clear();
+        // `call` pushed 8 bytes -> rsp % 16 == 8.
+        // We need 2 stack args for SysV 8-arg call (`target_pc`, `is_delay_slot`):
+        // Push 24 bytes (16 bytes for args + 8 bytes alignment) -> total shift = +32 -> rsp % 16 == 0!
+        // Caller's STK_CTX is at [rsp + STK_CTX + 32], STK_TARGET_PC is at [rsp + STK_TARGET_PC + 32].
+        asm.sub64_ri(Reg::Rsp, 24);
+        asm.mov64_mr(CPU, l.now as i32, NOW);
+        flush_pinned(&mut asm, &l);
+
+        // Set up 8 SysV args:
+        // rdi=jit_ptr, rsi=cpu, rdx=bus, ecx=word (already in ecx!), r8=addr (already!), r9=pc (already!)
+        // [rsp + 0] = target_pc, [rsp + 8] = is_delay_slot
+        asm.mov64_rm(Reg::Rdi, Reg::Rsp, STK_TARGET_PC + 32);
+        asm.mov64_mr(Reg::Rsp, 0, Reg::Rdi);
+        asm.mov64_mr(Reg::Rsp, 8, Reg::Rax);
+
+        asm.mov64_rm(CTX, Reg::Rsp, STK_CTX + 32);
+        asm.mov64_rm(Reg::Rdi, CTX, CTX_JIT_PTR);
+        asm.mov64_rr(Reg::Rsi, CPU);
+        asm.mov64_rm(Reg::Rdx, CTX, CTX_BUS);
+        asm.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+        asm.call_rm64(Reg::Rax, HLP_MEM_SLOW);
+
+        load_pinned(&mut asm, &l);
+        asm.mov64_rm(NOW, CPU, l.now as i32);
+        asm.mov64_rm(CTX, Reg::Rsp, STK_CTX + 32);
+        asm.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+        asm.add64_ri(Reg::Rsp, 24);
+        asm.ret();
+        let mem_slow_trampoline = heap.push_trampoline(asm.finish()).ok_or(Error::Full)?;
+
+        let ctx = Box::new(FastCtx {
+            limit: 0,
+            pc_table: pc_table.ptr,
+            rdram_size: 0,
+            bus: std::ptr::null_mut(),
+            helpers: std::ptr::null(),
+            exit: std::ptr::null_mut(),
+            until: u64::MAX,
+            expected_mode: 0,
+            jit_ptr: std::ptr::null_mut(),
+            rdram_ptr: std::ptr::null_mut(),
+            dirty_pages: [0; 32],
+            code_pages: [0; 32],
+        });
+
+        Ok(Self {
+            heap,
+            pc_table,
+            trampoline,
+            limit_trampoline,
+            mem_slow_trampoline,
+            exit_trampoline,
+            asm,
+            ctx,
+            rdram_size: 0,
+            active_mode: u8::MAX,
+            dcache_flushed: false,
+            page_pcs: vec![Vec::new(); 2048],
+            kuseg_blocks: HashMap::default(),
+            incoming_links: HashMap::default(),
+            counts: FastCounts::default(),
+        })
+    }
+
+    /// Clears all compiled code mappings (e.g. after loading a savestate or mode change).
+    pub fn forget(&mut self) {
+        self.clear_all_blocks();
+        self.ctx.rdram_ptr = std::ptr::null_mut();
+        self.rdram_size = 0;
+        self.dcache_flushed = false;
+        self.active_mode = u8::MAX;
+    }
+
+    fn clear_all_blocks(&mut self) {
+        self.kuseg_blocks.clear();
+        for page in 0..2048 {
+            let bit = 1u64 << (page & 63);
+            if self.ctx.code_pages[page >> 6] & bit == 0 {
+                continue;
+            }
+            self.ctx.code_pages[page >> 6] &= !bit;
+            for meta in self.page_pcs[page].drain(..) {
+                self.pc_table.clear_entry(meta.phys);
+                if let Some(links) = self.incoming_links.get(&meta.phys) {
+                    for &(site, miss) in links {
+                        // SAFETY: `site` and `miss` live in our `DualCodeHeap`.
+                        unsafe {
+                            patch_rel32(site, miss);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Snapshot of diagnostic counters.
+    #[must_use]
+    pub fn counts(&self) -> FastCounts {
+        FastCounts { code_bytes: self.heap.hot_used() as u64, ..self.counts }
+    }
+
+    /// Invalidates ONLY compiled blocks in 4 KiB RDRAM `page` whose words in RDRAM actually changed!
+    fn invalidate_page(&mut self, page: usize) {
+        if page >= 2048 || self.ctx.rdram_ptr.is_null() {
+            return;
+        }
+        let bit = 1u64 << (page & 63);
+        if self.ctx.code_pages[page >> 6] & bit == 0 {
+            return;
+        }
+        // SAFETY: `self.ctx.rdram_ptr` is valid for `self.rdram_size` bytes.
+        let rdram =
+            unsafe { std::slice::from_raw_parts(self.ctx.rdram_ptr, self.rdram_size as usize) };
+        let mut invalidated_any = false;
+        let pc_table = &mut self.pc_table;
+        let incoming = &self.incoming_links;
+        self.page_pcs[page].retain(|meta| {
+            let cur_hash = hash_rdram_words(rdram, meta.phys, usize::from(meta.len_words));
+            if cur_hash == meta.hash {
+                return true;
+            }
+            invalidated_any = true;
+            pc_table.clear_entry(meta.phys);
+            if let Some(links) = incoming.get(&meta.phys) {
+                for &(site, miss) in links {
+                    // SAFETY: `site` and `miss` live in our `DualCodeHeap`.
+                    unsafe {
+                        patch_rel32(site, miss);
+                    }
+                }
+            }
+            false
+        });
+        if invalidated_any {
+            self.counts.page_invalidations += 1;
+            let page_u32 = page as u32;
+            self.kuseg_blocks.retain(|&(_, phys), _| (phys >> 12) != page_u32);
+        }
+        if self.page_pcs[page].is_empty() {
+            self.ctx.code_pages[page >> 6] &= !bit;
+        }
+    }
+
+    #[inline]
+    fn commit_dirty<B: Bus>(&mut self, bus: &mut B) {
+        if self.ctx.dirty_pages.iter().any(|&w| w != 0) {
+            bus.fastmem_commit_dirty(&mut self.ctx.dirty_pages);
+        }
+    }
+
+    #[inline]
+    fn sync_dma_dirty<B: Bus>(&mut self, bus: &mut B) {
+        let Some(dirty) = bus.fastmem_take_dma_dirty() else {
+            return;
+        };
+        for (chunk_idx, bits_ref) in dirty.into_iter().enumerate() {
+            let mut bits = bits_ref & self.ctx.code_pages[chunk_idx];
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.invalidate_page(chunk_idx * 64 + b);
+            }
+        }
+    }
+
+    /// Runs `cpu` until `until` or `bus.stop_at()` using the fast HLE direct-RDRAM dynarec.
+    pub fn run<B: Bus>(&mut self, cpu: &mut Vr4300, bus: &mut B, until: u64) {
+        self.counts.runs += 1;
+
+        // Acquire direct RDRAM pointer once RDRAM chips are initialized (`straight && plain`).
+        if self.ctx.rdram_ptr.is_null() {
+            let Some((ptr, size)) = bus.fastmem_rdram() else {
+                // Still in early boot before RDRAM chips are configured: run exact interpreter.
+                cpu.run(bus, until);
+                return;
+            };
+            self.ctx.rdram_ptr = ptr;
+            self.ctx.rdram_size = u64::from(size);
+            self.rdram_size = size;
+            self.dcache_flushed = false;
+        }
+
+        if !self.dcache_flushed {
+            cpu.flush_and_clear_dcache(bus);
+            self.dcache_flushed = true;
+        }
+
+        self.sync_dma_dirty(bus);
+        bus.fastmem_prepare_rdp();
+
+        let helpers = FastHelpers {
+            hle_limit: helper_hle_limit::<B>,
+            hle_mem_slow: helper_hle_mem_slow::<B>,
+            float_op: helper_float_op,
+            mult_div: helper_mult_div,
+            smc_inval: helper_smc_inval,
+            icache_inval: helper_icache_inval,
+            limit_trampoline: self.limit_trampoline,
+            mem_slow_trampoline: self.mem_slow_trampoline,
+            exit_trampoline: self.exit_trampoline,
+        };
+
+        loop {
+            if !cpu.hle_can_enter() || cpu.hle_code_phys(cpu.pc(), self.rdram_size).is_none() {
+                self.commit_dirty(bus);
+                if !cpu.hle_step_interp(bus, until) {
+                    return;
+                }
+                self.dcache_flushed = false;
+                self.sync_dma_dirty(bus);
+                self.counts.interp_steps += 1;
+                continue;
+            }
+
+            if !self.dcache_flushed {
+                cpu.flush_and_clear_dcache(bus);
+                self.dcache_flushed = true;
+            }
+
+            // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus` for this call.
+            let rdram_slice =
+                unsafe { std::slice::from_raw_parts(self.ctx.rdram_ptr, self.rdram_size as usize) };
+            let pc = cpu.pc();
+            if cpu.now() >= cpu.limit() {
+                self.commit_dirty(bus);
+                if !cpu.hle_attend(bus, until, pc, cpu.now(), rdram_slice) {
+                    return;
+                }
+                self.sync_dma_dirty(bus);
+                bus.fastmem_prepare_rdp();
+                if !cpu.hle_can_enter() {
+                    continue;
+                }
+            }
+
+            let pc = cpu.pc();
+            let mode = cpu.hle_mode();
+            if self.active_mode != mode {
+                self.clear_all_blocks();
+                self.active_mode = mode;
+            }
+
+            let Some(phys) = cpu.hle_code_phys(pc, self.rdram_size) else {
+                continue;
+            };
+
+            let is_direct_pc = pc.wrapping_sub(KSEG0_BASE) < u64::from(self.rdram_size)
+                || pc.wrapping_sub(KSEG0_BASE + 0x2000_0000) < u64::from(self.rdram_size);
+            let existing = if is_direct_pc {
+                self.pc_table.get(phys)
+            } else {
+                self.kuseg_blocks.get(&(pc, phys)).copied()
+            };
+            let code = if let Some(c) = existing {
+                c
+            } else if let Some(c) = self.compile_block(pc, phys, mode, is_direct_pc) {
+                c
+            } else {
+                // Non-compiled instruction at `pc` (COP0, TLB, ERET, SYSCALL, CTC1, etc.): step 1 insn in interpreter.
+                self.commit_dirty(bus);
+                if !cpu.hle_step_interp(bus, until) {
+                    return;
+                }
+                self.dcache_flushed = false;
+                self.sync_dma_dirty(bus);
+                self.counts.interp_steps += 1;
+                continue;
+            };
+
+            let mut exit = FastExit::default();
+            self.ctx.limit = cpu.limit();
+            self.ctx.bus = (bus as *mut B).cast::<c_void>();
+            self.ctx.helpers = &helpers;
+            self.ctx.exit = &mut exit;
+            self.ctx.until = until;
+            self.ctx.expected_mode = u64::from(mode);
+            self.ctx.jit_ptr = (self as *mut Self).cast::<c_void>();
+
+            let before_insns = cpu.instructions();
+            self.counts.entries += 1;
+            let ctx_ptr: *mut FastCtx = &mut *self.ctx;
+            // SAFETY: `code` is valid x86_64 code in `self.heap`, and `cpu`/`ctx_ptr` live for the call.
+            unsafe {
+                (self.trampoline)(code, cpu as *mut Vr4300, ctx_ptr);
+            }
+            self.counts.compiled_instructions += cpu.instructions().saturating_sub(before_insns);
+
+            // Sync `pipe.pc` to `exit.next_pc` unless exception handler already set it.
+            match exit.kind {
+                EXIT_LIMIT => {
+                    self.commit_dirty(bus);
+                    return;
+                }
+                EXIT_MISS_PC => {
+                    // Target PC wasn't compiled yet; update cpu.pipe.pc so next loop iteration compiles it!
+                    // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus`.
+                    let rdram_slice = unsafe {
+                        std::slice::from_raw_parts(self.ctx.rdram_ptr, self.rdram_size as usize)
+                    };
+                    let _ = cpu.hle_attend(bus, until, exit.next_pc, cpu.now(), rdram_slice);
+                    self.sync_dma_dirty(bus);
+                    if cpu.now() >= bus.stop_at().min(until) {
+                        self.commit_dirty(bus);
+                        return;
+                    }
+                }
+                EXIT_INTERP => {
+                    // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus`.
+                    let rdram_slice = unsafe {
+                        std::slice::from_raw_parts(self.ctx.rdram_ptr, self.rdram_size as usize)
+                    };
+                    if !cpu.hle_attend(bus, until, exit.next_pc, cpu.now(), rdram_slice) {
+                        self.commit_dirty(bus);
+                        return;
+                    }
+                    self.commit_dirty(bus);
+                    if !cpu.hle_step_interp(bus, until) {
+                        return;
+                    }
+                    self.dcache_flushed = false;
+                    self.sync_dma_dirty(bus);
+                    self.counts.interp_steps += 1;
+                }
+                EXIT_REENTER => {
+                    self.sync_dma_dirty(bus);
+                    if exit.next_pc != 0 {
+                        // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus`.
+                        let rdram_slice = unsafe {
+                            std::slice::from_raw_parts(self.ctx.rdram_ptr, self.rdram_size as usize)
+                        };
+                        if !cpu.hle_attend(bus, until, exit.next_pc, cpu.now(), rdram_slice) {
+                            self.commit_dirty(bus);
+                            return;
+                        }
+                    }
+                }
+                _ => {
+                    self.commit_dirty(bus);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Plans and compiles one fastmem basic block starting at `(start_pc, start_phys, mode)`.
+    fn compile_block(
+        &mut self,
+        start_pc: u64,
+        start_phys: u32,
+        mode: u8,
+        is_direct_pc: bool,
+    ) -> Option<*const u8> {
+        // SAFETY: `self.ctx.rdram_ptr` is valid for `self.rdram_size` bytes.
+        let rdram =
+            unsafe { std::slice::from_raw_parts(self.ctx.rdram_ptr, self.rdram_size as usize) };
+        let read_be32 = |p: u32| -> Option<u32> {
+            let i = p as usize;
+            if i + 4 <= rdram.len() {
+                Some(u32::from_be_bytes([rdram[i], rdram[i + 1], rdram[i + 2], rdram[i + 3]]))
+            } else {
+                None
+            }
+        };
+
+        let start_page = start_phys >> 12;
+        let mut words = Vec::with_capacity(MAX_FAST_INSNS);
+        let mut ends_with_branch = false;
+
+        for k in 0..MAX_FAST_INSNS {
+            let p = start_phys.wrapping_add((k as u32) * 4);
+            if k > 0 && (p >> 12) != start_page {
+                break;
+            }
+            let word = read_be32(p)?;
+            let kind = classify_fast(word);
+            match kind {
+                FastOp::Interp => {
+                    if k == 0 {
+                        return None;
+                    }
+                    break;
+                }
+                FastOp::Branch => {
+                    // Need delay slot too!
+                    let dp = p.wrapping_add(4);
+                    let delay_word = read_be32(dp)?;
+                    if matches!(classify_fast(delay_word), FastOp::Interp | FastOp::Branch) {
+                        if k == 0 {
+                            return None;
+                        }
+                        break;
+                    }
+                    words.push(word);
+                    words.push(delay_word);
+                    ends_with_branch = true;
+                    break;
+                }
+                _ => {
+                    words.push(word);
+                }
+            }
+        }
+
+        if words.is_empty() {
+            return None;
+        }
+
+        let t0 = Instant::now();
+        self.asm.clear();
+        let mut compiler = FastCompiler {
+            a: &mut self.asm,
+            l: layout(),
+            start_pc,
+            wide_addr: mode & MODE_WIDE_ADDR != 0,
+            fr: mode & MODE_FR != 0,
+            rdram_size: self.rdram_size,
+            words: &words,
+            ends_with_branch,
+            cu1_checked: false,
+            rax_holds_gpr: None,
+            stubs: Vec::new(),
+        };
+        compiler.emit();
+        let (code, links) = match self.heap.commit(&mut self.asm) {
+            Some(pair) => pair,
+            None => {
+                // Code heap full: clear all blocks and re-commit into a fresh arena!
+                self.clear_all_blocks();
+                self.incoming_links.clear();
+                self.heap.reset_blocks();
+                self.heap.commit(&mut self.asm)?
+            }
+        };
+        self.counts.compile_nanos += t0.elapsed().as_nanos() as u64;
+        self.counts.blocks_compiled += 1;
+
+        // Register in flat PC table (KSEG0/KSEG1) or `kuseg_blocks` (TLB-mapped KUSEG) and mark code page(s)!
+        let block_hash = hash_rdram_words(rdram, start_phys, words.len());
+        let meta =
+            CompiledBlockMeta { phys: start_phys, len_words: words.len() as u16, hash: block_hash };
+        if is_direct_pc {
+            self.pc_table.set(start_phys, code);
+        } else {
+            self.kuseg_blocks.insert((start_pc, start_phys), code);
+        }
+        let last_phys = start_phys.wrapping_add(((words.len() - 1) as u32) * 4);
+        let p0 = (start_phys >> 12) as usize;
+        let p1 = (last_phys >> 12) as usize;
+        for pg in p0..=p1.min(2047) {
+            self.ctx.code_pages[pg >> 6] |= 1u64 << (pg & 63);
+            if let Some(existing) = self.page_pcs[pg].iter_mut().find(|m| m.phys == start_phys) {
+                *existing = meta;
+            } else {
+                self.page_pcs[pg].push(meta);
+            }
+        }
+
+        // Patch any existing incoming direct links targeting `start_phys` (KSEG0/KSEG1 only)!
+        if is_direct_pc && let Some(in_list) = self.incoming_links.get(&start_phys) {
+            for &(site, _) in in_list {
+                // SAFETY: `site` and `code` live in our `DualCodeHeap`.
+                unsafe {
+                    patch_rel32(site, code);
+                }
+            }
+        }
+
+        // Link outgoing direct jumps from this new block!
+        for link in links {
+            let target_phys = link.target_key as u32;
+            if let Some(target_code) = self.pc_table.get(target_phys) {
+                // SAFETY: `link.patch_site` and `target_code` live in our `DualCodeHeap`.
+                unsafe {
+                    patch_rel32(link.patch_site, target_code);
+                }
+            }
+            self.incoming_links
+                .entry(target_phys)
+                .or_default()
+                .push((link.patch_site, link.miss_target));
+        }
+
+        Some(code)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastOp {
+    Alu,
+    Load(u8, bool),
+    Store(u8),
+    FloatLoad(u8),
+    FloatStore(u8),
+    PartMem,
+    FloatOp,
+    MultDiv,
+    CacheOp,
+    Branch,
+    Interp,
+}
+
+#[inline]
+const fn is_cp1_word(word: u32) -> bool {
+    matches!(Instruction(word).opcode(), 0x11 | 0x31 | 0x35 | 0x39 | 0x3D)
+}
+
+#[inline]
+const fn classify_fast(word: u32) -> FastOp {
+    let i = Instruction(word);
+    match i.opcode() {
+        0x00 => match i.function() {
+            0x00
+            | 0x02
+            | 0x03
+            | 0x04
+            | 0x06
+            | 0x07
+            | 0x0F
+            | 0x10..=0x14
+            | 0x16
+            | 0x17
+            | 0x20..=0x27
+            | 0x2A..=0x2F
+            | 0x38
+            | 0x3A..=0x3C
+            | 0x3E
+            | 0x3F => FastOp::Alu,
+            0x08 | 0x09 => FastOp::Branch,
+            0x18..=0x1F => FastOp::MultDiv,
+            _ => FastOp::Interp,
+        },
+        0x01 => match i.rt() {
+            0x00..=0x03 | 0x10..=0x13 => FastOp::Branch,
+            _ => FastOp::Interp,
+        },
+        0x02..=0x07 | 0x14..=0x17 => FastOp::Branch,
+        0x08..=0x0F | 0x18 | 0x19 => FastOp::Alu,
+        0x11 => match i.rs() {
+            0 | 1 | 2 | 4 | 5 => FastOp::Alu,
+            8 => FastOp::Branch,
+            16 | 17 | 20 | 21 => FastOp::FloatOp,
+            _ => FastOp::Interp,
+        },
+        0x1A | 0x1B | 0x22 | 0x26 | 0x2A | 0x2C | 0x2D | 0x2E => FastOp::PartMem,
+        0x20 => FastOp::Load(1, true),
+        0x21 => FastOp::Load(2, true),
+        0x23 => FastOp::Load(4, true),
+        0x24 => FastOp::Load(1, false),
+        0x25 => FastOp::Load(2, false),
+        0x27 => FastOp::Load(4, false),
+        0x37 => FastOp::Load(8, false),
+        0x28 => FastOp::Store(1),
+        0x29 => FastOp::Store(2),
+        0x2B => FastOp::Store(4),
+        0x3F => FastOp::Store(8),
+        0x2F => FastOp::CacheOp,
+        0x31 => FastOp::FloatLoad(4),
+        0x35 => FastOp::FloatLoad(8),
+        0x39 => FastOp::FloatStore(4),
+        0x3D => FastOp::FloatStore(8),
+        _ => FastOp::Interp,
+    }
+}
+
+#[inline]
+const fn fp_half_offset(l: &Layout, reg: usize, fr: bool) -> i32 {
+    if fr || (reg & 1) == 0 {
+        (l.cop1_registers + 8 * reg) as i32
+    } else {
+        (l.cop1_registers + 8 * (reg & 30) + 4) as i32
+    }
+}
+
+#[inline]
+const fn fp_double_offset(l: &Layout, reg: usize, fr: bool) -> i32 {
+    let idx = if fr { reg } else { reg & 30 };
+    (l.cop1_registers + 8 * idx) as i32
+}
+
+#[allow(dead_code)]
+enum FastStub {
+    Limit {
+        label: Label,
+        pc: u64,
+    },
+    Exit {
+        label: Label,
+        kind: u32,
+        next_pc: u64,
+    },
+    ExitAt {
+        label: Label,
+        kind: u32,
+        k: usize,
+        next_pc: u64,
+    },
+    ExitDynamic {
+        label: Label,
+        kind: u32,
+    },
+    MemSlow {
+        label: Label,
+        resume: Label,
+        k: usize,
+        word: u32,
+        is_delay_slot: bool,
+        reload_gpr: Option<usize>,
+    },
+    SmcInval {
+        label: Label,
+        k: usize,
+        next_pc: u64,
+    },
+}
+
+struct FastCompiler<'a> {
+    a: &'a mut Asm,
+    l: Layout,
+    start_pc: u64,
+    wide_addr: bool,
+    fr: bool,
+    rdram_size: u32,
+    words: &'a [u32],
+    ends_with_branch: bool,
+    cu1_checked: bool,
+    rax_holds_gpr: Option<usize>,
+    stubs: Vec<FastStub>,
+}
+
+impl FastCompiler<'_> {
+    #[inline]
+    fn gpr_off(&self, r: usize) -> i32 {
+        (self.l.general + 8 * r) as i32
+    }
+
+    fn load_gpr(&mut self, dst: Reg, r: usize) {
+        if r == 0 {
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+            self.a.xor32_rr(dst, dst);
+        } else if let Some(preg) = pinned_reg(r) {
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+            self.a.mov64_rr(dst, preg);
+        } else if self.rax_holds_gpr == Some(r) {
+            if dst != Reg::Rax {
+                self.a.mov64_rr(dst, Reg::Rax);
+            }
+        } else {
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+            self.a.mov64_rm(dst, CPU, self.gpr_off(r));
+        }
+    }
+
+    fn load_gpr32(&mut self, dst: Reg, r: usize) {
+        if r == 0 {
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+            self.a.xor32_rr(dst, dst);
+        } else if let Some(preg) = pinned_reg(r) {
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+            self.a.mov32_rr(dst, preg);
+        } else if self.rax_holds_gpr == Some(r) {
+            self.a.mov32_rr(dst, Reg::Rax);
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+        } else {
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+            self.a.mov32_rm(dst, CPU, self.gpr_off(r));
+        }
+    }
+
+    fn load_gpr_sxd(&mut self, dst: Reg, r: usize) {
+        if r == 0 {
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+            self.a.xor32_rr(dst, dst);
+        } else if let Some(preg) = pinned_reg(r) {
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+            self.a.movsxd(dst, preg);
+        } else if self.rax_holds_gpr == Some(r) {
+            self.a.movsxd(dst, Reg::Rax);
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+        } else {
+            if dst == Reg::Rax {
+                self.rax_holds_gpr = None;
+            }
+            self.a.movsxd_rm(dst, CPU, self.gpr_off(r));
+        }
+    }
+
+    fn store_gpr(&mut self, r: usize, src: Reg) {
+        if r == 0 {
+            return;
+        }
+        if let Some(preg) = pinned_reg(r) {
+            self.a.mov64_rr(preg, src);
+        } else {
+            self.a.mov64_mr(CPU, self.gpr_off(r), src);
+            if src == Reg::Rax {
+                self.rax_holds_gpr = Some(r);
+            } else if self.rax_holds_gpr == Some(r) {
+                self.rax_holds_gpr = None;
+            }
+        }
+    }
+
+    fn add32_with_gpr(&mut self, dst: Reg, r: usize) {
+        if let Some(preg) = pinned_reg(r) {
+            self.a.add32_rr(dst, preg);
+        } else if self.rax_holds_gpr == Some(r) && dst != Reg::Rax {
+            self.a.add32_rr(dst, Reg::Rax);
+        } else {
+            self.a.add32_rm(dst, CPU, self.gpr_off(r));
+        }
+    }
+
+    fn sub32_with_gpr(&mut self, dst: Reg, r: usize) {
+        if let Some(preg) = pinned_reg(r) {
+            self.a.sub32_rr(dst, preg);
+        } else if self.rax_holds_gpr == Some(r) && dst != Reg::Rax {
+            self.a.sub32_rr(dst, Reg::Rax);
+        } else {
+            self.a.sub32_rm(dst, CPU, self.gpr_off(r));
+        }
+    }
+
+    fn add64_with_gpr(&mut self, dst: Reg, r: usize) {
+        if let Some(preg) = pinned_reg(r) {
+            self.a.add64_rr(dst, preg);
+        } else if self.rax_holds_gpr == Some(r) && dst != Reg::Rax {
+            self.a.add64_rr(dst, Reg::Rax);
+        } else {
+            self.a.add64_rm(dst, CPU, self.gpr_off(r));
+        }
+    }
+
+    fn sub64_with_gpr(&mut self, dst: Reg, r: usize) {
+        if let Some(preg) = pinned_reg(r) {
+            self.a.sub64_rr(dst, preg);
+        } else if self.rax_holds_gpr == Some(r) && dst != Reg::Rax {
+            self.a.sub64_rr(dst, Reg::Rax);
+        } else {
+            self.a.sub64_rm(dst, CPU, self.gpr_off(r));
+        }
+    }
+
+    fn and64_with_gpr(&mut self, dst: Reg, r: usize) {
+        if let Some(preg) = pinned_reg(r) {
+            self.a.and64_rr(dst, preg);
+        } else if self.rax_holds_gpr == Some(r) && dst != Reg::Rax {
+            self.a.and64_rr(dst, Reg::Rax);
+        } else {
+            self.a.and64_rm(dst, CPU, self.gpr_off(r));
+        }
+    }
+
+    fn or64_with_gpr(&mut self, dst: Reg, r: usize) {
+        if let Some(preg) = pinned_reg(r) {
+            self.a.or64_rr(dst, preg);
+        } else if self.rax_holds_gpr == Some(r) && dst != Reg::Rax {
+            self.a.or64_rr(dst, Reg::Rax);
+        } else {
+            self.a.or64_rm(dst, CPU, self.gpr_off(r));
+        }
+    }
+
+    fn xor64_with_gpr(&mut self, dst: Reg, r: usize) {
+        if let Some(preg) = pinned_reg(r) {
+            self.a.xor64_rr(dst, preg);
+        } else if self.rax_holds_gpr == Some(r) && dst != Reg::Rax {
+            self.a.xor64_rr(dst, Reg::Rax);
+        } else {
+            self.a.xor64_rm(dst, CPU, self.gpr_off(r));
+        }
+    }
+
+    fn emit(&mut self) {
+        let n = self.words.len();
+        let total_cycles = (n as i32) * CYCLES_PER_INSN;
+
+        // 1. Entry cycle-limit check: 9 bytes (`cmp r14, r11; jae l_limit`)!
+        let l_limit = self.a.label();
+        self.stubs.push(FastStub::Limit { label: l_limit, pc: self.start_pc });
+        self.a.cmp64_rr(NOW, LIMIT);
+        self.a.jcc(Cc::AE, l_limit);
+
+        // 2. Emit main body instructions!
+        let main_end = if self.ends_with_branch { n - 2 } else { n };
+        for k in 0..main_end {
+            self.emit_insn(k, false);
+        }
+
+        // 3. Emit block terminator + advance NOW & instructions ONCE!
+        if !self.ends_with_branch {
+            self.a.add64_ri(NOW, total_cycles);
+            self.a.add64_mi(CPU, self.l.instructions as i32, n as i32);
+            let fall_pc = self.start_pc.wrapping_add((n as u64) * 4);
+            let off = fall_pc.wrapping_sub(KSEG0_BASE) & !0x2000_0000;
+            let fall_phys = if off < u64::from(self.rdram_size) { off as u32 } else { u32::MAX };
+            self.emit_static_chain(fall_pc, fall_phys);
+        } else {
+            self.emit_branch_and_delay_slot(total_cycles, n as i32);
+        }
+
+        // 4. Emit cold stubs into the separate cold arena!
+        self.emit_stubs();
+    }
+
+    /// Emits a single 5-byte patchable `jmp rel32` to static KSEG0/KSEG1 RDRAM target.
+    fn emit_static_chain(&mut self, target_pc: u64, target_phys: u32) {
+        let l_miss = self.a.label();
+        self.stubs.push(FastStub::Exit { label: l_miss, kind: EXIT_MISS_PC, next_pc: target_pc });
+        if target_phys < self.rdram_size && (target_pc & 3) == 0 {
+            self.a.jmp_link(u64::from(target_phys), l_miss);
+        } else {
+            self.a.jmp(l_miss);
+        }
+    }
+
+    /// Emits 8-instruction flat PC-table lookup jump for dynamic `JR`/`JALR` (target in `Rdi`!).
+    fn emit_dynamic_chain(&mut self, target: Reg) {
+        let l_miss = self.a.label();
+        self.stubs.push(FastStub::ExitDynamic { label: l_miss, kind: EXIT_MISS_PC });
+        self.a.mov32_rr(Reg::Rcx, target);
+        self.a.and32_ri(Reg::Rcx, 0xDFFF_FFFC_u32 as i32);
+        self.a.xor32_ri(Reg::Rcx, 0x8000_0000_u32 as i32);
+        self.a.cmp32_ri(Reg::Rcx, self.rdram_size as i32);
+        self.a.jcc(Cc::AE, l_miss);
+        self.a.mov64_rm(Reg::Rdx, CTX, CTX_PC_TABLE);
+        self.a.mov64_rm_idx(Reg::Rax, Reg::Rdx, Reg::Rcx, 2, 0);
+        self.a.test64_rr(Reg::Rax, Reg::Rax);
+        self.a.jcc(Cc::E, l_miss);
+        self.a.jmp_r(Reg::Rax);
+    }
+
+    fn emit_cu1_guard(&mut self, k: usize) {
+        if self.cu1_checked {
+            return;
+        }
+        self.cu1_checked = true;
+        // Check `Status.CU1` (bit 29) once before first CP1 instruction in block; if clear, exit to interpreter
+        // so libultra's lazy FP thread-switch `CpU` exception fires at the exact PC!
+        let l_cpu_unusable = self.a.label();
+        let pc = self.start_pc.wrapping_add((k as u64) * 4);
+        self.stubs.push(FastStub::ExitAt {
+            label: l_cpu_unusable,
+            kind: EXIT_INTERP,
+            k,
+            next_pc: pc,
+        });
+        self.a.mov32_rm(Reg::Rcx, CPU, self.l.cop0_status as i32);
+        self.a.test32_ri(Reg::Rcx, 1 << 29);
+        self.a.jcc(Cc::E, l_cpu_unusable);
+    }
+
+    fn emit_insn(&mut self, k: usize, is_delay_slot: bool) {
+        let word = self.words[k];
+        if is_cp1_word(word) && !is_delay_slot {
+            self.emit_cu1_guard(k);
+        }
+        match classify_fast(word) {
+            FastOp::Alu => self.emit_alu(word),
+            FastOp::Load(bytes, signed) => {
+                self.emit_fast_mem(k, word, bytes, signed, false, false, is_delay_slot);
+            }
+            FastOp::Store(bytes) => {
+                self.emit_fast_mem(k, word, bytes, false, true, false, is_delay_slot);
+            }
+            FastOp::FloatLoad(bytes) => {
+                self.emit_fast_mem(k, word, bytes, false, false, true, is_delay_slot);
+            }
+            FastOp::FloatStore(bytes) => {
+                self.emit_fast_mem(k, word, bytes, false, true, true, is_delay_slot);
+            }
+            FastOp::PartMem => {
+                let i = Instruction(word);
+                self.calc_addr(Reg::R8, i.rs(), i.signed());
+                let l_slow = self.a.label();
+                let l_resume = self.a.label();
+                self.stubs.push(FastStub::MemSlow {
+                    label: l_slow,
+                    resume: l_resume,
+                    k,
+                    word,
+                    is_delay_slot,
+                    reload_gpr: None,
+                });
+                self.a.jmp(l_slow);
+                self.a.bind(l_resume);
+                self.rax_holds_gpr = None;
+            }
+            FastOp::FloatOp => self.emit_sse2_float(word),
+            FastOp::MultDiv => self.emit_mult_div(word),
+            FastOp::CacheOp => {
+                let i = Instruction(word);
+                // Only I-cache invalidation (rt & 3 == 0) matters; D-cache ops are 0-cost no-ops!
+                if (i.rt() & 3) == 0 {
+                    self.calc_addr(Reg::Rsi, i.rs(), i.signed());
+                    self.a.mov64_rm(Reg::Rdi, CTX, CTX_JIT_PTR);
+                    self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                    self.a.call_rm64(Reg::Rax, HLP_ICACHE_INVAL);
+                    self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
+                    self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+                    self.rax_holds_gpr = None;
+                }
+            }
+            FastOp::Branch | FastOp::Interp => unreachable!(),
+        }
+    }
+
+    fn calc_addr(&mut self, dst: Reg, base_reg: usize, offset: u64) {
+        let imm = offset as i32;
+        if base_reg == 0 {
+            let val = if self.wide_addr { offset } else { i64::from(imm) as u64 };
+            self.a.mov64_ri(dst, val);
+        } else if !self.wide_addr {
+            if let Some(preg) = pinned_reg(base_reg) {
+                if imm == 0 {
+                    self.a.movsxd(dst, preg);
+                } else {
+                    self.a.lea32(dst, preg, imm);
+                    self.a.movsxd(dst, dst);
+                }
+            } else if self.rax_holds_gpr == Some(base_reg) {
+                if imm == 0 {
+                    self.a.movsxd(dst, Reg::Rax);
+                } else {
+                    self.a.lea32(dst, Reg::Rax, imm);
+                    self.a.movsxd(dst, dst);
+                }
+            } else {
+                self.a.mov32_rm(dst, CPU, self.gpr_off(base_reg));
+                self.a.add32_ri(dst, imm);
+                self.a.movsxd(dst, dst);
+            }
+        } else {
+            self.load_gpr(dst, base_reg);
+            self.a.add64_ri(dst, imm);
+        }
+    }
+
+    /// Emits ~32-48 byte direct-RDRAM fastmem load/store (KSEG0 -> `[RDRAM + phys]` with `bswap` + dirty/SMC bitmaps!).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fast_mem(
+        &mut self,
+        k: usize,
+        word: u32,
+        bytes: u8,
+        signed: bool,
+        is_store: bool,
+        is_float: bool,
+        is_delay_slot: bool,
+    ) {
+        let i = Instruction(word);
+        let shift = bytes.trailing_zeros() as u8;
+        let reload_gpr = if !is_store && !is_float && i.rt() != 0 && pinned_reg(i.rt()).is_none() {
+            Some(i.rt())
+        } else {
+            None
+        };
+        let l_slow = self.a.label();
+        let l_resume = self.a.label();
+        self.stubs.push(FastStub::MemSlow {
+            label: l_slow,
+            resume: l_resume,
+            k,
+            word,
+            is_delay_slot,
+            reload_gpr,
+        });
+
+        // 1. Compute effective address in R8 (for cold slow path) and KSEG0 offset in Rcx!
+        if !self.wide_addr {
+            let imm = i.signed() as i32;
+            if i.rs() == 0 {
+                self.a.mov32_ri(Reg::R8, imm as u32);
+            } else if let Some(preg) = pinned_reg(i.rs()) {
+                if imm == 0 {
+                    self.a.mov32_rr(Reg::R8, preg);
+                } else {
+                    self.a.lea32(Reg::R8, preg, imm);
+                }
+            } else if self.rax_holds_gpr == Some(i.rs()) {
+                if imm == 0 {
+                    self.a.mov32_rr(Reg::R8, Reg::Rax);
+                } else {
+                    self.a.lea32(Reg::R8, Reg::Rax, imm);
+                }
+            } else {
+                self.a.mov32_rm(Reg::R8, CPU, self.gpr_off(i.rs()));
+                self.a.add32_ri(Reg::R8, imm);
+            }
+            // Fast check for KSEG0 RDRAM (0x8000_0000..0x8000_0000 + rdram_size) & alignment!
+            self.a.lea32(Reg::Rcx, Reg::R8, i32::MIN); // ecx = addr32 ^ 0x8000_0000
+            if shift == 0 {
+                self.a.cmp32_ri(Reg::Rcx, self.rdram_size as i32);
+                self.a.jcc(Cc::AE, l_slow);
+            } else {
+                self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
+                self.a.ror32_imm(Reg::Rdx, shift);
+                self.a.cmp32_ri(Reg::Rdx, (self.rdram_size >> shift) as i32);
+                self.a.jcc(Cc::AE, l_slow);
+            }
+        } else {
+            self.calc_addr(Reg::R8, i.rs(), i.signed());
+            self.a.mov64_rr(Reg::Rcx, Reg::R8);
+            self.a.sub64_ri(Reg::Rcx, i32::MIN);
+            if shift == 0 {
+                self.a.cmp64_ri(Reg::Rcx, self.rdram_size as i32);
+                self.a.jcc(Cc::AE, l_slow);
+            } else {
+                self.a.mov64_rr(Reg::Rdx, Reg::Rcx);
+                self.a.ror64_imm(Reg::Rdx, shift);
+                self.a.cmp64_ri(Reg::Rdx, (self.rdram_size >> shift) as i32);
+                self.a.jcc(Cc::AE, l_slow);
+            }
+        }
+
+        // 2. Direct host-memory access on `[RDRAM + rcx]` (big-endian RDRAM -> bswap)!
+        if is_store {
+            if is_float {
+                self.rax_holds_gpr = None;
+                if bytes == 4 {
+                    self.a.mov32_rm(Reg::Rax, CPU, fp_half_offset(&self.l, i.rt(), self.fr));
+                    self.a.bswap32(Reg::Rax);
+                    self.a.mov32_mr_idx(RDRAM, Reg::Rcx, 1, 0, Reg::Rax);
+                } else {
+                    self.a.mov64_rm(Reg::Rax, CPU, fp_double_offset(&self.l, i.rt(), self.fr));
+                    self.a.bswap64(Reg::Rax);
+                    self.a.mov64_mr_idx(RDRAM, Reg::Rcx, 1, 0, Reg::Rax);
+                }
+            } else if bytes == 1 {
+                if let Some(preg) = pinned_reg(i.rt()) {
+                    self.a.mov8_mr_idx(RDRAM, Reg::Rcx, 1, 0, preg);
+                } else {
+                    self.load_gpr(Reg::Rax, i.rt());
+                    self.a.mov8_mr_idx(RDRAM, Reg::Rcx, 1, 0, Reg::Rax);
+                }
+            } else {
+                self.load_gpr(Reg::Rax, i.rt());
+                self.rax_holds_gpr = None;
+                match bytes {
+                    2 => {
+                        self.a.bswap16(Reg::Rax);
+                        self.a.mov16_mr_idx(RDRAM, Reg::Rcx, 1, 0, Reg::Rax);
+                    }
+                    4 => {
+                        self.a.bswap32(Reg::Rax);
+                        self.a.mov32_mr_idx(RDRAM, Reg::Rcx, 1, 0, Reg::Rax);
+                    }
+                    8 => {
+                        self.a.bswap64(Reg::Rax);
+                        self.a.mov64_mr_idx(RDRAM, Reg::Rcx, 1, 0, Reg::Rax);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            // Mark 4 KiB page dirty for RDP coherence (N64 I-cache is non-coherent: only DMA & CACHE ops invalidate code!).
+            self.a.shr32_imm(Reg::Rcx, 12);
+            self.a.bts32_mr(CTX, CTX_DIRTY, Reg::Rcx);
+            self.a.bind(l_resume);
+            self.rax_holds_gpr = None;
+        } else {
+            // Load directly from `[RDRAM + rcx]`!
+            if is_float {
+                self.rax_holds_gpr = None;
+                if bytes == 4 {
+                    self.a.mov32_rm_idx(Reg::Rax, RDRAM, Reg::Rcx, 1, 0);
+                    self.a.bswap32(Reg::Rax);
+                    self.a.mov32_mr(CPU, fp_half_offset(&self.l, i.rt(), self.fr), Reg::Rax);
+                } else {
+                    self.a.mov64_rm_idx(Reg::Rax, RDRAM, Reg::Rcx, 1, 0);
+                    self.a.bswap64(Reg::Rax);
+                    self.a.mov64_mr(CPU, fp_double_offset(&self.l, i.rt(), self.fr), Reg::Rax);
+                }
+            } else if i.rt() != 0 {
+                let dst = pinned_reg(i.rt()).unwrap_or(Reg::Rax);
+                if dst == Reg::Rax {
+                    self.rax_holds_gpr = None;
+                }
+                match (bytes, signed) {
+                    (1, true) => self.a.movsx8_rm_idx(dst, RDRAM, Reg::Rcx, 1, 0),
+                    (1, false) => self.a.movzx8_rm_idx(dst, RDRAM, Reg::Rcx, 1, 0),
+                    (2, true) => {
+                        self.a.movzx16_rm_idx(dst, RDRAM, Reg::Rcx, 1, 0);
+                        self.a.bswap16(dst);
+                        self.a.shl32_imm(dst, 16);
+                        self.a.sar32_imm(dst, 16);
+                        self.a.movsxd(dst, dst);
+                    }
+                    (2, false) => {
+                        self.a.movzx16_rm_idx(dst, RDRAM, Reg::Rcx, 1, 0);
+                        self.a.bswap16(dst);
+                    }
+                    (4, true) => {
+                        self.a.mov32_rm_idx(dst, RDRAM, Reg::Rcx, 1, 0);
+                        self.a.bswap32(dst);
+                        self.a.movsxd(dst, dst);
+                    }
+                    (4, false) => {
+                        self.a.mov32_rm_idx(dst, RDRAM, Reg::Rcx, 1, 0);
+                        self.a.bswap32(dst);
+                    }
+                    (8, _) => {
+                        self.a.mov64_rm_idx(dst, RDRAM, Reg::Rcx, 1, 0);
+                        self.a.bswap64(dst);
+                    }
+                    _ => unreachable!(),
+                }
+                if dst == Reg::Rax {
+                    self.a.mov64_mr(CPU, self.gpr_off(i.rt()), Reg::Rax);
+                }
+            }
+            self.a.bind(l_resume);
+            self.rax_holds_gpr = reload_gpr;
+        }
+    }
+
+    /// Inline x86_64 SSE2 floating-point execution for all common CP1 single/double ops (zero C call!).
+    fn emit_sse2_float(&mut self, word: u32) {
+        let i = Instruction(word);
+        let fmt = i.rs();
+        let ft = i.rt();
+        let fs = i.rd();
+        let fd = i.sa() as usize;
+        let func = i.function();
+        let fs_off = fp_double_offset(&self.l, fs, self.fr);
+        let ft_off = fp_double_offset(&self.l, ft, self.fr);
+        let fd_off = fp_double_offset(&self.l, fd, self.fr);
+
+        // Single-precision (`fmt == 16`)
+        if fmt == 16 {
+            match func {
+                0x00 => {
+                    // ADD.S
+                    self.a.movss_xm(0, CPU, fs_off);
+                    self.a.addss_xm(0, CPU, ft_off);
+                    self.a.movss_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x01 => {
+                    // SUB.S
+                    self.a.movss_xm(0, CPU, fs_off);
+                    self.a.subss_xm(0, CPU, ft_off);
+                    self.a.movss_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x02 => {
+                    // MUL.S
+                    self.a.movss_xm(0, CPU, fs_off);
+                    self.a.mulss_xm(0, CPU, ft_off);
+                    self.a.movss_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x03 => {
+                    // DIV.S
+                    self.a.movss_xm(0, CPU, fs_off);
+                    self.a.divss_xm(0, CPU, ft_off);
+                    self.a.movss_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x04 => {
+                    // SQRT.S
+                    self.a.sqrtss_xm(0, CPU, fs_off);
+                    self.a.movss_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x05 => {
+                    // ABS.S
+                    self.rax_holds_gpr = None;
+                    self.a.mov32_rm(Reg::Rax, CPU, fs_off);
+                    self.a.and32_ri(Reg::Rax, 0x7FFF_FFFF);
+                    self.a.mov32_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x06 => {
+                    // MOV.S
+                    self.rax_holds_gpr = None;
+                    self.a.mov32_rm(Reg::Rax, CPU, fs_off);
+                    self.a.mov32_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x07 => {
+                    // NEG.S
+                    self.rax_holds_gpr = None;
+                    self.a.mov32_rm(Reg::Rax, CPU, fs_off);
+                    self.a.xor32_ri(Reg::Rax, 0x8000_0000_u32 as i32);
+                    self.a.mov32_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x0C => {
+                    // ROUND.W.S
+                    self.rax_holds_gpr = None;
+                    self.a.cvtss2si_r32m(Reg::Rax, CPU, fs_off);
+                    self.a.mov32_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x0D => {
+                    // TRUNC.W.S
+                    self.rax_holds_gpr = None;
+                    self.a.cvttss2si_r32m(Reg::Rax, CPU, fs_off);
+                    self.a.mov32_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x21 => {
+                    // CVT.D.S
+                    self.a.cvtss2sd_xm(0, CPU, fs_off);
+                    self.a.movsd_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x24 => {
+                    // CVT.W.S (default round-to-nearest matches SSE2 cvtss2si!)
+                    self.rax_holds_gpr = None;
+                    self.a.cvtss2si_r32m(Reg::Rax, CPU, fs_off);
+                    self.a.mov32_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x30..=0x3F => {
+                    // C.cond.S
+                    self.a.movss_xm(0, CPU, fs_off);
+                    self.a.ucomiss_xm(0, CPU, ft_off);
+                    self.emit_fp_cond_write(func & 7);
+                    return;
+                }
+                _ => {}
+            }
+        } else if fmt == 17 {
+            // Double-precision (`fmt == 17`)
+            match func {
+                0x00 => {
+                    self.a.movsd_xm(0, CPU, fs_off);
+                    self.a.addsd_xm(0, CPU, ft_off);
+                    self.a.movsd_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x01 => {
+                    self.a.movsd_xm(0, CPU, fs_off);
+                    self.a.subsd_xm(0, CPU, ft_off);
+                    self.a.movsd_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x02 => {
+                    self.a.movsd_xm(0, CPU, fs_off);
+                    self.a.mulsd_xm(0, CPU, ft_off);
+                    self.a.movsd_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x03 => {
+                    self.a.movsd_xm(0, CPU, fs_off);
+                    self.a.divsd_xm(0, CPU, ft_off);
+                    self.a.movsd_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x04 => {
+                    self.a.sqrtsd_xm(0, CPU, fs_off);
+                    self.a.movsd_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x05 => {
+                    // ABS.D
+                    self.rax_holds_gpr = None;
+                    self.a.mov64_rm(Reg::Rax, CPU, fs_off);
+                    self.a.mov64_ri(Reg::Rcx, 0x7FFF_FFFF_FFFF_FFFF);
+                    self.a.and64_rr(Reg::Rax, Reg::Rcx);
+                    self.a.mov64_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x06 => {
+                    // MOV.D
+                    self.rax_holds_gpr = None;
+                    self.a.mov64_rm(Reg::Rax, CPU, fs_off);
+                    self.a.mov64_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x07 => {
+                    // NEG.D
+                    self.rax_holds_gpr = None;
+                    self.a.mov64_rm(Reg::Rax, CPU, fs_off);
+                    self.a.mov64_ri(Reg::Rcx, 0x8000_0000_0000_0000);
+                    self.a.xor64_rr(Reg::Rax, Reg::Rcx);
+                    self.a.mov64_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x0C => {
+                    self.rax_holds_gpr = None;
+                    self.a.cvtsd2si_r32m(Reg::Rax, CPU, fs_off);
+                    self.a.mov32_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x0D => {
+                    self.rax_holds_gpr = None;
+                    self.a.cvttsd2si_r32m(Reg::Rax, CPU, fs_off);
+                    self.a.mov32_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x20 => {
+                    // CVT.S.D
+                    self.a.cvtsd2ss_xm(0, CPU, fs_off);
+                    self.a.movss_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x24 => {
+                    self.rax_holds_gpr = None;
+                    self.a.cvtsd2si_r32m(Reg::Rax, CPU, fs_off);
+                    self.a.mov32_mr(CPU, fd_off, Reg::Rax);
+                    return;
+                }
+                0x30..=0x3F => {
+                    self.a.movsd_xm(0, CPU, fs_off);
+                    self.a.ucomisd_xm(0, CPU, ft_off);
+                    self.emit_fp_cond_write(func & 7);
+                    return;
+                }
+                _ => {}
+            }
+        } else if fmt == 20 {
+            // Word fixed-point (`fmt == 20`): CVT.S.W / CVT.D.W
+            match func {
+                0x20 => {
+                    self.a.cvtsi2ss_xm32(0, CPU, fs_off);
+                    self.a.movss_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x21 => {
+                    self.a.cvtsi2sd_xm32(0, CPU, fs_off);
+                    self.a.movsd_mx(CPU, fd_off, 0);
+                    return;
+                }
+                _ => {}
+            }
+        } else if fmt == 21 {
+            // Long fixed-point (`fmt == 21`): CVT.S.L / CVT.D.L
+            match func {
+                0x20 => {
+                    self.a.cvtsi2ss_xm64(0, CPU, fs_off);
+                    self.a.movss_mx(CPU, fd_off, 0);
+                    return;
+                }
+                0x21 => {
+                    self.a.cvtsi2sd_xm64(0, CPU, fs_off);
+                    self.a.movsd_mx(CPU, fd_off, 0);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Fallback for rare CP1 ops (CEIL/FLOOR/CVT.L.*): call `helper_float_op`!
+        self.a.mov64_mr(CPU, self.l.now as i32, NOW);
+        self.a.mov64_rr(Reg::Rdi, CPU);
+        self.a.mov32_ri(Reg::Rsi, word);
+        self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+        self.a.call_rm64(Reg::Rax, HLP_FLOAT_OP);
+        self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
+        self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+        self.rax_holds_gpr = None;
+    }
+
+    /// Updates FCR31 bit 23 from x86 EFLAGS after `ucomiss` / `ucomisd` (`cond_bits = func & 7 = (lt<<2)|(eq<<1)|un`).
+    fn emit_fp_cond_write(&mut self, cond_bits: u32) {
+        self.rax_holds_gpr = None;
+        let fcr_off = self.l.cop1_control as i32;
+        if cond_bits == 0 {
+            self.a.and32_mi(CPU, fcr_off, !(1u32 << 23));
+            return;
+        }
+        let want_un = (cond_bits & 1) != 0;
+        let want_eq = (cond_bits & 2) != 0;
+        let want_lt = (cond_bits & 4) != 0;
+
+        // Compute condition result (0 or 1) in `eax`!
+        match (want_lt, want_eq, want_un) {
+            (false, true, false) => {
+                // C.EQ: ZF && !PF
+                self.a.setcc(Cc::E, Reg::Rax);
+                self.a.setcc(Cc::NP, Reg::Rcx);
+                self.a.and32_rr(Reg::Rax, Reg::Rcx);
+            }
+            (true, false, false) => {
+                // C.OLT / C.LT: CF && !PF
+                self.a.setcc(Cc::B, Reg::Rax);
+                self.a.setcc(Cc::NP, Reg::Rcx);
+                self.a.and32_rr(Reg::Rax, Reg::Rcx);
+            }
+            (true, true, false) => {
+                // C.OLE / C.LE: (CF || ZF) && !PF
+                self.a.setcc(Cc::BE, Reg::Rax);
+                self.a.setcc(Cc::NP, Reg::Rcx);
+                self.a.and32_rr(Reg::Rax, Reg::Rcx);
+            }
+            (false, false, true) => {
+                // C.UN: PF
+                self.a.setcc(Cc::P, Reg::Rax);
+            }
+            (false, true, true) => {
+                // C.UEQ: ZF || PF (ucomiss sets ZF=1 when PF=1 too!)
+                self.a.setcc(Cc::E, Reg::Rax);
+            }
+            (true, false, true) => {
+                // C.ULT: CF || PF (ucomiss sets CF=1 when PF=1 too!)
+                self.a.setcc(Cc::B, Reg::Rax);
+            }
+            (true, true, true) => {
+                // C.ULE: CF || ZF || PF
+                self.a.setcc(Cc::BE, Reg::Rax);
+            }
+            (false, false, false) => unreachable!(),
+        }
+        self.a.movzx64_r8(Reg::Rax, Reg::Rax);
+        self.a.shl32_imm(Reg::Rax, 23);
+        self.a.mov32_rm(Reg::Rcx, CPU, fcr_off);
+        self.a.and32_ri(Reg::Rcx, !(1u32 << 23) as i32);
+        self.a.or32_rr(Reg::Rcx, Reg::Rax);
+        self.a.mov32_mr(CPU, fcr_off, Reg::Rcx);
+    }
+
+    fn emit_mult_div(&mut self, word: u32) {
+        let i = Instruction(word);
+        match i.function() {
+            0x18 => {
+                // MULT (signed 32x32 -> 64)
+                self.load_gpr_sxd(Reg::Rdx, i.rt());
+                self.load_gpr_sxd(Reg::Rax, i.rs());
+                self.rax_holds_gpr = None;
+                self.a.imul64_r(Reg::Rdx);
+                self.a.movsxd(Reg::Rdx, Reg::Rax);
+                self.a.mov64_mr(CPU, self.l.lo as i32, Reg::Rdx);
+                self.a.sar64_imm(Reg::Rax, 32);
+                self.a.mov64_mr(CPU, self.l.hi as i32, Reg::Rax);
+            }
+            0x19 => {
+                // MULTU (unsigned 32x32 -> 64)
+                self.load_gpr32(Reg::Rdx, i.rt());
+                self.load_gpr32(Reg::Rax, i.rs());
+                self.rax_holds_gpr = None;
+                self.a.mul64_r(Reg::Rdx);
+                self.a.movsxd(Reg::Rdx, Reg::Rax);
+                self.a.mov64_mr(CPU, self.l.lo as i32, Reg::Rdx);
+                self.a.shr64_imm(Reg::Rax, 32);
+                self.a.movsxd(Reg::Rax, Reg::Rax);
+                self.a.mov64_mr(CPU, self.l.hi as i32, Reg::Rax);
+            }
+            _ => {
+                // DIV / DIVU / DMULT / DMULTU / DDIV / DDIVU -> exact helper!
+                if let Some(preg) = pinned_reg(i.rs()) {
+                    self.a.mov64_mr(CPU, self.gpr_off(i.rs()), preg);
+                }
+                if i.rt() != i.rs()
+                    && let Some(preg) = pinned_reg(i.rt())
+                {
+                    self.a.mov64_mr(CPU, self.gpr_off(i.rt()), preg);
+                }
+                self.a.mov64_mr(CPU, self.l.now as i32, NOW);
+                self.a.mov64_rr(Reg::Rdi, CPU);
+                self.a.mov32_ri(Reg::Rsi, word);
+                self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
+                self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                self.a.call_rm64(Reg::Rax, HLP_MULT_DIV);
+                self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
+                self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+                self.rax_holds_gpr = None;
+            }
+        }
+    }
+
+    fn emit_alu(&mut self, word: u32) {
+        let i = Instruction(word);
+        match i.opcode() {
+            0x00 => match i.function() {
+                0x00 => {
+                    if i.rd() != 0 {
+                        if let Some(preg) = pinned_reg(i.rd()) {
+                            self.load_gpr(preg, i.rt());
+                            self.a.shl32_imm(preg, i.sa() as u8);
+                            self.a.movsxd(preg, preg);
+                        } else {
+                            self.load_gpr(Reg::Rax, i.rt());
+                            self.rax_holds_gpr = None;
+                            self.a.shl32_imm(Reg::Rax, i.sa() as u8);
+                            self.a.movsxd(Reg::Rax, Reg::Rax);
+                            self.store_gpr(i.rd(), Reg::Rax);
+                        }
+                    }
+                }
+                0x02 => {
+                    if i.rd() != 0 {
+                        if let Some(preg) = pinned_reg(i.rd()) {
+                            self.load_gpr(preg, i.rt());
+                            self.a.shr32_imm(preg, i.sa() as u8);
+                            self.a.movsxd(preg, preg);
+                        } else {
+                            self.load_gpr(Reg::Rax, i.rt());
+                            self.rax_holds_gpr = None;
+                            self.a.shr32_imm(Reg::Rax, i.sa() as u8);
+                            self.a.movsxd(Reg::Rax, Reg::Rax);
+                            self.store_gpr(i.rd(), Reg::Rax);
+                        }
+                    }
+                }
+                0x03 => {
+                    if i.rd() != 0 {
+                        if let Some(preg) = pinned_reg(i.rd()) {
+                            self.load_gpr(preg, i.rt());
+                            self.a.sar32_imm(preg, i.sa() as u8);
+                            self.a.movsxd(preg, preg);
+                        } else {
+                            self.load_gpr(Reg::Rax, i.rt());
+                            self.rax_holds_gpr = None;
+                            self.a.sar32_imm(Reg::Rax, i.sa() as u8);
+                            self.a.movsxd(Reg::Rax, Reg::Rax);
+                            self.store_gpr(i.rd(), Reg::Rax);
+                        }
+                    }
+                }
+                0x04 => {
+                    if i.rd() != 0 {
+                        self.load_gpr(Reg::Rcx, i.rs());
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.rax_holds_gpr = None;
+                        self.a.shl32_cl(Reg::Rax);
+                        self.a.movsxd(Reg::Rax, Reg::Rax);
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x06 => {
+                    if i.rd() != 0 {
+                        self.load_gpr(Reg::Rcx, i.rs());
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.rax_holds_gpr = None;
+                        self.a.shr32_cl(Reg::Rax);
+                        self.a.movsxd(Reg::Rax, Reg::Rax);
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x07 => {
+                    if i.rd() != 0 {
+                        self.load_gpr(Reg::Rcx, i.rs());
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.rax_holds_gpr = None;
+                        self.a.sar32_cl(Reg::Rax);
+                        self.a.movsxd(Reg::Rax, Reg::Rax);
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x0F => {} // SYNC
+                0x10 => {
+                    if i.rd() != 0 {
+                        if let Some(preg) = pinned_reg(i.rd()) {
+                            self.a.mov64_rm(preg, CPU, self.l.hi as i32);
+                        } else {
+                            self.rax_holds_gpr = None;
+                            self.a.mov64_rm(Reg::Rax, CPU, self.l.hi as i32);
+                            self.store_gpr(i.rd(), Reg::Rax);
+                        }
+                    }
+                }
+                0x11 => {
+                    if let Some(preg) = pinned_reg(i.rs()) {
+                        self.a.mov64_mr(CPU, self.l.hi as i32, preg);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rs());
+                        self.a.mov64_mr(CPU, self.l.hi as i32, Reg::Rax);
+                    }
+                }
+                0x12 => {
+                    if i.rd() != 0 {
+                        if let Some(preg) = pinned_reg(i.rd()) {
+                            self.a.mov64_rm(preg, CPU, self.l.lo as i32);
+                        } else {
+                            self.rax_holds_gpr = None;
+                            self.a.mov64_rm(Reg::Rax, CPU, self.l.lo as i32);
+                            self.store_gpr(i.rd(), Reg::Rax);
+                        }
+                    }
+                }
+                0x13 => {
+                    if let Some(preg) = pinned_reg(i.rs()) {
+                        self.a.mov64_mr(CPU, self.l.lo as i32, preg);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rs());
+                        self.a.mov64_mr(CPU, self.l.lo as i32, Reg::Rax);
+                    }
+                }
+                0x14 => {
+                    if i.rd() != 0 {
+                        self.load_gpr(Reg::Rcx, i.rs());
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.rax_holds_gpr = None;
+                        self.a.shl64_cl(Reg::Rax);
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x16 => {
+                    if i.rd() != 0 {
+                        self.load_gpr(Reg::Rcx, i.rs());
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.rax_holds_gpr = None;
+                        self.a.shr64_cl(Reg::Rax);
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x17 => {
+                    if i.rd() != 0 {
+                        self.load_gpr(Reg::Rcx, i.rs());
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.rax_holds_gpr = None;
+                        self.a.sar64_cl(Reg::Rax);
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x20 | 0x21 => {
+                    // ADD / ADDU
+                    if i.rd() != 0 {
+                        if i.rt() == 0 {
+                            if let Some(preg) = pinned_reg(i.rd()) {
+                                self.load_gpr_sxd(preg, i.rs());
+                            } else {
+                                self.load_gpr_sxd(Reg::Rax, i.rs());
+                                self.rax_holds_gpr = None;
+                                self.store_gpr(i.rd(), Reg::Rax);
+                            }
+                        } else if i.rs() == 0 {
+                            if let Some(preg) = pinned_reg(i.rd()) {
+                                self.load_gpr_sxd(preg, i.rt());
+                            } else {
+                                self.load_gpr_sxd(Reg::Rax, i.rt());
+                                self.rax_holds_gpr = None;
+                                self.store_gpr(i.rd(), Reg::Rax);
+                            }
+                        } else if let Some(preg) = pinned_reg(i.rd())
+                            && (i.rd() == i.rs() || i.rd() == i.rt())
+                        {
+                            let other = if i.rd() == i.rs() { i.rt() } else { i.rs() };
+                            self.add32_with_gpr(preg, other);
+                            self.a.movsxd(preg, preg);
+                        } else {
+                            let (a, b) = if self.rax_holds_gpr == Some(i.rt()) {
+                                (i.rt(), i.rs())
+                            } else {
+                                (i.rs(), i.rt())
+                            };
+                            self.load_gpr(Reg::Rax, a);
+                            self.rax_holds_gpr = None;
+                            self.add32_with_gpr(Reg::Rax, b);
+                            self.a.movsxd(Reg::Rax, Reg::Rax);
+                            self.store_gpr(i.rd(), Reg::Rax);
+                        }
+                    }
+                }
+                0x22 | 0x23 => {
+                    // SUB / SUBU
+                    if i.rd() != 0 {
+                        if let Some(preg) = pinned_reg(i.rd())
+                            && i.rd() == i.rs()
+                            && i.rt() != 0
+                        {
+                            self.sub32_with_gpr(preg, i.rt());
+                            self.a.movsxd(preg, preg);
+                        } else {
+                            self.load_gpr(Reg::Rax, i.rs());
+                            self.rax_holds_gpr = None;
+                            if i.rt() != 0 {
+                                self.sub32_with_gpr(Reg::Rax, i.rt());
+                            }
+                            self.a.movsxd(Reg::Rax, Reg::Rax);
+                            self.store_gpr(i.rd(), Reg::Rax);
+                        }
+                    }
+                }
+                0x24 => {
+                    if i.rd() != 0 {
+                        if i.rs() == 0 || i.rt() == 0 {
+                            if let Some(preg) = pinned_reg(i.rd()) {
+                                self.a.xor32_rr(preg, preg);
+                            } else {
+                                self.rax_holds_gpr = None;
+                                self.a.xor32_rr(Reg::Rax, Reg::Rax);
+                                self.store_gpr(i.rd(), Reg::Rax);
+                            }
+                        } else {
+                            let (a, b) = if self.rax_holds_gpr == Some(i.rt()) {
+                                (i.rt(), i.rs())
+                            } else {
+                                (i.rs(), i.rt())
+                            };
+                            self.load_gpr(Reg::Rax, a);
+                            self.rax_holds_gpr = None;
+                            self.and64_with_gpr(Reg::Rax, b);
+                            self.store_gpr(i.rd(), Reg::Rax);
+                        }
+                    }
+                }
+                0x25 => {
+                    if i.rd() != 0 {
+                        if i.rs() == 0 {
+                            if let Some(preg) = pinned_reg(i.rd()) {
+                                self.load_gpr(preg, i.rt());
+                            } else {
+                                self.load_gpr(Reg::Rax, i.rt());
+                                self.store_gpr(i.rd(), Reg::Rax);
+                            }
+                        } else if i.rt() == 0 {
+                            if let Some(preg) = pinned_reg(i.rd()) {
+                                self.load_gpr(preg, i.rs());
+                            } else {
+                                self.load_gpr(Reg::Rax, i.rs());
+                                self.store_gpr(i.rd(), Reg::Rax);
+                            }
+                        } else {
+                            let (a, b) = if self.rax_holds_gpr == Some(i.rt()) {
+                                (i.rt(), i.rs())
+                            } else {
+                                (i.rs(), i.rt())
+                            };
+                            self.load_gpr(Reg::Rax, a);
+                            self.rax_holds_gpr = None;
+                            self.or64_with_gpr(Reg::Rax, b);
+                            self.store_gpr(i.rd(), Reg::Rax);
+                        }
+                    }
+                }
+                0x26 => {
+                    if i.rd() != 0 {
+                        let (a, b) = if self.rax_holds_gpr == Some(i.rt()) && i.rs() != 0 {
+                            (i.rt(), i.rs())
+                        } else {
+                            (i.rs(), i.rt())
+                        };
+                        self.load_gpr(Reg::Rax, a);
+                        self.rax_holds_gpr = None;
+                        if b != 0 {
+                            self.xor64_with_gpr(Reg::Rax, b);
+                        }
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x27 => {
+                    if i.rd() != 0 {
+                        let (a, b) = if self.rax_holds_gpr == Some(i.rt()) && i.rs() != 0 {
+                            (i.rt(), i.rs())
+                        } else {
+                            (i.rs(), i.rt())
+                        };
+                        self.load_gpr(Reg::Rax, a);
+                        self.rax_holds_gpr = None;
+                        if b != 0 {
+                            self.or64_with_gpr(Reg::Rax, b);
+                        }
+                        self.a.not64(Reg::Rax);
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x2A | 0x2B => {
+                    if i.rd() != 0 {
+                        let cc = if i.function() == 0x2A { Cc::L } else { Cc::B };
+                        if i.rt() == 0 {
+                            self.load_gpr(Reg::Rax, i.rs());
+                            self.a.cmp64_ri(Reg::Rax, 0);
+                        } else if let Some(pt) = pinned_reg(i.rt()) {
+                            self.load_gpr(Reg::Rax, i.rs());
+                            self.a.cmp64_rr(Reg::Rax, pt);
+                        } else {
+                            self.load_gpr(Reg::Rcx, i.rt());
+                            self.load_gpr(Reg::Rax, i.rs());
+                            self.a.cmp64_rr(Reg::Rax, Reg::Rcx);
+                        }
+                        if let Some(pd) = pinned_reg(i.rd()) {
+                            self.a.setcc(cc, pd);
+                            self.a.movzx64_r8(pd, pd);
+                        } else {
+                            self.rax_holds_gpr = None;
+                            self.a.setcc(cc, Reg::Rax);
+                            self.a.movzx64_r8(Reg::Rax, Reg::Rax);
+                            self.store_gpr(i.rd(), Reg::Rax);
+                        }
+                    }
+                }
+                0x2C | 0x2D => {
+                    if i.rd() != 0 {
+                        let (a, b) = if self.rax_holds_gpr == Some(i.rt()) && i.rs() != 0 {
+                            (i.rt(), i.rs())
+                        } else {
+                            (i.rs(), i.rt())
+                        };
+                        self.load_gpr(Reg::Rax, a);
+                        self.rax_holds_gpr = None;
+                        if b != 0 {
+                            self.add64_with_gpr(Reg::Rax, b);
+                        }
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x2E | 0x2F => {
+                    if i.rd() != 0 {
+                        self.load_gpr(Reg::Rax, i.rs());
+                        self.rax_holds_gpr = None;
+                        if i.rt() != 0 {
+                            self.sub64_with_gpr(Reg::Rax, i.rt());
+                        }
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x38 | 0x3C => {
+                    if i.rd() != 0 {
+                        let sh = i.sa() as u8 + if i.function() == 0x3C { 32 } else { 0 };
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.rax_holds_gpr = None;
+                        self.a.shl64_imm(Reg::Rax, sh);
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x3A | 0x3E => {
+                    if i.rd() != 0 {
+                        let sh = i.sa() as u8 + if i.function() == 0x3E { 32 } else { 0 };
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.rax_holds_gpr = None;
+                        self.a.shr64_imm(Reg::Rax, sh);
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                0x3B | 0x3F => {
+                    if i.rd() != 0 {
+                        let sh = i.sa() as u8 + if i.function() == 0x3F { 32 } else { 0 };
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.rax_holds_gpr = None;
+                        self.a.sar64_imm(Reg::Rax, sh);
+                        self.store_gpr(i.rd(), Reg::Rax);
+                    }
+                }
+                _ => unreachable!(),
+            },
+            0x08 | 0x09 => {
+                // ADDI / ADDIU
+                if i.rt() != 0 {
+                    let imm = i.signed() as i32;
+                    if let Some(preg) = pinned_reg(i.rt()) {
+                        if i.rs() == 0 {
+                            self.a.mov64_ri(preg, i.signed());
+                        } else if i.rs() == i.rt() {
+                            self.a.add32_ri(preg, imm);
+                            self.a.movsxd(preg, preg);
+                        } else {
+                            self.load_gpr(preg, i.rs());
+                            self.a.add32_ri(preg, imm);
+                            self.a.movsxd(preg, preg);
+                        }
+                    } else if i.rs() == 0 {
+                        self.rax_holds_gpr = None;
+                        self.a.mov64_ri(Reg::Rax, i.signed());
+                        self.store_gpr(i.rt(), Reg::Rax);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rs());
+                        self.rax_holds_gpr = None;
+                        self.a.add32_ri(Reg::Rax, imm);
+                        self.a.movsxd(Reg::Rax, Reg::Rax);
+                        self.store_gpr(i.rt(), Reg::Rax);
+                    }
+                }
+            }
+            0x0A | 0x0B => {
+                if i.rt() != 0 {
+                    let cc = if i.opcode() == 0x0A { Cc::L } else { Cc::B };
+                    if let Some(ps) = pinned_reg(i.rs()) {
+                        self.a.cmp64_ri(ps, i.signed() as i32);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rs());
+                        self.a.cmp64_ri(Reg::Rax, i.signed() as i32);
+                    }
+                    if let Some(pd) = pinned_reg(i.rt()) {
+                        self.a.setcc(cc, pd);
+                        self.a.movzx64_r8(pd, pd);
+                    } else {
+                        self.rax_holds_gpr = None;
+                        self.a.setcc(cc, Reg::Rax);
+                        self.a.movzx64_r8(Reg::Rax, Reg::Rax);
+                        self.store_gpr(i.rt(), Reg::Rax);
+                    }
+                }
+            }
+            0x0C => {
+                if i.rt() != 0 {
+                    if let Some(preg) = pinned_reg(i.rt()) {
+                        self.load_gpr(preg, i.rs());
+                        self.a.and32_ri(preg, i.unsigned() as i32);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rs());
+                        self.rax_holds_gpr = None;
+                        self.a.and32_ri(Reg::Rax, i.unsigned() as i32);
+                        self.store_gpr(i.rt(), Reg::Rax);
+                    }
+                }
+            }
+            0x0D => {
+                if i.rt() != 0 {
+                    let imm = i.unsigned() as i32;
+                    if let Some(preg) = pinned_reg(i.rt()) {
+                        if i.rs() == 0 {
+                            self.a.mov32_ri(preg, imm as u32);
+                        } else {
+                            self.load_gpr(preg, i.rs());
+                            if imm != 0 {
+                                self.a.or64_ri(preg, imm);
+                            }
+                        }
+                    } else if i.rs() == 0 {
+                        self.rax_holds_gpr = None;
+                        self.a.mov32_ri(Reg::Rax, imm as u32);
+                        self.store_gpr(i.rt(), Reg::Rax);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rs());
+                        self.rax_holds_gpr = None;
+                        if imm != 0 {
+                            self.a.or64_ri(Reg::Rax, imm);
+                        }
+                        self.store_gpr(i.rt(), Reg::Rax);
+                    }
+                }
+            }
+            0x0E => {
+                if i.rt() != 0 {
+                    let imm = i.unsigned() as i32;
+                    if let Some(preg) = pinned_reg(i.rt()) {
+                        self.load_gpr(preg, i.rs());
+                        if imm != 0 {
+                            self.a.xor64_ri(preg, imm);
+                        }
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rs());
+                        self.rax_holds_gpr = None;
+                        if imm != 0 {
+                            self.a.xor64_ri(Reg::Rax, imm);
+                        }
+                        self.store_gpr(i.rt(), Reg::Rax);
+                    }
+                }
+            }
+            0x0F => {
+                if i.rt() != 0 {
+                    let val = i64::from((i.unsigned() << 16) as i32) as u64;
+                    if let Some(preg) = pinned_reg(i.rt()) {
+                        self.a.mov64_ri(preg, val);
+                    } else {
+                        self.rax_holds_gpr = None;
+                        self.a.mov64_ri(Reg::Rax, val);
+                        self.store_gpr(i.rt(), Reg::Rax);
+                    }
+                }
+            }
+            0x18 | 0x19 => {
+                if i.rt() != 0 {
+                    if let Some(preg) = pinned_reg(i.rt()) {
+                        if i.rs() == 0 {
+                            self.a.mov64_ri(preg, i.signed());
+                        } else {
+                            self.load_gpr(preg, i.rs());
+                            self.a.add64_ri(preg, i.signed() as i32);
+                        }
+                    } else if i.rs() == 0 {
+                        self.rax_holds_gpr = None;
+                        self.a.mov64_ri(Reg::Rax, i.signed());
+                        self.store_gpr(i.rt(), Reg::Rax);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rs());
+                        self.rax_holds_gpr = None;
+                        self.a.add64_ri(Reg::Rax, i.signed() as i32);
+                        self.store_gpr(i.rt(), Reg::Rax);
+                    }
+                }
+            }
+            0x11 => match i.rs() {
+                0 => {
+                    if i.rt() != 0 {
+                        if let Some(preg) = pinned_reg(i.rt()) {
+                            self.a.movsxd_rm(preg, CPU, fp_half_offset(&self.l, i.rd(), self.fr));
+                        } else {
+                            self.rax_holds_gpr = None;
+                            self.a.movsxd_rm(
+                                Reg::Rax,
+                                CPU,
+                                fp_half_offset(&self.l, i.rd(), self.fr),
+                            );
+                            self.store_gpr(i.rt(), Reg::Rax);
+                        }
+                    }
+                }
+                1 => {
+                    if i.rt() != 0 {
+                        if let Some(preg) = pinned_reg(i.rt()) {
+                            self.a.mov64_rm(preg, CPU, fp_double_offset(&self.l, i.rd(), self.fr));
+                        } else {
+                            self.rax_holds_gpr = None;
+                            self.a.mov64_rm(
+                                Reg::Rax,
+                                CPU,
+                                fp_double_offset(&self.l, i.rd(), self.fr),
+                            );
+                            self.store_gpr(i.rt(), Reg::Rax);
+                        }
+                    }
+                }
+                2 => {
+                    if i.rt() != 0 {
+                        let dst = pinned_reg(i.rt()).unwrap_or(Reg::Rax);
+                        if dst == Reg::Rax {
+                            self.rax_holds_gpr = None;
+                        }
+                        match i.rd() {
+                            0 => self.a.mov32_ri(dst, 0x0A00),
+                            31 => self.a.movsxd_rm(dst, CPU, self.l.cop1_control as i32),
+                            _ => self.a.xor32_rr(dst, dst),
+                        }
+                        if dst == Reg::Rax {
+                            self.store_gpr(i.rt(), Reg::Rax);
+                        }
+                    }
+                }
+                4 => {
+                    if let Some(preg) = pinned_reg(i.rt()) {
+                        self.a.mov32_mr(CPU, fp_half_offset(&self.l, i.rd(), self.fr), preg);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.a.mov32_mr(CPU, fp_half_offset(&self.l, i.rd(), self.fr), Reg::Rax);
+                    }
+                }
+                5 => {
+                    if let Some(preg) = pinned_reg(i.rt()) {
+                        self.a.mov64_mr(CPU, fp_double_offset(&self.l, i.rd(), self.fr), preg);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.a.mov64_mr(CPU, fp_double_offset(&self.l, i.rd(), self.fr), Reg::Rax);
+                    }
+                }
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_branch_and_delay_slot(&mut self, total_cycles: i32, total_insns: i32) {
+        let b_idx = self.words.len() - 2;
+        let s_idx = self.words.len() - 1;
+        let b_word = self.words[b_idx];
+        if is_cp1_word(b_word) || is_cp1_word(self.words[s_idx]) {
+            self.emit_cu1_guard(b_idx);
+        }
+        let b_pc = self.start_pc.wrapping_add((b_idx as u64) * 4);
+        let fall_pc = b_pc.wrapping_add(8);
+        let i = Instruction(b_word);
+        let likely = is_likely_branch(b_word);
+
+        let link_reg = match i.opcode() {
+            0x00 if i.function() == 0x09 => Some(i.rd()),
+            0x03 => Some(31),
+            0x01 if matches!(i.rt(), 0x10..=0x13) => Some(31),
+            _ => None,
+        };
+
+        let target_phys_for = |pc: u64| -> u32 {
+            let off = pc.wrapping_sub(KSEG0_BASE) & !0x2000_0000;
+            if off < u64::from(self.rdram_size) { off as u32 } else { u32::MAX }
+        };
+
+        if let Some(st) = static_target(b_word, b_pc) {
+            let st_phys = target_phys_for(st);
+            let fall_phys = target_phys_for(fall_pc);
+
+            if is_unconditional(b_word) {
+                if let Some(lr) = link_reg
+                    && lr != 0
+                {
+                    if let Some(preg) = pinned_reg(lr) {
+                        self.a.mov64_ri(preg, fall_pc);
+                    } else {
+                        self.rax_holds_gpr = None;
+                        self.a.mov64_ri(Reg::Rax, fall_pc);
+                        self.store_gpr(lr, Reg::Rax);
+                    }
+                }
+                if self.words[s_idx] != 0 {
+                    self.a.mov64_ri(Reg::Rcx, st);
+                    self.a.mov64_mr(Reg::Rsp, STK_TARGET_PC, Reg::Rcx);
+                    self.emit_insn(s_idx, true);
+                }
+                self.a.add64_ri(NOW, total_cycles);
+                self.a.add64_mi(CPU, self.l.instructions as i32, total_insns);
+                self.emit_static_chain(st, st_phys);
+            } else if !likely && self.words[s_idx] != 0 {
+                // Non-likely conditional branch with non-NOP delay slot: evaluate condition into STK_TARGET_PC,
+                // run delay slot ONCE, then branch to static `st` or `fall_pc`!
+                let cc_taken = self.emit_branch_cond(b_word);
+                self.a.mov64_ri(Reg::Rcx, fall_pc);
+                self.a.mov64_ri(Reg::Rdx, st);
+                self.a.cmov64(cc_taken, Reg::Rcx, Reg::Rdx);
+                self.a.mov64_mr(Reg::Rsp, STK_TARGET_PC, Reg::Rcx);
+                if let Some(lr) = link_reg
+                    && lr != 0
+                {
+                    if let Some(preg) = pinned_reg(lr) {
+                        self.a.mov64_ri(preg, fall_pc);
+                    } else {
+                        self.rax_holds_gpr = None;
+                        self.a.mov64_ri(Reg::Rax, fall_pc);
+                        self.store_gpr(lr, Reg::Rax);
+                    }
+                }
+                self.emit_insn(s_idx, true);
+                self.a.add64_ri(NOW, total_cycles);
+                self.a.add64_mi(CPU, self.l.instructions as i32, total_insns);
+
+                let l_taken = self.a.label();
+                self.a.cmp32_mi(Reg::Rsp, STK_TARGET_PC, st as u32);
+                self.a.jcc(Cc::E, l_taken);
+                self.emit_static_chain(fall_pc, fall_phys);
+                self.a.bind(l_taken);
+                self.emit_static_chain(st, st_phys);
+            } else {
+                // Conditional branch (either likely OR NOP delay slot): tightest possible branch!
+                let cc_taken = self.emit_branch_cond(b_word);
+                let l_not_taken = self.a.label();
+                self.a.jcc(invert_cc(cc_taken), l_not_taken);
+
+                // Taken
+                if let Some(lr) = link_reg
+                    && lr != 0
+                {
+                    if let Some(preg) = pinned_reg(lr) {
+                        self.a.mov64_ri(preg, fall_pc);
+                    } else {
+                        self.rax_holds_gpr = None;
+                        self.a.mov64_ri(Reg::Rax, fall_pc);
+                        self.store_gpr(lr, Reg::Rax);
+                    }
+                }
+                if self.words[s_idx] != 0 {
+                    self.a.mov64_ri(Reg::Rcx, st);
+                    self.a.mov64_mr(Reg::Rsp, STK_TARGET_PC, Reg::Rcx);
+                    self.emit_insn(s_idx, true);
+                }
+                self.a.add64_ri(NOW, total_cycles);
+                self.a.add64_mi(CPU, self.l.instructions as i32, total_insns);
+                self.emit_static_chain(st, st_phys);
+
+                // Not taken (delay slot is either nullified for likely or NOP!)
+                self.a.bind(l_not_taken);
+                self.rax_holds_gpr = None;
+                if let Some(lr) = link_reg
+                    && lr != 0
+                {
+                    if let Some(preg) = pinned_reg(lr) {
+                        self.a.mov64_ri(preg, fall_pc);
+                    } else {
+                        self.a.mov64_ri(Reg::Rax, fall_pc);
+                        self.store_gpr(lr, Reg::Rax);
+                    }
+                }
+                self.a.add64_ri(NOW, total_cycles);
+                self.a.add64_mi(CPU, self.l.instructions as i32, total_insns);
+                self.emit_static_chain(fall_pc, fall_phys);
+            }
+        } else {
+            // Dynamic indirect jump: JR / JALR (e.g. `jr $ra` reads `rbp` directly!)
+            if !self.wide_addr {
+                self.load_gpr_sxd(Reg::Rdi, i.rs());
+            } else {
+                self.load_gpr(Reg::Rdi, i.rs());
+            }
+            self.a.mov64_mr(Reg::Rsp, STK_TARGET_PC, Reg::Rdi);
+            if let Some(lr) = link_reg
+                && lr != 0
+            {
+                if let Some(preg) = pinned_reg(lr) {
+                    self.a.mov64_ri(preg, fall_pc);
+                } else {
+                    self.rax_holds_gpr = None;
+                    self.a.mov64_ri(Reg::Rax, fall_pc);
+                    self.store_gpr(lr, Reg::Rax);
+                }
+            }
+            if self.words[s_idx] != 0 {
+                self.emit_insn(s_idx, true);
+            }
+            self.a.add64_ri(NOW, total_cycles);
+            self.a.add64_mi(CPU, self.l.instructions as i32, total_insns);
+            self.a.mov64_rm(Reg::Rdi, Reg::Rsp, STK_TARGET_PC);
+            self.emit_dynamic_chain(Reg::Rdi);
+        }
+    }
+
+    fn emit_branch_cond(&mut self, word: u32) -> Cc {
+        let i = Instruction(word);
+        match i.opcode() {
+            0x04 | 0x14 | 0x05 | 0x15 => {
+                let cc = if matches!(i.opcode(), 0x04 | 0x14) { Cc::E } else { Cc::NE };
+                if i.rt() == 0 {
+                    if let Some(preg) = pinned_reg(i.rs()) {
+                        self.a.cmp64_ri(preg, 0);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rs());
+                        self.a.cmp64_ri(Reg::Rax, 0);
+                    }
+                } else if i.rs() == 0 {
+                    if let Some(preg) = pinned_reg(i.rt()) {
+                        self.a.cmp64_ri(preg, 0);
+                    } else {
+                        self.load_gpr(Reg::Rax, i.rt());
+                        self.a.cmp64_ri(Reg::Rax, 0);
+                    }
+                } else if let (Some(ps), Some(pt)) = (pinned_reg(i.rs()), pinned_reg(i.rt())) {
+                    self.a.cmp64_rr(ps, pt);
+                } else if let Some(pt) = pinned_reg(i.rt()) {
+                    self.load_gpr(Reg::Rax, i.rs());
+                    self.a.cmp64_rr(Reg::Rax, pt);
+                } else if let Some(ps) = pinned_reg(i.rs()) {
+                    self.load_gpr(Reg::Rax, i.rt());
+                    self.a.cmp64_rr(ps, Reg::Rax);
+                } else if self.rax_holds_gpr == Some(i.rt()) {
+                    self.load_gpr(Reg::Rcx, i.rs());
+                    self.a.cmp64_rr(Reg::Rcx, Reg::Rax);
+                } else {
+                    self.load_gpr(Reg::Rax, i.rs());
+                    self.a.cmp64_rm(Reg::Rax, CPU, self.gpr_off(i.rt()));
+                }
+                cc
+            }
+            0x06 | 0x16 => {
+                if let Some(preg) = pinned_reg(i.rs()) {
+                    self.a.cmp64_ri(preg, 0);
+                } else {
+                    self.load_gpr(Reg::Rax, i.rs());
+                    self.a.cmp64_ri(Reg::Rax, 0);
+                }
+                Cc::LE
+            }
+            0x07 | 0x17 => {
+                if let Some(preg) = pinned_reg(i.rs()) {
+                    self.a.cmp64_ri(preg, 0);
+                } else {
+                    self.load_gpr(Reg::Rax, i.rs());
+                    self.a.cmp64_ri(Reg::Rax, 0);
+                }
+                Cc::G
+            }
+            0x01 => {
+                if let Some(preg) = pinned_reg(i.rs()) {
+                    self.a.cmp64_ri(preg, 0);
+                } else {
+                    self.load_gpr(Reg::Rax, i.rs());
+                    self.a.cmp64_ri(Reg::Rax, 0);
+                }
+                match i.rt() {
+                    0x00 | 0x02 | 0x10 | 0x12 => Cc::L,
+                    0x01 | 0x03 | 0x11 | 0x13 => Cc::GE,
+                    _ => unreachable!(),
+                }
+            }
+            0x11 => {
+                self.rax_holds_gpr = None;
+                self.a.mov32_rm(Reg::Rax, CPU, self.l.cop1_control as i32);
+                self.a.test32_ri(Reg::Rax, 1 << 23);
+                if (i.rt() & 1) != 0 { Cc::NE } else { Cc::E }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_stubs(&mut self) {
+        self.a.enter_cold();
+        let stubs = std::mem::take(&mut self.stubs);
+        for stub in stubs {
+            match stub {
+                FastStub::Limit { label, pc } => {
+                    self.a.bind(label);
+                    self.a.mov64_ri(Reg::Rdi, pc);
+                    self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                    self.a.jmp_rm64(Reg::Rax, HLP_LIMIT_TRAMP);
+                }
+                FastStub::Exit { label, kind, next_pc } => {
+                    self.a.bind(label);
+                    self.a.mov32_ri(Reg::Rdi, kind);
+                    self.a.mov64_ri(Reg::Rsi, next_pc);
+                    self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                    self.a.jmp_rm64(Reg::Rax, HLP_EXIT_TRAMP);
+                }
+                FastStub::ExitAt { label, kind, k, next_pc } => {
+                    self.a.bind(label);
+                    if k > 0 {
+                        self.a.add64_ri(NOW, (k as i32) * CYCLES_PER_INSN);
+                        self.a.add64_mi(CPU, self.l.instructions as i32, k as i32);
+                    }
+                    self.a.mov32_ri(Reg::Rdi, kind);
+                    self.a.mov64_ri(Reg::Rsi, next_pc);
+                    self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                    self.a.jmp_rm64(Reg::Rax, HLP_EXIT_TRAMP);
+                }
+                FastStub::ExitDynamic { label, kind } => {
+                    self.a.bind(label);
+                    // Target PC is already in `Rdi`!
+                    self.a.mov64_rr(Reg::Rsi, Reg::Rdi);
+                    self.a.mov32_ri(Reg::Rdi, kind);
+                    self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                    self.a.jmp_rm64(Reg::Rax, HLP_EXIT_TRAMP);
+                }
+                FastStub::MemSlow { label, resume, k, word, is_delay_slot, reload_gpr } => {
+                    self.a.bind(label);
+                    let pc = self.start_pc.wrapping_add((k as u64) * 4);
+                    // Sign-extend 32-bit addr in R8 when !wide_addr (MMIO/KSEG1 needs 0xFFFF_FFFF_Axxx_xxxx!)
+                    if !self.wide_addr {
+                        self.a.movsxd(Reg::R8, Reg::R8);
+                    }
+                    // Call `mem_slow_trampoline(ecx=word, r8=addr, r9=pc, eax=is_delay_slot)` -> eax = 0/1/2/3
+                    self.a.mov32_ri(Reg::Rcx, word);
+                    self.a.mov64_ri(Reg::R9, pc);
+                    self.a.mov32_ri(Reg::Rax, u32::from(is_delay_slot));
+                    self.a.mov64_rm(Reg::Rdx, CTX, CTX_HELPERS);
+                    self.a.call_rm64(Reg::Rdx, HLP_MEM_TRAMP);
+
+                    let l_reenter_ex = self.a.label();
+                    let l_need_attend = self.a.label();
+                    let l_mmio_sync = self.a.label();
+                    self.a.cmp32_ri(Reg::Rax, 3);
+                    self.a.jcc(Cc::E, l_reenter_ex);
+                    self.a.cmp32_ri(Reg::Rax, 2);
+                    self.a.jcc(Cc::E, l_need_attend);
+                    self.a.cmp32_ri(Reg::Rax, 1);
+                    self.a.jcc(Cc::E, l_mmio_sync);
+
+                    if let Some(rt) = reload_gpr {
+                        self.a.mov64_rm(Reg::Rax, CPU, self.gpr_off(rt));
+                    }
+                    self.a.jmp(resume);
+
+                    // Status 1: MMIO write/sync completed; if NOW >= LIMIT, exit cleanly AFTER `k` to attend!
+                    self.a.bind(l_mmio_sync);
+                    let l_ok_continue = self.a.label();
+                    self.a.cmp64_rr(NOW, LIMIT);
+                    self.a.jcc(Cc::B, l_ok_continue);
+                    // Charge cycles up to & including `k`, exit at next instruction!
+                    self.a.add64_ri(NOW, ((k + 1) as i32) * CYCLES_PER_INSN);
+                    self.a.add64_mi(CPU, self.l.instructions as i32, (k + 1) as i32);
+                    if is_delay_slot {
+                        self.a.mov64_rm(Reg::Rsi, Reg::Rsp, STK_TARGET_PC);
+                    } else {
+                        self.a.mov64_ri(Reg::Rsi, pc.wrapping_add(4));
+                    }
+                    self.a.mov32_ri(Reg::Rdi, EXIT_REENTER);
+                    self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                    self.a.jmp_rm64(Reg::Rax, HLP_EXIT_TRAMP);
+
+                    self.a.bind(l_ok_continue);
+                    if let Some(rt) = reload_gpr {
+                        self.a.mov64_rm(Reg::Rax, CPU, self.gpr_off(rt));
+                    }
+                    self.a.jmp(resume);
+
+                    // Status 2: `now >= stop_at` before MMIO; charge `k` insns and exit to interpreter/attend BEFORE `k`!
+                    self.a.bind(l_need_attend);
+                    if k > 0 {
+                        self.a.add64_ri(NOW, (k as i32) * CYCLES_PER_INSN);
+                        self.a.add64_mi(CPU, self.l.instructions as i32, k as i32);
+                    }
+                    self.a.mov32_ri(Reg::Rdi, EXIT_INTERP);
+                    self.a.mov64_ri(Reg::Rsi, pc);
+                    self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                    self.a.jmp_rm64(Reg::Rax, HLP_EXIT_TRAMP);
+
+                    // Status 3: Exception raised (pipe.pc already set by `hle_raise_at`); exit immediately!
+                    self.a.bind(l_reenter_ex);
+                    if k > 0 {
+                        self.a.add64_ri(NOW, (k as i32) * CYCLES_PER_INSN);
+                        self.a.add64_mi(CPU, self.l.instructions as i32, k as i32);
+                    }
+                    self.a.mov32_ri(Reg::Rdi, EXIT_REENTER);
+                    self.a.xor32_rr(Reg::Rsi, Reg::Rsi); // next_pc = 0 -> keep cpu.pipe.pc as exception vector!
+                    self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                    self.a.jmp_rm64(Reg::Rax, HLP_EXIT_TRAMP);
+                }
+                FastStub::SmcInval { label, k, next_pc } => {
+                    self.a.bind(label);
+                    // `ecx` already holds `phys >> 12` (page index)!
+                    self.a.mov64_rm(Reg::Rdi, CTX, CTX_JIT_PTR);
+                    self.a.mov32_rr(Reg::Rsi, Reg::Rcx);
+                    self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                    self.a.call_rm64(Reg::Rax, HLP_SMC_INVAL);
+                    self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
+                    self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+                    self.a.add64_ri(NOW, ((k + 1) as i32) * CYCLES_PER_INSN);
+                    self.a.add64_mi(CPU, self.l.instructions as i32, (k + 1) as i32);
+                    self.a.mov32_ri(Reg::Rdi, EXIT_REENTER);
+                    if next_pc == 0 {
+                        self.a.mov64_rm(Reg::Rsi, Reg::Rsp, STK_TARGET_PC);
+                    } else {
+                        self.a.mov64_ri(Reg::Rsi, next_pc);
+                    }
+                    self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+                    self.a.jmp_rm64(Reg::Rax, HLP_EXIT_TRAMP);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+const fn invert_cc(cc: Cc) -> Cc {
+    match cc {
+        Cc::O => Cc::NO,
+        Cc::NO => Cc::O,
+        Cc::B => Cc::AE,
+        Cc::AE => Cc::B,
+        Cc::E => Cc::NE,
+        Cc::NE => Cc::E,
+        Cc::BE => Cc::A,
+        Cc::A => Cc::BE,
+        Cc::S => Cc::NS,
+        Cc::NS => Cc::S,
+        Cc::P => Cc::NP,
+        Cc::NP => Cc::P,
+        Cc::L => Cc::GE,
+        Cc::GE => Cc::L,
+        Cc::LE => Cc::G,
+        Cc::G => Cc::LE,
+    }
+}

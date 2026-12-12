@@ -1527,6 +1527,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "n64-rsp-hle"
+version = "0.1.0"
+
+[[package]]
 name = "n64-rsp-jit"
 version = "0.1.0"
 dependencies = [
@@ -1540,6 +1544,14 @@ version = "0.1.0"
 dependencies = [
  "forge-state",
  "n64-fpu",
+]
+
+[[package]]
+name = "n64-vr4300-jit"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "n64-vr4300",
 ]
 
 [[package]]
@@ -1567,8 +1579,10 @@ dependencies = [
  "n64-pif",
  "n64-rdp",
  "n64-rsp",
+ "n64-rsp-hle",
  "n64-rsp-jit",
  "n64-vr4300",
+ "n64-vr4300-jit",
 ]
 
 [[package]]

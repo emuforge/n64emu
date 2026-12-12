@@ -62,18 +62,24 @@ pub(crate) const CORE_REGION: usize = 2;
 pub(crate) const CORE_SAVE: usize = 3;
 pub(crate) const CORE_CIC: usize = 4;
 pub(crate) const CORE_OWN_START: usize = 5;
+pub(crate) const CORE_CPU_HLE: usize = 6;
+pub(crate) const CORE_RSP_HLE: usize = 7;
 
 /// Flat app setting indices ordered from most-used player settings down to rarer boot/cartridge
 /// options.
 pub(crate) const GPU: usize = 0;
 /// The render scale: how many times the console's dots the RDP draws across and down, an extra beside the exact picture.
 pub(crate) const SCALE: usize = 1;
+/// CPU mode (Accurate / Fast HLE direct-RDRAM dynarec).
+pub(crate) const CPU_HLE_IDX: usize = 2;
+/// RSP mode (Accurate LLE / Fast HLE audio & graphics microcodes feeding RealRdp).
+pub(crate) const RSP_HLE_IDX: usize = 3;
 /// Console memory size (8 MB Expansion Pak vs 4 MB).
-pub(crate) const MEMORY_IDX: usize = 2;
+pub(crate) const MEMORY_IDX: usize = 4;
 /// Console TV region (Auto / NTSC / PAL / MPAL).
-pub(crate) const REGION_IDX: usize = 3;
+pub(crate) const REGION_IDX: usize = 5;
 
-const AFTER_REGION: usize = 4;
+const AFTER_REGION: usize = 6;
 
 /// VI display filter override (Authentic / Deblur / Unfiltered).
 #[cfg(feature = "vi_filters")]
@@ -183,6 +189,8 @@ fn settings(devices: &[String]) -> Vec<Setting> {
         excludes: "",
         per_game: false,
     });
+    all.push(from_core(CORE_CPU_HLE));
+    all.push(from_core(CORE_RSP_HLE));
     all.push(from_core(CORE_MEMORY));
     all.push(from_core(CORE_REGION));
 
@@ -410,6 +418,8 @@ mod tests {
         );
 
         for (app_idx, core_idx) in [
+            (CPU_HLE_IDX, CORE_CPU_HLE),
+            (RSP_HLE_IDX, CORE_RSP_HLE),
             (MEMORY_IDX, CORE_MEMORY),
             (REGION_IDX, CORE_REGION),
             (SAVE_IDX, CORE_SAVE),

@@ -1080,7 +1080,7 @@ impl Vr4300 {
 
     /// Ends a step that did not end as usual.
     #[cold]
-    fn end(&mut self, halt: Halt) {
+    pub(crate) fn end(&mut self, halt: Halt) {
         match halt {
             Halt::Raised(exception) => self.raise(exception),
             Halt::Paused => {

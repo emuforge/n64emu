@@ -272,9 +272,11 @@ fn cic(value: usize) -> Option<Cic> {
 // The processor
 
 /// The processor, which the PIF can stop for good.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct Cpu {
     pub(crate) processor: Vr4300,
+    /// Optional fast HLE direct-RDRAM dynarec (active when `cpu_hle` setting is on, in no saved state).
+    pub(crate) fastmem: Option<n64_vr4300_jit::FastmemJit>,
     frozen: bool,
     /// **For developers:** the exceptions that it took, while this is there. It is in no state.
     pub(crate) watch: Option<Vec<Exception>>,
@@ -290,6 +292,7 @@ impl Default for Cpu {
     fn default() -> Self {
         Self {
             processor: Vr4300::new(),
+            fastmem: None,
             frozen: false,
             watch: None,
             statuses: Vec::new(),
@@ -430,10 +433,32 @@ pub struct Exception {
     pub usable: u8,
 }
 
-impl Stateful for Cpu {
-    fn state(&mut self, io: &mut StateIo) {
+/// Saved processor state read before replacing [`Cpu`] on `load_state`.
+pub(crate) struct ReadCpu {
+    processor: Vr4300,
+    frozen: bool,
+}
+
+impl parts::Kept for Cpu {
+    type Read = ReadCpu;
+    fn save(&mut self, io: &mut StateIo) {
         self.processor.state(io);
         io.section(*b"HALT", 1, |io, _| self.frozen.state(io));
+    }
+    fn read_state(&self, io: &mut StateIo) -> ReadCpu {
+        let mut processor = self.processor.clone();
+        let mut frozen = self.frozen;
+        processor.state(io);
+        io.section(*b"HALT", 1, |io, _| frozen.state(io));
+        ReadCpu { processor, frozen }
+    }
+    fn replace(&mut self, read: ReadCpu) -> Result<(), String> {
+        self.processor = read.processor;
+        self.frozen = read.frozen;
+        if let Some(fastmem) = self.fastmem.as_mut() {
+            fastmem.forget();
+        }
+        Ok(())
     }
 }
 
@@ -457,6 +482,9 @@ impl<P: Parts> Processor<P> for Cpu {
             let status = n64_vr4300::register::STATUS;
             self.processor.set_system(status, self.processor.system(status) | 1 << 20);
         }
+        if let Some(fastmem) = self.fastmem.as_mut() {
+            fastmem.forget();
+        }
         self.processor.set_pc(start.pc);
         self.processor.wait_until(self.processor.now() + start.wait);
     }
@@ -467,6 +495,8 @@ impl<P: Parts> Processor<P> for Cpu {
         }
         if self.watch.is_some() || !self.stop_at.is_empty() {
             self.run_watched(bus);
+        } else if let Some(fastmem) = self.fastmem.as_mut() {
+            fastmem.run(&mut self.processor, bus, u64::MAX);
         } else {
             self.processor.run(bus, u64::MAX);
         }
@@ -502,7 +532,7 @@ impl<P: Parts> Processor<P> for Cpu {
 
     /// It is never before the stop, unless it is frozen. How far past it it can be depends on its last access, which can
     /// wait for the PIF.
-    fn fits(read: &Self, at: u64) -> bool {
+    fn fits(read: &ReadCpu, at: u64) -> bool {
         read.frozen || (at..at + (1 << 32)).contains(&read.processor.now())
     }
 }
@@ -547,6 +577,18 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
     fn pass_stop(&mut self, waiting: bool) -> bool {
         Self::pass_stop(self, waiting)
     }
+    fn fastmem_rdram(&mut self) -> Option<(*mut u8, u32)> {
+        Self::fastmem_rdram(self)
+    }
+    fn fastmem_prepare_rdp(&mut self) {
+        Self::fastmem_prepare_rdp(self);
+    }
+    fn fastmem_commit_dirty(&mut self, dirty_pages: &mut [u64; 32]) {
+        Self::fastmem_commit_dirty(self, dirty_pages);
+    }
+    fn fastmem_take_dma_dirty(&mut self) -> Option<[u64; 32]> {
+        Self::fastmem_take_dma_dirty(self)
+    }
 }
 
 /// **The bus as it was,** for a processor that waits and catches up: its pins and its stop are those of an earlier time. It is only used
@@ -589,31 +631,85 @@ impl<P: Parts> n64_vr4300::Bus for Waiting<'_, P> {
 
 // The RSP
 
-/// The real RSP, keeping its attached recompiler across [`Kept::replace`]. Cloning [`RealRsp`] drops the recompiler, so
-/// replacing it directly in `load_state` would turn the RSP recompiler off for the rest of the run.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct KeptRsp(pub(crate) RealRsp);
+/// Pending async completion timestamps for an RSP HLE task so `SP_INTR` and `DP_INTR` arrive
+/// in realistic hardware order after `osSpTaskStartGo` returns.
+#[derive(Clone, Copy, Debug)]
+struct HlePending {
+    sp_at: Option<u64>,
+    dp_at: Option<u64>,
+    done_status: u32,
+}
+
+/// The real RSP, keeping its attached recompiler and optional HLE engine across [`Kept::replace`].
+#[derive(Debug)]
+pub(crate) struct KeptRsp {
+    pub(crate) rsp: RealRsp,
+    /// Optional high-level RSP task executor (audio & graphics microcodes feeding `RealRdp`).
+    pub(crate) hle: Option<n64_rsp_hle::RspHle>,
+    pending: Option<HlePending>,
+    /// Tracks `SP_STATUS_BROKE` (bit 1) after an HLE task finishes, since `SP_STATUS` has no write bit to set it.
+    hle_broke: bool,
+}
+
+impl KeptRsp {
+    pub(crate) fn new(rsp: RealRsp) -> Self {
+        Self { rsp, hle: None, pending: None, hle_broke: false }
+    }
+
+    fn flush_pending<P: Parts>(&mut self, at: u64, bus: &mut Rcp<P>) {
+        let Some(mut p) = self.pending else { return };
+        if let Some(sp_at) = p.sp_at
+            && at >= sp_at
+        {
+            p.sp_at = None;
+            self.hle_broke = true;
+            self.rsp.write(sp_at, 0x0404_0010, p.done_status, bus);
+        }
+        if let Some(dp_at) = p.dp_at
+            && at >= dp_at
+        {
+            p.dp_at = None;
+            bus.hle_rdp_full_sync();
+        }
+        self.pending = if p.sp_at.is_some() || p.dp_at.is_some() { Some(p) } else { None };
+    }
+
+    fn next_pending(&self) -> Option<u64> {
+        let p = self.pending?;
+        match (p.sp_at, p.dp_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+}
+
+impl Clone for KeptRsp {
+    fn clone(&self) -> Self {
+        Self { rsp: self.rsp.clone(), hle: None, pending: None, hle_broke: false }
+    }
+}
 
 impl std::ops::Deref for KeptRsp {
     type Target = RealRsp;
     fn deref(&self) -> &RealRsp {
-        &self.0
+        &self.rsp
     }
 }
 
 impl std::ops::DerefMut for KeptRsp {
     fn deref_mut(&mut self) -> &mut RealRsp {
-        &mut self.0
+        &mut self.rsp
     }
 }
 
 impl parts::Kept for KeptRsp {
     type Read = RealRsp;
     fn save(&mut self, io: &mut StateIo) {
-        self.0.state(io);
+        self.rsp.state(io);
     }
     fn read_state(&self, io: &mut StateIo) -> RealRsp {
-        let mut copy = self.0.clone();
+        let mut copy = self.rsp.clone();
         copy.state(io);
         copy
     }
@@ -621,8 +717,34 @@ impl parts::Kept for KeptRsp {
         let mut save = StateIo::save();
         read.state(&mut save);
         let mut load = StateIo::load(save.into_bytes());
-        self.0.state(&mut load);
+        self.rsp.state(&mut load);
+        if let Some(hle) = self.hle.as_mut() {
+            hle.reset();
+        }
+        self.pending = None;
+        self.hle_broke = false;
         load.failed().map_or(Ok(()), |why| Err(why.into()))
+    }
+}
+
+struct RcpHleBus<'a, P: Parts> {
+    rcp: &'a mut Rcp<P>,
+    full_sync: bool,
+}
+
+impl<P: Parts> n64_rsp_hle::HleBus for RcpHleBus<'_, P> {
+    fn rdram_read(&mut self, addr: u32, dst: &mut [u8]) {
+        self.rcp.hle_rdram_read(addr, dst);
+    }
+    fn rdram_write(&mut self, addr: u32, src: &[u8]) {
+        self.rcp.hle_rdram_write(addr, src);
+    }
+    fn emit_rdp(&mut self, words: &[u64]) {
+        self.rcp.hle_emit_rdp(words);
+    }
+    fn rdp_full_sync(&mut self) {
+        self.rcp.memory.hand_over();
+        self.full_sync = true;
     }
 }
 
@@ -640,36 +762,61 @@ impl<P: Parts> Rsp<P> for KeptRsp {
         Some((self.scalar.pc, registers, self.dma.is_busy(), self.clock))
     }
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
-        self.0.run_to(at, bus);
+        self.rsp.run_to(at, bus);
+        self.flush_pending(at, bus);
     }
     fn clock(&self) -> u64 {
-        self.0.clock
+        self.rsp.clock
     }
     fn far_event(&mut self) -> Option<u64> {
-        self.0.far_event()
+        match (self.rsp.far_event(), self.next_pending()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     fn run_to_signal(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
-        self.0.run_to_signal(at, bus)
+        if let Some(next) = self.next_pending() {
+            let to = at.min(next);
+            self.rsp.run_to(to, bus);
+            self.flush_pending(to, bus);
+            return to;
+        }
+        self.rsp.run_to_signal(at, bus)
     }
     fn run_to_call(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
-        self.0.run_to_call(at, bus)
+        if let Some(next) = self.next_pending() {
+            let to = at.min(next.saturating_sub(1));
+            self.rsp.run_to(to, bus);
+            return to;
+        }
+        self.rsp.run_to_call(at, bus)
     }
     fn mark(&mut self) -> bool {
-        self.0.mark();
+        if self.pending.is_some() {
+            return false;
+        }
+        self.rsp.mark();
         true
     }
     fn rewind(&mut self) -> bool {
-        self.0.rewind()
+        self.rsp.rewind()
     }
     fn next_event(&self) -> Option<u64> {
-        self.0.next_event()
+        match (self.rsp.next_event(), self.next_pending()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     fn next_signal(&self) -> Option<u64> {
-        self.0.next_signal()
+        match (self.rsp.next_signal(), self.next_pending()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     fn run_to_counted(&mut self, at: u64, bus: &mut Rcp<P>, counts: &mut RspCounts) {
         let mut theirs = n64_rsp::Counts::default();
-        self.0.run_to_counted(at, bus, &mut theirs);
+        self.rsp.run_to_counted(at, bus, &mut theirs);
+        self.flush_pending(at, bus);
         let n64_rsp::Counts { cycles, near_stops, far_stops, signal_stops, found } = theirs;
         counts.cycles += cycles;
         counts.near_stops += near_stops;
@@ -678,10 +825,68 @@ impl<P: Parts> Rsp<P> for KeptRsp {
         counts.found += found;
     }
     fn read(&mut self, at: u64, address: u32, bus: &mut Rcp<P>) -> u32 {
-        self.0.read(at, address, bus)
+        self.flush_pending(at, bus);
+        let mut val = self.rsp.read(at, address, bus);
+        if (address & 0x000F_FFFF) == 0x0004_0010 {
+            if self.pending.is_some_and(|p| p.sp_at.is_some()) {
+                // Report RSP running (HALT=0, BROKE=0) until `sp_at` delivers completion.
+                val &= !3;
+            } else if self.hle_broke {
+                val |= 2;
+            }
+        }
+        val
     }
     fn write(&mut self, at: u64, address: u32, value: u32, bus: &mut Rcp<P>) {
-        self.0.write(at, address, value, bus);
+        self.flush_pending(at, bus);
+        if (address & 0x000F_FFFF) == 0x0004_0010 && (value & (1 << 2)) != 0 {
+            self.hle_broke = false;
+        }
+        // Intercept `SP_STATUS` (`0x0404_0010`) clear-halt when RSP HLE is active and no SP DMA is in flight.
+        if (address & 0x000F_FFFF) == 0x0004_0010
+            && (value & 1) != 0
+            && (value & 2) == 0
+            && (self.rsp.status() & 1) != 0
+            && self.pending.is_none()
+            && !self.rsp.dma.is_busy()
+            && self.hle.is_some()
+        {
+            let mut raw = [0u8; 64];
+            for (chunk, addr) in
+                raw.as_chunks_mut::<4>().0.iter_mut().zip((0x0400_0FC0..).step_by(4))
+            {
+                *chunk = self.rsp.read(at, addr, bus).to_be_bytes();
+            }
+            let task = n64_rsp_hle::OsTask::from_bytes(&raw);
+            let (outcome, full_sync) = if let Some(hle) = self.hle.as_mut() {
+                bus.hle_begin_task(task.task_type == 1);
+                let mut hle_bus = RcpHleBus { rcp: bus, full_sync: false };
+                let out = hle.try_execute(&task, &mut hle_bus);
+                (out, hle_bus.full_sync)
+            } else {
+                (n64_rsp_hle::TaskOutcome::Fallback, false)
+            };
+            if outcome == n64_rsp_hle::TaskOutcome::Handled {
+                // Apply initial SP_STATUS flag clears (keeping RealRsp halted) and schedule SP_INTR + DP_INTR
+                // cleanly after `osSpTaskStartGo` returns.
+                let intr_on_break = ((self.rsp.status() & (1 << 6)) != 0
+                    || (value & (1 << 8)) != 0)
+                    && (value & (1 << 7)) == 0;
+                let init_write = (value & !1) | (1 << 1);
+                self.rsp.write(at, address, init_write, bus);
+                let mut done_status = (1 << 1) | (1 << 14); // SET_HALT | SET_SIG2 (TASKDONE)
+                if intr_on_break {
+                    done_status |= 1 << 4; // SET_INTR
+                }
+                self.pending = Some(HlePending {
+                    sp_at: Some(at + 1000),
+                    dp_at: full_sync.then_some(at + 2000),
+                    done_status,
+                });
+                return;
+            }
+        }
+        self.rsp.write(at, address, value, bus);
     }
     /// It is read as the processor would, as the console only uses the RSP's functions. Reading DMEM changes nothing.
     fn dmem(&mut self, at: u64, bus: &mut Rcp<P>) -> [u8; 4096] {
@@ -689,7 +894,7 @@ impl<P: Parts> Rsp<P> for KeptRsp {
         for (bytes, address) in
             dmem.as_chunks_mut::<4>().0.iter_mut().zip((0x0400_0000..).step_by(4))
         {
-            *bytes = self.0.read(at, address, bus).to_be_bytes();
+            *bytes = self.rsp.read(at, address, bus).to_be_bytes();
         }
         dmem
     }
@@ -698,10 +903,10 @@ impl<P: Parts> Rsp<P> for KeptRsp {
     }
     /// Bit 0 of SP_STATUS (n64brew, Reality Signal Processor/Interface).
     fn halted(&self) -> bool {
-        self.0.status() & 1 != 0
+        self.pending.is_none() && (self.rsp.status() & 1 != 0)
     }
     fn dpc_changed(&mut self) {
-        self.0.dpc_changed();
+        self.rsp.dpc_changed();
     }
 }
 
@@ -938,7 +1143,7 @@ impl Pif for n64_pif::Pif {
 /// The RSP at power-on. Its recompiler is put in by [`crate::Console::use_rsp_recompiler`], which [`crate::Console::new`] calls unless
 /// [`crate::Options::rsp_recompiler`] is off.
 fn new_rsp() -> KeptRsp {
-    KeptRsp(RealRsp::new())
+    KeptRsp::new(RealRsp::new())
 }
 
 #[cfg(test)]

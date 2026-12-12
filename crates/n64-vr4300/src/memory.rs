@@ -127,7 +127,7 @@ impl Vr4300 {
     }
 
     /// Translates an address of a load, a store or CACHE (figure 5-19): the physical one, and whether it is cached.
-    fn translate(&mut self, address: u64, cause: Cause) -> Outcome<(u32, bool)> {
+    pub(crate) fn translate(&mut self, address: u64, cause: Cause) -> Outcome<(u32, bool)> {
         match self.scratch.space.segment(address) {
             Segment::Direct(physical, cached) => return Ok((physical, cached)),
             Segment::Error => return self.refuse(address, Exception::Address(cause)),

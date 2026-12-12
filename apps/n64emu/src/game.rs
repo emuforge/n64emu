@@ -54,9 +54,10 @@ use crate::OVERSCAN;
 #[cfg(feature = "widescreen")]
 use crate::WIDESCREEN;
 use crate::{
-    BEST, CIC_IDX, CORE_CIC, CORE_MEMORY, CORE_OWN_START, CORE_REGION, CORE_SAVE,
-    DEFAULT_STICK_DEADZONE, DEFAULT_STICK_RANGE, DEVICES, GPU, MEMORY_IDX, OWN_START_IDX, PAK_1,
-    PAK_2, PAK_3, PAK_4, REGION_IDX, SAVE_IDX, SCALE, SCALES, STICK_DEADZONE, STICK_RANGE,
+    BEST, CIC_IDX, CORE_CIC, CORE_CPU_HLE, CORE_MEMORY, CORE_OWN_START, CORE_REGION, CORE_RSP_HLE,
+    CORE_SAVE, CPU_HLE_IDX, DEFAULT_STICK_DEADZONE, DEFAULT_STICK_RANGE, DEVICES, GPU, MEMORY_IDX,
+    OWN_START_IDX, PAK_1, PAK_2, PAK_3, PAK_4, REGION_IDX, RSP_HLE_IDX, SAVE_IDX, SCALE, SCALES,
+    STICK_DEADZONE, STICK_RANGE,
 };
 #[cfg(feature = "vi_filters")]
 use crate::{DEINTERLACE, VI_DEBLUR};
@@ -438,6 +439,21 @@ impl Game {
             self.set_scale(value);
             return;
         }
+        if setting == CPU_HLE_IDX {
+            let on = value != 0;
+            if let Err(why) = self.console.set_cpu_hle(on) {
+                log::warn!(target: "core", "cpu_hle failed: {why}");
+            } else {
+                log::info!(target: "core", "cpu_hle {}", if on { "on" } else { "off" });
+            }
+            return;
+        }
+        if setting == RSP_HLE_IDX {
+            let on = value != 0;
+            self.console.set_rsp_hle(on);
+            log::info!(target: "core", "rsp_hle {}", if on { "on" } else { "off" });
+            return;
+        }
         if setting == STICK_DEADZONE {
             self.stick_deadzone = value.clamp(0, 35);
             return;
@@ -672,6 +688,8 @@ impl Drop for Game {
 pub(crate) fn options(settings: &[i32]) -> Options {
     let mut options = Options::default();
     for (app_idx, core_idx) in [
+        (CPU_HLE_IDX, CORE_CPU_HLE),
+        (RSP_HLE_IDX, CORE_RSP_HLE),
         (MEMORY_IDX, CORE_MEMORY),
         (REGION_IDX, CORE_REGION),
         (SAVE_IDX, CORE_SAVE),

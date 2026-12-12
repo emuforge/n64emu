@@ -47,7 +47,7 @@ pub(crate) fn run(
     let state = joined::boot(&begin);
     let mut console = Scratch::new(Set {
         processor: Cpu::default(),
-        rsp: joined::KeptRsp(n64_rsp::Rsp::new()),
+        rsp: joined::KeptRsp::new(n64_rsp::Rsp::new()),
         rdp: NoRdp::new(size),
         cartridge,
         pif: n64_pif::Pif::for_trial(cic, &begin),

@@ -423,7 +423,7 @@ impl Vr4300 {
     /// **MULTIPLICATION BUG: not here, and off.** This is its place, with MUL in `cop1`. Public descriptions say when some
     /// processors multiply wrongly, but not what the wrong result is. They were not used here, and nothing was made up.
     #[inline(never)]
-    fn multiply_divide(&mut self, function: u32, rs: u64, rt: u64) -> Outcome {
+    pub(crate) fn multiply_divide(&mut self, function: u32, rs: u64, rt: u64) -> Outcome {
         if function & 4 != 0 {
             self.need_64()?;
         }

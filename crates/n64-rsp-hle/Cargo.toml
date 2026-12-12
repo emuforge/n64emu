@@ -1,0 +1,15 @@
+[package]
+name = "n64-rsp-hle"
+description = "Clean-room high-level emulation (HLE) of N64 RSP audio and graphics microcodes feeding RealRdp."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

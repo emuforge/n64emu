@@ -19,14 +19,14 @@ that every emuforge core has, and emulates the Nintendo 64's hardware. **State**
 | Standard button mapping, with every control able to be mapped again | done, in the app, from forge, with the stick and the C buttons |
 | The console's own saves | done: EEPROM, SRAM, FlashRAM, the clock, and the player's own Controller Paks |
 | Ten savestate slots for each game, with pictures, and starting from a state | done, in the app, from forge |
-| Settings kept between runs, and changed while a game runs | done, in the app. The render scale and the paks change at once. The GPU waits for a reset, as the RDP is made on it |
+| Settings kept between runs, and changed while a game runs | done, in the app. Render scale, CPU mode, RSP mode, and the paks change at once. The GPU waits for a reset, as the RDP is made on it |
 | Rewind and fast forward, from forge | started: fast forward (Tab, held), in the app. Rewind is planned |
 | Render scale (a console that draws in 3D) | done: 1x, 2x and 4x, drawn beside the exact picture, so that nothing that the game can see changes ([the RDP](hw/rdp.md)) |
 | Antialiasing (FXAA) and anisotropic filtering (a console that draws in 3D) | planned |
 | A widescreen setting of the console's own | not for this console: it has none. Games that have one set it themselves |
 | Rumble, with a setting to turn it off | done: a Rumble Pak in each controller by default, and forge's Rumble setting. It stops while the menu is open |
 | The drive's own speed, or fast loading | not for this console's cartridges. The 64DD comes later |
-| A choice of ways to run the CPU, and `--cpu` | not for this console now. The processor has one way, its interpreter. The RSP's recompiler is exact, so it is the only way for players, and `n64emu-dev --no-rsp-jit` runs the interpreter for developers |
+| A choice of ways to run the CPU and RSP | done: `CPU mode` (`Accurate` / `Fast (HLE)` via `n64-vr4300-jit` on x86-64 Unix) and `RSP mode` (`Accurate` / `Fast (HLE)` via `n64-rsp-hle`) toggle independently while a game runs. Both default to `Accurate`. `n64emu-dev` exposes `--cpu-hle`, `--rsp-hle`, `--hle` and `--no-rsp-jit` |
 | Asking the host for its performance profile | to be surveyed |
 
 ## The console's hardware
