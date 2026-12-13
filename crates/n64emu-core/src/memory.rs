@@ -411,6 +411,8 @@ pub(crate) struct Memory<R> {
     /// Bitmask of 4 KiB RDRAM pages written via `Memory::write` (PI/SP/SI DMA) since last fastmem sync.
     pub(crate) dma_dirty: [u64; 32],
     pub(crate) dma_dirty_any: bool,
+    /// **For developers:** optional RDP command tap for `--rsp-hle-compare` (`None` in normal runs).
+    pub(crate) rdp_tap: Option<(Vec<u64>, Vec<u8>)>,
 }
 
 impl<R: Rdp> Memory<R> {
@@ -433,6 +435,7 @@ impl<R: Rdp> Memory<R> {
             hle: false,
             dma_dirty: [0; 32],
             dma_dirty_any: false,
+            rdp_tap: None,
         }
     }
 
@@ -457,6 +460,10 @@ impl<R: Rdp> Memory<R> {
         self.unsent_mask = 0;
         self.quiet = true;
         self.error = result.err();
+        if let Some((words, lens)) = &mut self.rdp_tap {
+            words.clear();
+            lens.clear();
+        }
     }
 
     #[inline]
@@ -472,6 +479,10 @@ impl<R: Rdp> Memory<R> {
 
     /// A command has started.
     pub(crate) fn start(&mut self, words: &[u64]) {
+        if let Some((tap_words, tap_lens)) = &mut self.rdp_tap {
+            tap_words.extend_from_slice(words);
+            tap_lens.push(words.len() as u8);
+        }
         if let Some(&first) = words.first() {
             self.bounds.note(first, self.size);
         }

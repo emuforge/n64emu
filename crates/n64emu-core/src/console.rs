@@ -711,6 +711,26 @@ impl Console {
         Some(self.machine.bus.rsp.hle.as_ref()?.report())
     }
 
+    /// **For developers:** enables per-task zero-drift RSP HLE vs LLE comparison while running
+    /// the console in LLE RSP mode. Off by default and never enabled in published builds.
+    pub fn use_rsp_hle_compare(&mut self) {
+        self.set_rsp_hle(false);
+        self.machine.bus.rsp.compare = Some(crate::joined::RspHleCompare::default());
+        self.machine.bus.rcp.memory.rdp_tap = Some((Vec::new(), Vec::new()));
+    }
+
+    /// **For developers:** finalizes any in-flight compared tasks and returns the RSP HLE vs LLE
+    /// comparison report, if [`Self::use_rsp_hle_compare`] was enabled.
+    pub fn rsp_hle_compare_report(&mut self) -> Option<String> {
+        self.machine.bus.catch_up();
+        let halted = (self.machine.bus.rsp.rsp.status() & 1) != 0;
+        let cmp = self.machine.bus.rsp.compare.as_mut()?;
+        cmp.finish_all(halted, &mut self.machine.bus.rcp);
+        let mut out = cmp.hle.report();
+        out.push_str(&cmp.stats.report());
+        Some(out)
+    }
+
     /// **For developers:** counters for the VR4300 fast HLE dynarec, if enabled.
     #[must_use]
     pub fn cpu_recompiler_report(&self) -> Option<String> {

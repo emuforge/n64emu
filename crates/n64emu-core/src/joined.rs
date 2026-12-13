@@ -649,12 +649,78 @@ struct FrozenGfx {
     rdp_lens: Vec<u8>,
 }
 
+/// Pending HLE graphics task shadow captured before LLE RSP runs the same `OSTask`.
+#[derive(Debug)]
+struct PendingGfxShadow {
+    kind: n64_rsp_hle::UcodeKind,
+    hle_words: Vec<u64>,
+    hle_lens: Vec<u8>,
+}
+
+/// Pending HLE audio task shadow captured before LLE RSP runs the same `OSTask`.
+#[derive(Debug)]
+struct PendingAudioShadow {
+    writes: Vec<(u32, Vec<u8>)>,
+}
+
+/// **For developers:** per-task zero-drift RSP HLE vs LLE shadow comparator (`--rsp-hle-compare`).
+#[derive(Debug, Default)]
+pub(crate) struct RspHleCompare {
+    pub(crate) hle: n64_rsp_hle::RspHle,
+    pub(crate) stats: n64_rsp_hle::compare::CompareStats,
+    active_gfx: Option<PendingGfxShadow>,
+    active_audio: Option<PendingAudioShadow>,
+}
+
+impl RspHleCompare {
+    pub(crate) fn reset_pending(&mut self) {
+        self.hle.reset();
+        self.active_gfx = None;
+        self.active_audio = None;
+    }
+
+    fn finish_audio<P: Parts>(&mut self, bus: &mut Rcp<P>) {
+        if let Some(audio) = self.active_audio.take() {
+            self.stats.record_audio_task(&audio.writes, |addr, dst| {
+                bus.hle_rdram_read(addr, dst);
+            });
+        }
+    }
+
+    fn finish_gfx<P: Parts>(&mut self, bus: &mut Rcp<P>) {
+        if let Some(gfx) = self.active_gfx.take() {
+            bus.run_rdp();
+            if let Some((lle_words, lle_lens)) = bus.memory.rdp_tap.as_mut() {
+                self.stats.record_gfx_task(
+                    gfx.kind,
+                    lle_words,
+                    lle_lens,
+                    &gfx.hle_words,
+                    &gfx.hle_lens,
+                );
+                lle_words.clear();
+                lle_lens.clear();
+            }
+        }
+    }
+
+    pub(crate) fn finish_all<P: Parts>(&mut self, rsp_halted: bool, bus: &mut Rcp<P>) {
+        if rsp_halted {
+            self.finish_audio(bus);
+            // Only compare the final graphics task if RSP actually finished it (not mid-task at frame cut).
+            self.finish_gfx(bus);
+        }
+    }
+}
+
 /// The real RSP, keeping its attached recompiler and optional HLE engine across [`Kept::replace`].
 #[derive(Debug)]
 pub(crate) struct KeptRsp {
     pub(crate) rsp: RealRsp,
     /// Optional high-level RSP task executor (audio & graphics microcodes feeding `RealRdp`).
     pub(crate) hle: Option<n64_rsp_hle::RspHle>,
+    /// **For developers:** optional zero-drift shadow comparator (`None` in normal runs).
+    pub(crate) compare: Option<RspHleCompare>,
     /// Pending async `SP_INTR` completion `(at_rcp_cycle, done_status)` for the active HLE task.
     pending_sp: Option<(u64, u32)>,
     /// Pending async `DP_INTR` completion timestamp (independent of subsequent audio HLE tasks).
@@ -677,6 +743,7 @@ impl KeptRsp {
         Self {
             rsp,
             hle: None,
+            compare: None,
             pending_sp: None,
             pending_dp: None,
             pending_dp_sync: false,
@@ -734,6 +801,7 @@ impl Clone for KeptRsp {
         Self {
             rsp: self.rsp.clone(),
             hle: None,
+            compare: None,
             pending_sp: None,
             pending_dp: None,
             pending_dp_sync: false,
@@ -776,6 +844,9 @@ impl parts::Kept for KeptRsp {
         if let Some(hle) = self.hle.as_mut() {
             hle.reset();
         }
+        if let Some(cmp) = self.compare.as_mut() {
+            cmp.reset_pending();
+        }
         self.pending_sp = None;
         self.pending_dp = None;
         self.pending_dp_sync = false;
@@ -810,6 +881,43 @@ impl<P: Parts> n64_rsp_hle::HleBus for RcpHleBus<'_, P> {
     }
 }
 
+/// Read-only RDRAM + shadow write overlay bus for zero-drift `--rsp-hle-compare`.
+struct ShadowHleBus<'a, P: Parts> {
+    rcp: &'a mut Rcp<P>,
+    rdp_words: Vec<u64>,
+    rdp_lens: Vec<u8>,
+    writes: Vec<(u32, Vec<u8>)>,
+}
+
+impl<P: Parts> n64_rsp_hle::HleBus for ShadowHleBus<'_, P> {
+    fn rdram_read(&mut self, addr: u32, dst: &mut [u8]) {
+        self.rcp.hle_rdram_read(addr, dst);
+        // Apply any prior shadow writes from this same task so audio scratch readbacks match real HLE.
+        let r_start = addr & 0x00FF_FFFF;
+        let r_end = r_start.saturating_add(dst.len() as u32);
+        for (w_addr, w_bytes) in &self.writes {
+            let w_start = *w_addr & 0x00FF_FFFF;
+            let w_end = w_start.saturating_add(w_bytes.len() as u32);
+            let lo = r_start.max(w_start);
+            let hi = r_end.min(w_end);
+            if lo < hi {
+                let len = (hi - lo) as usize;
+                let dst_off = (lo - r_start) as usize;
+                let src_off = (lo - w_start) as usize;
+                dst[dst_off..dst_off + len].copy_from_slice(&w_bytes[src_off..src_off + len]);
+            }
+        }
+    }
+    fn rdram_write(&mut self, addr: u32, src: &[u8]) {
+        self.writes.push((addr & 0x00FF_FFFF, src.to_vec()));
+    }
+    fn emit_rdp(&mut self, words: &[u64]) {
+        self.rdp_words.extend_from_slice(words);
+        self.rdp_lens.push(words.len() as u8);
+    }
+    fn rdp_full_sync(&mut self) {}
+}
+
 impl<P: Parts> Rsp<P> for KeptRsp {
     fn place(&self) -> Option<(u16, u64, bool, u64)> {
         if self.status.halted {
@@ -826,6 +934,12 @@ impl<P: Parts> Rsp<P> for KeptRsp {
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
         self.rsp.run_to(at, bus);
         self.flush_pending(at, bus);
+        if let Some(cmp) = self.compare.as_mut()
+            && cmp.active_audio.is_some()
+            && (self.rsp.status() & 1) != 0
+        {
+            cmp.finish_audio(bus);
+        }
     }
     fn clock(&self) -> u64 {
         self.rsp.clock
@@ -843,7 +957,14 @@ impl<P: Parts> Rsp<P> for KeptRsp {
             self.flush_pending(to, bus);
             return to;
         }
-        self.rsp.run_to_signal(at, bus)
+        let stopped = self.rsp.run_to_signal(at, bus);
+        if let Some(cmp) = self.compare.as_mut()
+            && cmp.active_audio.is_some()
+            && (self.rsp.status() & 1) != 0
+        {
+            cmp.finish_audio(bus);
+        }
+        stopped
     }
     fn run_to_call(&mut self, at: u64, bus: &mut Rcp<P>) -> u64 {
         if let Some(next) = self.next_pending() {
@@ -1016,6 +1137,64 @@ impl<P: Parts> Rsp<P> for KeptRsp {
             if task.task_type == 1 && self.pending_dp.is_some() {
                 self.pending_dp = None;
                 self.flush_pending_dp(bus);
+            }
+        }
+        // Shadow-compare RSP HLE against LLE for the exact same `OSTask` (zero timing drift).
+        if (address & 0x000F_FFFF) == 0x0004_0010
+            && (value & 1) != 0
+            && (value & 2) == 0
+            && (self.rsp.status() & 1) != 0
+            && !self.rsp.dma.is_busy()
+            && self.hle.is_none()
+            && self.compare.is_some()
+        {
+            let mut raw = [0u8; 64];
+            for (chunk, addr) in
+                raw.as_chunks_mut::<4>().0.iter_mut().zip((0x0400_0FC0..).step_by(4))
+            {
+                *chunk = self.rsp.read(at, addr, bus).to_be_bytes();
+            }
+            let task = n64_rsp_hle::OsTask::from_bytes(&raw);
+            if let Some(cmp) = self.compare.as_mut() {
+                cmp.finish_audio(bus);
+                if task.task_type == 1 && (task.flags & 1) == 0 {
+                    cmp.finish_gfx(bus);
+                    if let Some((w, l)) = bus.memory.rdp_tap.as_mut() {
+                        w.clear();
+                        l.clear();
+                    }
+                    bus.hle_begin_task();
+                    let mut shadow = ShadowHleBus {
+                        rcp: bus,
+                        rdp_words: Vec::new(),
+                        rdp_lens: Vec::new(),
+                        writes: Vec::new(),
+                    };
+                    let (outcome, kind) = cmp.hle.try_execute_with_kind(&task, &mut shadow);
+                    if outcome == n64_rsp_hle::TaskOutcome::Handled {
+                        cmp.active_gfx = Some(PendingGfxShadow {
+                            kind,
+                            hle_words: shadow.rdp_words,
+                            hle_lens: shadow.rdp_lens,
+                        });
+                    } else {
+                        cmp.stats.gfx_fallback_tasks += 1;
+                    }
+                } else if task.task_type == 2 {
+                    bus.hle_begin_task();
+                    let mut shadow = ShadowHleBus {
+                        rcp: bus,
+                        rdp_words: Vec::new(),
+                        rdp_lens: Vec::new(),
+                        writes: Vec::new(),
+                    };
+                    let (outcome, _kind) = cmp.hle.try_execute_with_kind(&task, &mut shadow);
+                    if outcome == n64_rsp_hle::TaskOutcome::Handled {
+                        cmp.active_audio = Some(PendingAudioShadow { writes: shadow.writes });
+                    } else {
+                        cmp.stats.audio_fallback_tasks += 1;
+                    }
+                }
             }
         }
         self.rsp.write(at, address, value, bus);

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audio;
+pub mod compare;
 pub mod gfx;
 
 use std::collections::HashMap;
@@ -200,17 +201,27 @@ impl RspHle {
 
     /// Attempts to execute the `OSTask` currently staged in `DMEM[0xFC0..0x1000]`.
     pub fn try_execute<B: HleBus>(&mut self, task: &OsTask, bus: &mut B) -> TaskOutcome {
+        self.try_execute_with_kind(task, bus).0
+    }
+
+    /// Attempts to execute the `OSTask` currently staged in `DMEM[0xFC0..0x1000]` and also
+    /// returns the classified [`UcodeKind`].
+    pub fn try_execute_with_kind<B: HleBus>(
+        &mut self,
+        task: &OsTask,
+        bus: &mut B,
+    ) -> (TaskOutcome, UcodeKind) {
         // Only intercept standard Gfx (1) and Audio (2) tasks with plausible RDRAM pointers.
         if !matches!(task.task_type, 1 | 2) || task.data_ptr == 0 || task.ucode == 0 {
             self.counts.fallback_tasks += 1;
-            return TaskOutcome::Fallback;
+            return (TaskOutcome::Fallback, UcodeKind::Unknown);
         }
         // Basic sanity check on pointers (physical RDRAM is <= 8 MiB).
         let ucode_data_addr = task.ucode_data & 0x1FFF_FFFF;
         let ucode_addr = task.ucode & 0x1FFF_FFFF;
         if ucode_data_addr >= (8 << 20) || ucode_addr >= (8 << 20) {
             self.counts.fallback_tasks += 1;
-            return TaskOutcome::Fallback;
+            return (TaskOutcome::Fallback, UcodeKind::Unknown);
         }
 
         let kind = self.identify(task, bus);
@@ -240,10 +251,10 @@ impl RspHle {
                 2 => self.counts.audio_tasks += 1,
                 _ => {}
             }
-            TaskOutcome::Handled
+            (TaskOutcome::Handled, kind)
         } else {
             self.counts.fallback_tasks += 1;
-            TaskOutcome::Fallback
+            (TaskOutcome::Fallback, kind)
         }
     }
 

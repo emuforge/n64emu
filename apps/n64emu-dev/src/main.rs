@@ -41,6 +41,7 @@
 //! | `--rsp-jit-lockstep` | the same, and each block of compiled code is compared with the interpreter (much slower). A difference ends the run with `result rsp-jit-differs`, and a fault of the recompiler (such as a full code heap) with `result rsp-jit-failed` |
 //! | `--no-rsp-jit` | runs the RSP's interpreter alone |
 //! | `--cpu-hle`, `--rsp-hle`, `--hle` | enables the optional fast HLE CPU dynarec, RSP microcode HLE, or both |
+//! | `--rsp-hle-compare` | runs in LLE RSP while shadow-executing RSP HLE on each `OSTask` and reports per-task RDP and audio PCM divergences |
 //! | `--cpu-hle-lockstep` | compares every compiled fast HLE VR4300 block against the LLE interpreter (`result cpu-hle-differs` on the first mismatch; alias `--cpu-jit-lockstep`) |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--state FILE` | starts from a savestate of the app (a slot's `.state` file), after the console was made with the other options. Frames and presses count from there |
@@ -111,6 +112,8 @@ struct Run {
     rsp_jit: u8,
     /// `--cpu-hle-lockstep` / `--cpu-jit-lockstep`.
     cpu_hle_lockstep: bool,
+    /// `--rsp-hle-compare`.
+    rsp_hle_compare: bool,
     exact_waits: bool,
     quantum: u64,
     no_lead: bool,
@@ -184,6 +187,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         each_rsp_step: false,
         rsp_jit: 0,
         cpu_hle_lockstep: false,
+        rsp_hle_compare: false,
         exact_waits: false,
         quantum: 0,
         no_lead: false,
@@ -263,6 +267,9 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
                 if let Some(idx) = SETTINGS.iter().position(|s| s.id == "rsp_hle") {
                     run.options.settings[idx] = 1;
                 }
+            }
+            "--rsp-hle-compare" => {
+                run.rsp_hle_compare = true;
             }
             "--hle" => {
                 for id in ["cpu_hle", "rsp_hle"] {
@@ -777,6 +784,9 @@ fn main() -> ExitCode {
         println!("result cpu-hle {why}");
         return ExitCode::from(1);
     }
+    if run.rsp_hle_compare {
+        console.use_rsp_hle_compare();
+    }
     console.count_rsp(run.rsp_counts);
     console.count_calls(run.calls);
     console.stop_for_each_rsp_step(run.each_rsp_step);
@@ -1117,6 +1127,9 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     if let Some(report) = console.rsp_hle_report() {
+        print!("{report}");
+    }
+    if let Some(report) = console.rsp_hle_compare_report() {
         print!("{report}");
     }
     if let Some(report) = console.rsp_recompiler_report() {
