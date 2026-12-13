@@ -173,6 +173,8 @@ pub struct GfxState {
     proj: Mat4,
     mvp: Mat4,
     mvp_dirty: bool,
+    /// Staging buffer for GBI 0/1 `gSPForceMatrix` (`G_MV_MATRIX_1..4` = 0x9E/0x98/0x9A/0x9C).
+    force_mtx_raw: [u8; 64],
     vtx: [ClipVert; 64],
     viewport: Viewport,
     lights: [Light; 10], // 0..num_lights = directional, lights[num_lights] = ambient
@@ -193,7 +195,7 @@ pub struct GfxState {
     tex_scale_t: f32,
     fog_mul: f32,
     fog_off: f32,
-    /// Horizontal/vertical frustum clip guard ratio (`G_MW_CLIP`, defaults to `2.0` per N64 RSP).
+    /// Horizontal/vertical frustum clip guard ratio (`G_MW_CLIP`, defaults to `1.0` on GBI 0/1 and `2.0` on F3DEX2).
     clip_ratio: f32,
     rdp_half_1: u32,
     rdp_half_2: u32,
@@ -214,6 +216,7 @@ impl Default for GfxState {
             proj: Mat4::IDENTITY,
             mvp: Mat4::IDENTITY,
             mvp_dirty: false,
+            force_mtx_raw: [0; 64],
             vtx: [ClipVert::default(); 64],
             viewport: Viewport::default(),
             lights: [Light::default(); 10],
@@ -234,7 +237,7 @@ impl Default for GfxState {
             tex_scale_t: 1.0,
             fog_mul: 0.0,
             fog_off: 0.0,
-            clip_ratio: 2.0,
+            clip_ratio: 1.0,
             rdp_half_1: 0,
             rdp_half_2: 0,
             pending_words: Vec::with_capacity(4096),
@@ -252,6 +255,7 @@ impl GfxState {
         self.proj = Mat4::IDENTITY;
         self.mvp = Mat4::IDENTITY;
         self.mvp_dirty = false;
+        self.force_mtx_raw = [0; 64];
         self.geometry_mode = 0;
         self.other_mode_h = 0x0008_0C00; // G_TP_PERSP | G_TC_FILT (never YUV G_TC_CONV!)
         self.other_mode_l = 0;
@@ -271,14 +275,15 @@ impl GfxState {
                 self.lookat_x = [0.0, 1.0, 0.0];
                 self.lookat_y = [1.0, 0.0, 0.0];
                 self.lights[0].r = 255.0;
+                self.clip_ratio = 1.0;
             }
             Gbi::F3dex2 => {
                 self.lookat_x = [1.0, 0.0, 0.0];
                 self.lookat_y = [0.0, 1.0, 0.0];
+                self.clip_ratio = 2.0;
             }
         }
         self.lights_dirty = true;
-        self.clip_ratio = 2.0;
         self.rdp_half_1 = 0;
         self.rdp_half_2 = 0;
         self.pending_words.clear();
@@ -727,19 +732,9 @@ impl GfxState {
             std::mem::swap(&mut v0, &mut v1);
         }
 
-        // Save unquantized XY coordinates for exact plane gradients (prevents Z-fighting & UV distortion on thin tris).
-        let orig_x0 = v0.x;
-        let orig_x1 = v1.x;
-        let orig_x2 = v2.x;
-        let orig_y0 = v0.y;
-        let orig_y1 = v1.y;
-        let orig_y2 = v2.y;
-        let orig_dy_major = orig_y2 - orig_y0;
-        let orig_dy_mid = orig_y1 - orig_y0;
-        let orig_area = (orig_x1 - orig_x0) * orig_dy_major - (orig_x2 - orig_x0) * orig_dy_mid;
-
         // Quantize X and Y endpoints to RDP 13.2 / 11.2 fixed point (matches real N64 RSP screen coords)
-        // before computing edge slopes so adjacent edges share exact endpoints and near-horizontal edges never explode.
+        // before computing edge slopes and plane gradients so adjacent edges share exact endpoints
+        // and sliver triangles never explode `inv_area` beyond the quantized geometry.
         let yh_q = (v0.y * 4.0).floor() as i32;
         let ym_q = (v1.y * 4.0).floor() as i32;
         let yl_q = (v2.y * 4.0).floor() as i32;
@@ -769,11 +764,8 @@ impl GfxState {
             return;
         }
         let lft = u64::from(area > 0.0);
-        let (p_dx1, p_dx2, p_dy_major, p_dy_mid, inv_area) = if orig_area.abs() >= 1e-4 {
-            (orig_x1 - orig_x0, orig_x2 - orig_x0, orig_dy_major, orig_dy_mid, 1.0 / orig_area)
-        } else {
-            (v1.x - v0.x, v2.x - v0.x, dy_major, dy_mid, 1.0 / area)
-        };
+        let (p_dx1, p_dx2, p_dy_major, p_dy_mid, inv_area) =
+            (v1.x - v0.x, v2.x - v0.x, dy_major, dy_mid, 1.0 / area);
 
         // In N64 RDP hardware, both XH and XM step from integer scanline `yh & !3`, while XL starts at `ym`.
         let yh_frac = ((yh_q & 3) as f32) * 0.25;
@@ -806,8 +798,8 @@ impl GfxState {
         let mut len = 4usize;
 
         let yh_floor = (yh_q >> 2) as f32;
-        let dx_start = xh - orig_x0;
-        let dy_start = yh_floor - orig_y0;
+        let dx_start = xh - v0.x;
+        let dy_start = yh_floor - v0.y;
         let plane = |f0: f32, f1: f32, f2: f32| -> (f32, f32, f32, f32) {
             let dfdx = ((f1 - f0) * p_dy_major - (f2 - f0) * p_dy_mid) * inv_area;
             let dfdy = (p_dx1 * (f2 - f0) - p_dx2 * (f1 - f0)) * inv_area;
@@ -1061,6 +1053,22 @@ impl GfxState {
                                 let idx = usize::from((kind - 0x86) / 2);
                                 self.load_light(idx, addr, bus);
                             }
+                            0x9E | 0x98 | 0x9A | 0x9C => {
+                                // G_MV_MATRIX_1..4 (`gSPForceMatrix` in GBI 0/1): four 16-byte chunks
+                                // into the 64-byte pre-multiplied MVP matrix.
+                                let dst_off = match kind {
+                                    0x9E => 0,
+                                    0x98 => 16,
+                                    0x9A => 32,
+                                    _ => 48,
+                                };
+                                bus.rdram_read(
+                                    addr,
+                                    &mut self.force_mtx_raw[dst_off..dst_off + 16],
+                                );
+                                self.mvp = Mat4::from_n64_bytes(&self.force_mtx_raw);
+                                self.mvp_dirty = false;
+                            }
                             _ => {}
                         }
                     }
@@ -1264,6 +1272,10 @@ impl GfxState {
                                     self.lights[idx].g = f32::from((w1 >> 16) as u8);
                                     self.lights[idx].b = f32::from((w1 >> 8) as u8);
                                 }
+                            }
+                            0x0C => {
+                                // G_MW_FORCEMTX: keep pre-multiplied MVP loaded by G_MV_MATRIX_1..4.
+                                self.mvp_dirty = false;
                             }
                             _ => {}
                         }
@@ -1966,9 +1978,9 @@ mod tests {
     }
 
     #[test]
-    fn f3dex_rej_ignores_cull_front_and_default_clip_ratio_avoids_spurious_split() {
+    fn f3dex_rej_ignores_cull_front_and_clip_ratio_defaults_match_gbi() {
         let mut bus = MockBus::new();
-        // Front-facing CCW triangle slightly extending past 1.05w (to 1.5w) but inside 2.0w clip ratio.
+        // Front-facing CCW triangle extending to +/-1.5 in NDC (outside 1.0w, inside 2.0w).
         let verts: [[i16; 3]; 3] = [[-1, -1, 0], [1, -1, 0], [0, 1, 0]];
         for (i, pos) in verts.iter().enumerate() {
             let mut v = [0u8; 16];
@@ -1980,7 +1992,12 @@ mod tests {
         }
         let mut st = GfxState::default();
         st.reset_task(Gbi::F3dex);
-        // Scale by 0.1 so vertices land at +/-1.5 in NDC (outside 1.05w, inside default 2.0w).
+        assert_eq!(st.clip_ratio, 1.0, "GBI 0/1 must default clip_ratio to FRUSTRATIO_1");
+        st.reset_task(Gbi::F3dex2);
+        assert_eq!(st.clip_ratio, 2.0, "F3DEX2 must default clip_ratio to FRUSTRATIO_2");
+
+        st.reset_task(Gbi::F3dex);
+        st.clip_ratio = 2.0;
         st.mvp = Mat4([
             [0.1, 0.0, 0.0, 0.0],
             [0.0, 0.1, 0.0, 0.0],
@@ -1993,6 +2010,97 @@ mod tests {
         // With `ignore_cull_front = true` (F3DLX.Rej), front-facing triangle is NOT culled and NOT split.
         st.draw_tri([0, 1, 2], 0, Gbi::F3dex, true, true);
         assert_eq!(st.pending_lens.len(), 1);
+    }
+
+    #[test]
+    fn gbi1_force_matrix_loads_premultiplied_mvp_from_four_movemem_chunks() {
+        let mut bus = MockBus::new();
+        // Build a 64-byte N64 fixed-point matrix translating X by +0.5 (16.16: int=0, frac=0x8000).
+        let mut mtx = [0u8; 64];
+        // Diagonal 1.0 in integer half (rows 0..3, cols 0..3).
+        for i in 0..4 {
+            let off = (i * 4 + i) * 2;
+            mtx[off..off + 2].copy_from_slice(&1u16.to_be_bytes());
+        }
+        // Translation X = +0.5 at row 3, col 0 (frac half offset = 32 + 24 = 56).
+        mtx[56..58].copy_from_slice(&0x8000u16.to_be_bytes());
+        bus.write_bytes(0x3000, &mtx);
+
+        // Vertex at origin (0, 0, 0).
+        let mut v = [0u8; 16];
+        v[12..16].copy_from_slice(&[255, 255, 255, 255]);
+        bus.write_bytes(0x2000, &v);
+
+        // G_MOVEMEM 0x9E, 0x98, 0x9A, 0x9C + G_MOVEWORD G_MW_FORCEMTX (0x0C) + G_VTX(v0=0, n=1) + G_ENDDL.
+        bus.write_u64(0x1000, 0x039E_0010_0000_3000);
+        bus.write_u64(0x1008, 0x0398_0010_0000_3010);
+        bus.write_u64(0x1010, 0x039A_0010_0000_3020);
+        bus.write_u64(0x1018, 0x039C_0010_0000_3030);
+        bus.write_u64(0x1020, 0xBC00_000C_0000_0000);
+        bus.write_u64(0x1028, 0x0400_0400_0000_2000);
+        bus.write_u64(0x1030, 0xB800_0000_0000_0000);
+
+        let task = OsTask { task_type: 1, data_ptr: 0x1000, data_size: 56, ..OsTask::default() };
+        let mut st = GfxState::default();
+        let mut counts = HleCounts::default();
+        assert!(run_f3dex(&mut st, &task, &mut bus, &mut counts, false, false));
+        assert!(
+            (st.vtx[0].x - 0.5).abs() < 1e-4,
+            "expected forced-matrix X=0.5, got {}",
+            st.vtx[0].x
+        );
+    }
+
+    #[test]
+    fn sliver_triangle_uses_quantized_plane_gradients_without_blowup() {
+        let mut st = GfxState::default();
+        st.reset_task(Gbi::F3dex2);
+        st.geometry_mode = F3D_SHADE;
+        // Nearly collinear in float (unquantized area ~ 0.004) but quantizes to distinct 13.2 coords
+        // (10.0, 10.0), (10.25, 11.0), (10.25, 12.0) with quantized area = 0.25.
+        let v0 = ScreenVert {
+            x: 10.24,
+            y: 10.0,
+            z: 100.0,
+            inv_w: 1.0,
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 255.0,
+            s: 0.0,
+            t: 0.0,
+        };
+        let v1 = ScreenVert {
+            x: 10.25,
+            y: 11.0,
+            z: 100.0,
+            inv_w: 1.0,
+            r: 100.0,
+            g: 100.0,
+            b: 100.0,
+            a: 255.0,
+            s: 0.0,
+            t: 0.0,
+        };
+        let v2 = ScreenVert {
+            x: 10.262,
+            y: 12.0,
+            z: 100.0,
+            inv_w: 1.0,
+            r: 200.0,
+            g: 200.0,
+            b: 200.0,
+            a: 255.0,
+            s: 0.0,
+            t: 0.0,
+        };
+        st.emit_screen_tri([v0, v1, v2], false, false);
+        assert_eq!(st.pending_lens.len(), 1);
+        // Unpack drdx (word 5 int + word 7 frac, upper 16 bits = R channel).
+        let int_r = ((st.pending_words[5] >> 48) & 0xFFFF) as u32;
+        let frac_r = ((st.pending_words[7] >> 48) & 0xFFFF) as u32;
+        let drdx = (((int_r << 16) | frac_r) as i32 as f32) / 65536.0;
+        assert!(drdx.abs() < 500.0, "sliver drdx exploded to {drdx}");
     }
 
     #[test]

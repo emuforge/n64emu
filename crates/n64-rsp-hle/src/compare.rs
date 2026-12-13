@@ -122,8 +122,31 @@ fn decode_tri(op: u8, words: &[u64]) -> Option<TriSummary> {
             return None;
         }
         let b = unpack4(words[idx], words[idx + 2]);
+        let dx = unpack4(words[idx + 1], words[idx + 3]);
+        let de = unpack4(words[idx + 4], words[idx + 6]);
+        // Evaluate RGBA at the triangle's interior vertical midpoint so flat-top quad
+        // vertex tie-breaking (`v0.y == v1.y`) does not produce false-positive base diffs.
+        let xl = s32_fixed(words[1] >> 32);
+        let dxh = s32_fixed(words[2] & 0xFFFF_FFFF);
+        let xm = s32_fixed(words[3] >> 32);
+        let dxm = s32_fixed(words[3] & 0xFFFF_FFFF);
+        let dxl = s32_fixed(words[1] & 0xFFFF_FFFF);
+        let ym = s14(w0 >> 16);
+        let yh_raw = s14(w0);
+        let yl_raw = s14(w0 >> 32);
+        let py = (yh_raw + yl_raw) * 0.5;
+        let yh_i = yh_raw.floor();
+        let x_maj = s32_fixed(words[2] >> 32) + (py - yh_i) * dxh;
+        let x_min = if py < ym { xm + (py - yh_i) * dxm } else { xl + (py - ym) * dxl };
+        let px = (x_maj + x_min) * 0.5;
+        let dy_e = py - yh_i;
+        let dx_e = px - x_maj;
+        let mut c = [0.0f32; 4];
+        for k in 0..4 {
+            c[k] = b[k] + dy_e * de[k] + dx_e * dx[k];
+        }
         idx += 8;
-        Some(b)
+        Some(c)
     } else {
         None
     };
@@ -307,6 +330,7 @@ impl CompareStats {
                 self.tri_op_diffs += 1;
             }
             if bl.has_rgba && bh.has_rgba {
+                let mut batch_rgb = 0.0f32;
                 for ch in 0..3 {
                     let raw_d = (bl.min_rgba[ch] - bh.min_rgba[ch])
                         .abs()
@@ -320,6 +344,7 @@ impl CompareStats {
                             (bl.max_rgba[ch].clamp(0.0, 255.0) - bh.max_rgba[ch].clamp(0.0, 255.0))
                                 .abs(),
                         );
+                    batch_rgb = batch_rgb.max(d);
                     if d > self.max_rgb_diff {
                         self.max_rgb_diff = d;
                     }
