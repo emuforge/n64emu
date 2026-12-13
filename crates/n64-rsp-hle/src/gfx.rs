@@ -937,10 +937,13 @@ impl GfxState {
         match op {
             0xE4 | 0xE5 => {
                 // G_TEXRECT / G_TEXRECTFLIP:
-                // Both F3DEX2 (`0xE1`/`0xF1`) and GBI 0/1 (`0xB4`/`0xB3`) allow `G_RDPHALF_1` to
-                // be pre-loaded earlier, leaving only `G_RDPHALF_2` after `0xE4`/`0xE5` (e.g.
-                // All-Star Baseball 99 on F3DLX.NoN), or raw `0x00`/`0x00` trailing words.
-                // Fast3D (GBI 0) can also emit `0xB3` followed by `0xB2` (`G_RDPHALF_CONT`).
+                // - F3DEX2 uses `0xE1` (`G_RDPHALF_1`) and `0xF1` (`G_RDPHALF_2`), or raw `0x00`.
+                // - GBI 0/1 uses `0xB4` (`G_RDPHALF_1`) and `0xB3` (`G_RDPHALF_2`), while Fast3D
+                //   and early F3DEX (e.g. Mario Kart 64 `F3DEX 0.95`) also use `0xB200_0000`
+                //   (`G_RDPHALF_CONT`, distinct from `G_MODIFYVTX` whose `w0[23:16]` field is non-zero).
+                // - Both F3DEX2 and F3DEX/F3DLX 1.2x allow `G_RDPHALF_1` to be pre-loaded earlier,
+                //   leaving only `G_RDPHALF_2` after `0xE4`/`0xE5` (e.g. All-Star Baseball 99).
+                let is_rdphalf_cont = |word: u64| -> bool { (word >> 32) == 0xB200_0000 };
                 let (h1_op, h2_op) =
                     if gbi == Gbi::F3dex2 { (0xE1u8, 0xF1u8) } else { (0xB4u8, 0xB3u8) };
                 let next0 = bus.read_u64(*pc);
@@ -950,14 +953,14 @@ impl GfxState {
                     *pc = pc.wrapping_add(8);
                     let next1 = bus.read_u64(*pc);
                     let op1 = (next1 >> 56) as u8;
-                    if op1 == h2_op || op1 == 0x00 {
+                    if op1 == h2_op || op1 == 0x00 || (gbi != Gbi::F3dex2 && is_rdphalf_cont(next1))
+                    {
                         self.rdp_half_2 = next1 as u32;
                         *pc = pc.wrapping_add(8);
                     }
                 } else if op0 == h2_op {
                     let next1 = bus.read_u64(pc.wrapping_add(8));
-                    let op1 = (next1 >> 56) as u8;
-                    if !matches!(gbi, Gbi::F3dex | Gbi::F3dex2) && op1 == 0xB2 {
+                    if gbi != Gbi::F3dex2 && is_rdphalf_cont(next1) {
                         self.rdp_half_1 = next0 as u32;
                         self.rdp_half_2 = next1 as u32;
                         *pc = pc.wrapping_add(16);
@@ -965,7 +968,7 @@ impl GfxState {
                         self.rdp_half_2 = next0 as u32;
                         *pc = pc.wrapping_add(8);
                     }
-                } else if op0 == 0x00 {
+                } else if op0 == 0x00 || (gbi != Gbi::F3dex2 && is_rdphalf_cont(next0)) {
                     self.rdp_half_1 = next0 as u32;
                     let next1 = bus.read_u64(pc.wrapping_add(8));
                     self.rdp_half_2 = next1 as u32;
@@ -2263,6 +2266,19 @@ mod tests {
         assert_eq!(bus1.rdp_cmds.len(), 2);
         assert_eq!(bus1.rdp_cmds[0], vec![0xE487_410C_0083_4100, 0x0000_0000_0400_0400]);
         assert_eq!(bus1.rdp_cmds[1], vec![0xFA00_0000_1234_5678]);
+
+        // Early F3DEX 0.95 (Mario Kart 64) emits `0xE4` followed by `0xB3` + `0xB200_0000`
+        // (`G_RDPHALF_CONT`) for S/T and dsdx/dtdy, which must be paired cleanly.
+        let mut bus_mk64 = MockBus::new();
+        bus_mk64.write_u64(0x1000, 0xE450_0008_0000_0000);
+        bus_mk64.write_u64(0x1008, 0xB300_0000_0000_0000);
+        bus_mk64.write_u64(0x1010, 0xB200_0000_0400_0400);
+        bus_mk64.write_u64(0x1018, 0xFA00_0000_CAFE_BABE);
+        bus_mk64.write_u64(0x1020, 0xB800_0000_0000_0000);
+        assert!(run_f3dex(&mut st, &task, &mut bus_mk64, &mut counts, false, false, false));
+        assert_eq!(bus_mk64.rdp_cmds.len(), 2);
+        assert_eq!(bus_mk64.rdp_cmds[0], vec![0xE450_0008_0000_0000, 0x0000_0000_0400_0400]);
+        assert_eq!(bus_mk64.rdp_cmds[1], vec![0xFA00_0000_CAFE_BABE]);
     }
 
     #[test]
