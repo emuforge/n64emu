@@ -120,6 +120,8 @@ pub enum TaskOutcome {
 pub enum UcodeKind {
     /// Audio ABI 1 (`aspMain` classic: SM64, MK64, Wave Race, Star Fox, Pilotwings).
     AudioAbi1,
+    /// Audio ABI 1 with signed 16.16 linear envelope ramps (`f445f9aa`: Blast Corps, Diddy Kong Racing).
+    AudioAbi1Linear,
     /// Audio ABI 2 (`n_aspMain` / `aspMain` 2.0+: OoT, MM, Banjo-Kazooie, DK64, F-Zero X).
     AudioAbi2,
     /// Graphics Fast3D (GBI 0: SM64, MK64, Pilotwings).
@@ -237,6 +239,7 @@ impl RspHle {
         let kind = self.identify(task, bus);
         let handled = match kind {
             UcodeKind::AudioAbi1 => audio::run_abi1(&mut self.audio, task, bus),
+            UcodeKind::AudioAbi1Linear => audio::run_abi1_linear(&mut self.audio, task, bus),
             UcodeKind::AudioAbi2 => audio::run_abi2(&mut self.audio, task, bus),
             UcodeKind::GfxFast3D => gfx::run_fast3d(&mut self.gfx, task, bus, &mut self.counts),
             UcodeKind::GfxF3dGoldenEye => {
@@ -429,10 +432,10 @@ fn classify_ucode(
             }
         }
         2 => match (code_hash, code_hash_2k) {
+            // Early/Rare `aspMain` ABI 1 (`Blast Corps`, `Diddy Kong Racing`) uses signed 16.16 linear envelopes.
+            (0xf445_f9aa, _) => UcodeKind::AudioAbi1Linear,
             // Verified classic `aspMain` ABI 1 microcodes (2 KiB prefix avoids trailing linker data).
-            (0x2c96_f03d | 0x820f_a656 | 0xf445_f9aa, _) | (_, 0x2c96_f03d | 0xa46e_9c86) => {
-                UcodeKind::AudioAbi1
-            }
+            (0x2c96_f03d | 0x820f_a656, _) | (_, 0x2c96_f03d | 0xa46e_9c86) => UcodeKind::AudioAbi1,
             // Custom audio variant (Indy Racing 2000) shares a 2 KiB prefix with `n_aspMain`
             // but uses incompatible opcodes/buffers; fall back cleanly to LLE RSP.
             (0x4b82_e499, _) => UcodeKind::Unknown,
@@ -918,5 +921,9 @@ mod tests {
     #[test]
     fn custom_audio_ucode_4b82e499_falls_back_to_lle() {
         assert_eq!(classify_ucode(2, "", 0, 0x4b82_e499, 0x4826_369b), UcodeKind::Unknown);
+        assert_eq!(
+            classify_ucode(2, "RSP SW Version: 2.0D, 04-01-96", 0, 0xf445_f9aa, 0),
+            UcodeKind::AudioAbi1Linear
+        );
     }
 }

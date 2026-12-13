@@ -265,8 +265,9 @@ impl GfxState {
         self.mvp = Mat4::IDENTITY;
         self.mvp_dirty = false;
         self.force_mtx_raw = [0; 64];
-        // `G_CLIPPING` (0x0080_0000) defaults to ON in F3DLX / F3DEX2.
-        self.geometry_mode = if opts.no_subpixel || gbi == Gbi::F3dex2 { F3D_CLIPPING } else { 0 };
+        // `G_CLIPPING` (0x0080_0000) defaults to ON in GBI 1 `F3DLX` / `F3DLP`.
+        // In `F3DEX2`, `G_CLIPPING` is 0 in `gbi.h` and clipping is always enabled.
+        self.geometry_mode = if opts.no_subpixel { F3D_CLIPPING } else { 0 };
         self.other_mode_h = 0x0008_0C00; // G_TP_PERSP | G_TC_FILT (never YUV G_TC_CONV!)
         self.other_mode_l = 0;
         self.tex_on = false;
@@ -632,9 +633,9 @@ impl GfxState {
             return;
         }
 
-        // In F3DLX / F3DEX2, clearing `G_CLIPPING` (0x0080_0000) disables frustum clipping.
-        let clipping_enabled =
-            if opts.no_subpixel || gbi == Gbi::F3dex2 { (gm & F3D_CLIPPING) != 0 } else { true };
+        // In GBI 1 `F3DLX` / `F3DLP`, clearing `G_CLIPPING` (0x0080_0000) disables frustum clipping.
+        // In `F3DEX2`, clipping is always enabled (`G_CLIPPING` is 0 in `gbi.h`).
+        let clipping_enabled = if opts.no_subpixel { (gm & F3D_CLIPPING) != 0 } else { true };
 
         // Clip against near plane `w >= 1e-4`, optional near Z (`z >= -w` unless `.NoN`),
         // far Z (`z <= w`), and the RSP frustum ratio `[-cr*w, +cr*w]` (`G_MW_CLIP`).
@@ -2281,5 +2282,57 @@ mod tests {
         st.vtx[2].y = 2.5; // Outside 2.0w rejection box -> rejected cleanly.
         st.draw_tri([0, 1, 2], 0, Gbi::F3dex, rej_opts);
         assert_eq!(st.pending_lens.len(), 1, ".Rej must reject triangles outside [-2w, +2w]");
+    }
+
+    #[test]
+    fn f3dex2_always_clips_even_when_bit_23_is_zero() {
+        let mut st = GfxState::default();
+        let opts = DlOpts::default();
+        st.reset_task(Gbi::F3dex2, opts);
+        // Simulate `gSPLoadGeometryMode(G_ZBUFFER | G_SHADE)` in F3DEX2 (bit 0x0080_0000 is 0).
+        st.geometry_mode = F3D_ZBUFFER | F3D_SHADE;
+        // Triangle crossing far Z (`z = 2.0 > w = 1.0`): clipping splits it into 2 triangles.
+        st.vtx[0] = ClipVert {
+            x: -0.5,
+            y: -0.5,
+            z: 0.0,
+            w: 1.0,
+            r: 255.0,
+            g: 255.0,
+            b: 255.0,
+            a: 255.0,
+            s: 0.0,
+            t: 0.0,
+        };
+        st.vtx[1] = ClipVert {
+            x: 0.5,
+            y: -0.5,
+            z: 0.0,
+            w: 1.0,
+            r: 255.0,
+            g: 255.0,
+            b: 255.0,
+            a: 255.0,
+            s: 0.0,
+            t: 0.0,
+        };
+        st.vtx[2] = ClipVert {
+            x: 0.0,
+            y: 0.5,
+            z: 2.0,
+            w: 1.0,
+            r: 255.0,
+            g: 255.0,
+            b: 255.0,
+            a: 255.0,
+            s: 0.0,
+            t: 0.0,
+        };
+        st.draw_tri([0, 1, 2], 0, Gbi::F3dex2, opts);
+        assert_eq!(
+            st.pending_lens.len(),
+            2,
+            "F3DEX2 must still clip against far Z when geometry_mode bit 23 is cleared"
+        );
     }
 }

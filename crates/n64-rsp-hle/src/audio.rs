@@ -366,7 +366,7 @@ impl AudioState {
         }
     }
 
-    fn cmd_envmixer<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
+    fn cmd_envmixer<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B, linear_env: bool) {
         let flags = ((w0 >> 16) & 0xFF) as u8;
         let state_addr = self.seg_addr(w1);
         let aux = (flags & A_AUX) != 0;
@@ -377,9 +377,9 @@ impl AudioState {
         //   [32..48] : 8-lane current right volume integer (`i16[8]`)
         //   [48..64] : 8-lane current right volume fraction (`u16[8]`)
         //   [64..66] : `vol_tgt_left` (`i16`)
-        //   [66..70] : `vol_rate_left` (`u32`, 16.16 exponential multiplier per 8 samples)
+        //   [66..70] : `vol_rate_left` (`u32` exponential multiplier or `i32` linear step per 8 samples)
         //   [70..72] : `vol_tgt_right` (`i16`)
-        //   [72..76] : `vol_rate_right` (`u32`, 16.16 exponential multiplier per 8 samples)
+        //   [72..76] : `vol_rate_right` (`u32` exponential multiplier or `i32` linear step per 8 samples)
         //   [76..78] : `vol_dry` (`i16`)
         //   [78..80] : `vol_wet` (`i16`)
         let (mut cur_l, mut cur_r, tgt_l, tgt_r, rate_l, rate_r, dry, wet) = if (flags & A_INIT)
@@ -422,23 +422,41 @@ impl AudioState {
         let wl_b = usize::from(self.wet_left);
         let wr_b = usize::from(self.wet_right);
 
-        // In N64 ABI 1 `aspMain`, `vol_rate` is an unsigned 16.16 fixed-point multiplier applied every
-        // 8 samples, with the 8 lanes linearly interpolated across each block toward the clamped target.
-        let mul_l = if rate_l == 0 { 1.0 } else { f64::from(rate_l) * (1.0 / 65536.0) };
-        let mul_r = if rate_r == 0 { 1.0 } else { f64::from(rate_r) * (1.0 / 65536.0) };
+        // Standard ABI 1 (`aspMain`) uses unsigned 16.16 exponential multipliers per 8-sample block,
+        // while early/Rare ABI 1 (`f445f9aa`, Blast Corps & Diddy Kong Racing) uses signed 16.16
+        // linear deltas per 8-sample block.
+        let step_l = if linear_env {
+            f64::from(rate_l as i32) * (1.0 / 65536.0)
+        } else if rate_l == 0 {
+            1.0
+        } else {
+            f64::from(rate_l) * (1.0 / 65536.0)
+        };
+        let step_r = if linear_env {
+            f64::from(rate_r as i32) * (1.0 / 65536.0)
+        } else if rate_r == 0 {
+            1.0
+        } else {
+            f64::from(rate_r) * (1.0 / 65536.0)
+        };
 
-        let step_exp = |cur: f64, tgt: f64, mul: f64| -> f64 {
-            let base = if cur == 0.0 && mul > 1.0 && tgt > 0.0 { 1.0 } else { cur };
-            let next = base * mul;
-            if mul >= 1.0 { next.min(tgt) } else { next.max(tgt) }
+        let advance = |cur: f64, tgt: f64, param: f64| -> f64 {
+            if linear_env {
+                let next = cur + param;
+                if param >= 0.0 { next.min(tgt) } else { next.max(tgt) }
+            } else {
+                let base = if cur == 0.0 && param > 1.0 && tgt > 0.0 { 1.0 } else { cur };
+                let next = base * param;
+                if param >= 1.0 { next.min(tgt) } else { next.max(tgt) }
+            }
         };
 
         let mut last_l = [cur_l; 8];
         let mut last_r = [cur_r; 8];
         let mut i = 0usize;
         while i < samples {
-            let next_l = step_exp(cur_l, tgt_l, mul_l);
-            let next_r = step_exp(cur_r, tgt_r, mul_r);
+            let next_l = advance(cur_l, tgt_l, step_l);
+            let next_r = advance(cur_r, tgt_r, step_r);
             let dl_step = (next_l - cur_l) * 0.125;
             let dr_step = (next_r - cur_r) * 0.125;
             let chunk = (samples - i).min(8);
@@ -693,6 +711,21 @@ impl AudioState {
 
 /// Executes an ABI 1 (`aspMain`) audio command list (`OSTask.type == 2`). Returns `true` if handled.
 pub fn run_abi1<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -> bool {
+    run_abi1_with_env_mode(state, task, bus, false)
+}
+
+/// Executes an ABI 1 (`aspMain`) audio command list whose `A_ENVMIXER` uses signed 16.16 linear
+/// envelope ramps (`f445f9aa`, used by Blast Corps and Diddy Kong Racing).
+pub fn run_abi1_linear<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -> bool {
+    run_abi1_with_env_mode(state, task, bus, true)
+}
+
+fn run_abi1_with_env_mode<B: HleBus>(
+    state: &mut AudioState,
+    task: &OsTask,
+    bus: &mut B,
+    linear_env: bool,
+) -> bool {
     let list_addr = task.data_ptr & 0x00FF_FFFF;
     let cmd_count = (task.data_size / 8) as usize;
     if cmd_count == 0 || cmd_count > 4096 {
@@ -719,7 +752,7 @@ pub fn run_abi1<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -
             0x00 => {} // A_SPNOOP
             0x01 => state.cmd_adpcm(w0, w1, bus),
             0x02 => state.cmd_clearbuff(w0, w1),
-            0x03 => state.cmd_envmixer(w0, w1, bus),
+            0x03 => state.cmd_envmixer(w0, w1, bus, linear_env),
             0x04 => state.cmd_loadbuff(w1, bus),
             0x05 => state.cmd_resample(w0, w1, bus),
             0x06 => state.cmd_savebuff(w1, bus),
@@ -1022,5 +1055,38 @@ mod tests {
             assert!((y - 1000).abs() <= 2, "DC steady-state sample {j} drifted to {y}");
         }
         assert_eq!(bus.read_i16(0x2208), 0x1234, "A_POLEF must only write 8 bytes of state");
+    }
+
+    #[test]
+    fn abi1_linear_envmixer_ramps_negative_rate_smoothly() {
+        let mut bus = MockAudioBus::new();
+        for i in 0..8 {
+            bus.write_i16(0x2000 + i * 2, 16000);
+        }
+        // Seed 80-byte ENVMIX_STATE at 0x3000 with cur=10640, tgt=0, signed rate=-22.0 (-0x0016_0000).
+        for lane in 0..8 {
+            bus.write_i16(0x3000 + lane * 2, 10640);
+            bus.write_i16(0x3020 + lane * 2, 10640);
+        }
+        let neg_rate = (-22i32 << 16) as u32;
+        bus.write_i16(0x3040, 0);
+        bus.ram[0x3042..0x3046].copy_from_slice(&neg_rate.to_be_bytes());
+        bus.write_i16(0x3046, 0);
+        bus.ram[0x3048..0x304C].copy_from_slice(&neg_rate.to_be_bytes());
+        bus.write_i16(0x304C, 0x7FFF);
+        bus.write_i16(0x304E, 0);
+
+        bus.write_u64(0x1000, 0x0800_0100_0200_0010);
+        bus.write_u64(0x1008, 0x0400_0000_0000_2000);
+        bus.write_u64(0x1010, 0x0808_0300_0400_0500);
+        bus.write_u64(0x1018, 0x0300_0000_0000_3000);
+
+        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 32, ..OsTask::default() };
+        let mut st = AudioState::default();
+        assert!(run_abi1_linear(&mut st, &task, &mut bus));
+
+        // Linear ramp must step from 10640 down to ~10618 over 8 samples, NOT collapse to 0.
+        let end_l = bus.read_i16(0x300E);
+        assert!((end_l - 10618).abs() <= 2, "expected linear ramp end ~10618, got {end_l}");
     }
 }
