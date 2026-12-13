@@ -682,10 +682,12 @@ impl GfxState {
 
     #[inline(always)]
     fn to_screen(&self, v: ClipVert) -> ScreenVert {
-        let inv_w = if v.w.abs() > 1e-6 { 1.0 / v.w } else { 1.0 };
-        let ndc_x = v.x * inv_w;
-        let ndc_y = v.y * inv_w;
-        let ndc_z = v.z * inv_w;
+        let (inv_w, ndc_x, ndc_y, ndc_z) = if v.w > 1e-6 {
+            let iw = 1.0 / v.w;
+            (iw, v.x * iw, v.y * iw, v.z * iw)
+        } else {
+            (1.0, 0.0, 0.0, -1.0)
+        };
         // N64 viewport: Y is inverted (`trans_y - ndc_y * scale_y`), Z scaled into 0..32767 (`* 32`).
         ScreenVert {
             x: self.viewport.trans_x + ndc_x * self.viewport.scale_x,
@@ -878,20 +880,51 @@ impl GfxState {
         op: u8,
         w0: u32,
         w1: u32,
+        gbi: Gbi,
         pc: &mut u32,
         bus: &mut B,
     ) -> bool {
         match op {
             0xE4 | 0xE5 => {
-                // G_TEXRECT / G_TEXRECTFLIP: consumes 2 following words (RDPHALF_1, RDPHALF_2).
-                let next0 = bus.read_u64(*pc);
-                let next1 = bus.read_u64(pc.wrapping_add(8));
-                *pc = pc.wrapping_add(16);
-                let extra_hi = (next0 & 0xFFFF_FFFF) as u32;
-                let extra_lo = (next1 & 0xFFFF_FFFF) as u32;
-                let word0 = (u64::from(w0) << 32) | u64::from(w1);
-                let word1 = (u64::from(extra_hi) << 32) | u64::from(extra_lo);
-                self.push_rdp(&[word0, word1]);
+                // G_TEXRECT / G_TEXRECTFLIP:
+                // - In F3DEX2, `0xE1` (`G_RDPHALF_1`) may be pre-loaded earlier, leaving only `0xF1`
+                //   (`G_RDPHALF_2`) after `0xE4`, so inspect opcodes before advancing `pc`.
+                // - In Fast3D / F3DWRUS / F3DEX (GBI 0/1), `0xE4` is followed by 2 trailing words
+                //   (`0xB3`/`0xB2`, `0xB4`/`0xB3`, or raw `0x00`/`0x00`).
+                if gbi == Gbi::F3dex2 {
+                    let next0 = bus.read_u64(*pc);
+                    let op0 = (next0 >> 56) as u8;
+                    if op0 == 0xE1 {
+                        self.rdp_half_1 = next0 as u32;
+                        *pc = pc.wrapping_add(8);
+                        let next1 = bus.read_u64(*pc);
+                        let op1 = (next1 >> 56) as u8;
+                        if op1 == 0xF1 || op1 == 0x00 {
+                            self.rdp_half_2 = next1 as u32;
+                            *pc = pc.wrapping_add(8);
+                        }
+                    } else if op0 == 0xF1 {
+                        self.rdp_half_2 = next0 as u32;
+                        *pc = pc.wrapping_add(8);
+                    } else if op0 == 0x00 {
+                        self.rdp_half_1 = next0 as u32;
+                        let next1 = bus.read_u64(pc.wrapping_add(8));
+                        self.rdp_half_2 = next1 as u32;
+                        *pc = pc.wrapping_add(16);
+                    }
+                    let word0 = (u64::from(w0) << 32) | u64::from(w1);
+                    let word1 = (u64::from(self.rdp_half_1) << 32) | u64::from(self.rdp_half_2);
+                    self.push_rdp(&[word0, word1]);
+                } else {
+                    let next0 = bus.read_u64(*pc);
+                    let next1 = bus.read_u64(pc.wrapping_add(8));
+                    *pc = pc.wrapping_add(16);
+                    let extra_hi = next0 as u32;
+                    let extra_lo = next1 as u32;
+                    let word0 = (u64::from(w0) << 32) | u64::from(w1);
+                    let word1 = (u64::from(extra_hi) << 32) | u64::from(extra_lo);
+                    self.push_rdp(&[word0, word1]);
+                }
                 true
             }
             0xE9 => {
@@ -924,6 +957,41 @@ impl GfxState {
             }
             _ => false,
         }
+    }
+
+    /// Evaluates `G_CULLDL` over vertex range `start..=end`. Returns `true` if all vertices lie
+    /// outside the same homogeneous frustum half-space (so the current display list should return).
+    fn cull_dl(&self, start: usize, end: usize, no_near_clip: bool) -> bool {
+        if start > end || end >= self.vtx.len() {
+            return false;
+        }
+        let mut all_out = 0x3Fu8;
+        for v in &self.vtx[start..=end] {
+            let mut out = 0u8;
+            if v.x + v.w < 0.0 {
+                out |= 1 << 0;
+            }
+            if v.w - v.x < 0.0 {
+                out |= 1 << 1;
+            }
+            if v.y + v.w < 0.0 {
+                out |= 1 << 2;
+            }
+            if v.w - v.y < 0.0 {
+                out |= 1 << 3;
+            }
+            if v.w - v.z < 0.0 {
+                out |= 1 << 4;
+            }
+            if !no_near_clip && v.z + v.w < 0.0 {
+                out |= 1 << 5;
+            }
+            all_out &= out;
+            if all_out == 0 {
+                return false;
+            }
+        }
+        all_out != 0
     }
 
     fn run_dl<B: HleBus>(
@@ -961,7 +1029,7 @@ impl GfxState {
             }
 
             // Common RDP commands (`0xE4..=0xFF`) are shared across Fast3D, F3DEX, and F3DEX2!
-            if op >= 0xE4 && self.handle_rdp_common(op, w0, w1, &mut pc, bus) {
+            if op >= 0xE4 && self.handle_rdp_common(op, w0, w1, gbi, &mut pc, bus) {
                 continue;
             }
 
@@ -1135,19 +1203,19 @@ impl GfxState {
                         pc = stack[sp];
                     }
                     0xB9 => {
-                        // G_SETOTHERMODE_L
+                        // G_SETOTHERMODE_L: real N64 RSP clears `mask` then ORs full `w1`.
                         let shift = (w0 >> 8) & 0xFF;
                         let len = w0 & 0xFF;
-                        let mask = if len >= 32 { !0u32 } else { ((1u32 << len) - 1) << shift };
-                        self.other_mode_l = (self.other_mode_l & !mask) | (w1 & mask);
+                        let mask = other_mode_mask(shift, len);
+                        self.other_mode_l = (self.other_mode_l & !mask) | w1;
                         self.emit_other_mode();
                     }
                     0xBA => {
-                        // G_SETOTHERMODE_H
+                        // G_SETOTHERMODE_H: real N64 RSP clears `mask` then ORs full `w1`.
                         let shift = (w0 >> 8) & 0xFF;
                         let len = w0 & 0xFF;
-                        let mask = if len >= 32 { !0u32 } else { ((1u32 << len) - 1) << shift };
-                        self.other_mode_h = (self.other_mode_h & !mask) | (w1 & mask);
+                        let mask = other_mode_mask(shift, len);
+                        self.other_mode_h = (self.other_mode_h & !mask) | w1;
                         self.emit_other_mode();
                     }
                     0xBB => {
@@ -1201,7 +1269,26 @@ impl GfxState {
                         }
                     }
                     0xBD => self.cmd_popmtx(1), // G_POPMTX
-                    0xBE => {}                  // G_CULLDL (conservative: never cull)
+                    0xBE => {
+                        // G_CULLDL (GBI 0: vstart*40 / (vend+1)*40; GBI 1 F3DEX: vstart*2 / vend*2).
+                        let (v0, vn) = match gbi {
+                            Gbi::F3dex => {
+                                (((w0 & 0xFFFF) >> 1) as usize, ((w1 & 0xFFFF) >> 1) as usize)
+                            }
+                            _ => {
+                                let s = ((w0 & 0xFFFF) / 40) as usize;
+                                let e_excl = ((w1 & 0xFFFF) / 40) as usize;
+                                (s, e_excl.saturating_sub(1))
+                            }
+                        };
+                        if self.cull_dl(v0, vn, no_near_clip) {
+                            if sp == 0 {
+                                break;
+                            }
+                            sp -= 1;
+                            pc = stack[sp];
+                        }
+                    }
                     0xBF => {
                         // G_TRI1
                         let div = match gbi {
@@ -1295,7 +1382,18 @@ impl GfxState {
                             }
                         }
                     }
-                    0x03 => {} // G_CULLDL
+                    0x03 => {
+                        // G_CULLDL (F3DEX2: vstart*2 in w0[15:0], vend*2 in w1[15:0]).
+                        let v0 = ((w0 & 0xFFFF) >> 1) as usize;
+                        let vn = ((w1 & 0xFFFF) >> 1) as usize;
+                        if self.cull_dl(v0, vn, no_near_clip) {
+                            if sp == 0 {
+                                break;
+                            }
+                            sp -= 1;
+                            pc = stack[sp];
+                        }
+                    }
                     0x04 => {
                         // G_BRANCH_Z (F3DEX2): `w1` is `G_MAXZ << 16` (`s.z << 11`, where `s.z` is `z_screen * 32`).
                         let v_idx = ((w0 >> 1) & 0x7F) as usize;
@@ -1465,8 +1563,8 @@ impl GfxState {
                         let len = (w0 & 0xFF) + 1;
                         let sft = (w0 >> 8) & 0xFF;
                         let shift = 32u32.saturating_sub(len + sft);
-                        let mask = if len >= 32 { !0u32 } else { ((1u32 << len) - 1) << shift };
-                        self.other_mode_l = (self.other_mode_l & !mask) | (w1 & mask);
+                        let mask = other_mode_mask(shift, len);
+                        self.other_mode_l = (self.other_mode_l & !mask) | w1;
                         self.emit_other_mode();
                     }
                     0xE3 => {
@@ -1474,8 +1572,8 @@ impl GfxState {
                         let len = (w0 & 0xFF) + 1;
                         let sft = (w0 >> 8) & 0xFF;
                         let shift = 32u32.saturating_sub(len + sft);
-                        let mask = if len >= 32 { !0u32 } else { ((1u32 << len) - 1) << shift };
-                        self.other_mode_h = (self.other_mode_h & !mask) | (w1 & mask);
+                        let mask = other_mode_mask(shift, len);
+                        self.other_mode_h = (self.other_mode_h & !mask) | w1;
                         self.emit_other_mode();
                     }
                     other => {
@@ -1497,6 +1595,18 @@ impl GfxState {
         }
         self.flush_rdp(bus, rdp_cmds);
         true
+    }
+}
+
+/// Computes a safe 32-bit field mask for `G_SETOTHERMODE_L/H`.
+#[inline(always)]
+fn other_mode_mask(shift: u32, len: u32) -> u32 {
+    if shift >= 32 || len == 0 {
+        0
+    } else if len >= 32 {
+        !0u32 << shift
+    } else {
+        ((1u32 << len) - 1).wrapping_shl(shift)
     }
 }
 
@@ -1883,5 +1993,49 @@ mod tests {
         // With `ignore_cull_front = true` (F3DLX.Rej), front-facing triangle is NOT culled and NOT split.
         st.draw_tri([0, 1, 2], 0, Gbi::F3dex, true, true);
         assert_eq!(st.pending_lens.len(), 1);
+    }
+
+    #[test]
+    fn f3dex2_texrect_respects_preloaded_rdphalf1_and_does_not_eat_following_dl() {
+        let mut bus = MockBus::new();
+        // Pre-load G_RDPHALF_1 = 0x0000_0000, emit G_TEXRECT followed by only G_RDPHALF_2,
+        // then G_SETPRIMCOLOR (0xFA), then G_ENDDL (0xDF).
+        bus.write_u64(0x1000, 0xE100_0000_0000_0000);
+        bus.write_u64(0x1008, 0xE428_C078_0024_C048);
+        bus.write_u64(0x1010, 0xF100_0000_0400_0400);
+        bus.write_u64(0x1018, 0xFA00_0000_FFFF_FFFF);
+        bus.write_u64(0x1020, 0xDF00_0000_0000_0000);
+        let task = OsTask { task_type: 1, data_ptr: 0x1000, data_size: 40, ..OsTask::default() };
+        let mut st = GfxState::default();
+        let mut counts = HleCounts::default();
+        assert!(run_f3dex2(&mut st, &task, &mut bus, &mut counts, false));
+        assert_eq!(bus.rdp_cmds.len(), 2);
+        assert_eq!(bus.rdp_cmds[0], vec![0xE428_C078_0024_C048, 0x0000_0000_0400_0400]);
+        assert_eq!(bus.rdp_cmds[1], vec![0xFA00_0000_FFFF_FFFF]);
+    }
+
+    #[test]
+    fn culldl_skips_offscreen_sub_display_list() {
+        let mut bus = MockBus::new();
+        // Put 2 vertices at x=+500 (outside +w when w=1) at 0x2000.
+        for i in 0..2 {
+            let mut v = [0u8; 16];
+            v[0..2].copy_from_slice(&500i16.to_be_bytes());
+            bus.write_bytes(0x2000 + (i as u32) * 16, &v);
+        }
+        // Main DL at 0x1000: call sub-DL at 0x1100, then emit SetEnvColor (0xFB), then G_ENDDL.
+        bus.write_u64(0x1000, 0xDE00_0000_0000_1100);
+        bus.write_u64(0x1008, 0xFB00_0000_1122_3344);
+        bus.write_u64(0x1010, 0xDF00_0000_0000_0000);
+        // Sub-DL at 0x1100: load 2 verts, G_CULLDL(0, 1), then SetPrimColor (0xFA) which must be skipped!
+        bus.write_u64(0x1100, 0x0100_2004_0000_2000);
+        bus.write_u64(0x1108, 0x0300_0000_0000_0002);
+        bus.write_u64(0x1110, 0xFA00_0000_DEAD_BEEF);
+        bus.write_u64(0x1118, 0xDF00_0000_0000_0000);
+        let task = OsTask { task_type: 1, data_ptr: 0x1000, data_size: 24, ..OsTask::default() };
+        let mut st = GfxState::default();
+        let mut counts = HleCounts::default();
+        assert!(run_f3dex2(&mut st, &task, &mut bus, &mut counts, false));
+        assert_eq!(bus.rdp_cmds, vec![vec![0xFB00_0000_1122_3344]]);
     }
 }

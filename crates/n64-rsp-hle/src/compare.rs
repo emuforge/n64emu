@@ -201,8 +201,8 @@ pub struct CompareStats {
     pub state_diff_tasks: u64,
     /// Total non-triangle state command differences across all tasks.
     pub state_diffs: u64,
-    /// First non-triangle state command mismatch `(task_idx, lle_op, hle_op, lle_w0, hle_w0)`.
-    pub first_state_diff: Option<(u64, u8, u8, u64, u64)>,
+    /// First non-triangle state command mismatch `(task_idx, lle_op, hle_op, lle_w0, hle_w0, lle_w1, hle_w1)`.
+    pub first_state_diff: Option<(u64, u8, u8, u64, u64, u64, u64)>,
     /// Total triangles emitted by LLE across compared graphics tasks.
     pub tri_lle: u64,
     /// Total triangles emitted by HLE across compared graphics tasks.
@@ -269,6 +269,8 @@ impl CompareStats {
                         hle.state[i].0,
                         lle.state[i].1,
                         hle.state[i].1,
+                        lle.state[i].2,
+                        hle.state[i].2,
                     ));
                 }
             }
@@ -277,9 +279,9 @@ impl CompareStats {
             let extra = lle.state.len().abs_diff(hle.state.len()) as u64;
             task_state_diffs += extra;
             if self.first_state_diff.is_none() {
-                let (lo, lw) = lle.state.get(min_state).map_or((0, 0), |s| (s.0, s.1));
-                let (ho, hw) = hle.state.get(min_state).map_or((0, 0), |s| (s.0, s.1));
-                self.first_state_diff = Some((task_idx, lo, ho, lw, hw));
+                let (lo, lw0, lw1) = lle.state.get(min_state).copied().unwrap_or((0, 0, 0));
+                let (ho, hw0, hw1) = hle.state.get(min_state).copied().unwrap_or((0, 0, 0));
+                self.first_state_diff = Some((task_idx, lo, ho, lw0, hw0, lw1, hw1));
             }
         }
         if task_state_diffs > 0 {
@@ -418,9 +420,9 @@ impl CompareStats {
             self.worst_shade_task,
             self.worst_shade_kind,
         );
-        if let Some((task, lo, ho, lw, hw)) = self.first_state_diff {
+        if let Some((task, lo, ho, lw0, hw0, lw1, hw1)) = self.first_state_diff {
             out.push_str(&format!(
-                "rsp_hle_compare_first_state_diff task {task} lle_op {lo:02x} hle_op {ho:02x} lle_w0 {lw:016x} hle_w0 {hw:016x}\n"
+                "rsp_hle_compare_first_state_diff task {task} lle_op {lo:02x} hle_op {ho:02x} lle_w0 {lw0:016x} hle_w0 {hw0:016x} lle_w1 {lw1:016x} hle_w1 {hw1:016x}\n"
             ));
         }
         let rms = if self.audio_samples > 0 {
