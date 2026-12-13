@@ -124,12 +124,16 @@ pub enum UcodeKind {
     AudioAbi2,
     /// Graphics Fast3D (GBI 0: SM64, MK64, Pilotwings).
     GfxFast3D,
+    /// Graphics Rare Fast3D variant with `G_TRI4` on opcode `0xB1` (GoldenEye 007).
+    GfxF3dGoldenEye,
     /// Graphics Wave Race 64 `F3DWRUS` (Fast3D variant with 32-vertex cache, stride-5 indices, and `G_QUAD`).
     GfxF3dWrus,
     /// Graphics F3DEX (GBI 1: Star Fox 64, Banjo-Kazooie, DKR, Mario Kart 64 variants).
     GfxF3dex,
-    /// Graphics F3DEX with near-plane clipping disabled (`.NoN` / `.Rej` variants).
+    /// Graphics F3DEX with near-plane clipping disabled (`.NoN` variants).
     GfxF3dexNoN,
+    /// Graphics F3DLX.Rej / F3DLP.Rej (GBI 1 rejection microcodes: no near clip, `G_CULL_FRONT` ignored).
+    GfxF3dexRej,
     /// Graphics F3DEX2 (GBI 2: Ocarina of Time, Majora's Mask, Paper Mario, Smash Bros).
     GfxF3dex2,
     /// Graphics F3DEX2 with near-plane clipping disabled (`.NoN` / `.Rej` variants).
@@ -229,12 +233,18 @@ impl RspHle {
             UcodeKind::AudioAbi1 => audio::run_abi1(&mut self.audio, task, bus),
             UcodeKind::AudioAbi2 => audio::run_abi2(&mut self.audio, task, bus),
             UcodeKind::GfxFast3D => gfx::run_fast3d(&mut self.gfx, task, bus, &mut self.counts),
+            UcodeKind::GfxF3dGoldenEye => {
+                gfx::run_f3d_goldeneye(&mut self.gfx, task, bus, &mut self.counts)
+            }
             UcodeKind::GfxF3dWrus => gfx::run_f3dwrus(&mut self.gfx, task, bus, &mut self.counts),
             UcodeKind::GfxF3dex => {
-                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, false)
+                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, false, false)
             }
             UcodeKind::GfxF3dexNoN => {
-                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true)
+                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true, false)
+            }
+            UcodeKind::GfxF3dexRej => {
+                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true, true)
             }
             UcodeKind::GfxF3dex2 => {
                 gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, false)
@@ -378,13 +388,17 @@ fn classify_ucode(
                 || banner.contains("F3DLX")
                 || banner.contains("F3DLP")
             {
-                if banner.contains(".NoN") || banner.contains(".Rej") {
+                if banner.contains(".Rej") {
+                    UcodeKind::GfxF3dexRej
+                } else if banner.contains(".NoN") {
                     UcodeKind::GfxF3dexNoN
                 } else {
                     UcodeKind::GfxF3dex
                 }
             } else if code_hash == 0x4c28_3670 {
                 UcodeKind::GfxF3dWrus
+            } else if code_hash == 0x4819_bf4b {
+                UcodeKind::GfxF3dGoldenEye
             } else if banner.contains("RSP SW Version: 2.0") || banner.contains("Fast3D") {
                 UcodeKind::GfxFast3D
             } else {
