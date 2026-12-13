@@ -45,6 +45,15 @@ pub struct AudioState {
     vol_rate_right: u32,
     vol_dry: i16,
     vol_wet: i16,
+    /// Nintendo EAD `A_ENVSETUP1`/`A_ENVSETUP2` envelope parameters.
+    ead_env_reverb: u8,
+    ead_env_ramp_l: i16,
+    ead_env_ramp_r: i16,
+    ead_env_vol_l: u16,
+    ead_env_vol_r: u16,
+    /// Nintendo EAD `A_FILTER` byte count and 8-tap FIR coefficients.
+    ead_filter_count: u16,
+    ead_filter_taps: [i16; 8],
     /// Reusable scratch buffer for audio command lists (avoids per-task heap allocations).
     cmd_scratch: Vec<u8>,
     /// Reusable scratch buffer for `A_RESAMPLE` input samples (avoids per-voice heap allocations).
@@ -74,6 +83,13 @@ impl Default for AudioState {
             vol_rate_right: 0,
             vol_dry: 0,
             vol_wet: 0,
+            ead_env_reverb: 0,
+            ead_env_ramp_l: 0,
+            ead_env_ramp_r: 0,
+            ead_env_vol_l: 0,
+            ead_env_vol_r: 0,
+            ead_filter_count: 0,
+            ead_filter_taps: [0; 8],
             cmd_scratch: Vec::with_capacity(2048),
             resample_scratch: Vec::with_capacity(512),
             interleave_scratch: Vec::with_capacity(512),
@@ -830,6 +846,312 @@ impl AudioState {
         save[78..80].copy_from_slice(&(wet as i16).to_be_bytes());
         bus.rdram_write(state_addr, &save);
     }
+
+    /// 2-bit EAD VADPCM decoder (`A_ADPCM` with `flags & 0x04 != 0`, 5 bytes -> 16 samples).
+    fn cmd_adpcm2<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
+        let flags = ((w0 >> 16) & 0xFF) as u8;
+        let state_addr = self.seg_addr(w1);
+        let mut out = [0i16; 16];
+
+        if (flags & A_INIT) == 0 {
+            let load_addr = if (flags & A_LOOP) != 0 { self.loop_addr } else { state_addr };
+            let mut raw = [0u8; 32];
+            bus.rdram_read(load_addr, &mut raw);
+            for i in 0..16 {
+                out[i] = i16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            }
+        }
+
+        let mut in_pos = usize::from(self.in_buf);
+        let mut out_pos = usize::from(self.out_buf);
+        let mut rem = usize::from(self.count);
+
+        for &s in &out {
+            self.write_i16(out_pos, s);
+            out_pos += 2;
+        }
+
+        while rem > 0 {
+            let header = self.buf[in_pos & 0xFFFF];
+            in_pos += 1;
+            let shift = (header >> 4) & 0x0F;
+            let pred = usize::from(header & 0x0F);
+            let table_base = (pred * 16).min(self.adpcm_table.len().saturating_sub(16));
+            let mut p0 = [0i32; 8];
+            let mut p1 = [0i32; 8];
+            for j in 0..8 {
+                p0[j] = i32::from(self.adpcm_table[table_base + j]);
+                p1[j] = i32::from(self.adpcm_table[table_base + 8 + j]);
+            }
+
+            // Unpack 4 bytes into 16 signed 2-bit residuals scaled by `1 << shift` (shift > 14 -> 0).
+            let mut x = [0i32; 16];
+            if shift <= 14 {
+                let sh = u32::from(shift);
+                for i in 0..4 {
+                    let b = self.buf[(in_pos + i) & 0xFFFF];
+                    for k in 0..4 {
+                        let bits = (b >> (6 - k * 2)) & 0x03;
+                        let s2 = (i32::from(bits) << 30) >> 30;
+                        x[i * 4 + k] = s2 << sh;
+                    }
+                }
+            }
+            in_pos += 4;
+
+            let mut l1 = i32::from(out[14]);
+            let mut l2 = i32::from(out[15]);
+            for j in 0..8 {
+                let mut acc = p0[j] * l1 + p1[j] * l2 + (x[j] << 11);
+                for k in 0..j {
+                    acc += p1[j - 1 - k] * x[k];
+                }
+                out[j] = clamp_i16(acc >> 11);
+            }
+            l1 = i32::from(out[6]);
+            l2 = i32::from(out[7]);
+            for j in 0..8 {
+                let mut acc = p0[j] * l1 + p1[j] * l2 + (x[8 + j] << 11);
+                for k in 0..j {
+                    acc += p1[j - 1 - k] * x[8 + k];
+                }
+                out[8 + j] = clamp_i16(acc >> 11);
+            }
+
+            let out_off = out_pos & 0xFFFE;
+            if out_off + 32 <= self.buf.len() {
+                let dst = &mut self.buf[out_off..out_off + 32];
+                for (i, &s) in out.iter().enumerate() {
+                    let b = s.to_be_bytes();
+                    dst[i * 2] = b[0];
+                    dst[i * 2 + 1] = b[1];
+                }
+                out_pos += 32;
+            } else {
+                for &s in &out {
+                    self.write_i16(out_pos, s);
+                    out_pos += 2;
+                }
+            }
+            rem = rem.saturating_sub(32);
+        }
+
+        let mut save = [0u8; 32];
+        for i in 0..16 {
+            let b = out[i].to_be_bytes();
+            save[i * 2] = b[0];
+            save[i * 2 + 1] = b[1];
+        }
+        bus.rdram_write(state_addr, &save);
+    }
+
+    /// EAD `A_ADDMIXER` (`0x04`): saturating 1:1 addition of `in_b` into `out_b`.
+    fn cmd_addmixer(&mut self, w0: u32, w1: u32) {
+        let count = (((w0 >> 16) & 0xFF) as usize) << 4;
+        let in_b = ((w1 >> 16) & 0xFFFF) as usize;
+        let out_b = (w1 & 0xFFFF) as usize;
+        let samples = count / 2;
+        for i in 0..samples {
+            let s_in = i32::from(self.read_i16(in_b + i * 2));
+            let s_out = i32::from(self.read_i16(out_b + i * 2));
+            self.write_i16(out_b + i * 2, clamp_i16(s_out + s_in));
+        }
+    }
+
+    /// EAD `A_RESAMPLE_ZOH` (`0x06`): zero-order-hold pitch resampler.
+    fn cmd_resample_zoh(&mut self, w0: u32, w1: u32) {
+        let pitch = (w0 & 0xFFFF) << 1;
+        let mut accum = w1 & 0xFFFF;
+        let samples = usize::from(self.count) / 2;
+        let in_base = usize::from(self.in_buf);
+        let out_base = usize::from(self.out_buf);
+        let max_src = (((samples as u64 * u64::from(pitch) + u64::from(accum)) >> 16) as usize) + 2;
+        self.resample_scratch.clear();
+        self.resample_scratch.reserve(max_src);
+        for idx in 0..max_src {
+            self.resample_scratch.push(i32::from(self.read_i16(in_base + idx * 2)));
+        }
+        for i in 0..samples {
+            let idx = (accum >> 16) as usize;
+            let s = self.resample_scratch.get(idx).copied().unwrap_or(0) as i16;
+            self.write_i16(out_base + i * 2, s);
+            accum = accum.wrapping_add(pitch);
+        }
+    }
+
+    /// EAD `A_FILTER` (`0x07` in later EAD microcodes): 8-tap Q15 FIR low-pass filter.
+    fn cmd_filter<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
+        let flags = ((w0 >> 16) & 0xFF) as u8;
+        let addr = self.seg_addr(w1);
+        if flags == 2 {
+            self.ead_filter_count = (w0 & 0xFFFF) as u16;
+            let mut raw = [0u8; 16];
+            bus.rdram_read(addr, &mut raw);
+            for i in 0..8 {
+                self.ead_filter_taps[i] = i16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            }
+            return;
+        }
+        let dmem = (w0 & 0xFFFF) as usize;
+        let samples = usize::from(self.ead_filter_count) / 2;
+        if samples == 0 {
+            return;
+        }
+        let mut hist = [0i16; 8];
+        if (flags & A_INIT) == 0 {
+            let mut raw = [0u8; 16];
+            bus.rdram_read(addr, &mut raw);
+            for i in 0..8 {
+                hist[i] = i16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            }
+        }
+
+        // Copy history (8 samples) + input samples into reusable scratch before in-place write.
+        self.resample_scratch.clear();
+        self.resample_scratch.reserve(samples + 8);
+        for &h in &hist {
+            self.resample_scratch.push(i32::from(h));
+        }
+        for i in 0..samples {
+            self.resample_scratch.push(i32::from(self.read_i16(dmem + i * 2)));
+        }
+
+        let mut taps = [0i64; 8];
+        for k in 0..8 {
+            taps[k] = i64::from(self.ead_filter_taps[k]);
+        }
+        let src = &self.resample_scratch;
+        for i in 0..samples {
+            let mut acc = 0x4000i64;
+            for k in 0..8 {
+                acc += i64::from(src[i + 8 - k]) * taps[k];
+            }
+            let o = (dmem + i * 2) & 0xFFFE;
+            let b = clamp_i16((acc >> 15) as i32).to_be_bytes();
+            self.buf[o] = b[0];
+            self.buf[o + 1] = b[1];
+        }
+
+        let mut save = [0u8; 16];
+        for i in 0..8 {
+            let s = src[samples + i] as i16;
+            save[i * 2..i * 2 + 2].copy_from_slice(&s.to_be_bytes());
+        }
+        bus.rdram_write(addr, &save);
+    }
+
+    /// EAD `A_DUPLICATE` (`0x09`): repeats a 128-byte DMEM block `count` times.
+    fn cmd_duplicate(&mut self, w0: u32, w1: u32) {
+        let count = ((w0 >> 16) & 0xFF) as usize;
+        let src = (w0 & 0xFFFF) as usize;
+        let dst = ((w1 >> 16) & 0xFFFF) as usize;
+        if count == 0 || src + 128 > self.buf.len() {
+            return;
+        }
+        let mut block = [0u8; 128];
+        block.copy_from_slice(&self.buf[src..src + 128]);
+        for i in 0..count {
+            let off = dst + i * 128;
+            if off + 128 > self.buf.len() {
+                break;
+            }
+            self.buf[off..off + 128].copy_from_slice(&block);
+        }
+    }
+
+    /// EAD `A_HILOGAIN` (`0x0E`): scales a DMEM buffer by `gain / 16` (`gain = 0x10` is 1.0x).
+    fn cmd_hilogain(&mut self, w0: u32, w1: u32) {
+        let gain = i32::from(((w0 >> 16) & 0xFF) as u8);
+        let count = (w0 & 0xFFFF) as usize;
+        let dmem = ((w1 >> 16) & 0xFFFF) as usize;
+        let samples = count / 2;
+        for i in 0..samples {
+            let s = i32::from(self.read_i16(dmem + i * 2));
+            self.write_i16(dmem + i * 2, clamp_i16((s * gain) >> 4));
+        }
+    }
+
+    /// EAD `A_INTERL` (`0x11`): takes every second `i16` sample (2:1 de-interleave / decimation).
+    fn cmd_interl(&mut self, w0: u32, w1: u32) {
+        let samples = (w0 & 0xFFFF) as usize;
+        let in_b = ((w1 >> 16) & 0xFFFF) as usize;
+        let out_b = (w1 & 0xFFFF) as usize;
+        self.interleave_scratch.clear();
+        self.interleave_scratch.reserve(samples);
+        for i in 0..samples {
+            self.interleave_scratch.push(self.read_i16(in_b + i * 4));
+        }
+        let out_off = out_b & 0xFFFE;
+        if out_off + samples * 2 <= self.buf.len() {
+            let dst = &mut self.buf[out_off..out_off + samples * 2];
+            for (chunk, &s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(&self.interleave_scratch) {
+                *chunk = s.to_be_bytes();
+            }
+        } else {
+            for i in 0..samples {
+                let s = self.interleave_scratch[i];
+                self.write_i16(out_b + i * 2, s);
+            }
+        }
+    }
+
+    /// EAD `A_ENVMIXER` (`0x13`): linear per-8-sample volume ramp into dry L/R and wet L/R buffers.
+    fn cmd_ead_envmixer(&mut self, w0: u32, w1: u32) {
+        let in_b = (((w0 >> 16) & 0xFF) as usize) << 4;
+        let samples = ((w0 >> 8) & 0xFF) as usize;
+        let flags = (w0 & 0xFF) as u8;
+        let swap_reverb = (flags & 0x01) != 0;
+        let swap_lr = (flags & 0x02) != 0;
+        let neg_left = (flags & 0x10) != 0;
+        let neg_right = (flags & 0x20) != 0;
+
+        let dl_b = (((w1 >> 24) & 0xFF) as usize) << 4;
+        let dr_b = (((w1 >> 16) & 0xFF) as usize) << 4;
+        let wl_b = (((w1 >> 8) & 0xFF) as usize) << 4;
+        let wr_b = ((w1 & 0xFF) as usize) << 4;
+
+        let mut vol_l = i32::from(self.ead_env_vol_l);
+        let mut vol_r = i32::from(self.ead_env_vol_r);
+        let ramp_l = i32::from(self.ead_env_ramp_l);
+        let ramp_r = i32::from(self.ead_env_ramp_r);
+        let wet = i32::from(self.ead_env_reverb);
+
+        let mut i = 0usize;
+        while i < samples {
+            let chunk = (samples - i).min(8);
+            let gl = i64::from(vol_l);
+            let gr = i64::from(vol_r);
+            for k in 0..chunk {
+                let off = (i + k) * 2;
+                let s = i64::from(self.read_i16(in_b + off));
+                let mut l = ((s * gl) >> 16) as i32;
+                let mut r = ((s * gr) >> 16) as i32;
+                if neg_left {
+                    l = -l;
+                }
+                if neg_right {
+                    r = -r;
+                }
+                let (dl_s, dr_s) = if swap_lr { (r, l) } else { (l, r) };
+                let dl = i32::from(self.read_i16(dl_b + off)) + dl_s;
+                let dr = i32::from(self.read_i16(dr_b + off)) + dr_s;
+                self.write_i16(dl_b + off, clamp_i16(dl));
+                self.write_i16(dr_b + off, clamp_i16(dr));
+
+                if wet != 0 {
+                    let wl_in = if swap_reverb { dr_s } else { dl_s };
+                    let wr_in = if swap_reverb { dl_s } else { dr_s };
+                    let wl = i32::from(self.read_i16(wl_b + off)) + ((wl_in * wet) >> 8);
+                    let wr = i32::from(self.read_i16(wr_b + off)) + ((wr_in * wet) >> 8);
+                    self.write_i16(wl_b + off, clamp_i16(wl));
+                    self.write_i16(wr_b + off, clamp_i16(wr));
+                }
+            }
+            vol_l = (vol_l + ramp_l).clamp(0, 0xFFFF);
+            vol_r = (vol_r + ramp_r).clamp(0, 0xFFFF);
+            i += 8;
+        }
+    }
 }
 
 /// Executes an ABI 1 (`aspMain`) audio command list (`OSTask.type == 2`). Returns `true` if handled.
@@ -1071,6 +1393,123 @@ pub fn run_abi2<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -
     true
 }
 
+/// Executes a Nintendo EAD Audio ABI command list (`OSTask.type == 2`).
+///
+/// Covers both early EAD microcodes (`early = true`: Mario Kart 64, Star Fox 64, where `0x07` is
+/// `A_SEGMENT` and `0x0D` reads its output/count from `A_SETBUFF`) and later EAD microcodes
+/// (`early = false`: F-Zero X, Ocarina of Time, Majora's Mask, Yoshi's Story, Pokemon Stadium 2,
+/// where `0x07` is `A_FILTER` and `0x0D` encodes output/count inline).
+pub fn run_ead<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B, early: bool) -> bool {
+    let list_addr = task.data_ptr & 0x00FF_FFFF;
+    let cmd_count = (task.data_size / 8) as usize;
+    if cmd_count == 0 || cmd_count > 4096 {
+        return false;
+    }
+
+    state.cmd_scratch.resize(cmd_count * 8, 0);
+    bus.rdram_read(list_addr, &mut state.cmd_scratch);
+
+    // Pre-validate that every opcode is a recognized EAD Audio ABI opcode (`0x00..=0x16`,
+    // excluding unused slots `0x03` and `0x10`).
+    for i in 0..cmd_count {
+        let op = state.cmd_scratch[i * 8];
+        if op > 0x16 || op == 0x03 || op == 0x10 {
+            return false;
+        }
+    }
+
+    state.segments = [0; 16];
+
+    for i in 0..cmd_count {
+        let off = i * 8;
+        let w0 = u32::from_be_bytes([
+            state.cmd_scratch[off],
+            state.cmd_scratch[off + 1],
+            state.cmd_scratch[off + 2],
+            state.cmd_scratch[off + 3],
+        ]);
+        let w1 = u32::from_be_bytes([
+            state.cmd_scratch[off + 4],
+            state.cmd_scratch[off + 5],
+            state.cmd_scratch[off + 6],
+            state.cmd_scratch[off + 7],
+        ]);
+        match (w0 >> 24) as u8 {
+            0x00 => {} // A_SPNOOP
+            0x01 => {
+                let flags = ((w0 >> 16) & 0xFF) as u8;
+                if (flags & 0x04) != 0 {
+                    state.cmd_adpcm2(w0, w1, bus);
+                } else {
+                    state.cmd_adpcm(w0, w1, bus);
+                }
+            }
+            0x02 => state.cmd_clearbuff(w0, w1),
+            0x04 => state.cmd_addmixer(w0, w1),
+            0x05 => state.cmd_resample(w0, w1, bus),
+            0x06 => state.cmd_resample_zoh(w0, w1),
+            0x07 => {
+                if early {
+                    let seg = ((w1 >> 24) & 0x0F) as usize;
+                    state.segments[seg] = w1 & 0x00FF_FFFF;
+                } else {
+                    state.cmd_filter(w0, w1, bus);
+                }
+            }
+            0x08 => {
+                state.in_buf = (w0 & 0xFFFF) as u16;
+                state.out_buf = ((w1 >> 16) & 0xFFFF) as u16;
+                state.count = (w1 & 0xFFFF) as u16;
+            }
+            0x09 => state.cmd_duplicate(w0, w1),
+            0x0A => state.cmd_dmemmove(w0, w1),
+            0x0B => state.cmd_loadadpcm(w0, w1, bus),
+            0x0C => {
+                state.count = (((w0 >> 16) & 0xFF) as u16) << 4;
+                state.cmd_mixer(w0, w1);
+            }
+            0x0D => {
+                if !early {
+                    state.count = (((w0 >> 16) & 0xFF) as u16) << 4;
+                    state.out_buf = (w0 & 0xFFFF) as u16;
+                }
+                state.cmd_interleave(w1);
+            }
+            0x0E => state.cmd_hilogain(w0, w1),
+            0x0F => state.loop_addr = state.seg_addr(w1),
+            0x11 => state.cmd_interl(w0, w1),
+            0x12 => {
+                state.ead_env_reverb = ((w0 >> 16) & 0xFF) as u8;
+                state.ead_env_ramp_l = ((w1 >> 16) & 0xFFFF) as i16;
+                state.ead_env_ramp_r = (w1 & 0xFFFF) as i16;
+            }
+            0x13 => state.cmd_ead_envmixer(w0, w1),
+            0x14 => {
+                let count = (((w0 >> 16) & 0xFF) as usize) << 4;
+                let dst = (w0 & 0xFFFF) as usize;
+                if count > 0 && dst + count <= state.buf.len() {
+                    let dram = state.seg_addr(w1);
+                    bus.rdram_read(dram, &mut state.buf[dst..dst + count]);
+                }
+            }
+            0x15 => {
+                let count = (((w0 >> 16) & 0xFF) as usize) << 4;
+                let src = (w0 & 0xFFFF) as usize;
+                if count > 0 && src + count <= state.buf.len() {
+                    let dram = state.seg_addr(w1);
+                    bus.rdram_write(dram, &state.buf[src..src + count]);
+                }
+            }
+            0x16 => {
+                state.ead_env_vol_l = ((w1 >> 16) & 0xFFFF) as u16;
+                state.ead_env_vol_r = (w1 & 0xFFFF) as u16;
+            }
+            _ => unreachable!(),
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1231,5 +1670,122 @@ mod tests {
         // Linear ramp must step from 10640 down to ~10618 over 8 samples, NOT collapse to 0.
         let end_l = bus.read_i16(0x300E);
         assert!((end_l - 10618).abs() <= 2, "expected linear ramp end ~10618, got {end_l}");
+    }
+
+    #[test]
+    fn ead_envmixer_scales_q16_dry_q8_wet_and_steps_per_8_samples() {
+        let mut bus = MockAudioBus::new();
+        // 16 constant input samples = 16000 at RDRAM 0x2000.
+        for i in 0..16 {
+            bus.write_i16(0x2000 + i * 2, 16000);
+        }
+        // Later EAD command list at 0x1000:
+        //   0: A_CLEARBUFF(0x0940, 0x0340)
+        //   1: A_LOADBUFF(0x20 bytes -> 0x03c0 from 0x2000)
+        //   2: A_ENVSETUP1(reverb=0x80 (0.5x wet), ramp_l=+0x4000, ramp_r=0)
+        //   3: A_ENVSETUP2(vol_l=0x4000 (0.25x), vol_r=0x8000 (0.5x))
+        //   4: A_ENVMIXER(in=0x03c0, samples=16, dl=0x0940, dr=0x0ae0, wl=0x0c80, wr=0x0e20)
+        //   5: A_INTERLEAVE(count=0x20, out=0x03c0, left=0x0940, right=0x0ae0)
+        //   6: A_SAVEBUFF(0x40 bytes from 0x03c0 -> 0x3000)
+        //   7: A_SAVEBUFF(0x20 bytes from 0x0c80 -> 0x3100)
+        bus.write_u64(0x1000, 0x0200_0940_0000_0700);
+        bus.write_u64(0x1008, 0x1402_03c0_0000_2000);
+        bus.write_u64(0x1010, 0x1280_0000_4000_0000);
+        bus.write_u64(0x1018, 0x1600_0000_4000_8000);
+        bus.write_u64(0x1020, 0x133c_1000_94ae_c8e2);
+        bus.write_u64(0x1028, 0x0d02_03c0_0940_0ae0);
+        bus.write_u64(0x1030, 0x1504_03c0_0000_3000);
+        bus.write_u64(0x1038, 0x1502_0c80_0000_3100);
+
+        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 64, ..OsTask::default() };
+        let mut st = AudioState::default();
+        assert!(run_ead(&mut st, &task, &mut bus, false));
+
+        // Block 0 (samples 0..8): left = 16000 * 0x4000 >> 16 = 4000, right = 8000.
+        assert_eq!(bus.read_i16(0x3000), 4000);
+        assert_eq!(bus.read_i16(0x3002), 8000);
+        assert_eq!(bus.read_i16(0x301C), 4000);
+        // Block 1 (samples 8..16): left steps by +0x4000 to 0x8000 -> 8000.
+        assert_eq!(bus.read_i16(0x3020), 8000);
+        assert_eq!(bus.read_i16(0x3022), 8000);
+        // Wet left (reverb=0x80 -> 0.5x of dry left): block 0 = 2000, block 1 = 4000.
+        assert_eq!(bus.read_i16(0x3100), 2000);
+        assert_eq!(bus.read_i16(0x3110), 4000);
+    }
+
+    #[test]
+    fn ead_adpcm2_decodes_2bit_residuals_with_shift() {
+        let mut bus = MockAudioBus::new();
+        // Zero predictor codebook at 0x2000 (32 bytes) -> pure residual output: out[j] = s2 << shift.
+        // 5-byte 2-bit ADPCM frame at 0x2100: header=0x80 (shift=8, pred=0),
+        // data bytes = 0x5B = 0b01_01_10_11 (+1, +1, -2, -1) repeated 4 times.
+        bus.ram[0x2100] = 0x80;
+        bus.ram[0x2101..0x2105].fill(0x5B);
+
+        bus.write_u64(0x1000, 0x0b00_0020_0000_2000); // A_LOADADPCM
+        bus.write_u64(0x1008, 0x1401_0400_0000_2100); // A_LOADBUFF 16 bytes -> 0x0400
+        bus.write_u64(0x1010, 0x0800_0400_0100_0020); // A_SETBUFF in=0x400, out=0x100, count=32
+        bus.write_u64(0x1018, 0x0105_0000_0000_2200); // A_ADPCM flags=A_INIT|2BIT, state=0x2200
+        bus.write_u64(0x1020, 0x1502_0120_0000_3000); // A_SAVEBUFF 32 decoded bytes -> 0x3000
+
+        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 40, ..OsTask::default() };
+        let mut st = AudioState::default();
+        assert!(run_ead(&mut st, &task, &mut bus, false));
+
+        assert_eq!(bus.read_i16(0x3000), 256);
+        assert_eq!(bus.read_i16(0x3002), 256);
+        assert_eq!(bus.read_i16(0x3004), -512);
+        assert_eq!(bus.read_i16(0x3006), -256);
+    }
+
+    #[test]
+    fn ead_filter_convolves_8_tap_fir_and_persists_state() {
+        let mut bus = MockAudioBus::new();
+        // 2-tap moving average in Q15: [0x4000, 0x4000, 0, 0, 0, 0, 0, 0] at 0x2000.
+        bus.write_i16(0x2000, 0x4000);
+        bus.write_i16(0x2002, 0x4000);
+        // 8 samples at 0x2100: [1000, 1000, ..., 1000].
+        for i in 0..8 {
+            bus.write_i16(0x2100 + i * 2, 1000);
+        }
+        // First pass (flags=1 init): hist=[0;8], so sample 0 = 500, samples 1..8 = 1000.
+        // Second pass (flags=0 cont): hist=[1000;8], so all samples = 1000.
+        bus.write_u64(0x1000, 0x1401_0500_0000_2100); // A_LOADBUFF 16 bytes -> 0x0500
+        bus.write_u64(0x1008, 0x0702_0010_0000_2000); // A_FILTER load taps, count=16
+        bus.write_u64(0x1010, 0x0701_0500_0000_2200); // A_FILTER init on 0x0500, state=0x2200
+        bus.write_u64(0x1018, 0x1501_0500_0000_3000); // A_SAVEBUFF -> 0x3000
+        bus.write_u64(0x1020, 0x1401_0500_0000_2100); // reload 1000s
+        bus.write_u64(0x1028, 0x0700_0500_0000_2200); // A_FILTER continuation
+        bus.write_u64(0x1030, 0x1501_0500_0000_3100); // A_SAVEBUFF -> 0x3100
+
+        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 56, ..OsTask::default() };
+        let mut st = AudioState::default();
+        assert!(run_ead(&mut st, &task, &mut bus, false));
+
+        assert_eq!(bus.read_i16(0x3000), 500);
+        assert_eq!(bus.read_i16(0x3002), 1000);
+        assert_eq!(bus.read_i16(0x3100), 1000);
+        assert_eq!(bus.read_i16(0x220E), 1000);
+    }
+
+    #[test]
+    fn ead_interl_decimates_every_second_sample_in_place() {
+        let mut bus = MockAudioBus::new();
+        for i in 0..8i16 {
+            bus.write_i16(0x2000 + (i as usize) * 2, (i + 1) * 100);
+        }
+        // Load 16 bytes into 0x0400, run A_INTERL in-place (count=4 samples), save 16 bytes -> 0x3000.
+        bus.write_u64(0x1000, 0x1401_0400_0000_2000);
+        bus.write_u64(0x1008, 0x1100_0004_0400_0400);
+        bus.write_u64(0x1010, 0x1501_0400_0000_3000);
+
+        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 24, ..OsTask::default() };
+        let mut st = AudioState::default();
+        assert!(run_ead(&mut st, &task, &mut bus, true));
+
+        assert_eq!(bus.read_i16(0x3000), 100);
+        assert_eq!(bus.read_i16(0x3002), 300);
+        assert_eq!(bus.read_i16(0x3004), 500);
+        assert_eq!(bus.read_i16(0x3006), 700);
     }
 }

@@ -154,8 +154,12 @@ pub enum UcodeKind {
     AudioAbi1,
     /// Audio ABI 1 with signed 16.16 linear envelope ramps (`f445f9aa`: Blast Corps, Diddy Kong Racing).
     AudioAbi1Linear,
-    /// Audio ABI 2 (`n_aspMain` / `aspMain` 2.0+: OoT, MM, Banjo-Kazooie, DK64, F-Zero X).
+    /// Audio ABI 2 (`n_aspMain` / `aspMain` 2.0+: Banjo-Kazooie, DK64, GoldenEye).
     AudioAbi2,
+    /// Early Nintendo EAD Audio ABI (`Mario Kart 64`, `Star Fox 64`).
+    AudioEadEarly,
+    /// Later Nintendo EAD Audio ABI (`F-Zero X`, `Ocarina of Time`, `Majora's Mask`, `Yoshi's Story`, `Pokemon Stadium 2`).
+    AudioEad,
     /// Graphics Fast3D (GBI 0: SM64, MK64, Pilotwings).
     GfxFast3D,
     /// Graphics Rare Fast3D variant with `G_TRI4` on opcode `0xB1` (GoldenEye 007).
@@ -221,6 +225,7 @@ struct FastUcodeSlot {
     code_len: u32,
     data_addr: u32,
     sig: u64,
+    sig_2k: u64,
     kind: Option<UcodeKind>,
 }
 
@@ -286,6 +291,8 @@ impl RspHle {
             UcodeKind::AudioAbi1 => audio::run_abi1(&mut self.audio, task, bus),
             UcodeKind::AudioAbi1Linear => audio::run_abi1_linear(&mut self.audio, task, bus),
             UcodeKind::AudioAbi2 => audio::run_abi2(&mut self.audio, task, bus),
+            UcodeKind::AudioEadEarly => audio::run_ead(&mut self.audio, task, bus, true),
+            UcodeKind::AudioEad => audio::run_ead(&mut self.audio, task, bus, false),
             UcodeKind::GfxFast3D => gfx::run_fast3d(&mut self.gfx, task, bus, &mut self.counts),
             UcodeKind::GfxF3dGoldenEye => {
                 gfx::run_f3d_goldeneye(&mut self.gfx, task, bus, &mut self.counts)
@@ -366,16 +373,27 @@ impl RspHle {
             let ds = data_addr as usize;
             if ce <= mem.len() && ds.saturating_add(8) <= mem.len() {
                 let code_slice = &mem[cs..ce];
-                let sig = quick_ucode_sig(code_slice, &mem[ds..ds + 8]);
+                let data_head = &mem[ds..ds + 8];
                 let slot = self.fast_slots[slot_idx];
                 if let Some(kind) = slot.kind
                     && slot.code_addr == code_addr
                     && slot.code_len == code_len as u32
                     && slot.data_addr == data_addr
-                    && slot.sig == sig
                 {
-                    return kind;
+                    if matches!(kind, UcodeKind::AudioEad | UcodeKind::AudioEadEarly) {
+                        let sig_2k = quick_ucode_sig(&code_slice[..code_len.min(2048)], data_head);
+                        if slot.sig_2k == sig_2k {
+                            return kind;
+                        }
+                    } else {
+                        let sig = quick_ucode_sig(code_slice, data_head);
+                        if slot.sig == sig {
+                            return kind;
+                        }
+                    }
                 }
+                let sig = quick_ucode_sig(code_slice, data_head);
+                let sig_2k = quick_ucode_sig(&code_slice[..code_len.min(2048)], data_head);
                 let (code_hash, code_hash_2k) = fnv1a_32_pair(code_slice);
                 let kind =
                     self.identify_slow(task, code_addr, data_addr, code_hash, code_hash_2k, bus);
@@ -384,6 +402,7 @@ impl RspHle {
                     code_len: code_len as u32,
                     data_addr,
                     sig,
+                    sig_2k,
                     kind: Some(kind),
                 };
                 return kind;
@@ -563,6 +582,11 @@ fn classify_ucode(
                 _,
                 0x4826_369b | 0xabcd_6c51 | 0x0fad_3060 | 0x43ed_f0a1 | 0x04c0_f88c | 0x29bf_893c,
             ) => UcodeKind::AudioAbi2,
+            // Verified early Nintendo EAD Audio ABI microcodes (Mario Kart 64, Star Fox 64).
+            (_, 0x6dfa_0722 | 0xd80c_cf1c) => UcodeKind::AudioEadEarly,
+            // Verified later Nintendo EAD Audio ABI microcodes (F-Zero X, Ocarina of Time,
+            // Majora's Mask, Yoshi's Story, Pokemon Stadium 2).
+            (_, 0x276b_1bd5 | 0x6401_3dea | 0xc251_e60d | 0x0a12_0154) => UcodeKind::AudioEad,
             _ if banner.contains("RSP SW Version: 2.0D")
                 || banner.contains("RSP SW Version: 2.0E")
                 || banner.contains("RSP SW Version: 2.0F")
