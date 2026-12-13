@@ -86,6 +86,24 @@ pub trait HleBus {
     fn rdram_write(&mut self, addr: u32, src: &[u8]);
     /// Emits a single complete 64-bit RDP command (1 to 22 `u64` words) directly into `RealRdp`.
     fn emit_rdp(&mut self, words: &[u64]);
+    /// Emits a batch of complete 64-bit RDP commands packed in `words` with per-command word
+    /// counts in `lens`. Implementations that buffer commands can override this for bulk copying.
+    #[inline]
+    fn emit_rdp_batch(&mut self, words: &[u64], lens: &[u8]) {
+        let mut off = 0usize;
+        for &len in lens {
+            let n = usize::from(len);
+            self.emit_rdp(&words[off..off + n]);
+            off += n;
+        }
+    }
+    /// Returns a direct read-only slice of contiguous physical RDRAM when available, allowing
+    /// HLE microcodes to read display lists, vertices, matrices, and audio command lists without
+    /// intermediate copies.
+    #[inline]
+    fn rdram_slice(&mut self) -> Option<&[u8]> {
+        None
+    }
     /// Flushes batched RDP commands and raises `MI_INTR_DP` (called on RDP `SyncFull` `0x29`).
     fn rdp_full_sync(&mut self);
 
@@ -182,6 +200,16 @@ pub struct SeenUcode {
     pub kind: UcodeKind,
 }
 
+/// Fast single-slot microcode cache entry avoiding full 4 KiB re-hashing on steady-state tasks.
+#[derive(Clone, Copy, Debug, Default)]
+struct FastUcodeSlot {
+    code_addr: u32,
+    code_len: u32,
+    data_addr: u32,
+    sig: u64,
+    kind: Option<UcodeKind>,
+}
+
 /// Persistent RSP HLE engine (holds audio/graphics microcode state and microcode ID cache).
 #[derive(Debug, Default)]
 pub struct RspHle {
@@ -189,8 +217,10 @@ pub struct RspHle {
     pub audio: audio::AudioState,
     /// Persistent graphics HLE state.
     pub gfx: gfx::GfxState,
-    /// Cached microcode classification keyed by `(task_type, ucode_data_addr, data_hash)`.
+    /// Cached microcode classification keyed by `(task_type, ucode_addr, code_hash)`.
     cache: HashMap<(u32, u32, u32), UcodeKind>,
+    /// 1-entry fast caches for steady-state Gfx (`[0]`) and Audio (`[1]`) tasks.
+    fast_slots: [FastUcodeSlot; 2],
     /// Unique microcodes observed during this session (capped at 32 entries).
     seen: Vec<SeenUcode>,
     /// Execution counters.
@@ -209,6 +239,7 @@ impl RspHle {
         self.audio = audio::AudioState::default();
         self.gfx = gfx::GfxState::default();
         self.cache.clear();
+        self.fast_slots = [FastUcodeSlot::default(); 2];
     }
 
     /// Attempts to execute the `OSTask` currently staged in `DMEM[0xFC0..0x1000]`.
@@ -310,17 +341,61 @@ impl RspHle {
     fn identify<B: HleBus>(&mut self, task: &OsTask, bus: &mut B) -> UcodeKind {
         let code_addr = task.ucode & 0x1FFF_FFFF;
         let code_len = (task.ucode_size as usize).clamp(64, 4096);
+        let data_addr = task.ucode_data & 0x1FFF_FFFF;
+        let slot_idx = usize::from(task.task_type == 2);
+
+        // Fast steady-state check: sample 8 strided u64 words across ucode + first u64 of ucode_data
+        // directly from RDRAM without copying or byte-hashing 4 KiB on every task.
+        if let Some(mem) = bus.rdram_slice() {
+            let cs = code_addr as usize;
+            let ce = cs.saturating_add(code_len);
+            let ds = data_addr as usize;
+            if ce <= mem.len() && ds.saturating_add(8) <= mem.len() {
+                let code_slice = &mem[cs..ce];
+                let sig = quick_ucode_sig(code_slice, &mem[ds..ds + 8]);
+                let slot = self.fast_slots[slot_idx];
+                if let Some(kind) = slot.kind
+                    && slot.code_addr == code_addr
+                    && slot.code_len == code_len as u32
+                    && slot.data_addr == data_addr
+                    && slot.sig == sig
+                {
+                    return kind;
+                }
+                let (code_hash, code_hash_2k) = fnv1a_32_pair(code_slice);
+                let kind =
+                    self.identify_slow(task, code_addr, data_addr, code_hash, code_hash_2k, bus);
+                self.fast_slots[slot_idx] = FastUcodeSlot {
+                    code_addr,
+                    code_len: code_len as u32,
+                    data_addr,
+                    sig,
+                    kind: Some(kind),
+                };
+                return kind;
+            }
+        }
+
         let mut code_buf = [0u8; 4096];
         bus.rdram_read(code_addr, &mut code_buf[..code_len]);
-        let code_hash = fnv1a_32(&code_buf[..code_len]);
-        let code_hash_2k = fnv1a_32(&code_buf[..code_len.min(2048)]);
+        let (code_hash, code_hash_2k) = fnv1a_32_pair(&code_buf[..code_len]);
+        self.identify_slow(task, code_addr, data_addr, code_hash, code_hash_2k, bus)
+    }
 
+    fn identify_slow<B: HleBus>(
+        &mut self,
+        task: &OsTask,
+        code_addr: u32,
+        data_addr: u32,
+        code_hash: u32,
+        code_hash_2k: u32,
+        bus: &mut B,
+    ) -> UcodeKind {
         let key = (task.task_type, code_addr, code_hash);
         if let Some(&cached) = self.cache.get(&key) {
             return cached;
         }
 
-        let data_addr = task.ucode_data & 0x1FFF_FFFF;
         let data_len = (task.ucode_data_size as usize).clamp(64, 2048);
         let mut data_buf = [0u8; 2048];
         bus.rdram_read(data_addr, &mut data_buf[..data_len]);
@@ -347,6 +422,33 @@ impl RspHle {
         }
         kind
     }
+}
+
+/// Computes a fast 64-bit fingerprint from 8 strided 8-byte words across the microcode plus the
+/// first 8 bytes of `ucode_data`.
+#[inline(always)]
+fn quick_ucode_sig(code: &[u8], data_head: &[u8]) -> u64 {
+    let last = code.len().saturating_sub(8);
+    let step = last / 7;
+    let mut h = u64::from_ne_bytes(data_head[..8].try_into().unwrap_or([0; 8]));
+    for i in 0..8 {
+        let off = (i * step).min(last);
+        let w = u64::from_ne_bytes(code[off..off + 8].try_into().unwrap_or([0; 8]));
+        h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(13);
+    }
+    h
+}
+
+/// Computes FNV-1a hashes of both the full slice and its first 2048 bytes in a single pass.
+fn fnv1a_32_pair(bytes: &[u8]) -> (u32, u32) {
+    let split = bytes.len().min(2048);
+    let h2k = fnv1a_32(&bytes[..split]);
+    let mut h = h2k;
+    for &b in &bytes[split..] {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    (h, h2k)
 }
 
 fn fnv1a_32(bytes: &[u8]) -> u32 {

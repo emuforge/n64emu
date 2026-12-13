@@ -309,12 +309,9 @@ impl GfxState {
     }
 
     fn flush_rdp<B: HleBus>(&mut self, bus: &mut B, rdp_cmds: &mut u64) {
-        let mut off = 0usize;
-        for &len in &self.pending_lens {
-            let n = usize::from(len);
-            bus.emit_rdp(&self.pending_words[off..off + n]);
-            off += n;
-            *rdp_cmds += 1;
+        if !self.pending_lens.is_empty() {
+            bus.emit_rdp_batch(&self.pending_words, &self.pending_lens);
+            *rdp_cmds += self.pending_lens.len() as u64;
         }
         if self.pending_full_sync {
             bus.rdp_full_sync();

@@ -614,6 +614,12 @@ impl<P: Parts> Rcp<P> {
         self.memory.user = User::Processor;
     }
 
+    /// Returns a direct read-only slice of contiguous RDRAM when straight-mapped (assumes `hle_begin_task` ran).
+    #[inline]
+    pub(crate) fn hle_rdram_slice(&mut self) -> Option<&[u8]> {
+        if self.devices.bank.chips.straight() { Some(self.memory.rdp.bytes()) } else { None }
+    }
+
     /// Reads from RDRAM directly for RSP HLE (assumes `hle_begin_task` already ran).
     pub(crate) fn hle_rdram_read(&mut self, address: u32, data: &mut [u8]) {
         if self.devices.bank.chips.straight() {

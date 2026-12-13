@@ -732,6 +732,9 @@ pub(crate) struct KeptRsp {
     pending_dp_words: Vec<u64>,
     /// Command word lengths corresponding to `pending_dp_words`.
     pending_dp_lens: Vec<u8>,
+    /// Reusable scratch buffers for `RcpHleBus` to avoid per-task RDP Vec heap allocations.
+    scratch_rdp_words: Vec<u64>,
+    scratch_rdp_lens: Vec<u8>,
     /// HLE graphics task waiting for the CPU to clear `DPC_FREEZE`.
     frozen_gfx: Option<FrozenGfx>,
     /// Tracks `SP_STATUS_BROKE` (bit 1) after an HLE task finishes, since `SP_STATUS` has no write bit to set it.
@@ -749,6 +752,8 @@ impl KeptRsp {
             pending_dp_sync: false,
             pending_dp_words: Vec::new(),
             pending_dp_lens: Vec::new(),
+            scratch_rdp_words: Vec::new(),
+            scratch_rdp_lens: Vec::new(),
             frozen_gfx: None,
             hle_broke: false,
         }
@@ -807,6 +812,8 @@ impl Clone for KeptRsp {
             pending_dp_sync: false,
             pending_dp_words: Vec::new(),
             pending_dp_lens: Vec::new(),
+            scratch_rdp_words: Vec::new(),
+            scratch_rdp_lens: Vec::new(),
             frozen_gfx: None,
             hle_broke: false,
         }
@@ -861,21 +868,34 @@ impl parts::Kept for KeptRsp {
 struct RcpHleBus<'a, P: Parts> {
     rcp: &'a mut Rcp<P>,
     full_sync: bool,
-    rdp_words: Vec<u64>,
-    rdp_lens: Vec<u8>,
+    rdp_words: &'a mut Vec<u64>,
+    rdp_lens: &'a mut Vec<u8>,
 }
 
 impl<P: Parts> n64_rsp_hle::HleBus for RcpHleBus<'_, P> {
+    #[inline]
     fn rdram_read(&mut self, addr: u32, dst: &mut [u8]) {
         self.rcp.hle_rdram_read(addr, dst);
     }
+    #[inline]
     fn rdram_write(&mut self, addr: u32, src: &[u8]) {
         self.rcp.hle_rdram_write(addr, src);
     }
+    #[inline]
     fn emit_rdp(&mut self, words: &[u64]) {
         self.rdp_words.extend_from_slice(words);
         self.rdp_lens.push(words.len() as u8);
     }
+    #[inline]
+    fn emit_rdp_batch(&mut self, words: &[u64], lens: &[u8]) {
+        self.rdp_words.extend_from_slice(words);
+        self.rdp_lens.extend_from_slice(lens);
+    }
+    #[inline]
+    fn rdram_slice(&mut self) -> Option<&[u8]> {
+        self.rcp.hle_rdram_slice()
+    }
+    #[inline]
     fn rdp_full_sync(&mut self) {
         self.full_sync = true;
     }
@@ -1053,18 +1073,20 @@ impl<P: Parts> Rsp<P> for KeptRsp {
                 *chunk = self.rsp.read(at, addr, bus).to_be_bytes();
             }
             let task = n64_rsp_hle::OsTask::from_bytes(&raw);
-            let (outcome, full_sync, rdp_words, rdp_lens) = if let Some(hle) = self.hle.as_mut() {
+            self.scratch_rdp_words.clear();
+            self.scratch_rdp_lens.clear();
+            let (outcome, full_sync) = if let Some(hle) = self.hle.as_mut() {
                 bus.hle_begin_task();
                 let mut hle_bus = RcpHleBus {
                     rcp: bus,
                     full_sync: false,
-                    rdp_words: Vec::new(),
-                    rdp_lens: Vec::new(),
+                    rdp_words: &mut self.scratch_rdp_words,
+                    rdp_lens: &mut self.scratch_rdp_lens,
                 };
                 let out = hle.try_execute(&task, &mut hle_bus);
-                (out, hle_bus.full_sync, hle_bus.rdp_words, hle_bus.rdp_lens)
+                (out, hle_bus.full_sync)
             } else {
-                (n64_rsp_hle::TaskOutcome::Fallback, false, Vec::new(), Vec::new())
+                (n64_rsp_hle::TaskOutcome::Fallback, false)
             };
             if outcome == n64_rsp_hle::TaskOutcome::Handled {
                 // Apply initial SP_STATUS flag clears (keeping RealRsp halted) and schedule SP_INTR + DP_INTR
@@ -1081,16 +1103,19 @@ impl<P: Parts> Rsp<P> for KeptRsp {
                 if intr_on_break {
                     done_status |= 1 << 4; // SET_INTR
                 }
-                let rdp_cmds = rdp_lens.len() as u64;
+                let rdp_cmds = self.scratch_rdp_lens.len() as u64;
                 let (sp_delay, dp_extra) = if task.task_type == 1 {
                     let sp = (4_000 + rdp_cmds.saturating_mul(100)).min(120_000);
-                    let rdp_cycles = bus.devices.dpc.estimate_hle_cycles(&rdp_words, &rdp_lens);
+                    let rdp_cycles = bus
+                        .devices
+                        .dpc
+                        .estimate_hle_cycles(&self.scratch_rdp_words, &self.scratch_rdp_lens);
                     let dp = rdp_cycles.saturating_sub(sp).max(2_000);
                     (sp, dp)
                 } else {
                     (2_000, 2_000)
                 };
-                if task.task_type == 1 && (full_sync || !rdp_lens.is_empty()) {
+                if task.task_type == 1 && (full_sync || !self.scratch_rdp_lens.is_empty()) {
                     if self.pending_dp.is_some() {
                         self.pending_dp = None;
                         self.flush_pending_dp(bus);
@@ -1101,8 +1126,8 @@ impl<P: Parts> Rsp<P> for KeptRsp {
                             sp_delay,
                             dp_extra,
                             full_sync,
-                            rdp_words,
-                            rdp_lens,
+                            rdp_words: std::mem::take(&mut self.scratch_rdp_words),
+                            rdp_lens: std::mem::take(&mut self.scratch_rdp_lens),
                         });
                         return;
                     }
@@ -1113,23 +1138,27 @@ impl<P: Parts> Rsp<P> for KeptRsp {
                         self.pending_dp = None;
                         self.flush_pending_dp(bus);
                     }
-                    if !rdp_lens.is_empty() {
-                        self.pending_dp_words = rdp_words;
-                        self.pending_dp_lens = rdp_lens;
+                    if !self.scratch_rdp_lens.is_empty() {
+                        std::mem::swap(&mut self.pending_dp_words, &mut self.scratch_rdp_words);
+                        std::mem::swap(&mut self.pending_dp_lens, &mut self.scratch_rdp_lens);
+                        self.scratch_rdp_words.clear();
+                        self.scratch_rdp_lens.clear();
                     }
                     self.pending_dp_sync = true;
                     self.pending_dp = Some(at + sp_delay + dp_extra);
-                } else if !rdp_lens.is_empty() {
+                } else if !self.scratch_rdp_lens.is_empty() {
                     if self.pending_dp.is_some() {
                         self.pending_dp = None;
                         self.flush_pending_dp(bus);
                     }
                     let mut off = 0usize;
-                    for &len in &rdp_lens {
+                    for &len in &self.scratch_rdp_lens {
                         let n = usize::from(len);
-                        bus.hle_emit_rdp(&rdp_words[off..off + n]);
+                        bus.hle_emit_rdp(&self.scratch_rdp_words[off..off + n]);
                         off += n;
                     }
+                    self.scratch_rdp_words.clear();
+                    self.scratch_rdp_lens.clear();
                 }
                 return;
             }
