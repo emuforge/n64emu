@@ -372,12 +372,16 @@ impl AudioState {
         let aux = (flags & A_AUX) != 0;
 
         // Standard N64 `aspMain` ABI 1 `ENVMIX_STATE` (80 bytes):
-        //   [0..16]  : 8-lane current left volume (`i16`), lane 0..7 (lane 7 = latest)
-        //   [16..32] : 8-lane current right volume (`i16`), lane 0..7
-        //   [32..48] : 8-lane step/ramp values
-        //   [48..64] : `[vol_dry, vol_wet, tgt_l, tgt_r, rate_l_hi, rate_l_lo, rate_r_hi, rate_r_lo]`
-        // When `A_INIT` is clear on a state saved by LLE `aspMain`, clamp loaded values defensively so
-        // live LLE -> HLE switches never produce clipped noise.
+        //   [ 0..16] : 8-lane current left volume integer (`i16[8]`)
+        //   [16..32] : 8-lane current left volume fraction (`u16[8]`)
+        //   [32..48] : 8-lane current right volume integer (`i16[8]`)
+        //   [48..64] : 8-lane current right volume fraction (`u16[8]`)
+        //   [64..66] : `vol_tgt_left` (`i16`)
+        //   [66..70] : `vol_rate_left` (`u32`, 16.16 exponential multiplier per 8 samples)
+        //   [70..72] : `vol_tgt_right` (`i16`)
+        //   [72..76] : `vol_rate_right` (`u32`, 16.16 exponential multiplier per 8 samples)
+        //   [76..78] : `vol_dry` (`i16`)
+        //   [78..80] : `vol_wet` (`i16`)
         let (mut cur_l, mut cur_r, tgt_l, tgt_r, rate_l, rate_r, dry, wet) = if (flags & A_INIT)
             != 0
         {
@@ -395,33 +399,20 @@ impl AudioState {
             let mut raw = [0u8; 80];
             bus.rdram_read(state_addr, &mut raw);
             let r_i16 = |o: usize| i16::from_be_bytes([raw[o], raw[o + 1]]);
+            let r_u16 = |o: usize| u16::from_be_bytes([raw[o], raw[o + 1]]);
             let r_u32 = |o: usize| u32::from_be_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
-            let cl = f64::from(r_i16(14));
-            let cr = f64::from(r_i16(30));
-            if raw[76..80] == *b"HLE1" {
-                (
-                    cl,
-                    cr,
-                    f64::from(r_i16(52)),
-                    f64::from(r_i16(54)),
-                    r_u32(56),
-                    r_u32(60),
-                    i32::from(r_i16(48)),
-                    i32::from(r_i16(50)),
-                )
-            } else {
-                // Transitioning from an LLE-written ENVMIX_STATE: preserve current L/R volumes smoothly.
-                (
-                    cl,
-                    cr,
-                    cl,
-                    cr,
-                    0x0001_0000,
-                    0x0001_0000,
-                    i32::from(self.vol_dry.max(0x4000)),
-                    i32::from(self.vol_wet),
-                )
-            }
+            let cl = f64::from(r_i16(14)) + f64::from(r_u16(30)) * (1.0 / 65536.0);
+            let cr = f64::from(r_i16(46)) + f64::from(r_u16(62)) * (1.0 / 65536.0);
+            (
+                cl,
+                cr,
+                f64::from(r_i16(64)),
+                f64::from(r_i16(70)),
+                r_u32(66),
+                r_u32(72),
+                i32::from(r_i16(76)),
+                i32::from(r_i16(78)),
+            )
         };
 
         let samples = usize::from(self.count) / 2;
@@ -431,7 +422,8 @@ impl AudioState {
         let wl_b = usize::from(self.wet_left);
         let wr_b = usize::from(self.wet_right);
 
-        // In N64 ABI 1 `aspMain`, `vol_rate` is an unsigned 16.16 fixed-point multiplier applied every 8 samples.
+        // In N64 ABI 1 `aspMain`, `vol_rate` is an unsigned 16.16 fixed-point multiplier applied every
+        // 8 samples, with the 8 lanes linearly interpolated across each block toward the clamped target.
         let mul_l = if rate_l == 0 { 1.0 } else { f64::from(rate_l) * (1.0 / 65536.0) };
         let mul_r = if rate_r == 0 { 1.0 } else { f64::from(rate_r) * (1.0 / 65536.0) };
 
@@ -441,46 +433,61 @@ impl AudioState {
             if mul >= 1.0 { next.min(tgt) } else { next.max(tgt) }
         };
 
-        for i in 0..samples {
-            if (i & 7) == 0 && i > 0 {
-                cur_l = step_exp(cur_l, tgt_l, mul_l);
-                cur_r = step_exp(cur_r, tgt_r, mul_r);
-            }
-            let gl = (cur_l as i32).clamp(-32768, 32767);
-            let gr = (cur_r as i32).clamp(-32768, 32767);
-            let s = i32::from(self.read_i16(in_b + i * 2));
-            let l = (s * gl) >> 15;
-            let r = (s * gr) >> 15;
+        let mut last_l = [cur_l; 8];
+        let mut last_r = [cur_r; 8];
+        let mut i = 0usize;
+        while i < samples {
+            let next_l = step_exp(cur_l, tgt_l, mul_l);
+            let next_r = step_exp(cur_r, tgt_r, mul_r);
+            let dl_step = (next_l - cur_l) * 0.125;
+            let dr_step = (next_r - cur_r) * 0.125;
+            let chunk = (samples - i).min(8);
+            for k in 0..chunk {
+                let vl = cur_l + dl_step * ((k + 1) as f64);
+                let vr = cur_r + dr_step * ((k + 1) as f64);
+                last_l[k] = vl;
+                last_r[k] = vr;
+                let gl = (vl.floor() as i32).clamp(-32768, 32767);
+                let gr = (vr.floor() as i32).clamp(-32768, 32767);
+                let s = i32::from(self.read_i16(in_b + (i + k) * 2));
+                let l = (s * gl) >> 15;
+                let r = (s * gr) >> 15;
 
-            let dl = i32::from(self.read_i16(dl_b + i * 2)) + ((l * dry) >> 15);
-            let dr = i32::from(self.read_i16(dr_b + i * 2)) + ((r * dry) >> 15);
-            self.write_i16(dl_b + i * 2, clamp_i16(dl));
-            self.write_i16(dr_b + i * 2, clamp_i16(dr));
+                let dl = i32::from(self.read_i16(dl_b + (i + k) * 2)) + ((l * dry) >> 15);
+                let dr = i32::from(self.read_i16(dr_b + (i + k) * 2)) + ((r * dry) >> 15);
+                self.write_i16(dl_b + (i + k) * 2, clamp_i16(dl));
+                self.write_i16(dr_b + (i + k) * 2, clamp_i16(dr));
 
-            if aux {
-                let wl = i32::from(self.read_i16(wl_b + i * 2)) + ((l * wet) >> 15);
-                let wr = i32::from(self.read_i16(wr_b + i * 2)) + ((r * wet) >> 15);
-                self.write_i16(wl_b + i * 2, clamp_i16(wl));
-                self.write_i16(wr_b + i * 2, clamp_i16(wr));
+                if aux {
+                    let wl = i32::from(self.read_i16(wl_b + (i + k) * 2)) + ((l * wet) >> 15);
+                    let wr = i32::from(self.read_i16(wr_b + (i + k) * 2)) + ((r * wet) >> 15);
+                    self.write_i16(wl_b + (i + k) * 2, clamp_i16(wl));
+                    self.write_i16(wr_b + (i + k) * 2, clamp_i16(wr));
+                }
             }
+            cur_l = next_l;
+            cur_r = next_r;
+            i += 8;
         }
-        cur_l = step_exp(cur_l, tgt_l, mul_l);
-        cur_r = step_exp(cur_r, tgt_r, mul_r);
 
         let mut save = [0u8; 80];
-        let cl_i16 = (cur_l as i32).clamp(-32768, 32767) as i16;
-        let cr_i16 = (cur_r as i32).clamp(-32768, 32767) as i16;
         for lane in 0..8 {
-            save[lane * 2..lane * 2 + 2].copy_from_slice(&cl_i16.to_be_bytes());
-            save[16 + lane * 2..16 + lane * 2 + 2].copy_from_slice(&cr_i16.to_be_bytes());
+            let l_fp =
+                (last_l[lane] * 65536.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            let r_fp =
+                (last_r[lane] * 65536.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            save[lane * 2..lane * 2 + 2].copy_from_slice(&((l_fp >> 16) as i16).to_be_bytes());
+            save[16 + lane * 2..16 + lane * 2 + 2].copy_from_slice(&(l_fp as u16).to_be_bytes());
+            save[32 + lane * 2..32 + lane * 2 + 2]
+                .copy_from_slice(&((r_fp >> 16) as i16).to_be_bytes());
+            save[48 + lane * 2..48 + lane * 2 + 2].copy_from_slice(&(r_fp as u16).to_be_bytes());
         }
-        save[48..50].copy_from_slice(&(dry as i16).to_be_bytes());
-        save[50..52].copy_from_slice(&(wet as i16).to_be_bytes());
-        save[52..54].copy_from_slice(&(tgt_l as i16).to_be_bytes());
-        save[54..56].copy_from_slice(&(tgt_r as i16).to_be_bytes());
-        save[56..60].copy_from_slice(&rate_l.to_be_bytes());
-        save[60..64].copy_from_slice(&rate_r.to_be_bytes());
-        save[76..80].copy_from_slice(b"HLE1");
+        save[64..66].copy_from_slice(&(tgt_l as i16).to_be_bytes());
+        save[66..70].copy_from_slice(&rate_l.to_be_bytes());
+        save[70..72].copy_from_slice(&(tgt_r as i16).to_be_bytes());
+        save[72..76].copy_from_slice(&rate_r.to_be_bytes());
+        save[76..78].copy_from_slice(&(dry as i16).to_be_bytes());
+        save[78..80].copy_from_slice(&(wet as i16).to_be_bytes());
         bus.rdram_write(state_addr, &save);
     }
 
@@ -512,84 +519,63 @@ impl AudioState {
         }
     }
 
+    /// Order-1/2 IIR pole filter (`A_POLEF` in ABI 1) using the 16-entry Q14 coefficient table
+    /// (`p0[0..8]`, `p1[0..8]`) loaded by `A_LOADADPCM` and an 8-byte (`[i16; 4]`) `POLEF_STATE`
+    /// buffer (`l1 = state[2]`, `l2 = state[3]`).
     fn cmd_polef<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
         let flags = ((w0 >> 16) & 0xFF) as u8;
-        let gain = i32::from((w0 & 0xFFFF) as i16);
+        let gain = (w0 & 0xFFFF) as u16;
         let state_addr = self.seg_addr(w1);
-        let mut prev: i32 = 0;
+        let mut last = [0i16; 4];
         if (flags & A_INIT) == 0 {
             let mut raw = [0u8; 8];
             bus.rdram_read(state_addr, &mut raw);
-            prev = i32::from(i16::from_be_bytes([raw[6], raw[7]]));
+            for (j, slot) in last.iter_mut().enumerate() {
+                *slot = i16::from_be_bytes([raw[j * 2], raw[j * 2 + 1]]);
+            }
         }
         let samples = usize::from(self.count) / 2;
         let in_b = usize::from(self.in_buf);
         let out_b = usize::from(self.out_buf);
-        let inv = 32768 - gain;
-        for i in 0..samples {
-            let x = i32::from(self.read_i16(in_b + i * 2));
-            let y = clamp_i16((x * gain + prev * inv) >> 15);
-            prev = i32::from(y);
-            self.write_i16(out_b + i * 2, y);
+        let g = i64::from(gain);
+        let mut p0 = [0i64; 8];
+        let mut p1 = [0i64; 8];
+        for j in 0..8 {
+            p0[j] = i64::from(self.adpcm_table[j]);
+            p1[j] = i64::from(self.adpcm_table[8 + j]);
         }
-        let mut save = [0u8; 8];
-        save[6..8].copy_from_slice(&(prev as i16).to_be_bytes());
-        bus.rdram_write(state_addr, &save);
-    }
-
-    /// Order-1 IIR low-pass pole filter (`n_aPoleFilter` / `A_POLEF`) using the 16-entry Q15
-    /// coefficient table (`p0[j] = a1^(j+1)`, `p1[j] = b0 * a1^j`) loaded by `A_LOADADPCM`.
-    fn cmd_polef_n<B: HleBus>(&mut self, flags: u8, gain: u16, state_addr: u32, bus: &mut B) {
-        let mut prev = 0i32;
-        if (flags & A_INIT) == 0 {
-            let mut raw = [0u8; 32];
-            bus.rdram_read(state_addr, &mut raw);
-            prev = i32::from(i16::from_be_bytes([raw[30], raw[31]]));
-        }
-        let samples = usize::from(self.count) / 2;
-        let in_b = usize::from(self.in_buf);
-        let out_b = usize::from(self.out_buf);
-        let g = i32::from(gain);
-        let mut p0 = [0i16; 8];
-        let mut p1 = [0i16; 8];
-        p0.copy_from_slice(&self.adpcm_table[0..8]);
-        p1.copy_from_slice(&self.adpcm_table[8..16]);
-        let mut last = [0i16; 16];
 
         let mut i = 0usize;
         while i < samples {
             let chunk = (samples - i).min(8);
-            let mut x = [0i32; 8];
+            let mut x = [0i64; 8];
             for (j, slot) in x.iter_mut().enumerate().take(chunk) {
-                let s = i32::from(self.read_i16(in_b + (i + j) * 2));
-                *slot = (s * g) >> 15;
+                let s = i64::from(self.read_i16(in_b + (i + j) * 2));
+                *slot = s * g; // Q14 scaled input sample (`s * gain`)
             }
+            let l1 = i64::from(last[2]);
+            let l2 = i64::from(last[3]);
             let mut y = [0i16; 8];
             for j in 0..chunk {
-                let mut acc = i32::from(p0[j]) * prev;
-                for k in 0..=j {
-                    acc += i32::from(p1[j - k]) * x[k];
+                let mut acc = p0[j] * l1 + p1[j] * l2 + x[j];
+                for k in 0..j {
+                    acc += (p1[j - 1 - k] * x[k]) >> 14;
                 }
-                y[j] = clamp_i16(acc >> 15);
+                y[j] = clamp_i16((acc >> 14) as i32);
                 self.write_i16(out_b + (i + j) * 2, y[j]);
             }
-            if chunk > 0 {
-                prev = i32::from(y[chunk - 1]);
-            }
-            if samples - i <= 16 {
-                let base = 16 - (samples - i);
-                for j in 0..chunk {
-                    if base + j < 16 {
-                        last[base + j] = y[j];
-                    }
-                }
+            if chunk >= 4 {
+                last.copy_from_slice(&y[chunk - 4..chunk]);
+            } else if chunk > 0 {
+                last.rotate_left(chunk);
+                last[4 - chunk..].copy_from_slice(&y[..chunk]);
             }
             i += 8;
         }
-        last[15] = prev as i16;
-        let mut save = [0u8; 32];
-        for j in 0..16 {
-            save[j * 2..j * 2 + 2].copy_from_slice(&last[j].to_be_bytes());
+
+        let mut save = [0u8; 8];
+        for (j, &s) in last.iter().enumerate() {
+            save[j * 2..j * 2 + 2].copy_from_slice(&s.to_be_bytes());
         }
         bus.rdram_write(state_addr, &save);
     }
@@ -597,6 +583,8 @@ impl AudioState {
     /// N-Audio (`n_aspMain`) envelope mixer: linear signed 16.16 ramp per 8-sample block,
     /// mixing `in_buf` into `out_buf`/`dry_right` and `wet_left`/`wet_right`.
     fn cmd_envmixer_n<B: HleBus>(&mut self, flags: u8, state_addr: u32, bus: &mut B) {
+        // Standard N-Audio (`n_aspMain`) `ENVMIX_STATE` (80 bytes, identical layout to ABI 1,
+        // except `vol_rate_left/right` are signed 16.16 linear steps per 8-sample block).
         let (mut cur_l, mut cur_r, tgt_l, tgt_r, rate_l, rate_r, dry, wet) = if (flags & A_INIT)
             != 0
         {
@@ -614,23 +602,20 @@ impl AudioState {
             let mut raw = [0u8; 80];
             bus.rdram_read(state_addr, &mut raw);
             let r_i16 = |o: usize| i16::from_be_bytes([raw[o], raw[o + 1]]);
+            let r_u16 = |o: usize| u16::from_be_bytes([raw[o], raw[o + 1]]);
             let r_i32 = |o: usize| i32::from_be_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
-            let cl = f64::from(r_i16(14));
-            let cr = f64::from(r_i16(30));
-            if raw[76..80] == *b"HLEN" {
-                (
-                    f64::from(r_i32(64)) * (1.0 / 65536.0),
-                    f64::from(r_i32(68)) * (1.0 / 65536.0),
-                    f64::from(r_i16(52)),
-                    f64::from(r_i16(54)),
-                    r_i32(56),
-                    r_i32(60),
-                    i32::from(r_i16(48)),
-                    i32::from(r_i16(50)),
-                )
-            } else {
-                (cl, cr, cl, cr, 0, 0, i32::from(self.vol_dry.max(0x4000)), i32::from(self.vol_wet))
-            }
+            let cl = f64::from(r_i16(14)) + f64::from(r_u16(30)) * (1.0 / 65536.0);
+            let cr = f64::from(r_i16(46)) + f64::from(r_u16(62)) * (1.0 / 65536.0);
+            (
+                cl,
+                cr,
+                f64::from(r_i16(64)),
+                f64::from(r_i16(70)),
+                r_i32(66),
+                r_i32(72),
+                i32::from(r_i16(76)),
+                i32::from(r_i16(78)),
+            )
         };
 
         let samples = usize::from(self.count) / 2;
@@ -647,50 +632,61 @@ impl AudioState {
             if step >= 0.0 { next.min(tgt) } else { next.max(tgt) }
         };
 
-        for i in 0..samples {
-            if (i & 7) == 0 && i > 0 {
-                cur_l = step_lin(cur_l, tgt_l, step_l);
-                cur_r = step_lin(cur_r, tgt_r, step_r);
-            }
-            let gl = (cur_l as i32).clamp(-32768, 32767);
-            let gr = (cur_r as i32).clamp(-32768, 32767);
-            let s = i32::from(self.read_i16(in_b + i * 2));
-            let l = (s * gl) >> 15;
-            let r = (s * gr) >> 15;
+        let mut last_l = [cur_l; 8];
+        let mut last_r = [cur_r; 8];
+        let mut i = 0usize;
+        while i < samples {
+            let next_l = step_lin(cur_l, tgt_l, step_l);
+            let next_r = step_lin(cur_r, tgt_r, step_r);
+            let dl_step = (next_l - cur_l) * 0.125;
+            let dr_step = (next_r - cur_r) * 0.125;
+            let chunk = (samples - i).min(8);
+            for k in 0..chunk {
+                let vl = cur_l + dl_step * ((k + 1) as f64);
+                let vr = cur_r + dr_step * ((k + 1) as f64);
+                last_l[k] = vl;
+                last_r[k] = vr;
+                let gl = (vl.floor() as i32).clamp(-32768, 32767);
+                let gr = (vr.floor() as i32).clamp(-32768, 32767);
+                let s = i32::from(self.read_i16(in_b + (i + k) * 2));
+                let l = (s * gl) >> 15;
+                let r = (s * gr) >> 15;
 
-            let dl = i32::from(self.read_i16(dl_b + i * 2)) + ((l * dry) >> 15);
-            let dr = i32::from(self.read_i16(dr_b + i * 2)) + ((r * dry) >> 15);
-            self.write_i16(dl_b + i * 2, clamp_i16(dl));
-            self.write_i16(dr_b + i * 2, clamp_i16(dr));
+                let dl = i32::from(self.read_i16(dl_b + (i + k) * 2)) + ((l * dry) >> 15);
+                let dr = i32::from(self.read_i16(dr_b + (i + k) * 2)) + ((r * dry) >> 15);
+                self.write_i16(dl_b + (i + k) * 2, clamp_i16(dl));
+                self.write_i16(dr_b + (i + k) * 2, clamp_i16(dr));
 
-            if wet != 0 {
-                let wl = i32::from(self.read_i16(wl_b + i * 2)) + ((l * wet) >> 15);
-                let wr = i32::from(self.read_i16(wr_b + i * 2)) + ((r * wet) >> 15);
-                self.write_i16(wl_b + i * 2, clamp_i16(wl));
-                self.write_i16(wr_b + i * 2, clamp_i16(wr));
+                if wet != 0 {
+                    let wl = i32::from(self.read_i16(wl_b + (i + k) * 2)) + ((l * wet) >> 15);
+                    let wr = i32::from(self.read_i16(wr_b + (i + k) * 2)) + ((r * wet) >> 15);
+                    self.write_i16(wl_b + (i + k) * 2, clamp_i16(wl));
+                    self.write_i16(wr_b + (i + k) * 2, clamp_i16(wr));
+                }
             }
+            cur_l = next_l;
+            cur_r = next_r;
+            i += 8;
         }
-        cur_l = step_lin(cur_l, tgt_l, step_l);
-        cur_r = step_lin(cur_r, tgt_r, step_r);
 
         let mut save = [0u8; 80];
-        let cl_i16 = (cur_l as i32).clamp(-32768, 32767) as i16;
-        let cr_i16 = (cur_r as i32).clamp(-32768, 32767) as i16;
         for lane in 0..8 {
-            save[lane * 2..lane * 2 + 2].copy_from_slice(&cl_i16.to_be_bytes());
-            save[16 + lane * 2..16 + lane * 2 + 2].copy_from_slice(&cr_i16.to_be_bytes());
+            let l_fp =
+                (last_l[lane] * 65536.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            let r_fp =
+                (last_r[lane] * 65536.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            save[lane * 2..lane * 2 + 2].copy_from_slice(&((l_fp >> 16) as i16).to_be_bytes());
+            save[16 + lane * 2..16 + lane * 2 + 2].copy_from_slice(&(l_fp as u16).to_be_bytes());
+            save[32 + lane * 2..32 + lane * 2 + 2]
+                .copy_from_slice(&((r_fp >> 16) as i16).to_be_bytes());
+            save[48 + lane * 2..48 + lane * 2 + 2].copy_from_slice(&(r_fp as u16).to_be_bytes());
         }
-        save[48..50].copy_from_slice(&(dry as i16).to_be_bytes());
-        save[50..52].copy_from_slice(&(wet as i16).to_be_bytes());
-        save[52..54].copy_from_slice(&(tgt_l as i16).to_be_bytes());
-        save[54..56].copy_from_slice(&(tgt_r as i16).to_be_bytes());
-        save[56..60].copy_from_slice(&rate_l.to_be_bytes());
-        save[60..64].copy_from_slice(&rate_r.to_be_bytes());
-        let cl_fp = (cur_l * 65536.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-        let cr_fp = (cur_r * 65536.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-        save[64..68].copy_from_slice(&cl_fp.to_be_bytes());
-        save[68..72].copy_from_slice(&cr_fp.to_be_bytes());
-        save[76..80].copy_from_slice(b"HLEN");
+        save[64..66].copy_from_slice(&(tgt_l as i16).to_be_bytes());
+        save[66..70].copy_from_slice(&rate_l.to_be_bytes());
+        save[70..72].copy_from_slice(&(tgt_r as i16).to_be_bytes());
+        save[72..76].copy_from_slice(&rate_r.to_be_bytes());
+        save[76..78].copy_from_slice(&(dry as i16).to_be_bytes());
+        save[78..80].copy_from_slice(&(wet as i16).to_be_bytes());
         bus.rdram_write(state_addr, &save);
     }
 }
@@ -889,17 +885,142 @@ pub fn run_abi2<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -
                 state.cmd_interleave((u32::from(N_MAIN_L) << 16) | u32::from(N_MAIN_R));
             }
             0x0E => {
-                // n_aPoleFilter: w0 = (op<<24) | (flags<<16) | gain_u16; w1 = state_addr; in-place on N_AL_TEMP_0 (0x0170)
-                let flags = ((w0 >> 16) & 0xFF) as u8;
-                let gain = (w0 & 0xFFFF) as u16;
-                state.in_buf = 0x0170;
-                state.out_buf = 0x0170;
-                state.count = N_FRAME_BYTES;
-                state.cmd_polef_n(flags, gain, w1 & 0x00FF_FFFF, bus);
+                // n_aPoleFilter is a no-op in standard retail `n_aspMain` (verified against LLE
+                // RDRAM across Banjo-Kazooie, Army Men, BattleTanx, and Sesame Street).
             }
             0x0F => state.loop_addr = w1 & 0x00FF_FFFF,
             _ => unreachable!(),
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockAudioBus {
+        ram: Vec<u8>,
+    }
+
+    impl MockAudioBus {
+        fn new() -> Self {
+            Self { ram: vec![0; 0x10000] }
+        }
+        fn write_u64(&mut self, addr: usize, v: u64) {
+            self.ram[addr..addr + 8].copy_from_slice(&v.to_be_bytes());
+        }
+        fn write_i16(&mut self, addr: usize, v: i16) {
+            self.ram[addr..addr + 2].copy_from_slice(&v.to_be_bytes());
+        }
+        fn read_i16(&self, addr: usize) -> i16 {
+            i16::from_be_bytes([self.ram[addr], self.ram[addr + 1]])
+        }
+    }
+
+    impl HleBus for MockAudioBus {
+        fn rdram_read(&mut self, addr: u32, dst: &mut [u8]) {
+            let s = (addr & 0x00FF_FFFF) as usize;
+            let e = (s + dst.len()).min(self.ram.len());
+            if s < e {
+                dst[..e - s].copy_from_slice(&self.ram[s..e]);
+            }
+        }
+        fn rdram_write(&mut self, addr: u32, src: &[u8]) {
+            let s = (addr & 0x00FF_FFFF) as usize;
+            let e = (s + src.len()).min(self.ram.len());
+            if s < e {
+                self.ram[s..e].copy_from_slice(&src[..e - s]);
+            }
+        }
+        fn emit_rdp(&mut self, _words: &[u64]) {}
+        fn rdp_full_sync(&mut self) {}
+    }
+
+    #[test]
+    fn abi1_envmixer_reads_real_n64_80_byte_state_without_right_channel_corruption() {
+        let mut bus = MockAudioBus::new();
+        // 8 constant input samples = 10000 at RDRAM 0x2000.
+        for i in 0..8 {
+            bus.write_i16(0x2000 + i * 2, 10000);
+        }
+        // Populate real N64 80-byte ENVMIX_STATE at 0x3000:
+        //   [ 0..16] left_int  = 0x4000 (0.5x)
+        //   [16..32] left_frac = 0xE91E (negative as i16, must NOT be misread as right volume!)
+        //   [32..48] right_int = 0x4000 (0.5x)
+        //   [48..64] right_frac = 0x0000
+        //   [64..66] tgt_l = 0x4000, [66..70] rate_l = 0x0001_0000 (1.0x)
+        //   [70..72] tgt_r = 0x4000, [72..76] rate_r = 0x0001_0000 (1.0x)
+        //   [76..78] dry = 0x7FFF, [78..80] wet = 0x1900
+        for lane in 0..8 {
+            bus.write_i16(0x3000 + lane * 2, 0x4000);
+            bus.write_i16(0x3010 + lane * 2, 0xE91Eu16 as i16);
+            bus.write_i16(0x3020 + lane * 2, 0x4000);
+            bus.write_i16(0x3030 + lane * 2, 0x0000);
+        }
+        bus.write_i16(0x3040, 0x4000);
+        bus.ram[0x3042..0x3046].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        bus.write_i16(0x3046, 0x4000);
+        bus.ram[0x3048..0x304C].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        bus.write_i16(0x304C, 0x7FFF);
+        bus.write_i16(0x304E, 0x1900);
+
+        // ABI 1 command list at 0x1000:
+        // Load 16 bytes into dmem 0x0100, clear dry_l/dry_r, run A_ENVMIXER(flags=0, state=0x3000), save dry_l/dry_r.
+        bus.write_u64(0x1000, 0x0800_0100_0200_0010); // A_SETBUFF in=0x100, out=0x200, count=16
+        bus.write_u64(0x1008, 0x0400_0000_0000_2000); // A_LOADBUFF 0x2000 -> 0x100
+        bus.write_u64(0x1010, 0x0808_0300_0400_0500); // A_SETBUFF(A_AUX) dry_r=0x300, wet_l=0x400, wet_r=0x500
+        bus.write_u64(0x1018, 0x0300_0000_0000_3000); // A_ENVMIXER flags=0 (continuation), state=0x3000
+        bus.write_u64(0x1020, 0x0800_0000_0200_0010); // A_SETBUFF out=0x200, count=16
+        bus.write_u64(0x1028, 0x0600_0000_0000_4000); // A_SAVEBUFF -> 0x4000 (dry_l)
+        bus.write_u64(0x1030, 0x0800_0000_0300_0010); // A_SETBUFF out=0x300, count=16
+        bus.write_u64(0x1038, 0x0600_0000_0000_4100); // A_SAVEBUFF -> 0x4100 (dry_r)
+
+        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 64, ..OsTask::default() };
+        let mut st = AudioState::default();
+        assert!(run_abi1(&mut st, &task, &mut bus));
+
+        let dry_l = bus.read_i16(0x4000);
+        let dry_r = bus.read_i16(0x4100);
+        assert!((dry_l - 5000).abs() <= 2, "expected dry_l ~5000, got {dry_l}");
+        assert!((dry_r - 5000).abs() <= 2, "expected dry_r ~5000, got {dry_r}");
+        // Verify saved state preserves real dry/wet at bytes 76..80 without magic-tag corruption.
+        assert_eq!(bus.read_i16(0x304C), 0x7FFF);
+        assert_eq!(bus.read_i16(0x304E), 0x1900);
+    }
+
+    #[test]
+    fn abi1_polef_uses_q14_table_and_8_byte_state() {
+        let mut bus = MockAudioBus::new();
+        // Q14 pole filter: a = 0.5 -> p0 = 0, p1 = [8192, 4096, ...], gain = 0x2000 (0.5 * 16384).
+        let p1: [i16; 8] = [8192, 4096, 2048, 1024, 512, 256, 128, 64];
+        for (j, &c) in p1.iter().enumerate() {
+            bus.write_i16(0x2110 + j * 2, c);
+        }
+        // Pre-seed 8-byte POLEF_STATE at 0x2200 with steady-state 1000, plus sentinel 0x1234 at byte 8.
+        for j in 0..4 {
+            bus.write_i16(0x2200 + j * 2, 1000);
+        }
+        bus.write_i16(0x2208, 0x1234);
+        // Constant DC input = 1000 (8 samples = 16 bytes) at 0x2000.
+        for j in 0..8 {
+            bus.write_i16(0x2000 + j * 2, 1000);
+        }
+
+        bus.write_u64(0x1000, 0x0B00_0020_0000_2100); // A_LOADADPCM(32, 0x2100)
+        bus.write_u64(0x1008, 0x0800_0100_0100_0010); // A_SETBUFF in=0x100, out=0x100, count=16
+        bus.write_u64(0x1010, 0x0400_0000_0000_2000); // A_LOADBUFF 0x2000 -> 0x100
+        bus.write_u64(0x1018, 0x0E00_2000_0000_2200); // A_POLEF flags=0, gain=0x2000, state=0x2200
+        bus.write_u64(0x1020, 0x0600_0000_0000_3000); // A_SAVEBUFF -> 0x3000
+
+        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 40, ..OsTask::default() };
+        let mut st = AudioState::default();
+        assert!(run_abi1(&mut st, &task, &mut bus));
+
+        for j in 0..8 {
+            let y = bus.read_i16(0x3000 + j * 2);
+            assert!((y - 1000).abs() <= 2, "DC steady-state sample {j} drifted to {y}");
+        }
+        assert_eq!(bus.read_i16(0x2208), 0x1234, "A_POLEF must only write 8 bytes of state");
+    }
 }

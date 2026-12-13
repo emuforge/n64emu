@@ -390,19 +390,58 @@ impl CompareStats {
         mut read_rdram: impl FnMut(u32, &mut [u8]),
     ) {
         self.audio_tasks += 1;
+        // Coalesce chronological shadow writes into final dirty intervals (last write wins per byte)
+        // so reverb ring buffers / scratch regions written multiple times in one task are compared
+        // against LLE's final RDRAM contents rather than stale intermediate writes.
+        let mut ranges: Vec<(u32, u32)> = writes
+            .iter()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(a, b)| {
+                let s = *a & 0x00FF_FFFF;
+                (s, s.saturating_add(b.len() as u32))
+            })
+            .collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+
         let mut task_samples = 0u64;
         let mut task_max = 0i32;
         let mut task_sq = 0.0f64;
+        let mut hle_buf = Vec::new();
         let mut lle_buf = Vec::new();
-        for (addr, hle_bytes) in writes {
-            // Focus PCM comparison on audio output buffers (>= 128 bytes); skip tiny ADPCM state saves.
-            if hle_bytes.len() < 128 || (hle_bytes.len() & 1) != 0 {
+        for (r_start, r_end) in merged {
+            let len = (r_end - r_start) as usize;
+            // Focus PCM comparison on audio output / delay buffers (>= 128 bytes); skip tiny state saves.
+            if len < 128 || (len & 1) != 0 {
                 continue;
             }
-            lle_buf.resize(hle_bytes.len(), 0);
-            read_rdram(*addr, &mut lle_buf);
-            for (h, l) in hle_bytes.as_chunks::<2>().0.iter().zip(lle_buf.as_chunks::<2>().0.iter())
-            {
+            hle_buf.resize(len, 0);
+            lle_buf.resize(len, 0);
+            read_rdram(r_start, &mut lle_buf);
+            // Replay shadow writes onto this interval in order (last write wins per byte).
+            hle_buf.copy_from_slice(&lle_buf);
+            for (w_addr, w_bytes) in writes {
+                let ws = *w_addr & 0x00FF_FFFF;
+                let we = ws.saturating_add(w_bytes.len() as u32);
+                let lo = r_start.max(ws);
+                let hi = r_end.min(we);
+                if lo < hi {
+                    let n = (hi - lo) as usize;
+                    let d = (lo - r_start) as usize;
+                    let s = (lo - ws) as usize;
+                    hle_buf[d..d + n].copy_from_slice(&w_bytes[s..s + n]);
+                }
+            }
+            for (h, l) in hle_buf.as_chunks::<2>().0.iter().zip(lle_buf.as_chunks::<2>().0.iter()) {
                 let hs = i32::from(i16::from_be_bytes(*h));
                 let ls = i32::from(i16::from_be_bytes(*l));
                 let d = (hs - ls).abs();
@@ -522,5 +561,19 @@ mod tests {
         assert_eq!(stats.audio_samples, 128);
         assert_eq!(stats.audio_max_diff, 1000);
         assert_eq!(stats.audio_bad_tasks, 1);
+    }
+
+    #[test]
+    fn compare_audio_coalesces_overlapping_writes_last_write_wins() {
+        let mut stats = CompareStats::default();
+        let stale: Vec<u8> = vec![0u8; 256];
+        let final_pcm: Vec<u8> = (0..128i16).flat_map(|s| (s * 50).to_be_bytes()).collect();
+        // Intermediate zero write followed by final write matching LLE -> 0 diff!
+        stats.record_audio_task(&[(0x1000, stale), (0x1000, final_pcm.clone())], |_addr, dst| {
+            dst.copy_from_slice(&final_pcm);
+        });
+        assert_eq!(stats.audio_samples, 128);
+        assert_eq!(stats.audio_max_diff, 0);
+        assert_eq!(stats.audio_bad_tasks, 0);
     }
 }
