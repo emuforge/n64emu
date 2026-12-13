@@ -385,7 +385,13 @@ impl<P: Parts> Rcp<P> {
             Event::Si => of_rcp(devices.si.next()),
             Event::Pif => of_rcp(self.pif.next_event()),
             Event::Ai => devices.ai.next(self.clock),
-            Event::Line => devices.vi.next(),
+            Event::Line => {
+                if self.memory.hle {
+                    devices.vi.next_hle(self.clock)
+                } else {
+                    devices.vi.next()
+                }
+            }
             Event::Frame => devices.frame_limit,
         })
     }
@@ -465,6 +471,12 @@ impl<P: Parts> Rcp<P> {
     }
 
     fn line_begins(&mut self) {
+        if self.memory.hle {
+            self.run_rdp();
+            self.catch_up_vi();
+            self.look_at(Event::Line);
+            return;
+        }
         let cycle = self.cycle();
         self.run_rdp();
         let devices = &mut self.devices;
@@ -482,8 +494,33 @@ impl<P: Parts> Rcp<P> {
         self.look_at(Event::Line);
     }
 
+    /// Advances VI state through all skipped scanlines up to `self.devices.now` in CPU-HLE mode.
+    fn catch_up_vi(&mut self) {
+        let now = self.devices.now;
+        let mut lines = 0u32;
+        while self.devices.vi.next() <= now {
+            let line = self.devices.vi.begin_line(self.clock);
+            lines += 1;
+            if line.interrupt {
+                self.devices.mi.set(Interrupt::Vi, true);
+            }
+            if line.picture_ends && self.devices.now - self.devices.frame_began >= SHORTEST_FRAME {
+                self.end_frame();
+            }
+        }
+        if (lines & 1) != 0 {
+            let cycle = self.cycle();
+            let Bank { ri, channel, .. } = &mut self.devices.bank;
+            ri.refresh(cycle, channel);
+        }
+    }
+
     /// Brings everything up to now that is left behind. It changes nothing that follows.
     pub(crate) fn catch_up(&mut self) {
+        if self.memory.hle {
+            self.catch_up_vi();
+            self.look_at(Event::Line);
+        }
         self.run_ai();
         let cycle = self.cycle();
         self.devices.bank.channel.picture_to(cycle);
@@ -894,7 +931,12 @@ impl<P: Parts> Rcp<P> {
                 self.devices.dpc.read(cycle, (register & 7) as u8)
             }
             3 => self.devices.mi.read(register & 3),
-            4 => self.devices.vi.read(register as usize),
+            4 => {
+                if self.memory.hle {
+                    self.catch_up_vi();
+                }
+                self.devices.vi.read(register as usize)
+            }
             5 => {
                 self.run_ai();
                 self.devices.ai.read(now, register & 7, self.clock)
@@ -919,6 +961,9 @@ impl<P: Parts> Rcp<P> {
         match address >> 20 & 0xF {
             3 => self.devices.mi.write(register & 3, value),
             4 => {
+                if self.memory.hle {
+                    self.catch_up_vi();
+                }
                 if register as usize == CURRENT {
                     self.devices.mi.set(Interrupt::Vi, false);
                 }
@@ -929,6 +974,9 @@ impl<P: Parts> Rcp<P> {
                     let limit = &mut self.devices.frame_limit;
                     *limit = (*limit).max(now + 1);
                     self.look_at(Event::Frame);
+                }
+                if self.memory.hle {
+                    self.look_at(Event::Line);
                 }
             }
             5 => {

@@ -180,6 +180,23 @@ impl Vi {
         self.next.at
     }
 
+    /// When the next VI-observable line begins in CPU-HLE mode (either `VI_INTR` or `picture_ends`),
+    /// avoiding ~263 per-scanline JIT exits per frame while keeping interrupt and frame timing exact.
+    pub(crate) fn next_hle(&self, clock: Ratio) -> u64 {
+        if !self.on() {
+            return self.next.at;
+        }
+        let mut sim = self.clone();
+        let limit = (sim.lines() + 2).min(514);
+        for _ in 0..limit {
+            let line = sim.begin_line(clock);
+            if line.interrupt || line.picture_ends {
+                return sim.began.at;
+            }
+        }
+        sim.began.at
+    }
+
     /// How long this line is, in ticks.
     pub(crate) fn line_time(&self) -> u64 {
         self.next.at - self.began.at
@@ -481,5 +498,27 @@ mod tests {
         assert!(!vi.write(INTERRUPT, 0));
         assert!((0..1000).all(|_| vi.begin_line(NTSC) == Line::default()));
         assert_eq!((vi.read(CURRENT), vi.fields), (0, 1));
+    }
+
+    #[test]
+    fn next_hle_lands_on_exact_interrupt_and_picture_end_ticks() {
+        let mut vi = vi(525, 3093, 0);
+        vi.write(INTERRUPT, 0x0200);
+        let mut expected = vi.clone();
+        // Step through 4 full fields verifying next_hle() always matches the next interrupt or picture_ends.
+        for _ in 0..10 {
+            let target = vi.next_hle(NTSC);
+            let hit_at = loop {
+                let line = expected.begin_line(NTSC);
+                if line.interrupt || line.picture_ends {
+                    break expected.began.at;
+                }
+            };
+            assert_eq!(target, hit_at);
+            while vi.next() <= target {
+                vi.begin_line(NTSC);
+            }
+            assert_eq!(vi, expected);
+        }
     }
 }

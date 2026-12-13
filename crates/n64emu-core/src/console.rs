@@ -645,6 +645,7 @@ impl Console {
         let fastmem = n64_vr4300_jit::FastmemJit::new().map_err(|why| why.to_string())?;
         self.machine.bus.rcp.memory.hle = true;
         self.machine.bus.quantum = 4096;
+        self.machine.bus.rcp.look_at(crate::time::Event::Line);
         self.machine.bus.look_at_rsp();
         self.machine.processor.fastmem = Some(fastmem);
         Ok(())
@@ -658,6 +659,7 @@ impl Console {
         let fastmem = n64_vr4300_jit::FastmemJit::new_lockstep().map_err(|why| why.to_string())?;
         self.machine.bus.rcp.memory.hle = true;
         self.machine.bus.quantum = 4096;
+        self.machine.bus.rcp.look_at(crate::time::Event::Line);
         self.machine.bus.look_at_rsp();
         self.machine.processor.fastmem = Some(fastmem);
         Ok(())
@@ -677,9 +679,11 @@ impl Console {
         if on {
             self.use_cpu_hle()
         } else {
+            self.machine.bus.catch_up();
             self.machine.processor.fastmem = None;
             self.machine.bus.rcp.memory.hle = false;
             self.machine.bus.quantum = 0;
+            self.machine.bus.rcp.look_at(crate::time::Event::Line);
             self.machine.bus.look_at_rsp();
             Ok(())
         }
