@@ -413,9 +413,16 @@ impl GfxState {
     }
 
     fn cmd_mtx<B: HleBus>(&mut self, flags: u8, addr: u32, gbi: Gbi, bus: &mut B) {
-        let mut raw = [0u8; 64];
-        bus.rdram_read(addr, &mut raw);
-        let m = Mat4::from_n64_bytes(&raw);
+        let m = if let Some(mem) = bus.rdram_slice()
+            && let Some(slice) = mem.get(addr as usize..addr as usize + 64)
+            && let Ok(arr) = <&[u8; 64]>::try_from(slice)
+        {
+            Mat4::from_n64_bytes(arr)
+        } else {
+            let mut raw = [0u8; 64];
+            bus.rdram_read(addr, &mut raw);
+            Mat4::from_n64_bytes(&raw)
+        };
 
         // In F3DEX2, `gSPMatrix` XORs the push bit with `G_MTX_PUSH` (0x01), so bit 0 == 0 means PUSH!
         let (is_proj, is_load, is_push) = match gbi {
@@ -462,9 +469,6 @@ impl GfxState {
         let n = count.min(self.vtx.len() - v0);
         self.ensure_mvp();
 
-        let mut raw = [0u8; 64 * 16];
-        bus.rdram_read(addr, &mut raw[..n * 16]);
-
         let gm = self.geometry_mode;
         let lighting = (gm & F3D_LIGHTING) != 0;
         let texgen = (gm & F3D_TEXTURE_GEN) != 0;
@@ -474,6 +478,25 @@ impl GfxState {
             self.ensure_lights();
         }
 
+        let bytes_len = n * 16;
+        let mut stack_raw = [0u8; 64 * 16];
+        let raw: &[u8] = if let Some(mem) = bus.rdram_slice()
+            && let Some(slice) = mem.get(addr as usize..addr as usize + bytes_len)
+        {
+            slice
+        } else {
+            bus.rdram_read(addr, &mut stack_raw[..bytes_len]);
+            &stack_raw[..bytes_len]
+        };
+
+        let mvp = self.mvp;
+        let st_scale_s = self.tex_scale_s;
+        let st_scale_t = self.tex_scale_t;
+        let num_lights = self.num_lights.min(8);
+        let amb = self.lights[self.num_lights.min(self.lights.len() - 1)];
+        let fog_mul = self.fog_mul;
+        let fog_off = self.fog_off;
+
         for i in 0..n {
             let o = i * 16;
             let x = f32::from(i16::from_be_bytes([raw[o], raw[o + 1]]));
@@ -482,10 +505,10 @@ impl GfxState {
             let s_raw = f32::from(i16::from_be_bytes([raw[o + 8], raw[o + 9]]));
             let t_raw = f32::from(i16::from_be_bytes([raw[o + 10], raw[o + 11]]));
 
-            let clip = self.mvp.transform_point(x, y, z);
+            let clip = mvp.transform_point(x, y, z);
 
-            let mut s = s_raw * self.tex_scale_s * (1.0 / 32.0);
-            let mut t = t_raw * self.tex_scale_t * (1.0 / 32.0);
+            let mut s = s_raw * st_scale_s * (1.0 / 32.0);
+            let mut t = t_raw * st_scale_t * (1.0 / 32.0);
 
             let (r, g, b, mut a) = if lighting {
                 // Real N64 RSP keeps vertex normals in model space (`i8` scaled by `1/128`, not
@@ -495,11 +518,10 @@ impl GfxState {
                 let nz = f32::from(raw[o + 14] as i8) * (1.0 / 128.0);
 
                 // Ambient light is stored at `lights[num_lights]`.
-                let amb = self.lights[self.num_lights.min(self.lights.len() - 1)];
                 let mut cr = amb.r;
                 let mut cg = amb.g;
                 let mut cb = amb.b;
-                for idx in 0..self.num_lights.min(8) {
+                for idx in 0..num_lights {
                     let d = self.light_dirs_model[idx];
                     let dot = (nx * d[0] + ny * d[1] + nz * d[2]).max(0.0);
                     let l = self.lights[idx];
@@ -524,8 +546,8 @@ impl GfxState {
                         ((tx + 1.0) * 0.5, (ty + 1.0) * 0.5)
                     };
                     // Convert normalized [0, 1] into texels scaled by `G_TEXTURE` (`scale_s * 32768 / 32`).
-                    s = u * self.tex_scale_s * 1024.0;
-                    t = v * self.tex_scale_t * 1024.0;
+                    s = u * st_scale_s * 1024.0;
+                    t = v * st_scale_t * 1024.0;
                 }
 
                 (
@@ -546,7 +568,7 @@ impl GfxState {
             if fog {
                 let ndc_z =
                     if clip[3] > 1e-6 { (clip[2] / clip[3]).clamp(-1.0, 1.0) } else { -1.0 };
-                a = (ndc_z * self.fog_mul + self.fog_off).clamp(0.0, 255.0);
+                a = (ndc_z * fog_mul + fog_off).clamp(0.0, 255.0);
             }
 
             self.vtx[v0 + i] =
@@ -835,8 +857,10 @@ impl GfxState {
         let dx_start = xh - v0.x;
         let dy_start = yh_floor - v0.y;
         let plane = |f0: f32, f1: f32, f2: f32| -> (f32, f32, f32, f32) {
-            let dfdx = ((f1 - f0) * p_dy_major - (f2 - f0) * p_dy_mid) * inv_area;
-            let dfdy = (p_dx1 * (f2 - f0) - p_dx2 * (f1 - f0)) * inv_area;
+            let df1 = f1 - f0;
+            let df2 = f2 - f0;
+            let dfdx = (df1 * p_dy_major - df2 * p_dy_mid) * inv_area;
+            let dfdy = (p_dx1 * df2 - p_dx2 * df1) * inv_area;
             let dfde = dfdy + dfdx * dx_major;
             (f0 + dx_start * dfdx + dy_start * dfdy, dfdx, dfde, dfdy)
         };
@@ -880,12 +904,12 @@ impl GfxState {
             let (t0, dtdx, dtde, dtdy) =
                 plane(v0.t * 32.0 * w0, v1.t * 32.0 * w1, v2.t * 32.0 * w2);
             let (ww0, dwdx, dwde, dwdy) = plane(w0 * 32767.0, w1 * 32767.0, w2 * 32767.0);
-            pack_4ch(
+            pack_3ch(
                 &mut words[len..len + 8],
-                [s0, t0, ww0, 0.0],
-                [dsdx, dtdx, dwdx, 0.0],
-                [dsde, dtde, dwde, 0.0],
-                [dsdy, dtdy, dwdy, 0.0],
+                [s0, t0, ww0],
+                [dsdx, dtdx, dwdx],
+                [dsde, dtde, dwde],
+                [dsdy, dtdy, dwdy],
             );
             len += 8;
         }
@@ -1027,7 +1051,26 @@ impl GfxState {
         bus: &mut B,
         counts: &mut HleCounts,
     ) -> bool {
-        let rdp_cmds = &mut counts.rdp_cmds;
+        let ok = if let Some(mem) = bus.rdram_slice() {
+            let mut slice_bus = SliceReadBus(mem);
+            self.run_dl_walk(task, gbi, opts, &mut slice_bus, counts)
+        } else {
+            self.run_dl_walk(task, gbi, opts, bus, counts)
+        };
+        if ok {
+            self.flush_rdp(bus, &mut counts.rdp_cmds);
+        }
+        ok
+    }
+
+    fn run_dl_walk<B: HleBus>(
+        &mut self,
+        task: &OsTask,
+        gbi: Gbi,
+        opts: DlOpts,
+        bus: &mut B,
+        counts: &mut HleCounts,
+    ) -> bool {
         self.reset_task(gbi, opts);
 
         let mut pc = task.data_ptr & 0x00FF_FFFF;
@@ -1631,9 +1674,34 @@ impl GfxState {
             counts.unknown_gfx_ops += task_unk_ops;
             counts.last_unknown_gfx_op = task_last_unk;
         }
-        self.flush_rdp(bus, rdp_cmds);
         true
     }
+}
+
+/// Zero-overhead read-only `HleBus` adapter backed by a contiguous RDRAM slice so `run_dl_walk`
+/// monomorphizes away per-word bus dispatch and fallback branches during display list traversal.
+struct SliceReadBus<'a>(&'a [u8]);
+
+impl HleBus for SliceReadBus<'_> {
+    #[inline(always)]
+    fn rdram_read(&mut self, addr: u32, dst: &mut [u8]) {
+        let s = (addr & 0x00FF_FFFF) as usize;
+        if let Some(src) = self.0.get(s..s + dst.len()) {
+            dst.copy_from_slice(src);
+        } else {
+            dst.fill(0);
+        }
+    }
+    #[inline(always)]
+    fn rdram_write(&mut self, _addr: u32, _src: &[u8]) {}
+    #[inline(always)]
+    fn emit_rdp(&mut self, _words: &[u64]) {}
+    #[inline(always)]
+    fn rdram_slice(&mut self) -> Option<&[u8]> {
+        Some(self.0)
+    }
+    #[inline(always)]
+    fn rdp_full_sync(&mut self) {}
 }
 
 /// Computes a safe 32-bit field mask for `G_SETOTHERMODE_L/H`.
@@ -1697,12 +1765,39 @@ fn lerp_vert(a: ClipVert, b: ClipVert, t: f32) -> ClipVert {
 
 #[inline(always)]
 fn to_fixed_16_16(v: f32) -> i32 {
-    (v * 65536.0).clamp(-2147483520.0, 2147483520.0) as i32
+    (v * 65536.0) as i32
 }
 
 #[inline(always)]
 fn pack_2x16_16(hi: f32, lo: f32) -> u64 {
     (u64::from(to_fixed_16_16(hi) as u32) << 32) | u64::from(to_fixed_16_16(lo) as u32)
+}
+
+#[inline(always)]
+fn pack_3ch(dst: &mut [u64], base: [f32; 3], dx: [f32; 3], de: [f32; 3], dy: [f32; 3]) {
+    let split = |v: [f32; 3]| -> (u64, u64) {
+        let f0 = to_fixed_16_16(v[0]) as u32;
+        let f1 = to_fixed_16_16(v[1]) as u32;
+        let f2 = to_fixed_16_16(v[2]) as u32;
+        let int_w =
+            (u64::from(f0 >> 16) << 48) | (u64::from(f1 >> 16) << 32) | (u64::from(f2 >> 16) << 16);
+        let frac_w = (u64::from(f0 & 0xFFFF) << 48)
+            | (u64::from(f1 & 0xFFFF) << 32)
+            | (u64::from(f2 & 0xFFFF) << 16);
+        (int_w, frac_w)
+    };
+    let (b_i, b_f) = split(base);
+    let (x_i, x_f) = split(dx);
+    let (e_i, e_f) = split(de);
+    let (y_i, y_f) = split(dy);
+    dst[0] = b_i;
+    dst[1] = x_i;
+    dst[2] = b_f;
+    dst[3] = x_f;
+    dst[4] = e_i;
+    dst[5] = y_i;
+    dst[6] = e_f;
+    dst[7] = y_f;
 }
 
 #[inline(always)]

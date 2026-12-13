@@ -45,6 +45,12 @@ pub struct AudioState {
     vol_rate_right: u32,
     vol_dry: i16,
     vol_wet: i16,
+    /// Reusable scratch buffer for audio command lists (avoids per-task heap allocations).
+    cmd_scratch: Vec<u8>,
+    /// Reusable scratch buffer for `A_RESAMPLE` input samples (avoids per-voice heap allocations).
+    resample_scratch: Vec<i32>,
+    /// Reusable scratch buffer for `A_INTERLEAVE` (avoids per-task heap allocations).
+    interleave_scratch: Vec<i16>,
 }
 
 impl Default for AudioState {
@@ -68,6 +74,9 @@ impl Default for AudioState {
             vol_rate_right: 0,
             vol_dry: 0,
             vol_wet: 0,
+            cmd_scratch: Vec::with_capacity(2048),
+            resample_scratch: Vec::with_capacity(512),
+            interleave_scratch: Vec::with_capacity(512),
         }
     }
 }
@@ -228,19 +237,35 @@ impl AudioState {
             let shift = (header >> 4) & 0x0F;
             let pred = usize::from(header & 0x0F);
             let table_base = (pred * 16).min(self.adpcm_table.len().saturating_sub(16));
-            let p0 = &self.adpcm_table[table_base..table_base + 8];
-            let p1 = &self.adpcm_table[table_base + 8..table_base + 16];
+            let mut p0 = [0i32; 8];
+            let mut p1 = [0i32; 8];
+            for j in 0..8 {
+                p0[j] = i32::from(self.adpcm_table[table_base + j]);
+                p1[j] = i32::from(self.adpcm_table[table_base + 8 + j]);
+            }
 
             // Unpack 8 bytes into 16 signed 4-bit residuals scaled by `1 << shift` (shift > 12 -> 0).
             let mut x = [0i32; 16];
-            for i in 0..8 {
-                let b = self.buf[(in_pos + i) & 0xFFFF];
-                let hi = (i32::from(b >> 4) << 28) >> 28;
-                let lo = (i32::from(b & 0x0F) << 28) >> 28;
-                if shift <= 12 {
-                    let sh = u32::from(shift);
-                    x[i * 2] = hi << sh;
-                    x[i * 2 + 1] = lo << sh;
+            if shift <= 12 {
+                let sh = u32::from(shift);
+                let in_off = in_pos & 0xFFFF;
+                if in_off + 8 <= self.buf.len() {
+                    let bytes = &self.buf[in_off..in_off + 8];
+                    for i in 0..8 {
+                        let b = bytes[i];
+                        let hi = (i32::from(b >> 4) << 28) >> 28;
+                        let lo = (i32::from(b & 0x0F) << 28) >> 28;
+                        x[i * 2] = hi << sh;
+                        x[i * 2 + 1] = lo << sh;
+                    }
+                } else {
+                    for i in 0..8 {
+                        let b = self.buf[(in_pos + i) & 0xFFFF];
+                        let hi = (i32::from(b >> 4) << 28) >> 28;
+                        let lo = (i32::from(b & 0x0F) << 28) >> 28;
+                        x[i * 2] = hi << sh;
+                        x[i * 2 + 1] = lo << sh;
+                    }
                 }
             }
             in_pos += 8;
@@ -249,25 +274,36 @@ impl AudioState {
             let mut l1 = i32::from(out[14]);
             let mut l2 = i32::from(out[15]);
             for j in 0..8 {
-                let mut acc = i32::from(p0[j]) * l1 + i32::from(p1[j]) * l2 + (x[j] << 11);
+                let mut acc = p0[j] * l1 + p1[j] * l2 + (x[j] << 11);
                 for k in 0..j {
-                    acc += i32::from(p1[j - 1 - k]) * x[k];
+                    acc += p1[j - 1 - k] * x[k];
                 }
                 out[j] = clamp_i16(acc >> 11);
             }
             l1 = i32::from(out[6]);
             l2 = i32::from(out[7]);
             for j in 0..8 {
-                let mut acc = i32::from(p0[j]) * l1 + i32::from(p1[j]) * l2 + (x[8 + j] << 11);
+                let mut acc = p0[j] * l1 + p1[j] * l2 + (x[8 + j] << 11);
                 for k in 0..j {
-                    acc += i32::from(p1[j - 1 - k]) * x[8 + k];
+                    acc += p1[j - 1 - k] * x[8 + k];
                 }
                 out[8 + j] = clamp_i16(acc >> 11);
             }
 
-            for &s in &out {
-                self.write_i16(out_pos, s);
-                out_pos += 2;
+            let out_off = out_pos & 0xFFFE;
+            if out_off + 32 <= self.buf.len() {
+                let dst = &mut self.buf[out_off..out_off + 32];
+                for (i, &s) in out.iter().enumerate() {
+                    let b = s.to_be_bytes();
+                    dst[i * 2] = b[0];
+                    dst[i * 2 + 1] = b[1];
+                }
+                out_pos += 32;
+            } else {
+                for &s in &out {
+                    self.write_i16(out_pos, s);
+                    out_pos += 2;
+                }
             }
             rem = rem.saturating_sub(32);
         }
@@ -301,41 +337,66 @@ impl AudioState {
         let in_base = usize::from(self.in_buf);
         let out_base = usize::from(self.out_buf);
 
-        // Helper to read virtual input sample at index `idx` where `0..4` are saved history samples.
-        let sample_at = |buf: &[u8; 0x10000], idx: usize| -> i32 {
-            if idx < 4 {
-                i32::from(hist[idx])
-            } else {
-                let o = (in_base + (idx - 4) * 2) & 0xFFFE;
-                i32::from(i16::from_be_bytes([buf[o], buf[o + 1]]))
-            }
-        };
-
-        // Pre-copy needed input samples into a small stack buffer in case in_buf == out_buf.
+        // Pre-copy needed input samples into reusable scratch in case in_buf == out_buf.
         let max_src = (((samples as u64 * u64::from(pitch) + u64::from(accum)) >> 16) as usize) + 6;
-        let mut src = Vec::with_capacity(max_src);
-        for i in 0..max_src {
-            src.push(sample_at(&self.buf, i));
+        self.resample_scratch.clear();
+        self.resample_scratch.reserve(max_src);
+        for &h in &hist {
+            self.resample_scratch.push(i32::from(h));
+        }
+        let body_n = max_src.saturating_sub(4);
+        if (in_base & 1) == 0 && in_base + body_n * 2 <= self.buf.len() {
+            let slice = &self.buf[in_base..in_base + body_n * 2];
+            for chunk in slice.as_chunks::<2>().0 {
+                self.resample_scratch.push(i32::from(i16::from_be_bytes(*chunk)));
+            }
+        } else {
+            for idx in 0..body_n {
+                let o = (in_base + idx * 2) & 0xFFFE;
+                self.resample_scratch
+                    .push(i32::from(i16::from_be_bytes([self.buf[o], self.buf[o + 1]])));
+            }
         }
 
         let lut = resample_lut();
-        for i in 0..samples {
-            let idx = (accum >> 16) as usize;
-            let phase = ((accum >> 10) & 0x3F) as usize;
-            let taps = &lut[phase];
-            let interp = (src[idx] * taps[0]
-                + src[idx + 1] * taps[1]
-                + src[idx + 2] * taps[2]
-                + src[idx + 3] * taps[3])
-                >> 15;
-            self.write_i16(out_base + i * 2, clamp_i16(interp));
-            accum = accum.wrapping_add(pitch);
+        let src = &self.resample_scratch;
+        let out_off = out_base & 0xFFFE;
+        if out_off + samples * 2 <= self.buf.len() {
+            let dst = &mut self.buf[out_off..out_off + samples * 2];
+            for chunk in dst.as_chunks_mut::<2>().0 {
+                let idx = (accum >> 16) as usize;
+                let phase = ((accum >> 10) & 0x3F) as usize;
+                let taps = &lut[phase];
+                let interp = (src[idx] * taps[0]
+                    + src[idx + 1] * taps[1]
+                    + src[idx + 2] * taps[2]
+                    + src[idx + 3] * taps[3])
+                    >> 15;
+                *chunk = clamp_i16(interp).to_be_bytes();
+                accum = accum.wrapping_add(pitch);
+            }
+        } else {
+            for i in 0..samples {
+                let idx = (accum >> 16) as usize;
+                let phase = ((accum >> 10) & 0x3F) as usize;
+                let taps = &lut[phase];
+                let interp = (src[idx] * taps[0]
+                    + src[idx + 1] * taps[1]
+                    + src[idx + 2] * taps[2]
+                    + src[idx + 3] * taps[3])
+                    >> 15;
+                let o = (out_base + i * 2) & 0xFFFE;
+                let b = clamp_i16(interp).to_be_bytes();
+                self.buf[o] = b[0];
+                self.buf[o + 1] = b[1];
+                accum = accum.wrapping_add(pitch);
+            }
         }
 
         let end_idx = (accum >> 16) as usize;
         let mut save = [0u8; 16];
         for i in 0..4 {
-            let s = src.get(end_idx + i).copied().unwrap_or(0) as i16;
+            let s = self.resample_scratch.get(end_idx + i).copied().unwrap_or(0) as i16;
             let b = s.to_be_bytes();
             save[i * 2] = b[0];
             save[i * 2 + 1] = b[1];
@@ -457,30 +518,56 @@ impl AudioState {
         while i < samples {
             let next_l = advance(cur_l, tgt_l, step_l);
             let next_r = advance(cur_r, tgt_r, step_r);
-            let dl_step = (next_l - cur_l) * 0.125;
-            let dr_step = (next_r - cur_r) * 0.125;
             let chunk = (samples - i).min(8);
-            for k in 0..chunk {
-                let vl = cur_l + dl_step * ((k + 1) as f64);
-                let vr = cur_r + dr_step * ((k + 1) as f64);
-                last_l[k] = vl;
-                last_r[k] = vr;
-                let gl = (vl.floor() as i32).clamp(-32768, 32767);
-                let gr = (vr.floor() as i32).clamp(-32768, 32767);
-                let s = i32::from(self.read_i16(in_b + (i + k) * 2));
-                let l = (s * gl) >> 15;
-                let r = (s * gr) >> 15;
+            if next_l == cur_l && next_r == cur_r {
+                let gl = (cur_l.floor() as i32).clamp(-32768, 32767);
+                let gr = (cur_r.floor() as i32).clamp(-32768, 32767);
+                for k in 0..chunk {
+                    last_l[k] = cur_l;
+                    last_r[k] = cur_r;
+                    let off = (i + k) * 2;
+                    let s = i32::from(self.read_i16(in_b + off));
+                    let l = (s * gl) >> 15;
+                    let r = (s * gr) >> 15;
 
-                let dl = i32::from(self.read_i16(dl_b + (i + k) * 2)) + ((l * dry) >> 15);
-                let dr = i32::from(self.read_i16(dr_b + (i + k) * 2)) + ((r * dry) >> 15);
-                self.write_i16(dl_b + (i + k) * 2, clamp_i16(dl));
-                self.write_i16(dr_b + (i + k) * 2, clamp_i16(dr));
+                    let dl = i32::from(self.read_i16(dl_b + off)) + ((l * dry) >> 15);
+                    let dr = i32::from(self.read_i16(dr_b + off)) + ((r * dry) >> 15);
+                    self.write_i16(dl_b + off, clamp_i16(dl));
+                    self.write_i16(dr_b + off, clamp_i16(dr));
 
-                if aux {
-                    let wl = i32::from(self.read_i16(wl_b + (i + k) * 2)) + ((l * wet) >> 15);
-                    let wr = i32::from(self.read_i16(wr_b + (i + k) * 2)) + ((r * wet) >> 15);
-                    self.write_i16(wl_b + (i + k) * 2, clamp_i16(wl));
-                    self.write_i16(wr_b + (i + k) * 2, clamp_i16(wr));
+                    if aux {
+                        let wl = i32::from(self.read_i16(wl_b + off)) + ((l * wet) >> 15);
+                        let wr = i32::from(self.read_i16(wr_b + off)) + ((r * wet) >> 15);
+                        self.write_i16(wl_b + off, clamp_i16(wl));
+                        self.write_i16(wr_b + off, clamp_i16(wr));
+                    }
+                }
+            } else {
+                let dl_step = (next_l - cur_l) * 0.125;
+                let dr_step = (next_r - cur_r) * 0.125;
+                for k in 0..chunk {
+                    let vl = cur_l + dl_step * ((k + 1) as f64);
+                    let vr = cur_r + dr_step * ((k + 1) as f64);
+                    last_l[k] = vl;
+                    last_r[k] = vr;
+                    let gl = (vl.floor() as i32).clamp(-32768, 32767);
+                    let gr = (vr.floor() as i32).clamp(-32768, 32767);
+                    let off = (i + k) * 2;
+                    let s = i32::from(self.read_i16(in_b + off));
+                    let l = (s * gl) >> 15;
+                    let r = (s * gr) >> 15;
+
+                    let dl = i32::from(self.read_i16(dl_b + off)) + ((l * dry) >> 15);
+                    let dr = i32::from(self.read_i16(dr_b + off)) + ((r * dry) >> 15);
+                    self.write_i16(dl_b + off, clamp_i16(dl));
+                    self.write_i16(dr_b + off, clamp_i16(dr));
+
+                    if aux {
+                        let wl = i32::from(self.read_i16(wl_b + off)) + ((l * wet) >> 15);
+                        let wr = i32::from(self.read_i16(wr_b + off)) + ((r * wet) >> 15);
+                        self.write_i16(wl_b + off, clamp_i16(wl));
+                        self.write_i16(wr_b + off, clamp_i16(wr));
+                    }
                 }
             }
             cur_l = next_l;
@@ -526,14 +613,24 @@ impl AudioState {
         let right_b = (w1 & 0xFFFF) as usize;
         let out_b = usize::from(self.out_buf);
         let samples = usize::from(self.count) / 2;
-        // Copy left/right to temp in case out_buf overlaps either source.
-        let mut tmp = Vec::with_capacity(samples * 2);
+        // Copy left/right to reusable scratch in case out_buf overlaps either source.
+        self.interleave_scratch.clear();
+        self.interleave_scratch.reserve(samples * 2);
         for i in 0..samples {
-            tmp.push(self.read_i16(left_b + i * 2));
-            tmp.push(self.read_i16(right_b + i * 2));
+            self.interleave_scratch.push(self.read_i16(left_b + i * 2));
+            self.interleave_scratch.push(self.read_i16(right_b + i * 2));
         }
-        for (i, &s) in tmp.iter().enumerate() {
-            self.write_i16(out_b + i * 2, s);
+        let out_off = out_b & 0xFFFE;
+        if out_off + self.interleave_scratch.len() * 2 <= self.buf.len() {
+            let dst = &mut self.buf[out_off..out_off + self.interleave_scratch.len() * 2];
+            for (chunk, &s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(&self.interleave_scratch) {
+                *chunk = s.to_be_bytes();
+            }
+        } else {
+            for i in 0..self.interleave_scratch.len() {
+                let s = self.interleave_scratch[i];
+                self.write_i16(out_b + i * 2, s);
+            }
         }
     }
 
@@ -656,30 +753,56 @@ impl AudioState {
         while i < samples {
             let next_l = step_lin(cur_l, tgt_l, step_l);
             let next_r = step_lin(cur_r, tgt_r, step_r);
-            let dl_step = (next_l - cur_l) * 0.125;
-            let dr_step = (next_r - cur_r) * 0.125;
             let chunk = (samples - i).min(8);
-            for k in 0..chunk {
-                let vl = cur_l + dl_step * ((k + 1) as f64);
-                let vr = cur_r + dr_step * ((k + 1) as f64);
-                last_l[k] = vl;
-                last_r[k] = vr;
-                let gl = (vl.floor() as i32).clamp(-32768, 32767);
-                let gr = (vr.floor() as i32).clamp(-32768, 32767);
-                let s = i32::from(self.read_i16(in_b + (i + k) * 2));
-                let l = (s * gl) >> 15;
-                let r = (s * gr) >> 15;
+            if next_l == cur_l && next_r == cur_r {
+                let gl = (cur_l.floor() as i32).clamp(-32768, 32767);
+                let gr = (cur_r.floor() as i32).clamp(-32768, 32767);
+                for k in 0..chunk {
+                    last_l[k] = cur_l;
+                    last_r[k] = cur_r;
+                    let off = (i + k) * 2;
+                    let s = i32::from(self.read_i16(in_b + off));
+                    let l = (s * gl) >> 15;
+                    let r = (s * gr) >> 15;
 
-                let dl = i32::from(self.read_i16(dl_b + (i + k) * 2)) + ((l * dry) >> 15);
-                let dr = i32::from(self.read_i16(dr_b + (i + k) * 2)) + ((r * dry) >> 15);
-                self.write_i16(dl_b + (i + k) * 2, clamp_i16(dl));
-                self.write_i16(dr_b + (i + k) * 2, clamp_i16(dr));
+                    let dl = i32::from(self.read_i16(dl_b + off)) + ((l * dry) >> 15);
+                    let dr = i32::from(self.read_i16(dr_b + off)) + ((r * dry) >> 15);
+                    self.write_i16(dl_b + off, clamp_i16(dl));
+                    self.write_i16(dr_b + off, clamp_i16(dr));
 
-                if wet != 0 {
-                    let wl = i32::from(self.read_i16(wl_b + (i + k) * 2)) + ((l * wet) >> 15);
-                    let wr = i32::from(self.read_i16(wr_b + (i + k) * 2)) + ((r * wet) >> 15);
-                    self.write_i16(wl_b + (i + k) * 2, clamp_i16(wl));
-                    self.write_i16(wr_b + (i + k) * 2, clamp_i16(wr));
+                    if wet != 0 {
+                        let wl = i32::from(self.read_i16(wl_b + off)) + ((l * wet) >> 15);
+                        let wr = i32::from(self.read_i16(wr_b + off)) + ((r * wet) >> 15);
+                        self.write_i16(wl_b + off, clamp_i16(wl));
+                        self.write_i16(wr_b + off, clamp_i16(wr));
+                    }
+                }
+            } else {
+                let dl_step = (next_l - cur_l) * 0.125;
+                let dr_step = (next_r - cur_r) * 0.125;
+                for k in 0..chunk {
+                    let vl = cur_l + dl_step * ((k + 1) as f64);
+                    let vr = cur_r + dr_step * ((k + 1) as f64);
+                    last_l[k] = vl;
+                    last_r[k] = vr;
+                    let gl = (vl.floor() as i32).clamp(-32768, 32767);
+                    let gr = (vr.floor() as i32).clamp(-32768, 32767);
+                    let off = (i + k) * 2;
+                    let s = i32::from(self.read_i16(in_b + off));
+                    let l = (s * gl) >> 15;
+                    let r = (s * gr) >> 15;
+
+                    let dl = i32::from(self.read_i16(dl_b + off)) + ((l * dry) >> 15);
+                    let dr = i32::from(self.read_i16(dr_b + off)) + ((r * dry) >> 15);
+                    self.write_i16(dl_b + off, clamp_i16(dl));
+                    self.write_i16(dr_b + off, clamp_i16(dr));
+
+                    if wet != 0 {
+                        let wl = i32::from(self.read_i16(wl_b + off)) + ((l * wet) >> 15);
+                        let wr = i32::from(self.read_i16(wr_b + off)) + ((r * wet) >> 15);
+                        self.write_i16(wl_b + off, clamp_i16(wl));
+                        self.write_i16(wr_b + off, clamp_i16(wr));
+                    }
                 }
             }
             cur_l = next_l;
@@ -732,12 +855,12 @@ fn run_abi1_with_env_mode<B: HleBus>(
         return false;
     }
 
-    let mut raw = vec![0u8; cmd_count * 8];
-    bus.rdram_read(list_addr, &mut raw);
+    state.cmd_scratch.resize(cmd_count * 8, 0);
+    bus.rdram_read(list_addr, &mut state.cmd_scratch);
 
     // Pre-validate that every opcode in this command list is a recognized ABI 1 opcode (`0x00..=0x0F`).
     for i in 0..cmd_count {
-        if raw[i * 8] > 0x0F {
+        if state.cmd_scratch[i * 8] > 0x0F {
             return false;
         }
     }
@@ -746,8 +869,18 @@ fn run_abi1_with_env_mode<B: HleBus>(
 
     for i in 0..cmd_count {
         let off = i * 8;
-        let w0 = u32::from_be_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-        let w1 = u32::from_be_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]);
+        let w0 = u32::from_be_bytes([
+            state.cmd_scratch[off],
+            state.cmd_scratch[off + 1],
+            state.cmd_scratch[off + 2],
+            state.cmd_scratch[off + 3],
+        ]);
+        let w1 = u32::from_be_bytes([
+            state.cmd_scratch[off + 4],
+            state.cmd_scratch[off + 5],
+            state.cmd_scratch[off + 6],
+            state.cmd_scratch[off + 7],
+        ]);
         match (w0 >> 24) as u8 {
             0x00 => {} // A_SPNOOP
             0x01 => state.cmd_adpcm(w0, w1, bus),
@@ -803,12 +936,12 @@ pub fn run_abi2<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -
         return false;
     }
 
-    let mut raw = vec![0u8; cmd_count * 8];
-    bus.rdram_read(list_addr, &mut raw);
+    state.cmd_scratch.resize(cmd_count * 8, 0);
+    bus.rdram_read(list_addr, &mut state.cmd_scratch);
 
     // Pre-validate that every opcode is a recognized N-Audio (`0x00..=0x0F`, excluding 0x07/0x08).
     for i in 0..cmd_count {
-        let op = raw[i * 8];
+        let op = state.cmd_scratch[i * 8];
         if op > 0x0F || op == 0x07 || op == 0x08 {
             return false;
         }
@@ -818,8 +951,18 @@ pub fn run_abi2<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -
 
     for i in 0..cmd_count {
         let off = i * 8;
-        let w0 = u32::from_be_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-        let w1 = u32::from_be_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]);
+        let w0 = u32::from_be_bytes([
+            state.cmd_scratch[off],
+            state.cmd_scratch[off + 1],
+            state.cmd_scratch[off + 2],
+            state.cmd_scratch[off + 3],
+        ]);
+        let w1 = u32::from_be_bytes([
+            state.cmd_scratch[off + 4],
+            state.cmd_scratch[off + 5],
+            state.cmd_scratch[off + 6],
+            state.cmd_scratch[off + 7],
+        ]);
         match (w0 >> 24) as u8 {
             0x00 => {} // A_SPNOOP
             0x01 => {

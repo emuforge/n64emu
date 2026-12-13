@@ -108,16 +108,30 @@ pub trait HleBus {
     fn rdp_full_sync(&mut self);
 
     /// Reads a big-endian `u32` from physical RDRAM.
-    #[inline]
+    #[inline(always)]
     fn read_u32(&mut self, addr: u32) -> u32 {
+        if let Some(mem) = self.rdram_slice() {
+            let s = addr as usize;
+            if let Some(chunk) = mem.get(s..s + 4) {
+                return u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
         let mut b = [0u8; 4];
         self.rdram_read(addr, &mut b);
         u32::from_be_bytes(b)
     }
 
     /// Reads a big-endian `u64` from physical RDRAM.
-    #[inline]
+    #[inline(always)]
     fn read_u64(&mut self, addr: u32) -> u64 {
+        if let Some(mem) = self.rdram_slice() {
+            let s = addr as usize;
+            if let Some(chunk) = mem.get(s..s + 8) {
+                return u64::from_be_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+            }
+        }
         let mut b = [0u8; 8];
         self.rdram_read(addr, &mut b);
         u64::from_be_bytes(b)
