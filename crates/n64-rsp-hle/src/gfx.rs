@@ -916,44 +916,43 @@ impl GfxState {
         match op {
             0xE4 | 0xE5 => {
                 // G_TEXRECT / G_TEXRECTFLIP:
-                // - In F3DEX2, `0xE1` (`G_RDPHALF_1`) may be pre-loaded earlier, leaving only `0xF1`
-                //   (`G_RDPHALF_2`) after `0xE4`, so inspect opcodes before advancing `pc`.
-                // - In Fast3D / F3DWRUS / F3DEX (GBI 0/1), `0xE4` is followed by 2 trailing words
-                //   (`0xB3`/`0xB2`, `0xB4`/`0xB3`, or raw `0x00`/`0x00`).
-                if gbi == Gbi::F3dex2 {
-                    let next0 = bus.read_u64(*pc);
-                    let op0 = (next0 >> 56) as u8;
-                    if op0 == 0xE1 {
-                        self.rdp_half_1 = next0 as u32;
+                // Both F3DEX2 (`0xE1`/`0xF1`) and GBI 0/1 (`0xB4`/`0xB3`) allow `G_RDPHALF_1` to
+                // be pre-loaded earlier, leaving only `G_RDPHALF_2` after `0xE4`/`0xE5` (e.g.
+                // All-Star Baseball 99 on F3DLX.NoN), or raw `0x00`/`0x00` trailing words.
+                // Fast3D (GBI 0) can also emit `0xB3` followed by `0xB2` (`G_RDPHALF_CONT`).
+                let (h1_op, h2_op) =
+                    if gbi == Gbi::F3dex2 { (0xE1u8, 0xF1u8) } else { (0xB4u8, 0xB3u8) };
+                let next0 = bus.read_u64(*pc);
+                let op0 = (next0 >> 56) as u8;
+                if op0 == h1_op {
+                    self.rdp_half_1 = next0 as u32;
+                    *pc = pc.wrapping_add(8);
+                    let next1 = bus.read_u64(*pc);
+                    let op1 = (next1 >> 56) as u8;
+                    if op1 == h2_op || op1 == 0x00 {
+                        self.rdp_half_2 = next1 as u32;
                         *pc = pc.wrapping_add(8);
-                        let next1 = bus.read_u64(*pc);
-                        let op1 = (next1 >> 56) as u8;
-                        if op1 == 0xF1 || op1 == 0x00 {
-                            self.rdp_half_2 = next1 as u32;
-                            *pc = pc.wrapping_add(8);
-                        }
-                    } else if op0 == 0xF1 {
-                        self.rdp_half_2 = next0 as u32;
-                        *pc = pc.wrapping_add(8);
-                    } else if op0 == 0x00 {
+                    }
+                } else if op0 == h2_op {
+                    let next1 = bus.read_u64(pc.wrapping_add(8));
+                    let op1 = (next1 >> 56) as u8;
+                    if !matches!(gbi, Gbi::F3dex | Gbi::F3dex2) && op1 == 0xB2 {
                         self.rdp_half_1 = next0 as u32;
-                        let next1 = bus.read_u64(pc.wrapping_add(8));
                         self.rdp_half_2 = next1 as u32;
                         *pc = pc.wrapping_add(16);
+                    } else {
+                        self.rdp_half_2 = next0 as u32;
+                        *pc = pc.wrapping_add(8);
                     }
-                    let word0 = (u64::from(w0) << 32) | u64::from(w1);
-                    let word1 = (u64::from(self.rdp_half_1) << 32) | u64::from(self.rdp_half_2);
-                    self.push_rdp(&[word0, word1]);
-                } else {
-                    let next0 = bus.read_u64(*pc);
+                } else if op0 == 0x00 {
+                    self.rdp_half_1 = next0 as u32;
                     let next1 = bus.read_u64(pc.wrapping_add(8));
+                    self.rdp_half_2 = next1 as u32;
                     *pc = pc.wrapping_add(16);
-                    let extra_hi = next0 as u32;
-                    let extra_lo = next1 as u32;
-                    let word0 = (u64::from(w0) << 32) | u64::from(w1);
-                    let word1 = (u64::from(extra_hi) << 32) | u64::from(extra_lo);
-                    self.push_rdp(&[word0, word1]);
                 }
+                let word0 = (u64::from(w0) << 32) | u64::from(w1);
+                let word1 = (u64::from(self.rdp_half_1) << 32) | u64::from(self.rdp_half_2);
+                self.push_rdp(&[word0, word1]);
                 true
             }
             0xE9 => {
@@ -2159,6 +2158,19 @@ mod tests {
         assert_eq!(bus.rdp_cmds.len(), 2);
         assert_eq!(bus.rdp_cmds[0], vec![0xE428_C078_0024_C048, 0x0000_0000_0400_0400]);
         assert_eq!(bus.rdp_cmds[1], vec![0xFA00_0000_FFFF_FFFF]);
+
+        // GBI 1 (F3DEX/F3DLX) must also respect pre-loaded `0xB4` (`G_RDPHALF_1`) followed by
+        // `0xE4` + `0xB3` (`G_RDPHALF_2`) without eating the subsequent command (All-Star Baseball 99).
+        let mut bus1 = MockBus::new();
+        bus1.write_u64(0x1000, 0xB400_0000_0000_0000);
+        bus1.write_u64(0x1008, 0xE487_410C_0083_4100);
+        bus1.write_u64(0x1010, 0xB300_0000_0400_0400);
+        bus1.write_u64(0x1018, 0xFA00_0000_1234_5678);
+        bus1.write_u64(0x1020, 0xB800_0000_0000_0000);
+        assert!(run_f3dex(&mut st, &task, &mut bus1, &mut counts, true, false, true));
+        assert_eq!(bus1.rdp_cmds.len(), 2);
+        assert_eq!(bus1.rdp_cmds[0], vec![0xE487_410C_0083_4100, 0x0000_0000_0400_0400]);
+        assert_eq!(bus1.rdp_cmds[1], vec![0xFA00_0000_1234_5678]);
     }
 
     #[test]
