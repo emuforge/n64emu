@@ -14,6 +14,7 @@ struct TriSummary {
     xh: f32,
     rgba: Option<[f32; 4]>,
     st: Option<[f32; 2]>,
+    z: Option<f32>,
 }
 
 /// Summary of one batch of triangles between consecutive non-triangle RDP commands.
@@ -31,6 +32,9 @@ struct BatchSummary {
     min_st: [f32; 2],
     max_st: [f32; 2],
     has_st: bool,
+    min_z: f32,
+    max_z: f32,
+    has_z: bool,
 }
 
 impl BatchSummary {
@@ -72,6 +76,16 @@ impl BatchSummary {
                 }
             }
         }
+        if let Some(z) = t.z {
+            if !self.has_z {
+                self.min_z = z;
+                self.max_z = z;
+                self.has_z = true;
+            } else {
+                self.min_z = self.min_z.min(z);
+                self.max_z = self.max_z.max(z);
+            }
+        }
     }
 }
 
@@ -83,6 +97,8 @@ struct ParsedStream {
     batches: Vec<BatchSummary>,
     /// Total triangles in the stream.
     total_tris: usize,
+    /// Number of `DP_FULL_SYNC` (`0x29`) commands seen.
+    full_syncs: usize,
 }
 
 #[inline]
@@ -116,6 +132,21 @@ fn decode_tri(op: u8, words: &[u64]) -> Option<TriSummary> {
     let yl = s14(w0 >> 32).clamp(0.0, 240.0);
     let yh = s14(w0).clamp(0.0, 240.0);
     let xh = s32_fixed(words[2] >> 32).clamp(0.0, 320.0);
+    let xl = s32_fixed(words[1] >> 32);
+    let dxh = s32_fixed(words[2] & 0xFFFF_FFFF);
+    let xm = s32_fixed(words[3] >> 32);
+    let dxm = s32_fixed(words[3] & 0xFFFF_FFFF);
+    let dxl = s32_fixed(words[1] & 0xFFFF_FFFF);
+    let ym = s14(w0 >> 16);
+    let yh_raw = s14(w0);
+    let yl_raw = s14(w0 >> 32);
+    let py = (yh_raw + yl_raw) * 0.5;
+    let yh_i = yh_raw.floor();
+    let x_maj = s32_fixed(words[2] >> 32) + (py - yh_i) * dxh;
+    let x_min = if py < ym { xm + (py - yh_i) * dxm } else { xl + (py - ym) * dxl };
+    let px = (x_maj + x_min) * 0.5;
+    let dy_e = py - yh_i;
+    let dx_e = px - x_maj;
     let mut idx = 4usize;
     let rgba = if (op & 4) != 0 {
         if words.len() < idx + 8 {
@@ -126,21 +157,6 @@ fn decode_tri(op: u8, words: &[u64]) -> Option<TriSummary> {
         let de = unpack4(words[idx + 4], words[idx + 6]);
         // Evaluate RGBA at the triangle's interior vertical midpoint so flat-top quad
         // vertex tie-breaking (`v0.y == v1.y`) does not produce false-positive base diffs.
-        let xl = s32_fixed(words[1] >> 32);
-        let dxh = s32_fixed(words[2] & 0xFFFF_FFFF);
-        let xm = s32_fixed(words[3] >> 32);
-        let dxm = s32_fixed(words[3] & 0xFFFF_FFFF);
-        let dxl = s32_fixed(words[1] & 0xFFFF_FFFF);
-        let ym = s14(w0 >> 16);
-        let yh_raw = s14(w0);
-        let yl_raw = s14(w0 >> 32);
-        let py = (yh_raw + yl_raw) * 0.5;
-        let yh_i = yh_raw.floor();
-        let x_maj = s32_fixed(words[2] >> 32) + (py - yh_i) * dxh;
-        let x_min = if py < ym { xm + (py - yh_i) * dxm } else { xl + (py - ym) * dxl };
-        let px = (x_maj + x_min) * 0.5;
-        let dy_e = py - yh_i;
-        let dx_e = px - x_maj;
         let mut c = [0.0f32; 4];
         for k in 0..4 {
             c[k] = b[k] + dy_e * de[k] + dx_e * dx[k];
@@ -155,10 +171,15 @@ fn decode_tri(op: u8, words: &[u64]) -> Option<TriSummary> {
             return None;
         }
         let b = unpack4(words[idx], words[idx + 2]);
-        let w = b[2] / 32768.0;
+        let dx = unpack4(words[idx + 1], words[idx + 3]);
+        let de = unpack4(words[idx + 4], words[idx + 6]);
+        let sw = b[0] + dy_e * de[0] + dx_e * dx[0];
+        let tw = b[1] + dy_e * de[1] + dx_e * dx[1];
+        let w = (b[2] + dy_e * de[2] + dx_e * dx[2]) / 32768.0;
+        idx += 8;
         if w.abs() > 1e-4 {
-            let s = (b[0] / w) / 32.0;
-            let t = (b[1] / w) / 32.0;
+            let s = (sw / w) / 32.0;
+            let t = (tw / w) / 32.0;
             if s.is_finite() && t.is_finite() && s.abs() < 4096.0 && t.abs() < 4096.0 {
                 Some([s, t])
             } else {
@@ -170,13 +191,26 @@ fn decode_tri(op: u8, words: &[u64]) -> Option<TriSummary> {
     } else {
         None
     };
-    Some(TriSummary { op, yh, yl, xh, rgba, st })
+    let z = if (op & 1) != 0 {
+        if words.len() < idx + 2 {
+            return None;
+        }
+        let zb = s32_fixed(words[idx] >> 32);
+        let dzdx = s32_fixed(words[idx] & 0xFFFF_FFFF);
+        let dzde = s32_fixed(words[idx + 1] >> 32);
+        let zv = (zb + dy_e * dzde + dx_e * dzdx).clamp(0.0, 32767.0);
+        Some(zv)
+    } else {
+        None
+    };
+    Some(TriSummary { op, yh, yl, xh, rgba, st, z })
 }
 
-fn parse_stream(words: &[u64], lens: &[u8]) -> ParsedStream {
+fn parse_stream(words: &[u64], lens: &[u8], stop_after_syncs: Option<usize>) -> ParsedStream {
     let mut state = Vec::new();
     let mut batches = vec![BatchSummary::default()];
     let mut total_tris = 0usize;
+    let mut full_syncs = 0usize;
     let mut off = 0usize;
     for &len in lens {
         let n = usize::from(len);
@@ -186,14 +220,21 @@ fn parse_stream(words: &[u64], lens: &[u8]) -> ParsedStream {
         let cmd = &words[off..off + n];
         off += n;
         let op = ((cmd[0] >> 56) & 0x3F) as u8;
-        if (0x08..=0x0F).contains(&op) {
+        if op == 0x29 {
+            full_syncs += 1;
+            if let Some(limit) = stop_after_syncs
+                && full_syncs >= limit
+            {
+                break;
+            }
+        } else if (0x08..=0x0F).contains(&op) {
             if let Some(t) = decode_tri(op, cmd) {
                 if let Some(b) = batches.last_mut() {
                     b.push(t);
                 }
                 total_tris += 1;
             }
-        } else if !matches!(op, 0x00 | 0x26 | 0x27 | 0x28 | 0x29) {
+        } else if !matches!(op, 0x00 | 0x26 | 0x27 | 0x28) {
             // Skip NoOp and Sync* commands; normalize benign hardware-ignored bits:
             // - SetOtherMode (0x2F): low 8 bits of upper word (dither/reserved defaults)
             // - SetTimg/SetZimg/SetCimg (0x3D..=0x3F): bits 24..31 of RDRAM address (RDP is 24-bit)
@@ -208,7 +249,7 @@ fn parse_stream(words: &[u64], lens: &[u8]) -> ParsedStream {
             batches.push(BatchSummary::default());
         }
     }
-    ParsedStream { state, batches, total_tris }
+    ParsedStream { state, batches, total_tris, full_syncs }
 }
 
 /// Aggregated graphics and audio HLE vs LLE comparison statistics across a run.
@@ -244,6 +285,8 @@ pub struct CompareStats {
     pub max_bbox_diff: f32,
     /// Maximum texel S/T range difference across aligned textured batches.
     pub max_st_diff: f32,
+    /// Maximum midpoint screen-space Z difference across aligned Z-buffered batches (0..32767).
+    pub max_z_diff: f32,
     /// Task index with the largest `max_rgb_diff.max(max_a_diff)`.
     pub worst_shade_task: u64,
     /// Microcode kind of `worst_shade_task`.
@@ -275,8 +318,15 @@ impl CompareStats {
         let task_idx = self.gfx_tasks;
         self.gfx_tasks += 1;
 
-        let lle = parse_stream(lle_words, lle_lens);
-        let hle = parse_stream(hle_words, hle_lens);
+        let hle = parse_stream(hle_words, hle_lens, None);
+        // Stop reading LLE after the same number of `DP_FULL_SYNC` commands that HLE emitted so
+        // CPU-direct `osDpSetNextBuffer` clears submitted between RSP tasks (e.g. Killer Instinct Gold)
+        // do not pollute the completed RSP task's comparison.
+        let lle = parse_stream(
+            lle_words,
+            lle_lens,
+            if hle.full_syncs > 0 { Some(hle.full_syncs) } else { None },
+        );
         self.tri_lle += lle.total_tris as u64;
         self.tri_hle += hle.total_tris as u64;
 
@@ -376,6 +426,12 @@ impl CompareStats {
                     }
                 }
             }
+            if bl.has_z && bh.has_z {
+                let dz = (bl.min_z - bh.min_z).abs().max((bl.max_z - bh.max_z).abs());
+                if dz > self.max_z_diff {
+                    self.max_z_diff = dz;
+                }
+            }
         }
         if self.max_rgb_diff.max(self.max_a_diff) > prev_worst {
             self.worst_shade_task = task_idx;
@@ -466,7 +522,7 @@ impl CompareStats {
     #[must_use]
     pub fn report(&self) -> String {
         let mut out = format!(
-            "rsp_hle_compare_gfx tasks {} aligned {} fallback {} state_diff_tasks {} state_diffs {} tri_lle {} tri_hle {} tri_batch_diffs {} tri_op_diffs {} max_rgb_diff {:.1} max_raw_rgb_diff {:.1} max_a_diff {:.1} max_bbox_diff {:.1} max_st_diff {:.1} worst_task {} worst_kind {:?}\n",
+            "rsp_hle_compare_gfx tasks {} aligned {} fallback {} state_diff_tasks {} state_diffs {} tri_lle {} tri_hle {} tri_batch_diffs {} tri_op_diffs {} max_rgb_diff {:.1} max_raw_rgb_diff {:.1} max_a_diff {:.1} max_bbox_diff {:.1} max_st_diff {:.1} max_z_diff {:.1} worst_task {} worst_kind {:?}\n",
             self.gfx_tasks,
             self.gfx_aligned_tasks,
             self.gfx_fallback_tasks,
@@ -481,6 +537,7 @@ impl CompareStats {
             self.max_a_diff,
             self.max_bbox_diff,
             self.max_st_diff,
+            self.max_z_diff,
             self.worst_shade_task,
             self.worst_shade_kind,
         );
@@ -575,5 +632,20 @@ mod tests {
         assert_eq!(stats.audio_samples, 128);
         assert_eq!(stats.audio_max_diff, 0);
         assert_eq!(stats.audio_bad_tasks, 0);
+    }
+
+    #[test]
+    fn compare_gfx_truncates_post_full_sync_cpu_rdp_commands() {
+        let mut stats = CompareStats::default();
+        let set_cimg = 0xFF10_013F_0010_0000u64;
+        let full_sync = 0xE900_0000_0000_0000u64;
+        let cpu_clear = 0xF700_0000_0000_0000u64;
+        let hle_w = vec![set_cimg, full_sync];
+        let hle_l = vec![1u8, 1u8];
+        let lle_w = vec![set_cimg, full_sync, cpu_clear];
+        let lle_l = vec![1u8, 1u8, 1u8];
+        stats.record_gfx_task(UcodeKind::GfxFast3D, &lle_w, &lle_l, &hle_w, &hle_l);
+        assert_eq!(stats.state_diffs, 0);
+        assert_eq!(stats.gfx_aligned_tasks, 1);
     }
 }

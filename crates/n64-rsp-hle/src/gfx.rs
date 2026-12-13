@@ -16,11 +16,20 @@ const F3D_FOG: u32 = 0x0001_0000;
 const F3D_LIGHTING: u32 = 0x0002_0000;
 const F3D_TEXTURE_GEN: u32 = 0x0004_0000;
 const F3D_TEXTURE_GEN_LINEAR: u32 = 0x0008_0000;
+const F3D_CLIPPING: u32 = 0x0080_0000;
 
 // F3DEX2 geometry mode differences: CULL_FRONT=0x0200, CULL_BACK=0x0400, SHADING_SMOOTH=0x0020_0000.
 const F3DEX2_CULL_FRONT: u32 = 0x0000_0200;
 const F3DEX2_CULL_BACK: u32 = 0x0000_0400;
 const F3DEX2_SHADING_SMOOTH: u32 = 0x0020_0000;
+
+/// Per-task microcode behavior flags (near clipping, `.Rej` rejection mode, subpixel Y).
+#[derive(Clone, Copy, Debug, Default)]
+struct DlOpts {
+    no_near_clip: bool,
+    reject_mode: bool,
+    no_subpixel: bool,
+}
 
 /// GBI microcode variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,7 +257,7 @@ impl Default for GfxState {
 }
 
 impl GfxState {
-    fn reset_task(&mut self, gbi: Gbi) {
+    fn reset_task(&mut self, gbi: Gbi, opts: DlOpts) {
         self.segments = [0; 16];
         self.mv_stack.clear();
         self.mv = Mat4::IDENTITY;
@@ -256,7 +265,8 @@ impl GfxState {
         self.mvp = Mat4::IDENTITY;
         self.mvp_dirty = false;
         self.force_mtx_raw = [0; 64];
-        self.geometry_mode = 0;
+        // `G_CLIPPING` (0x0080_0000) defaults to ON in F3DLX / F3DEX2.
+        self.geometry_mode = if opts.no_subpixel || gbi == Gbi::F3dex2 { F3D_CLIPPING } else { 0 };
         self.other_mode_h = 0x0008_0C00; // G_TP_PERSP | G_TC_FILT (never YUV G_TC_CONV!)
         self.other_mode_l = 0;
         self.tex_on = false;
@@ -275,7 +285,7 @@ impl GfxState {
                 self.lookat_x = [0.0, 1.0, 0.0];
                 self.lookat_y = [1.0, 0.0, 0.0];
                 self.lights[0].r = 255.0;
-                self.clip_ratio = 1.0;
+                self.clip_ratio = if opts.reject_mode { 2.0 } else { 1.0 };
             }
             Gbi::F3dex2 => {
                 self.lookat_x = [1.0, 0.0, 0.0];
@@ -546,14 +556,7 @@ impl GfxState {
         }
     }
 
-    fn draw_tri(
-        &mut self,
-        [i0, i1, i2]: [usize; 3],
-        flat_vtx: usize,
-        gbi: Gbi,
-        no_near_clip: bool,
-        ignore_cull_front: bool,
-    ) {
+    fn draw_tri(&mut self, [i0, i1, i2]: [usize; 3], flat_vtx: usize, gbi: Gbi, opts: DlOpts) {
         if i0 >= self.vtx.len() || i1 >= self.vtx.len() || i2 >= self.vtx.len() {
             return;
         }
@@ -589,6 +592,34 @@ impl GfxState {
             v2.a = prov.a;
         }
 
+        let (mut cull_front, cull_back) = match gbi {
+            Gbi::F3dex2 => ((gm & F3DEX2_CULL_FRONT) != 0, (gm & F3DEX2_CULL_BACK) != 0),
+            Gbi::Fast3D | Gbi::F3dGoldenEye | Gbi::F3dWrus | Gbi::F3dex => {
+                ((gm & F3D_CULL_FRONT) != 0, (gm & F3D_CULL_BACK) != 0)
+            }
+        };
+        if opts.reject_mode && gbi != Gbi::F3dex2 {
+            // GBI 1 `.Rej` microcodes (`F3DLX.Rej`, `F3DLP.Rej`) ignore `G_CULL_FRONT`.
+            cull_front = false;
+        }
+
+        let cr = self.clip_ratio;
+        if opts.reject_mode {
+            // `.Rej` microcodes never clip triangles; they reject any triangle with a vertex
+            // outside the guard-band rejection box and pass all others directly to RDP scissoring.
+            let out = |v: ClipVert| {
+                v.w <= 1e-4 || v.x.abs() > v.w * cr || v.y.abs() > v.w * cr || v.z > v.w
+            };
+            if out(v0) || out(v1) || out(v2) {
+                return;
+            }
+            let s0 = self.to_screen(v0);
+            let s1 = self.to_screen(v1);
+            let s2 = self.to_screen(v2);
+            self.emit_screen_tri([s0, s1, s2], cull_front, cull_back, opts.no_subpixel);
+            return;
+        }
+
         // Fast trivial rejection outside clip volume (all 3 vertices outside the same frustum plane).
         if (v0.w <= 0.0 && v1.w <= 0.0 && v2.w <= 0.0)
             || (v0.x < -v0.w && v1.x < -v1.w && v2.x < -v2.w)
@@ -596,43 +627,37 @@ impl GfxState {
             || (v0.y < -v0.w && v1.y < -v1.w && v2.y < -v2.w)
             || (v0.y > v0.w && v1.y > v1.w && v2.y > v2.w)
             || (v0.z > v0.w && v1.z > v1.w && v2.z > v2.w)
-            || (!no_near_clip && v0.z < -v0.w && v1.z < -v1.w && v2.z < -v2.w)
+            || (!opts.no_near_clip && v0.z < -v0.w && v1.z < -v1.w && v2.z < -v2.w)
         {
             return;
         }
 
-        // Clip against near plane `w >= 1e-4`, optional near Z (`z >= -w` unless `.NoN`/`.Rej`),
-        // far Z (`z <= w`), and the RSP frustum ratio `[-cr*w, +cr*w]` (`G_MW_CLIP`, default 2.0).
-        let cr = self.clip_ratio;
+        // In F3DLX / F3DEX2, clearing `G_CLIPPING` (0x0080_0000) disables frustum clipping.
+        let clipping_enabled =
+            if opts.no_subpixel || gbi == Gbi::F3dex2 { (gm & F3D_CLIPPING) != 0 } else { true };
+
+        // Clip against near plane `w >= 1e-4`, optional near Z (`z >= -w` unless `.NoN`),
+        // far Z (`z <= w`), and the RSP frustum ratio `[-cr*w, +cr*w]` (`G_MW_CLIP`).
         let needs_clip = v0.w <= 1e-4
             || v1.w <= 1e-4
             || v2.w <= 1e-4
-            || (!no_near_clip && (v0.z < -v0.w || v1.z < -v1.w || v2.z < -v2.w))
-            || v0.z > v0.w
-            || v1.z > v1.w
-            || v2.z > v2.w
-            || v0.x.abs() > v0.w * cr
-            || v1.x.abs() > v1.w * cr
-            || v2.x.abs() > v2.w * cr
-            || v0.y.abs() > v0.w * cr
-            || v1.y.abs() > v1.w * cr
-            || v2.y.abs() > v2.w * cr;
-
-        let (mut cull_front, cull_back) = match gbi {
-            Gbi::F3dex2 => ((gm & F3DEX2_CULL_FRONT) != 0, (gm & F3DEX2_CULL_BACK) != 0),
-            Gbi::Fast3D | Gbi::F3dGoldenEye | Gbi::F3dWrus | Gbi::F3dex => {
-                ((gm & F3D_CULL_FRONT) != 0, (gm & F3D_CULL_BACK) != 0)
-            }
-        };
-        if ignore_cull_front {
-            cull_front = false;
-        }
+            || (clipping_enabled
+                && ((!opts.no_near_clip && (v0.z < -v0.w || v1.z < -v1.w || v2.z < -v2.w))
+                    || v0.z > v0.w
+                    || v1.z > v1.w
+                    || v2.z > v2.w
+                    || v0.x.abs() > v0.w * cr
+                    || v1.x.abs() > v1.w * cr
+                    || v2.x.abs() > v2.w * cr
+                    || v0.y.abs() > v0.w * cr
+                    || v1.y.abs() > v1.w * cr
+                    || v2.y.abs() > v2.w * cr));
 
         if !needs_clip {
             let s0 = self.to_screen(v0);
             let s1 = self.to_screen(v1);
             let s2 = self.to_screen(v2);
-            self.emit_screen_tri([s0, s1, s2], cull_front, cull_back);
+            self.emit_screen_tri([s0, s1, s2], cull_front, cull_back, opts.no_subpixel);
             return;
         }
 
@@ -648,7 +673,7 @@ impl GfxState {
         if count < 3 {
             return;
         }
-        if no_near_clip {
+        if opts.no_near_clip {
             poly[..count].copy_from_slice(&tmp[..count]);
         } else {
             count = clip_plane(&tmp[..count], &mut poly, |v| v.z + v.w);
@@ -681,7 +706,7 @@ impl GfxState {
         for k in 1..(count - 1) {
             let s1 = self.to_screen(tmp[k]);
             let s2 = self.to_screen(tmp[k + 1]);
-            self.emit_screen_tri([s0, s1, s2], cull_front, cull_back);
+            self.emit_screen_tri([s0, s1, s2], cull_front, cull_back, opts.no_subpixel);
         }
     }
 
@@ -708,7 +733,13 @@ impl GfxState {
         }
     }
 
-    fn emit_screen_tri(&mut self, [a, b, c]: [ScreenVert; 3], cull_front: bool, cull_back: bool) {
+    fn emit_screen_tri(
+        &mut self,
+        [a, b, c]: [ScreenVert; 3],
+        cull_front: bool,
+        cull_back: bool,
+        no_subpixel: bool,
+    ) {
         // Screen-space signed area (Y-down): positive = CW (backface in N64 CCW front convention).
         let signed = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
         if signed.abs() < 1e-4 {
@@ -733,11 +764,16 @@ impl GfxState {
         }
 
         // Quantize X and Y endpoints to RDP 13.2 / 11.2 fixed point (matches real N64 RSP screen coords)
-        // before computing edge slopes and plane gradients so adjacent edges share exact endpoints
-        // and sliver triangles never explode `inv_area` beyond the quantized geometry.
-        let yh_q = (v0.y * 4.0).floor() as i32;
-        let ym_q = (v1.y * 4.0).floor() as i32;
-        let yl_q = (v2.y * 4.0).floor() as i32;
+        // before computing edge slopes and plane gradients. `F3DLX` / `F3DLP` truncate Y to integer
+        // scanlines (`& !3`), dropping sub-scanline triangles.
+        let mut yh_q = (v0.y * 4.0).floor() as i32;
+        let mut ym_q = (v1.y * 4.0).floor() as i32;
+        let mut yl_q = (v2.y * 4.0).floor() as i32;
+        if no_subpixel {
+            yh_q &= !3;
+            ym_q &= !3;
+            yl_q &= !3;
+        }
         if yl_q <= yh_q {
             return;
         }
@@ -990,13 +1026,12 @@ impl GfxState {
         &mut self,
         task: &OsTask,
         gbi: Gbi,
-        no_near_clip: bool,
-        ignore_cull_front: bool,
+        opts: DlOpts,
         bus: &mut B,
         counts: &mut HleCounts,
     ) -> bool {
         let rdp_cmds = &mut counts.rdp_cmds;
-        self.reset_task(gbi);
+        self.reset_task(gbi, opts);
 
         let mut pc = task.data_ptr & 0x00FF_FFFF;
         let mut stack = [0u32; 32];
@@ -1111,21 +1146,15 @@ impl GfxState {
                             let b0 = ((w1 >> 17) & 0x7F) as usize;
                             let b1 = ((w1 >> 9) & 0x7F) as usize;
                             let b2 = ((w1 >> 1) & 0x7F) as usize;
-                            self.draw_tri([a0, a1, a2], 0, gbi, no_near_clip, ignore_cull_front);
-                            self.draw_tri([b0, b1, b2], 0, gbi, no_near_clip, ignore_cull_front);
+                            self.draw_tri([a0, a1, a2], 0, gbi, opts);
+                            self.draw_tri([b0, b1, b2], 0, gbi, opts);
                         } else if gbi == Gbi::F3dGoldenEye {
                             for t in 0..4 {
                                 let i0 = ((w1 >> (t * 8)) & 0x0F) as usize;
                                 let i1 = ((w1 >> (t * 8 + 4)) & 0x0F) as usize;
                                 let i2 = ((w0 >> (t * 4)) & 0x0F) as usize;
                                 if i0 != i1 && i1 != i2 && i0 != i2 {
-                                    self.draw_tri(
-                                        [i0, i1, i2],
-                                        0,
-                                        gbi,
-                                        no_near_clip,
-                                        ignore_cull_front,
-                                    );
+                                    self.draw_tri([i0, i1, i2], 0, gbi, opts);
                                 }
                             }
                         }
@@ -1196,8 +1225,8 @@ impl GfxState {
                             let i1 = (((w1 >> 16) & 0xFF) / div) as usize;
                             let i2 = (((w1 >> 8) & 0xFF) / div) as usize;
                             let i3 = ((w1 & 0xFF) / div) as usize;
-                            self.draw_tri([i0, i1, i2], 0, gbi, no_near_clip, ignore_cull_front);
-                            self.draw_tri([i0, i2, i3], 0, gbi, no_near_clip, ignore_cull_front);
+                            self.draw_tri([i0, i1, i2], 0, gbi, opts);
+                            self.draw_tri([i0, i2, i3], 0, gbi, opts);
                         }
                     }
                     0xB6 => self.geometry_mode &= !w1, // G_CLEARGEOMETRYMODE
@@ -1293,7 +1322,7 @@ impl GfxState {
                                 (s, e_excl.saturating_sub(1))
                             }
                         };
-                        if self.cull_dl(v0, vn, no_near_clip) {
+                        if self.cull_dl(v0, vn, opts.no_near_clip) {
                             if sp == 0 {
                                 break;
                             }
@@ -1312,7 +1341,7 @@ impl GfxState {
                         let i0 = (((w1 >> 16) & 0xFF) / div) as usize;
                         let i1 = (((w1 >> 8) & 0xFF) / div) as usize;
                         let i2 = ((w1 & 0xFF) / div) as usize;
-                        self.draw_tri([i0, i1, i2], flat_vtx, gbi, no_near_clip, ignore_cull_front);
+                        self.draw_tri([i0, i1, i2], flat_vtx, gbi, opts);
                     }
                     0xB0 => {
                         // G_BRANCH_Z (F3DEX): `w1` is `G_MAXZ << 16` (`s.z << 11`, where `s.z` is `z_screen * 32`).
@@ -1398,7 +1427,7 @@ impl GfxState {
                         // G_CULLDL (F3DEX2: vstart*2 in w0[15:0], vend*2 in w1[15:0]).
                         let v0 = ((w0 & 0xFFFF) >> 1) as usize;
                         let vn = ((w1 & 0xFFFF) >> 1) as usize;
-                        if self.cull_dl(v0, vn, no_near_clip) {
+                        if self.cull_dl(v0, vn, opts.no_near_clip) {
                             if sp == 0 {
                                 break;
                             }
@@ -1422,7 +1451,7 @@ impl GfxState {
                         let i0 = ((w0 >> 17) & 0x7F) as usize;
                         let i1 = ((w0 >> 9) & 0x7F) as usize;
                         let i2 = ((w0 >> 1) & 0x7F) as usize;
-                        self.draw_tri([i0, i1, i2], 0, gbi, no_near_clip, ignore_cull_front);
+                        self.draw_tri([i0, i1, i2], 0, gbi, opts);
                     }
                     0x06 | 0x07 => {
                         // G_TRI2 / G_QUAD
@@ -1432,8 +1461,8 @@ impl GfxState {
                         let b0 = ((w1 >> 17) & 0x7F) as usize;
                         let b1 = ((w1 >> 9) & 0x7F) as usize;
                         let b2 = ((w1 >> 1) & 0x7F) as usize;
-                        self.draw_tri([a0, a1, a2], 0, gbi, no_near_clip, ignore_cull_front);
-                        self.draw_tri([b0, b1, b2], 0, gbi, no_near_clip, ignore_cull_front);
+                        self.draw_tri([a0, a1, a2], 0, gbi, opts);
+                        self.draw_tri([b0, b1, b2], 0, gbi, opts);
                     }
                     0x09 | 0xD5 | 0xDD => {
                         // Unsupported Sprite2D (0x09), G_SPECIAL_1 (0xD5), or G_LOAD_UCODE (0xDD):
@@ -1717,7 +1746,7 @@ pub fn run_fast3d<B: HleBus>(
     bus: &mut B,
     counts: &mut HleCounts,
 ) -> bool {
-    state.run_dl(task, Gbi::Fast3D, false, false, bus, counts)
+    state.run_dl(task, Gbi::Fast3D, DlOpts::default(), bus, counts)
 }
 
 /// Executes Rare's Fast3D variant with `G_TRI4` (`0xB1`). Returns `true` if handled.
@@ -1727,7 +1756,7 @@ pub fn run_f3d_goldeneye<B: HleBus>(
     bus: &mut B,
     counts: &mut HleCounts,
 ) -> bool {
-    state.run_dl(task, Gbi::F3dGoldenEye, false, false, bus, counts)
+    state.run_dl(task, Gbi::F3dGoldenEye, DlOpts::default(), bus, counts)
 }
 
 /// Executes a Wave Race 64 `F3DWRUS` display list. Returns `true` if handled.
@@ -1737,19 +1766,21 @@ pub fn run_f3dwrus<B: HleBus>(
     bus: &mut B,
     counts: &mut HleCounts,
 ) -> bool {
-    state.run_dl(task, Gbi::F3dWrus, false, false, bus, counts)
+    state.run_dl(task, Gbi::F3dWrus, DlOpts::default(), bus, counts)
 }
 
-/// Executes an F3DEX (GBI 1) display list. Returns `true` if handled.
+/// Executes an F3DEX / F3DLX (GBI 1) display list. Returns `true` if handled.
 pub fn run_f3dex<B: HleBus>(
     state: &mut GfxState,
     task: &OsTask,
     bus: &mut B,
     counts: &mut HleCounts,
     no_near_clip: bool,
-    ignore_cull_front: bool,
+    reject_mode: bool,
+    no_subpixel: bool,
 ) -> bool {
-    state.run_dl(task, Gbi::F3dex, no_near_clip, ignore_cull_front, bus, counts)
+    let opts = DlOpts { no_near_clip, reject_mode, no_subpixel };
+    state.run_dl(task, Gbi::F3dex, opts, bus, counts)
 }
 
 /// Executes an F3DEX2 (GBI 2) display list. Returns `true` if handled.
@@ -1759,8 +1790,10 @@ pub fn run_f3dex2<B: HleBus>(
     bus: &mut B,
     counts: &mut HleCounts,
     no_near_clip: bool,
+    reject_mode: bool,
 ) -> bool {
-    state.run_dl(task, Gbi::F3dex2, no_near_clip, false, bus, counts)
+    let opts = DlOpts { no_near_clip, reject_mode, no_subpixel: false };
+    state.run_dl(task, Gbi::F3dex2, opts, bus, counts)
 }
 
 #[cfg(test)]
@@ -1841,7 +1874,7 @@ mod tests {
         }
 
         let mut st = GfxState::default();
-        st.reset_task(Gbi::F3dex);
+        st.reset_task(Gbi::F3dex, DlOpts::default());
         st.geometry_mode = F3D_LIGHTING | F3D_TEXTURE_GEN;
         st.tex_scale_s = (0x07C0 as f32) / 65536.0; // 31 / 1024 -> 31.0 texels at u = 1.0
         st.tex_scale_t = (0x07C0 as f32) / 65536.0;
@@ -1877,7 +1910,7 @@ mod tests {
         }
 
         let mut st = GfxState::default();
-        st.reset_task(Gbi::F3dex2);
+        st.reset_task(Gbi::F3dex2, DlOpts::default());
         st.geometry_mode = F3D_LIGHTING | F3D_TEXTURE_GEN | F3D_TEXTURE_GEN_LINEAR;
         st.tex_scale_s = (0x0800 as f32) / 65536.0; // 32.0 texels at u = 1.0
         st.tex_scale_t = (0x0800 as f32) / 65536.0;
@@ -1907,7 +1940,7 @@ mod tests {
             yield_data_size: 0,
         };
         let mut counts = HleCounts::default();
-        assert!(run_f3dex2(&mut st, &task, &mut bus, &mut counts, false));
+        assert!(run_f3dex2(&mut st, &task, &mut bus, &mut counts, false, false));
     }
 
     #[test]
@@ -1929,7 +1962,7 @@ mod tests {
         let n = 100.0f32;
         let f = 20000.0f32;
         let mut st = GfxState::default();
-        st.reset_task(Gbi::Fast3D);
+        st.reset_task(Gbi::Fast3D, DlOpts::default());
         st.mvp = Mat4([
             [1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
@@ -1991,12 +2024,12 @@ mod tests {
             bus.write_bytes(0x2000 + (i as u32) * 16, &v);
         }
         let mut st = GfxState::default();
-        st.reset_task(Gbi::F3dex);
+        st.reset_task(Gbi::F3dex, DlOpts::default());
         assert_eq!(st.clip_ratio, 1.0, "GBI 0/1 must default clip_ratio to FRUSTRATIO_1");
-        st.reset_task(Gbi::F3dex2);
+        st.reset_task(Gbi::F3dex2, DlOpts::default());
         assert_eq!(st.clip_ratio, 2.0, "F3DEX2 must default clip_ratio to FRUSTRATIO_2");
 
-        st.reset_task(Gbi::F3dex);
+        st.reset_task(Gbi::F3dex, DlOpts::default());
         st.clip_ratio = 2.0;
         st.mvp = Mat4([
             [0.1, 0.0, 0.0, 0.0],
@@ -2008,7 +2041,12 @@ mod tests {
         st.geometry_mode = F3D_CULL_FRONT | F3D_CULL_BACK;
         st.cmd_vtx(0, 3, 0x2000, &mut bus);
         // With `ignore_cull_front = true` (F3DLX.Rej), front-facing triangle is NOT culled and NOT split.
-        st.draw_tri([0, 1, 2], 0, Gbi::F3dex, true, true);
+        st.draw_tri(
+            [0, 1, 2],
+            0,
+            Gbi::F3dex,
+            DlOpts { no_near_clip: true, reject_mode: true, no_subpixel: true },
+        );
         assert_eq!(st.pending_lens.len(), 1);
     }
 
@@ -2043,7 +2081,7 @@ mod tests {
         let task = OsTask { task_type: 1, data_ptr: 0x1000, data_size: 56, ..OsTask::default() };
         let mut st = GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(run_f3dex(&mut st, &task, &mut bus, &mut counts, false, false));
+        assert!(run_f3dex(&mut st, &task, &mut bus, &mut counts, false, false, false));
         assert!(
             (st.vtx[0].x - 0.5).abs() < 1e-4,
             "expected forced-matrix X=0.5, got {}",
@@ -2054,7 +2092,7 @@ mod tests {
     #[test]
     fn sliver_triangle_uses_quantized_plane_gradients_without_blowup() {
         let mut st = GfxState::default();
-        st.reset_task(Gbi::F3dex2);
+        st.reset_task(Gbi::F3dex2, DlOpts::default());
         st.geometry_mode = F3D_SHADE;
         // Nearly collinear in float (unquantized area ~ 0.004) but quantizes to distinct 13.2 coords
         // (10.0, 10.0), (10.25, 11.0), (10.25, 12.0) with quantized area = 0.25.
@@ -2094,7 +2132,7 @@ mod tests {
             s: 0.0,
             t: 0.0,
         };
-        st.emit_screen_tri([v0, v1, v2], false, false);
+        st.emit_screen_tri([v0, v1, v2], false, false, false);
         assert_eq!(st.pending_lens.len(), 1);
         // Unpack drdx (word 5 int + word 7 frac, upper 16 bits = R channel).
         let int_r = ((st.pending_words[5] >> 48) & 0xFFFF) as u32;
@@ -2116,7 +2154,7 @@ mod tests {
         let task = OsTask { task_type: 1, data_ptr: 0x1000, data_size: 40, ..OsTask::default() };
         let mut st = GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(run_f3dex2(&mut st, &task, &mut bus, &mut counts, false));
+        assert!(run_f3dex2(&mut st, &task, &mut bus, &mut counts, false, false));
         assert_eq!(bus.rdp_cmds.len(), 2);
         assert_eq!(bus.rdp_cmds[0], vec![0xE428_C078_0024_C048, 0x0000_0000_0400_0400]);
         assert_eq!(bus.rdp_cmds[1], vec![0xFA00_0000_FFFF_FFFF]);
@@ -2143,7 +2181,105 @@ mod tests {
         let task = OsTask { task_type: 1, data_ptr: 0x1000, data_size: 24, ..OsTask::default() };
         let mut st = GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(run_f3dex2(&mut st, &task, &mut bus, &mut counts, false));
+        assert!(run_f3dex2(&mut st, &task, &mut bus, &mut counts, false, false));
         assert_eq!(bus.rdp_cmds, vec![vec![0xFB00_0000_1122_3344]]);
+    }
+
+    #[test]
+    fn f3dlx_truncates_y_to_integer_scanlines_and_rej_uses_guard_band_box() {
+        let mut st = GfxState::default();
+        st.reset_task(
+            Gbi::F3dex,
+            DlOpts { no_near_clip: true, reject_mode: false, no_subpixel: true },
+        );
+        // Sub-scanline triangle (y in 10.25..10.75): dropped by F3DLX integer-Y truncation.
+        let sub = [
+            ScreenVert {
+                x: 10.0,
+                y: 10.25,
+                z: 100.0,
+                inv_w: 1.0,
+                r: 255.0,
+                g: 255.0,
+                b: 255.0,
+                a: 255.0,
+                s: 0.0,
+                t: 0.0,
+            },
+            ScreenVert {
+                x: 20.0,
+                y: 10.50,
+                z: 100.0,
+                inv_w: 1.0,
+                r: 255.0,
+                g: 255.0,
+                b: 255.0,
+                a: 255.0,
+                s: 0.0,
+                t: 0.0,
+            },
+            ScreenVert {
+                x: 15.0,
+                y: 10.75,
+                z: 100.0,
+                inv_w: 1.0,
+                r: 255.0,
+                g: 255.0,
+                b: 255.0,
+                a: 255.0,
+                s: 0.0,
+                t: 0.0,
+            },
+        ];
+        st.emit_screen_tri(sub, false, false, true);
+        assert_eq!(st.pending_lens.len(), 0, "F3DLX must drop sub-scanline triangles");
+
+        // `.Rej` mode keeps an off-screen triangle whose vertices all lie inside [-2w, +2w]
+        // (e.g. y in [1.2w, 1.8w]) and rejects one with a vertex outside [-2w, +2w].
+        let rej_opts = DlOpts { no_near_clip: true, reject_mode: true, no_subpixel: true };
+        st.reset_task(Gbi::F3dex, rej_opts);
+        assert_eq!(st.clip_ratio, 2.0);
+        st.vtx[0] = ClipVert {
+            x: -0.5,
+            y: 1.2,
+            z: 0.0,
+            w: 1.0,
+            r: 255.0,
+            g: 255.0,
+            b: 255.0,
+            a: 255.0,
+            s: 0.0,
+            t: 0.0,
+        };
+        st.vtx[1] = ClipVert {
+            x: 0.5,
+            y: 1.2,
+            z: 0.0,
+            w: 1.0,
+            r: 255.0,
+            g: 255.0,
+            b: 255.0,
+            a: 255.0,
+            s: 0.0,
+            t: 0.0,
+        };
+        st.vtx[2] = ClipVert {
+            x: 0.0,
+            y: 1.8,
+            z: 0.0,
+            w: 1.0,
+            r: 255.0,
+            g: 255.0,
+            b: 255.0,
+            a: 255.0,
+            s: 0.0,
+            t: 0.0,
+        };
+        st.draw_tri([0, 1, 2], 0, Gbi::F3dex, rej_opts);
+        assert_eq!(st.pending_lens.len(), 1, ".Rej must keep triangles inside [-2w, +2w]");
+
+        st.vtx[2].y = 2.5; // Outside 2.0w rejection box -> rejected cleanly.
+        st.draw_tri([0, 1, 2], 0, Gbi::F3dex, rej_opts);
+        assert_eq!(st.pending_lens.len(), 1, ".Rej must reject triangles outside [-2w, +2w]");
     }
 }

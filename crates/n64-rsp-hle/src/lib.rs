@@ -132,12 +132,18 @@ pub enum UcodeKind {
     GfxF3dex,
     /// Graphics F3DEX with near-plane clipping disabled (`.NoN` variants).
     GfxF3dexNoN,
-    /// Graphics F3DLX.Rej / F3DLP.Rej (GBI 1 rejection microcodes: no near clip, `G_CULL_FRONT` ignored).
+    /// Graphics F3DLX / F3DLP (GBI 1 non-subpixel microcodes with `G_CLIPPING` support).
+    GfxF3dlx,
+    /// Graphics F3DLX.NoN (GBI 1 non-subpixel microcodes with near-plane clipping disabled).
+    GfxF3dlxNoN,
+    /// Graphics F3DLX.Rej / F3DLP.Rej (GBI 1 rejection microcodes: reject box, no near clip, `G_CULL_FRONT` ignored).
     GfxF3dexRej,
     /// Graphics F3DEX2 (GBI 2: Ocarina of Time, Majora's Mask, Paper Mario, Smash Bros).
     GfxF3dex2,
-    /// Graphics F3DEX2 with near-plane clipping disabled (`.NoN` / `.Rej` variants).
+    /// Graphics F3DEX2 with near-plane clipping disabled (`.NoN` variants).
     GfxF3dex2NoN,
+    /// Graphics F3DEX2.Rej / F3DLX2.Rej (GBI 2 rejection microcodes).
+    GfxF3dex2Rej,
     /// Unrecognized microcode (fall back to LLE RSP).
     Unknown,
 }
@@ -238,19 +244,28 @@ impl RspHle {
             }
             UcodeKind::GfxF3dWrus => gfx::run_f3dwrus(&mut self.gfx, task, bus, &mut self.counts),
             UcodeKind::GfxF3dex => {
-                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, false, false)
+                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, false, false, false)
             }
             UcodeKind::GfxF3dexNoN => {
-                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true, false)
+                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true, false, false)
+            }
+            UcodeKind::GfxF3dlx => {
+                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, false, false, true)
+            }
+            UcodeKind::GfxF3dlxNoN => {
+                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true, false, true)
             }
             UcodeKind::GfxF3dexRej => {
-                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true, true)
+                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true, true, true)
             }
             UcodeKind::GfxF3dex2 => {
-                gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, false)
+                gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, false, false)
             }
             UcodeKind::GfxF3dex2NoN => {
-                gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, true)
+                gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, true, false)
+            }
+            UcodeKind::GfxF3dex2Rej => {
+                gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, true, true)
             }
             UcodeKind::Unknown => false,
         };
@@ -379,7 +394,9 @@ fn classify_ucode(
                         || banner.contains("xbus 2.")
                         || banner.contains(" 2.")))
             {
-                if banner.contains(".NoN") || banner.contains(".Rej") {
+                if banner.contains(".Rej") {
+                    UcodeKind::GfxF3dex2Rej
+                } else if banner.contains(".NoN") {
                     UcodeKind::GfxF3dex2NoN
                 } else {
                     UcodeKind::GfxF3dex2
@@ -390,6 +407,12 @@ fn classify_ucode(
             {
                 if banner.contains(".Rej") {
                     UcodeKind::GfxF3dexRej
+                } else if banner.contains("F3DLX") || banner.contains("F3DLP") {
+                    if banner.contains(".NoN") {
+                        UcodeKind::GfxF3dlxNoN
+                    } else {
+                        UcodeKind::GfxF3dlx
+                    }
                 } else if banner.contains(".NoN") {
                     UcodeKind::GfxF3dexNoN
                 } else {
@@ -688,7 +711,27 @@ mod tests {
                 0,
                 0
             ),
-            UcodeKind::GfxF3dex2NoN
+            UcodeKind::GfxF3dex2Rej
+        );
+        assert_eq!(
+            classify_ucode(
+                1,
+                "RSP Gfx ucode F3DLX         1.23 Yoshitaka Yasumoto Nintendo.",
+                0,
+                0,
+                0
+            ),
+            UcodeKind::GfxF3dlx
+        );
+        assert_eq!(
+            classify_ucode(
+                1,
+                "RSP Gfx ucode F3DLX.NoN     1.23 Yoshitaka Yasumoto Nintendo.",
+                0,
+                0,
+                0
+            ),
+            UcodeKind::GfxF3dlxNoN
         );
         assert_eq!(
             classify_ucode(
@@ -767,7 +810,7 @@ mod tests {
         };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false));
+        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false, false));
         assert_eq!(counts.unknown_gfx_ops, 0);
         assert_eq!(bus.synced, 1);
         assert_eq!(bus.rdp.len(), 1); // Only SyncFull; 0xF1 must not be emitted to RDP.
@@ -803,7 +846,7 @@ mod tests {
         let task = OsTask { task_type: 1, data_ptr: 0x2000, ..OsTask::default() };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false));
+        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false, false));
         assert_eq!(bus.rdp.len(), 1); // 1 emitted triangle from modified screen XY.
 
         // Self-branching G_DL (`0xDE01_0000` -> self) must discard buffered RDP cmds and fall back.
@@ -811,7 +854,7 @@ mod tests {
         bus.write_u64(0x3000, 0xE900_0000_0000_0000); // G_RDPFULLSYNC
         bus.write_u64(0x3008, 0xDE01_0000_0000_3008); // G_DL branch to self (0x3008)
         let loop_task = OsTask { task_type: 1, data_ptr: 0x3000, ..OsTask::default() };
-        assert!(!gfx::run_f3dex2(&mut state, &loop_task, &mut bus, &mut counts, false));
+        assert!(!gfx::run_f3dex2(&mut state, &loop_task, &mut bus, &mut counts, false, false));
         assert!(bus.rdp.is_empty());
     }
 
@@ -834,9 +877,9 @@ mod tests {
         let task = OsTask { task_type: 1, data_ptr: 0x2000, ..OsTask::default() };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false));
+        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false, false));
         assert!(bus.rdp.is_empty()); // Standard mode clips z < -w.
-        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, true));
+        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, true, false));
         assert_eq!(bus.rdp.len(), 1); // .NoN mode keeps z < -w and clamps screen Z.
     }
 
