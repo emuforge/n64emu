@@ -527,7 +527,7 @@ impl GfxState {
 
             if fog {
                 let ndc_z =
-                    if clip[3].abs() > 1e-6 { (clip[2] / clip[3]).clamp(-1.0, 1.0) } else { 1.0 };
+                    if clip[3] > 1e-6 { (clip[2] / clip[3]).clamp(-1.0, 1.0) } else { -1.0 };
                 a = (ndc_z * self.fog_mul + self.fog_off).clamp(0.0, 255.0);
             }
 
@@ -1721,5 +1721,48 @@ mod tests {
         };
         let mut counts = HleCounts::default();
         assert!(run_f3dex2(&mut st, &task, &mut bus, &mut counts, false));
+    }
+
+    #[test]
+    fn fog_behind_camera_clamps_to_near_plane_instead_of_max_fog() {
+        let mut bus = MockBus::new();
+        // Vertex at (0, 0, +100) behind camera and at (0, 0, 0) on the eye plane.
+        let verts: [[i16; 3]; 3] = [[0, 0, 100], [0, 0, 0], [0, 0, -500]];
+        for (i, pos) in verts.iter().enumerate() {
+            let mut v = [0u8; 16];
+            v[0..2].copy_from_slice(&pos[0].to_be_bytes());
+            v[2..4].copy_from_slice(&pos[1].to_be_bytes());
+            v[4..6].copy_from_slice(&pos[2].to_be_bytes());
+            v[12..16].copy_from_slice(&[255, 255, 255, 255]);
+            bus.write_bytes(0x4000 + (i as u32) * 16, &v);
+        }
+
+        // Standard N64 perspective projection (near=100, far=20000): w = -z_eye,
+        // z_clip = -((f+n)/(f-n))*z_eye - 2*f*n/(f-n).
+        let n = 100.0f32;
+        let f = 20000.0f32;
+        let mut st = GfxState::default();
+        st.reset_task(Gbi::Fast3D);
+        st.mvp = Mat4([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, -(f + n) / (f - n), -1.0],
+            [0.0, 0.0, -(2.0 * f * n) / (f - n), 0.0],
+        ]);
+        st.mvp_dirty = false;
+        st.geometry_mode = F3D_FOG | F3D_SHADE;
+        // Standard fog range [980, 1000]: fog_mul = 6400, fog_off = -6144.
+        st.fog_mul = 6400.0;
+        st.fog_off = -6144.0;
+        st.cmd_vtx(0, 3, 0x4000, &mut bus);
+
+        // Behind camera (w = -100, z < 0) and on the eye plane (w = 0): must get near fog (0),
+        // never far-plane max fog (255) from dividing negative z by negative w.
+        assert!(st.vtx[0].w < 0.0);
+        assert_eq!(st.vtx[0].a, 0.0, "behind-camera vertex got fog alpha {}", st.vtx[0].a);
+        assert_eq!(st.vtx[1].w, 0.0);
+        assert_eq!(st.vtx[1].a, 0.0, "eye-plane vertex got fog alpha {}", st.vtx[1].a);
+        assert!(st.vtx[2].w > 0.0);
+        assert_eq!(st.vtx[2].a, 0.0, "near in-front vertex got fog alpha {}", st.vtx[2].a);
     }
 }
