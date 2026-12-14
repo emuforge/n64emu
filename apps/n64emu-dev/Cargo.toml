@@ -14,7 +14,7 @@ workspace = true
 
 [dependencies]
 # Games are read as the app and the lab read them, also from a ZIP.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "51616b4d4bff95cf17cfb8bc12b40c94589d5a8a" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "553a376549544f9180f0247fca648b7d3852c354" }
 n64emu-core = { path = "../../crates/n64emu-core" }
 # The app's savestate files, for --state.
 forge-state.workspace = true
