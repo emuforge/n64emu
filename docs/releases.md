@@ -1,0 +1,79 @@
+# Releases
+
+Versioned release notes for n64emu. Live per-game test results are maintained separately in the
+[compatibility database](https://emuforge.org/emulators/n64emu/compatibility/).
+
+## 0.1.0 - Alpha baseline
+
+First standardized 0.1.0 alpha baseline release of n64emu. n64emu is early software: core
+Nintendo 64 hardware, Vulkan RDP rendering, real-console timing fits, and optional Fast (HLE)
+CPU/RSP modes are implemented, while full library sweeps, CIC-6105 edge cases, and additional
+peripherals remain in progress.
+
+### Supported consoles and formats
+
+- **Consoles:** Nintendo 64 (NTSC, PAL, and MPAL; 8 MB Expansion Pak default or 4 MB stock).
+- **Game formats:** `.z64`, `.v64`, and `.n64` ROM images (auto byte-order detection), directly
+  or inside `.zip` archives.
+- **Saves and accessories:** 4 Kbit / 16 Kbit EEPROM, 32 KB SRAM, FlashRAM, joybus real-time
+  clock, up to four controllers, player-owned Controller Paks (1 bank per port), and Rumble Paks.
+
+### Published platforms and packaging
+
+Built and attested by CI (see [Releasing](releasing.md) for exact filenames and verification):
+
+- **Linux (`x86_64` and `aarch64`, glibc 2.28+ and Alpine musl):** standalone `.AppImage` and
+  `.tar.gz`, `n64emu-lab` tarball, and libretro/`forge-c` core zip.
+- **macOS (`arm64`, Apple silicon, macOS 12+):** `n64emu.app` zip with bundled `libMoltenVK.dylib`
+  and arm64 libretro/`forge-c` core zip.
+- **iOS (`arm64`):** unsigned/ad-hoc `.ipa` with bundled `MoltenVK.framework` for sideloading and
+  `n64emu_core.framework` (`forge-c`) zip.
+- **Windows (`x86_64`):** portable `.zip` with static MSVC CRT and standalone libretro/`forge-c`
+  core zip.
+- **Android (`arm64`):** signed `.apk` and libretro/`forge-c` core zip.
+- WebAssembly is not published because `n64-rdp` requires Vulkan 1.1.
+
+### Implemented hardware and features
+
+- **VR4300 CPU and FPU (`crates/n64-vr4300`, `n64-fpu`):** cycle-modeled interpreter with
+  wait-loop skipping and real-console-measured FPU/RDRAM/bus behavior, plus optional live
+  `CPU mode = Fast (HLE)` (`n64-vr4300-jit`) direct-RDRAM dynarec on x86-64 Unix.
+- **RSP (`crates/n64-rsp`, `n64-rsp-jit`, `n64-rsp-hle`):** ares-derived LLE RSP with Cranelift
+  JIT and lookahead scheduling by default, plus optional live `RSP mode = Fast (HLE)` clean-room
+  Audio ABI 1 and Fast3D/F3DEX/F3DEX2 microcode HLE with automatic LLE fallback.
+- **RDP and VI (`crates/n64-rdp`):** paraLLEl-RDP Rust port on Vulkan 1.1 (including MoltenVK on
+  macOS/iOS) with `1x`/`2x`/`4x` side-by-side upscaling, zero-copy OpenGL sharing where supported,
+  and precompiled general rasterizer with async specialized shader compilation.
+- **RCP, cartridges, PIF, and security chips:** MI/PI/SI/AI/VI/DPC, auto-detected CIC-6101/6102/
+  6103/6106 (and 710x PAL equivalents), built-in startup path and X-Scale CIC-6105 challenge
+  support (`n64-cic-6105`).
+- **App, front ends, and extras:** `forge-app` standalone menu with ten savestate slots, fast
+  forward, console Reset (`F9`), analog deadzone/range controls, dual-exported libretro + `forge-c`
+  v0.2 core with N64 controller assets, and default-built extras (off by default): VI filter
+  (Authentic / Deblur / Unfiltered), Weave/Bob deinterlace, FXAA, 16:9 widescreen, overscan crop,
+  Counter Factor (`CountPerOp`), and HD texture pack loading (`extras/hd-textures`).
+
+### Known limitations
+
+- Requires a Vulkan 1.1 driver (or CPU fallback `llvmpipe`).
+- `CPU mode = Fast (HLE)` (`n64-vr4300-jit`) is currently implemented for x86-64 Unix hosts only.
+- CIC-6105 boot handoff has remaining uninitialized register/checksum edge cases; banked 768 Kbit
+  / 1 Mbit SRAM, multi-bank Controller Paks, mid-field VI register changes, 64DD, and additional
+  accessories (Transfer Pak, mouse, VRU, keyboard, Bio Sensor) are not implemented yet.
+- Standalone rewind buffer is not yet implemented in `forge-app`.
+- Loading a savestate copies the previous battery save beside itself (`*.before-state-*.sav`) even
+  on games without a clock due to joybus RTC timestamp updates.
+
+### Links
+
+- [Using n64emu](using.md) | [Status](status.md) | [Features](features.md) |
+  [Architecture](architecture.md) | [Performance](performance.md) | [Savestates](savestates.md) |
+  [Releasing](releasing.md) | [Attribution](../ATTRIBUTION.md)
+- [Compatibility database](https://emuforge.org/emulators/n64emu/compatibility/)
+
+## 0.0.1
+
+Initial 0.0.1 release cut for frontend dynamic core ingestion and website testing, exporting the
+`forge-c` v0.2 ABI alongside libretro (`retro_*` and `emuforge_*`), embedded Nintendo 64
+controller SVG/layout assets, ROM header identification, and multi-platform packages across Linux
+(x86-64/arm64 glibc and musl), macOS (arm64 with MoltenVK), Windows (x86-64), and Android (arm64).

@@ -15,8 +15,11 @@ how it is tested with
 [cores and front ends](https://github.com/emuforge/harness/blob/main/guides/frontends.md)
 work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 
-- `docs/status.md` says what works, `docs/features.md` which features there are,
-  and `ROADMAP.md` what comes next. Keep them true.
+- Keep `docs/` (including `docs/overview.md`, `docs/using.md`, `docs/status.md`, `docs/features.md`,
+  `docs/development.md`, `docs/releasing.md`, `docs/releases.md`, `docs/architecture.md`,
+  `docs/performance.md`, `docs/savestates.md`, `docs/how-it-was-made.md`, and `docs/hw/*.md`) and
+  `ROADMAP.md` in sync with code changes in the same piece of work. Always update
+  `docs/releases.md` on `main` before cutting a version tag.
 - **n64emu is written from scratch,** from public documentation and tests, and is MPL-2.0. **Three parts are ported,**
   as an owner decided, each in a crate of its own: `n64-rdp` (from paraLLEl-RDP, MIT), `n64-rsp` (from ares, ISC) and
   `n64-cic-6105` (from X-Scale's algorithm for the 6105's answer, BSD-2-Clause).

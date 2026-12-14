@@ -1,7 +1,10 @@
 # Development
 
-You need the Rust toolchain that `rust-toolchain.toml` names. **n64emu builds for Linux on x86-64, macOS on Apple silicon (arm64) and Android on AArch64.** The recompilers' code heap (`n64-jit`) is forge's `forge-jit-memory`, which knows Linux and Android on x86-64 and AArch64 and macOS on AArch64; on a
-host that it does not know, the recompilers are off and the interpreters run alone.
+You need the Rust toolchain pinned in `rust-toolchain.toml`. **n64emu builds for Linux (x86-64 and
+arm64, glibc and musl), macOS (Apple silicon `arm64`), iOS (`arm64`), Windows (`x86_64`), and
+Android (`arm64`).** The recompilers' code heap (`n64-jit`) uses `forge-jit-memory` (Linux/Android
+x86-64 and AArch64, macOS AArch64); on hosts without JIT memory support, the interpreters run
+alone. `CPU mode = Fast (HLE)` (`n64-vr4300-jit`) currently targets x86-64 Unix hosts.
 
 ```
 cargo build --release
@@ -205,8 +208,10 @@ Started from its icon, it asks for a game with the system's file picker, and rea
 
 ## This documentation
 
-It is the Markdown in `docs/`, and emuforge.org makes the pages. The harness says
-[how it is written](https://github.com/emuforge/harness/blob/main/guides/documentation.md).
+All documentation lives in `docs/` as plain Markdown and is checked by `forge-docs check .`.
+Follow [the documentation guide](https://github.com/emuforge/harness/blob/main/guides/documentation.md),
+and keep `docs/` (including [Performance](performance.md) and [Releases](releases.md)) in sync with
+code and release changes. To browse Rustdoc locally, run `cargo doc --workspace --no-deps --open`.
 
 ## Test programs
 

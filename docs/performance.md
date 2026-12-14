@@ -1,0 +1,82 @@
+# Performance
+
+n64emu's optimization work falls into two categories: **exact optimizations** that run by default
+and preserve bit-identical memory, audio, picture, and savestate output, and **optional Fast (HLE)
+modes** (`CPU mode` and `RSP mode`) that trade cycle-exact timing for substantially lower CPU use
+while keeping hardware-accurate Vulkan RDP rendering.
+
+## Exact optimizations (always on)
+
+Every optimization below is enabled in the default `Accurate` mode and verified frame-by-frame
+against exact execution:
+
+| Optimization | Crate / Module | Why output stays identical |
+|---|---|---|
+| RDP dirty-page bitmaps | `n64-rdp` | Replaces sorted page lists with bitmaps; tracks the same RDRAM pages without changing RDP commands or pixels |
+| VR4300 wait-loop skipping | `n64-vr4300/src/wait.rs` | At backward branches, compares full CPU/CP0/CP1/pipeline/TLB state and side-effect counter; skips whole iterations only when no bus/timer/interrupt change can occur, and always executes the final iteration normally (`--exact-waits` disables) |
+| Parked CPU across RSP stops | `n64emu-core` (`Machine::parked`) | While the VR4300 is in a wait loop, skips waking it for RSP/RCP events that cannot affect its interrupt pins, NMI, or freeze line |
+| RSP lookahead (`Bus::lead`) | `n64emu-core`, `n64-rsp` | Lets the RSP run ahead to its next bus/RDP interaction (and across steady DPC status reads), rewinding cleanly from a saved mark if the VR4300 touches RSP state earlier (`--no-lead` / `--each-rsp-step` disable) |
+| Halted RSP skip | `n64emu-core` | Skips calling `rsp.run_to` while the RSP is halted and has no pending DMA or autonomous events |
+| RSP Cranelift recompiler | `n64-rsp-jit` | Compiles RSP IMEM blocks to native machine code (with persisted `hot/` lists) and exits before any bus-visible step so the interpreter handles it; verifiable block-by-block with `--rsp-jit-lockstep` |
+| One-frame-late presentation and zero-copy GL | `n64emu-core`, `n64-rdp` | Presents the previous frame's completed RDP image (`Console::previous_picture`) so the CPU does not stall waiting on GPU readback; uses `VK_KHR_external_memory_fd` / `GL_EXT_memory_object_fd` when OpenGL and Vulkan share the GPU |
+| Precompiled general rasterizer and MoltenVK tuning | `n64-rdp` | Runs a precompiled general Vulkan rasterizer while specialized shaders compile asynchronously using cached `VkShaderModule`s and prioritized queues; produces identical bytes at `1x`, `2x`, and `4x` while eliminating shader-compile frame stalls ([The RDP](hw/rdp.md#the-same-bytes-each-time)) |
+
+## Optional Fast (HLE) modes
+
+Players can toggle two independent live settings in the menu (both default to `Accurate`):
+
+- **`CPU mode = Fast (HLE)` (`crates/n64-vr4300-jit`, x86-64 Unix):** direct-RDRAM fastmem dynarec
+  with coarse RCP synchronization. Verified at the instruction/block level via
+  `n64emu-dev --cpu-hle-lockstep` against the LLE VR4300 interpreter ([Verifying HLE against LLE](development.md#verifying-hle-against-lle)).
+- **`RSP mode = Fast (HLE)` (`crates/n64-rsp-hle`):** clean-room high-level implementation of
+  standard Audio ABI 1 and Fast3D / F3DEX / F3DEX2 graphics microcodes emitting authentic 64-bit
+  commands to `n64-rdp`, with transparent LLE fallback for unrecognized or Audio ABI 2 microcodes.
+  Verified per `OSTask` against LLE using `n64emu-dev --rsp-hle-compare`.
+
+## Measured results
+
+All timings below are headless `n64emu-dev` measurements recorded in this repository's history and
+hardware notes (naming the test workload, GPU/host, and options):
+
+- **VR4300 wait-loop skipping (against `cb21743`, Intel Arc A750, `n64emu-dev --frames 600 --gpu Arc`):**
+  reduced user time by 29% to 54% across three benchmark workloads (Super Mario 64: 6.7 s to 4.7 s;
+  Star Fox 64: 4.9 s to 2.5 s; GoldenEye 007: 12.5 s to 6.4 s), with identical memory, sound,
+  state, and picture hashes on every frame ([Architecture](architecture.md#speed)).
+- **RSP lookahead and scheduler round (2026-12-02, `perf` user cycles, `n64emu-dev --frames 900`):**
+  reduced user cycles by 22% to 45% across four workloads (Banjo-Kazooie: 73.6 G to 40.4 G;
+  Super Mario 64: 55.0 G to 41.3 G; GoldenEye 007: 45.4 G to 35.4 G; Mario Kart 64: 34.2 G to
+  26.2 G), verified frame-by-frame against the reference build ([How it was made](how-it-was-made.md#speed)).
+- **Apple M2 / MoltenVK RDP shader and unified-memory pass (2026-12-09, `n64emu-dev --scale 2 --scaled-pictures --pictures-late --frame-times`):**
+  on 900 frames of Ocarina of Time (USA) without a saved shader list, `rdp_host record` dropped
+  from 1,805.8 ms (641.8 ms worst compile pause, 10 frames over 33.3 ms) to 38.4 ms (0.10 ms worst
+  record, 0 frames over 33.3 ms). At `2x` across three benchmark workloads, 0 frames exceeded
+  16.67 ms (p50 3.71 to 4.21 ms, max 10.14 to 12.45 ms); at `4x` on 600 frames of Super Mario 64,
+  0 frames exceeded 16.67 ms (p50 3.48 ms, max 15.22 ms) ([The RDP](hw/rdp.md)).
+- **Optional Fast (HLE) modes (Intel Arc A750, `n64emu-dev`, 600 frames of Super Mario 64 at `4x`):**
+  wall time dropped from 3.70 s (`Accurate`) to 2.03 s (`--cpu-hle`), 1.65 s (`--rsp-hle`), and
+  0.74 s (`--hle`, roughly 5.0x speedup).
+
+## How to measure and verify
+
+```sh
+# Compare exact execution against default Accurate optimizations
+n64emu-dev --gpu Arc --frames 600 --hashes GAME.z64 > fast.txt
+n64emu-dev --gpu Arc --frames 600 --hashes --exact-waits --no-lead --no-rsp-jit GAME.z64 > exact.txt
+
+# Per-frame wall times, GPU pass timestamps, and RDP wait counters
+n64emu-dev --gpu Arc --scale 2 --scaled-pictures --pictures-late --frame-times --gpu-times --rdp-waits --frames 900 GAME.z64
+
+# Lockstep verification of RSP JIT, CPU HLE, and RSP HLE
+n64emu-dev --gpu Arc --frames 300 --rsp-jit-lockstep GAME.z64
+n64emu-dev --gpu Arc --frames 90 --cpu-hle-lockstep GAME.z64
+n64emu-dev --gpu Arc --frames 300 --rsp-hle-compare GAME.z64
+```
+
+## What these numbers do not show
+
+- They measure short headless `n64emu-dev` windows on specific hosts (Intel Arc A750 and Apple
+  M2) and do not represent full-app interactive frame pacing across all GPUs, drivers, or game
+  scenes.
+- `CPU mode = Fast (HLE)` and `RSP mode = Fast (HLE)` intentionally alter cycle timing compared
+  to `Accurate` mode, so their outputs are validated via lockstep/per-task comparison rather than
+  identical end-of-frame RDRAM hashes.
