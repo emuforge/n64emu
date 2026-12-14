@@ -197,7 +197,10 @@ pub struct Directory {
 
 impl Default for Directory {
     fn default() -> Self {
-        Self { table: Box::new([EMPTY; DIRECT]), map: HashMap::default() }
+        Self {
+            table: vec![EMPTY; DIRECT].into_boxed_slice().try_into().unwrap(),
+            map: HashMap::default(),
+        }
     }
 }
 

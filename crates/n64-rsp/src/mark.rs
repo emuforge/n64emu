@@ -45,7 +45,7 @@ impl Default for Mark {
             pipeline: Pipeline::default(),
             scalar: Scalar::default(),
             vector: Vector::default(),
-            dmem: Box::new([0; 4096]),
+            dmem: vec![0; 4096].into_boxed_slice().try_into().unwrap(),
             accesses: crate::count::Accesses::default(),
         }
     }

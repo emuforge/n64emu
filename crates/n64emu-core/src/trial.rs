@@ -117,13 +117,13 @@ pub(crate) fn never_goes_on(console: &mut Scratch) -> bool {
     // The loop reads what the memories have now. Reading the RSP's changes nothing while it is halted
     let cycle = console.bus.rcp.devices.now / RCP;
     let mut rsp = console.bus.rsp.clone();
-    let mut memories = Box::new([0; 0x2000]);
+    let mut memories: Box<[u8; 0x2000]> = vec![0; 0x2000].into_boxed_slice().try_into().unwrap();
     for (word, address) in
         memories.as_chunks_mut::<4>().0.iter_mut().zip((0x0400_0000..).step_by(4))
     {
         *word = Rsp::read(&mut rsp, cycle, address, &mut console.bus.rcp).to_be_bytes();
     }
-    let processor = console.processor.processor.clone();
+    let processor = (*console.processor.processor).clone();
     let straight = console.bus.rcp.devices.bank.chips.straight();
     let ram = if straight { console.memory() } else { &[] };
     loops(processor, Still { rsp: memories, ram, words: Vec::new(), sure: true })

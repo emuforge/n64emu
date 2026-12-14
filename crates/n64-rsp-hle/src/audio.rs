@@ -65,7 +65,7 @@ pub struct AudioState {
 impl Default for AudioState {
     fn default() -> Self {
         Self {
-            buf: Box::new([0u8; 0x10000]),
+            buf: vec![0u8; 0x10000].into_boxed_slice().try_into().unwrap(),
             segments: [0; 16],
             adpcm_table: [0; 256],
             loop_addr: 0,

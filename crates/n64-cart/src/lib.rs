@@ -136,7 +136,7 @@ impl Cart {
             choice: None,
             parallel: Parallel::Auto,
             found: None,
-            sram: Box::new([0xFF; SRAM]),
+            sram: vec![0xFF; SRAM].into_boxed_slice().try_into().unwrap(),
             sram_written: false,
             flash: Flash::new(),
             command: 0,

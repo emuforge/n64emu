@@ -17,7 +17,7 @@ fn cpu_device() -> bool {
 }
 
 /// A game of our own, with the first security chip, 4 MiB and no saves. **The player's time is fixed,** as the save has the clock's time.
-fn game() -> Game {
+fn game() -> Box<Game> {
     let made = file(&end_boot());
     let mut options = options(&[]);
     // 4 MiB, and the first security chip (6102)

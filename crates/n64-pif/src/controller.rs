@@ -221,7 +221,7 @@ impl MemoryPak {
 
 impl Default for MemoryPak {
     fn default() -> Self {
-        Self { data: Box::new([0; Self::SIZE]), changes: 0 }
+        Self { data: vec![0; Self::SIZE].into_boxed_slice().try_into().unwrap(), changes: 0 }
     }
 }
 

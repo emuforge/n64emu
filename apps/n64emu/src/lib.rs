@@ -363,7 +363,7 @@ pub fn core() -> Core {
             settings: settings(&devices).leak(),
             own_screen: false,
             help: HELP,
-            load: |game, start| Ok(Box::new(game::Game::load(game, start)?)),
+            load: |game, start| Ok(game::Game::load(game, start)?),
         };
         let _ = DEVICES.set(devices);
         emulator

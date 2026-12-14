@@ -344,7 +344,7 @@ impl Default for Dpc {
             loads: Busy::default(),
             pipe: 0,
             pipe_since: None,
-            dmem: Box::new([0; DMEM]),
+            dmem: vec![0; DMEM].into_boxed_slice().try_into().unwrap(),
             next: NEVER,
             timeline: Known::default(),
         }

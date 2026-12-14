@@ -216,7 +216,7 @@ impl Save {
 
 /// A Nintendo 64 with a game in it. Its RDP runs on the GPU that [`Graphics`] names.
 pub struct Console {
-    machine: Machine<Joined>,
+    machine: Box<Machine<Joined>>,
     cic: (Cic, ChosenBy),
     kept_cic: Option<KeptCic>,
     /// The Controller Paks that are not plugged in.
@@ -241,7 +241,7 @@ impl Console {
     /// Why it cannot be started. When it is [`StartError::Save`], the saves have to be left as they are.
     pub fn new(game: &[u8], options: &Options) -> Result<Self, StartError> {
         let joined::Start { set, cic, by, kept, header, own } = joined::start(game, options)?;
-        let mut machine = Machine::new(set);
+        let mut machine = Box::new(Machine::new(set));
         machine.bus.guesses = options.guesses;
         machine.bus.rcp.memory.ninth_bits = options.guesses.ninth_bits;
         let paks = options.paks.clone();
@@ -694,7 +694,7 @@ impl Console {
     pub fn set_rsp_hle(&mut self, on: bool) {
         if on {
             if self.machine.bus.rsp.hle.is_none() {
-                self.machine.bus.rsp.hle = Some(n64_rsp_hle::RspHle::new());
+                self.machine.bus.rsp.hle = Some(Box::new(n64_rsp_hle::RspHle::new()));
             }
         } else {
             self.machine.bus.catch_up();
@@ -719,7 +719,7 @@ impl Console {
     /// the console in LLE RSP mode. Off by default and never enabled in published builds.
     pub fn use_rsp_hle_compare(&mut self) {
         self.set_rsp_hle(false);
-        self.machine.bus.rsp.compare = Some(crate::joined::RspHleCompare::default());
+        self.machine.bus.rsp.compare = Some(Box::default());
         self.machine.bus.rcp.memory.rdp_tap = Some((Vec::new(), Vec::new()));
     }
 

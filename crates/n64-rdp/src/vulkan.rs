@@ -62,32 +62,46 @@ impl std::fmt::Debug for Device {
     }
 }
 
-/// Where the Vulkan library is looked for on macOS, in order: first a MoltenVK bundled in the app
+/// Where the Vulkan library is looked for on Apple platforms. On macOS: first a MoltenVK bundled in the app
 /// (`Contents/Frameworks/libMoltenVK.dylib`, beside `Contents/MacOS`), then the system's loader and Homebrew's installations.
-#[cfg(target_os = "macos")]
+/// On iOS: `Frameworks/MoltenVK.framework/MoltenVK` or `Frameworks/libMoltenVK.dylib` beside the app binary.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn vulkan_libraries_for(exe: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
-    if let Some(contents) = exe.and_then(|exe| exe.parent().and_then(std::path::Path::parent)) {
-        paths.push(contents.join("Frameworks/libMoltenVK.dylib"));
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(contents) = exe.and_then(|exe| exe.parent().and_then(std::path::Path::parent)) {
+            paths.push(contents.join("Frameworks/libMoltenVK.dylib"));
+        }
+        paths.extend(
+            [
+                "libvulkan.1.dylib",
+                "libvulkan.dylib",
+                "/opt/homebrew/lib/libvulkan.1.dylib",
+                "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
+                "/usr/local/lib/libvulkan.1.dylib",
+                "/usr/local/lib/libMoltenVK.dylib",
+            ]
+            .map(std::path::PathBuf::from),
+        );
     }
-    paths.extend(
-        [
-            "libvulkan.1.dylib",
-            "libvulkan.dylib",
-            "/opt/homebrew/lib/libvulkan.1.dylib",
-            "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
-            "/usr/local/lib/libvulkan.1.dylib",
-            "/usr/local/lib/libMoltenVK.dylib",
-        ]
-        .map(std::path::PathBuf::from),
-    );
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(dir) = exe.and_then(std::path::Path::parent) {
+            paths.push(dir.join("Frameworks/MoltenVK.framework/MoltenVK"));
+            paths.push(dir.join("Frameworks/libMoltenVK.dylib"));
+        }
+        paths.extend(
+            ["MoltenVK.framework/MoltenVK", "libMoltenVK.dylib"].map(std::path::PathBuf::from),
+        );
+    }
     paths
 }
 
-/// Loads the Vulkan library. On macOS, a bundled MoltenVK in an app bundle (`Contents/Frameworks/libMoltenVK.dylib`, beside the
-/// binary's `Contents/MacOS`) is tried first, as it needs no Vulkan loader; then the system's loader and Homebrew's installations.
+/// Loads the Vulkan library. On macOS and iOS, a bundled MoltenVK in the app bundle is tried first, as it
+/// needs no system Vulkan loader; on macOS, the system's loader and Homebrew's installations follow.
 fn load_entry() -> Result<ash::Entry, Error> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         let exe = std::env::current_exe().ok();
         let mut last = None;
@@ -108,7 +122,7 @@ fn load_entry() -> Result<ash::Entry, Error> {
             None => "there is no Vulkan loader or MoltenVK".into(),
         }))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         // SAFETY: this loads the system's Vulkan loader, which the process trusts. `Instance` keeps it loaded.
         unsafe { ash::Entry::load() }

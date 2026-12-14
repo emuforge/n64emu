@@ -108,7 +108,7 @@ fn found(found: n64_pif::EepromFound) -> n64_cart::EepromFound {
 
 /// The state in which the game's boot code begins.
 pub(crate) fn boot(begin: &Begin) -> Boot {
-    let mut rsp = Box::new([0; 0x2000]);
+    let mut rsp: Box<[u8; 0x2000]> = vec![0; 0x2000].into_boxed_slice().try_into().unwrap();
     rsp[..0x1000].copy_from_slice(&begin.dmem);
     rsp[0x1000..].copy_from_slice(&begin.imem);
     let boot::PiSettings { latency, pulse, page, release } = begin.pi;
@@ -122,7 +122,7 @@ pub(crate) fn boot(begin: &Begin) -> Boot {
 
 /// The state in which the game begins with our own start. What is copied from past the ROM's end is 0.
 pub(crate) fn own_boot(own: &OwnStart, rom: &[u8]) -> Boot {
-    let mut rsp = Box::new([0; 0x2000]);
+    let mut rsp: Box<[u8; 0x2000]> = vec![0; 0x2000].into_boxed_slice().try_into().unwrap();
     rsp[..0x1000].copy_from_slice(&own.dmem);
     rsp[0x1000..].copy_from_slice(&own.imem);
     let boot::PiSettings { latency, pulse, page, release } = own.pi;
@@ -274,7 +274,7 @@ fn cic(value: usize) -> Option<Cic> {
 /// The processor, which the PIF can stop for good.
 #[derive(Debug)]
 pub(crate) struct Cpu {
-    pub(crate) processor: Vr4300,
+    pub(crate) processor: Box<Vr4300>,
     /// Optional fast HLE direct-RDRAM dynarec (active when `cpu_hle` setting is on, in no saved state).
     pub(crate) fastmem: Option<n64_vr4300_jit::FastmemJit>,
     frozen: bool,
@@ -291,7 +291,7 @@ pub(crate) struct Cpu {
 impl Default for Cpu {
     fn default() -> Self {
         Self {
-            processor: Vr4300::new(),
+            processor: Box::new(Vr4300::new()),
             fastmem: None,
             frozen: false,
             watch: None,
@@ -435,7 +435,7 @@ pub struct Exception {
 
 /// Saved processor state read before replacing [`Cpu`] on `load_state`.
 pub(crate) struct ReadCpu {
-    processor: Vr4300,
+    processor: Box<Vr4300>,
     frozen: bool,
 }
 
@@ -718,9 +718,9 @@ impl RspHleCompare {
 pub(crate) struct KeptRsp {
     pub(crate) rsp: RealRsp,
     /// Optional high-level RSP task executor (audio & graphics microcodes feeding `RealRdp`).
-    pub(crate) hle: Option<n64_rsp_hle::RspHle>,
+    pub(crate) hle: Option<Box<n64_rsp_hle::RspHle>>,
     /// **For developers:** optional zero-drift shadow comparator (`None` in normal runs).
-    pub(crate) compare: Option<RspHleCompare>,
+    pub(crate) compare: Option<Box<RspHleCompare>>,
     /// Pending async `SP_INTR` completion `(at_rcp_cycle, done_status)` for the active HLE task.
     pending_sp: Option<(u64, u32)>,
     /// Pending async `DP_INTR` completion timestamp (independent of subsequent audio HLE tasks).

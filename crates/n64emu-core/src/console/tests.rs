@@ -240,3 +240,17 @@ fn loading_a_state_keeps_the_rsp_recompiler() {
     let _ = console.load_state(&state).unwrap();
     assert!(console.rsp_recompiler_report().is_some());
 }
+
+#[test]
+fn a_console_starts_on_a_thread_with_a_small_stack() {
+    let game = file(&end_boot());
+    let handle = std::thread::Builder::new()
+        .name("small-stack-console".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut console = Console::new(&game, &options()).unwrap();
+            console.run_frame(NO_PADS, false).unwrap();
+        })
+        .unwrap();
+    handle.join().unwrap();
+}

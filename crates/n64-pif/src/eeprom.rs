@@ -56,7 +56,7 @@ impl Chip {
         Self {
             kind: Eeprom::Auto,
             found: EepromFound::default(),
-            memory: Box::new([0xFF; SIZE]),
+            memory: vec![0xFF; SIZE].into_boxed_slice().try_into().unwrap(),
             busy_until: 0,
         }
     }

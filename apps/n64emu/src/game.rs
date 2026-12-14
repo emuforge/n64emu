@@ -241,7 +241,7 @@ pub(crate) struct Game {
 
 impl Game {
     /// Makes the console once, with the settings and saves that [`Start`] has.
-    pub(crate) fn load(file: &[u8], start: &Start) -> Result<Self, String> {
+    pub(crate) fn load(file: &[u8], start: &Start) -> Result<Box<Self>, String> {
         let data = Rom::from_file(file.to_vec()).map_err(|why| why.0)?.data().to_vec();
         let mut options = options(start.settings());
         options.game = game_id(&data);
@@ -339,7 +339,7 @@ impl Game {
         data: Vec<u8>,
         mut options: Options,
         start: &Start,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         let battery = start.battery(&data)?;
         let mut paks: [Option<Vec<u8>>; 4] = Default::default();
         for (port, pak) in paks.iter_mut().enumerate() {
@@ -368,7 +368,7 @@ impl Game {
         };
         let (cic, by) = console.cic();
         log::info!(target: "core", "security chip {} ({by:?})", cic.name(console.region().into()));
-        Ok(Self {
+        Ok(Box::new(Self {
             data,
             battery: console.battery(),
             changes: console.battery_changes(),
@@ -406,7 +406,7 @@ impl Game {
             companions: start.companions().clone(),
             #[cfg(feature = "hd_textures")]
             hd_textures: HdTextures::new(),
-        })
+        }))
     }
 
     /// Whether any active CPU pixel post-pass requires reading back into memory instead of using

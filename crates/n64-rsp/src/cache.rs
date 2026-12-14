@@ -64,16 +64,16 @@ struct Found {
 impl Found {
     fn empty() -> Self {
         Self {
-            imem: Box::new([0; 4096]),
+            imem: vec![0; 4096].into_boxed_slice().try_into().unwrap(),
             hash: 0,
             decoded: vec![Instruction::default(); COUNT].into_boxed_slice().try_into().unwrap(),
-            quiet: Box::new([0; COUNT]),
-            halt: Box::new([0; COUNT]),
-            dpc: Box::new([0; COUNT]),
-            dma: Box::new([0; COUNT]),
-            jump: Box::new([NEVER; COUNT]),
-            jump_writes: Box::new([0; COUNT]),
-            ahead: Box::new([Ahead::default(); COUNT]),
+            quiet: vec![0; COUNT].into_boxed_slice().try_into().unwrap(),
+            halt: vec![0; COUNT].into_boxed_slice().try_into().unwrap(),
+            dpc: vec![0; COUNT].into_boxed_slice().try_into().unwrap(),
+            dma: vec![0; COUNT].into_boxed_slice().try_into().unwrap(),
+            jump: vec![NEVER; COUNT].into_boxed_slice().try_into().unwrap(),
+            jump_writes: vec![0; COUNT].into_boxed_slice().try_into().unwrap(),
+            ahead: vec![Ahead::default(); COUNT].into_boxed_slice().try_into().unwrap(),
             slack: (0, 0),
             last_used: 0,
         }
