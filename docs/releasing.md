@@ -47,7 +47,7 @@ native architectures.
 Each artifact carries a GitHub build provenance attestation:
 
 ```sh
-gh attestation verify <file> --repo emuforge/n64emu
+gh attestation verify <file> --repo emuforge/n64emu --signer-repo emuforge/forge
 ```
 
 `n64emu --version` prints the version or commit the binary was built from.

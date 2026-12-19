@@ -3,6 +3,18 @@
 Versioned release notes for n64emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/n64emu/compatibility/).
 
+## 0.1.1
+
+The same emulation as 0.1.0, with the newer shared app and core interface from `forge`.
+
+- **Fixed:** a crash in the system's Vulkan loader when two threads opened it at once.
+- **Smaller downloads:** the Linux programs, libraries and AppImages have no debug information. CI keeps
+  it apart, for reading crash reports.
+- **Every button has a default key,** also one that a gamepad does not have.
+- **For front ends:** core interface 0.3. A page is told the exact shape of the picture, so a game in a
+  browser looks as it does in the app.
+- **The app** looks at gamepads less often while there is none, which uses less of the processor.
+
 ## 0.1.0 - Alpha baseline
 
 First standardized 0.1.0 alpha baseline release of n64emu. n64emu is early software: core
