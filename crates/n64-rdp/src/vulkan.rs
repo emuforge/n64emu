@@ -136,6 +136,10 @@ impl Device {
     /// # Errors
     /// There is no Vulkan 1.1 loader, or it failed.
     pub fn all() -> Result<Vec<Device>, Error> {
+        // One at a time: the loader frees the drivers that it lists extensions from when another thread
+        // makes an instance meanwhile, and crashes.
+        static OPENS: Mutex<()> = Mutex::new(());
+        let _opens = OPENS.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = load_entry()?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"n64emu")
