@@ -439,6 +439,36 @@ impl<P: Parts> Machine<P> {
         }
     }
 
+    /// Renders this frame's picture directly into a linear DMA-BUF and passes its borrowed fd to `f`.
+    #[cfg(unix)]
+    pub(crate) fn dmabuf_picture(
+        &mut self,
+        scaled: bool,
+        follows: bool,
+        mut f: impl FnMut(Option<crate::DmabufPicture>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.check()?;
+        let rcp = &mut self.bus.rcp;
+        if rcp.devices.vi.on() {
+            rcp.memory.hand_over();
+            rcp.memory.counts.pictures += 1;
+        }
+        let (mut registers, field) = rcp.devices.vi.for_picture();
+        filter_vi(&mut registers, self.vi_filter);
+        if let Some(why) = rcp.memory.error() {
+            return Err(why.to_string());
+        }
+        let before = rcp.memory.rdp.waited_nanos();
+        let res = rcp.memory.rdp.dmabuf_picture(&registers, field, scaled, follows, &mut f);
+        let waited = rcp.memory.rdp.waited_nanos().saturating_sub(before);
+        rcp.memory.counts.picture_nanos += waited;
+        rcp.memory.picture_started = None;
+        if let Err(why) = &res {
+            rcp.memory.fail(why.clone());
+        }
+        res
+    }
+
     pub(crate) fn sound(&self) -> &[i16] {
         &self.bus.rcp.sound
     }

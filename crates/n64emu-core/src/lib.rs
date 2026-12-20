@@ -152,6 +152,20 @@ pub struct SharedPicture {
     pub offset: u64,
 }
 
+/// A linear DMA-BUF picture rendered directly by the GPU for zero-copy streaming hosts.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmabufPicture {
+    /// Borrowed Linux DRM PRIME DMA-BUF file descriptor (`DRM_FORMAT_ABGR8888`, linear).
+    pub fd: std::os::fd::RawFd,
+    /// Woven picture metadata.
+    pub picture: Picture,
+    /// Bytes from one row to the next (aligned to 256 bytes).
+    pub stride: u32,
+    /// Byte offset of row 0 in the DMA-BUF.
+    pub offset: u64,
+}
+
 #[cfg(unix)]
 pub use n64_rdp::SharedBuffer;
 

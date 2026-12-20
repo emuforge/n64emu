@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 use forge_app::files::{game_id, replace};
 use forge_app::screen::Screen;
 #[cfg(unix)]
-use forge_app::screen::{SharedBuffer, SharedPicture};
+use forge_app::screen::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, DmabufPicture, SharedBuffer, SharedPicture,
+};
 #[cfg(feature = "hd_textures")]
 use forge_app::standalone::CompanionFiles;
 use forge_app::standalone::{AXES, Axis, Console as App, Input, PLAYERS, Start};
@@ -564,6 +566,47 @@ impl Game {
         self.sharing == Sharing::On
     }
 
+    /// Presents this frame directly via a linear DMA-BUF for zero-copy streaming hosts.
+    #[cfg(unix)]
+    fn present_dmabuf(&mut self, screen: &mut Screen<'_>, follows: bool) -> Result<bool, String> {
+        let mut presented_shape = None;
+        let res = self.console.dmabuf_picture(self.scale > 1, follows, |frame| match frame {
+            Some(shown) => {
+                let mut field = shown.picture;
+                if field.field.is_some() {
+                    field.height /= 2;
+                }
+                presented_shape = Some(shape(&field));
+                screen.dmabuf(DmabufPicture {
+                    fd: shown.fd,
+                    size: (shown.picture.width, shown.picture.height),
+                    offset: shown.offset,
+                    stride: shown.stride,
+                    drm_format: DRM_FORMAT_ABGR8888,
+                    modifier: DRM_FORMAT_MOD_LINEAR,
+                })
+            }
+            None => {
+                presented_shape = Some(4.0 / 3.0);
+                screen.pixels(4, 3).copy_from_slice(&[0, 0, 0, 255].repeat(12));
+                Ok(())
+            }
+        });
+        match res {
+            Ok(()) => {
+                if let Some(s) = presented_shape {
+                    self.shape = s;
+                }
+                Ok(true)
+            }
+            Err(why) => {
+                log::warn!(target: "video", "DMA-BUF zero-copy unavailable ({why}), falling back to memory");
+                self.sharing = Sharing::Off;
+                Ok(false)
+            }
+        }
+    }
+
     /// Shares the picture that the last call started, and starts this frame's. `follows`: the last call was for the frame before.
     /// It says whether it could; when it cannot, sharing stops, and the picture goes through memory.
     #[cfg(unix)]
@@ -786,6 +829,14 @@ impl App for Game {
         let follows = !std::mem::take(&mut self.forgot)
             && !self.bob_deinterlace()
             && of_frame.wrapping_add(1) == self.frame;
+        #[cfg(unix)]
+        if !self.needs_cpu_post()
+            && self.sharing != Sharing::Off
+            && screen.accepts_dmabuf()
+            && self.present_dmabuf(screen, follows)?
+        {
+            return Ok(());
+        }
         #[cfg(unix)]
         if !self.needs_cpu_post() && self.shares(screen) && self.present_shared(screen, follows)? {
             return Ok(());

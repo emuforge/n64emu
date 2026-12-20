@@ -276,6 +276,11 @@ impl Device {
         if external_fd {
             names.extend(external.iter().map(|name| name.as_ptr()));
         }
+        let dmabuf_ext = ash::ext::external_memory_dma_buf::NAME;
+        let external_dmabuf = external_fd && has(dmabuf_ext);
+        if external_dmabuf {
+            names.push(dmabuf_ext.as_ptr());
+        }
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -312,6 +317,7 @@ impl Device {
             family,
             small_types,
             external_fd,
+            external_dmabuf,
             lock: Arc::default(),
         };
         Gpu::new(Some(self.instance.clone()), &self.instance.instance, device, parts)
@@ -326,6 +332,8 @@ struct Parts {
     small_types: bool,
     #[cfg_attr(not(unix), allow(dead_code))]
     external_fd: bool,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    external_dmabuf: bool,
     lock: Arc<Mutex<()>>,
 }
 
@@ -392,6 +400,7 @@ struct Inner {
 struct External {
     memory: ash::khr::external_memory_fd::Device,
     semaphores: ash::khr::external_semaphore_fd::Device,
+    dmabuf: bool,
 }
 
 /// The GPU's time in each pass, by name (nanoseconds and how often), and of whole submissions.
@@ -467,6 +476,7 @@ impl Gpu {
             family: f.family,
             small_types: f.small_types,
             external_fd: f.external_fd,
+            external_dmabuf: false,
             lock: f.queue_lock,
         };
         Gpu::new(None, &f.instance, f.device, parts)
@@ -700,9 +710,30 @@ impl External {
         {
             return Err("the device cannot export a semaphore as an opaque file descriptor".into());
         }
+        let dmabuf = if parts.external_dmabuf {
+            let dma = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+            let dma_info = vk::PhysicalDeviceExternalBufferInfo::default()
+                .usage(SHARED_USAGE)
+                .handle_type(dma);
+            let mut dma_props = vk::ExternalBufferProperties::default();
+            // SAFETY: asks about this instance's physical device using Vulkan 1.1 structures.
+            unsafe {
+                instance.get_physical_device_external_buffer_properties(
+                    parts.physical,
+                    &dma_info,
+                    &mut dma_props,
+                );
+            }
+            let dm = dma_props.external_memory_properties;
+            dm.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+                && dm.compatible_handle_types.contains(dma)
+        } else {
+            false
+        };
         Ok(External {
             memory: ash::khr::external_memory_fd::Device::new(instance, device),
             semaphores: ash::khr::external_semaphore_fd::Device::new(instance, device),
+            dmabuf,
         })
     }
 }
@@ -730,16 +761,41 @@ impl Gpu {
         self.0.external.as_ref().map(|_| ()).map_err(|why| misuse(why))
     }
 
+    /// Whether this device can export linear buffers as Linux DMA-BUFs (`DMA_BUF_EXT`), or why not.
+    pub(crate) fn can_export_dmabuf(&self) -> Result<(), Error> {
+        let external = self.external()?;
+        if external.dmabuf {
+            Ok(())
+        } else {
+            Err(misuse(
+                "the device cannot export a buffer as a DMA-BUF (VK_EXT_external_memory_dma_buf)",
+            ))
+        }
+    }
+
     fn external(&self) -> Result<&External, Error> {
         self.0.external.as_ref().map_err(|why| misuse(why))
     }
 
     /// Makes a buffer in the GPU's own memory, a dedicated allocation, whose memory is exported as an opaque file descriptor.
     pub(crate) fn exported_buffer(&self, size: usize) -> Result<Exported, Error> {
+        self.exported_buffer_with(size, vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
+    }
+
+    /// Makes a buffer in the GPU's own memory, a dedicated allocation, whose memory is exported as a Linux DMA-BUF.
+    pub(crate) fn exported_dmabuf_buffer(&self, size: usize) -> Result<Exported, Error> {
+        self.can_export_dmabuf()?;
+        self.exported_buffer_with(size, vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+    }
+
+    fn exported_buffer_with(
+        &self,
+        size: usize,
+        handle_type: vk::ExternalMemoryHandleTypeFlags,
+    ) -> Result<Exported, Error> {
         let external = self.external()?;
         let d = &self.0.device;
-        let opaque = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
-        let mut outside = vk::ExternalMemoryBufferCreateInfo::default().handle_types(opaque);
+        let mut outside = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
         let info = vk::BufferCreateInfo::default()
             .size(size.max(4) as u64)
             .usage(SHARED_USAGE)
@@ -765,7 +821,7 @@ impl Gpu {
             })
             .ok_or_else(|| misuse("the device has no memory of its own for a shared buffer"))?;
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(opaque);
+        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(needs.size)
             .memory_type_index(kind as u32)
@@ -778,7 +834,7 @@ impl Gpu {
                 d.allocate_memory(&info, None).map_err(|e| error("allocating memory", e))?;
             d.bind_buffer_memory(buffer, made.memory, 0).map_err(|e| error("binding memory", e))?;
         }
-        let get = vk::MemoryGetFdInfoKHR::default().memory(made.memory).handle_type(opaque);
+        let get = vk::MemoryGetFdInfoKHR::default().memory(made.memory).handle_type(handle_type);
         // SAFETY: the memory was allocated to be exported with this handle type. Each call gives a new descriptor, which belongs to the caller.
         let fd = unsafe { external.memory.get_memory_fd(&get) }
             .map_err(|e| error("exporting memory", e))?;

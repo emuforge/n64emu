@@ -461,6 +461,38 @@ impl parts::Rdp for RealRdp {
         Ok(crate::SharedFrame { buffers, picture })
     }
 
+    #[cfg(unix)]
+    fn dmabuf_picture(
+        &mut self,
+        registers: &[u32; 14],
+        field: u64,
+        scaled: bool,
+        follows: bool,
+        f: &mut dyn FnMut(Option<crate::DmabufPicture>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.failed()?;
+        let res = self.rdp.dmabuf_picture(
+            &ViRegisters(*registers),
+            field,
+            &mut self.rdram,
+            scaled,
+            follows,
+            |frame| {
+                let mapped =
+                    frame.filter(|fr| fr.picture.width > 0 && fr.picture.height > 0).map(|fr| {
+                        crate::DmabufPicture {
+                            fd: fr.fd,
+                            picture: picture(fr.picture),
+                            stride: fr.stride,
+                            offset: fr.offset,
+                        }
+                    });
+                f(mapped)
+            },
+        );
+        self.note(res)?
+    }
+
     fn picture_scaled(
         &mut self,
         registers: &[u32; 14],

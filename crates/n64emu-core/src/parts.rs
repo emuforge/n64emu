@@ -360,6 +360,18 @@ pub(crate) trait Rdp: Kept {
     ) -> Result<crate::SharedFrame, String> {
         Err("there is no GPU to share pictures from".into())
     }
+    /// Renders this frame's picture into a linear DMA-BUF and passes its borrowed descriptor to `f`.
+    #[cfg(unix)]
+    fn dmabuf_picture(
+        &mut self,
+        _registers: &[u32; 14],
+        _field: u64,
+        _scaled: bool,
+        _follows: bool,
+        _f: &mut dyn FnMut(Option<crate::DmabufPicture>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        Err("there is no GPU to export DMA-BUF pictures from".into())
+    }
     /// **For developers:** measures the GPU's time in each pass, or stops.
     fn time_passes(&mut self, _on: bool) {}
     /// What was measured: name, milliseconds, how often.

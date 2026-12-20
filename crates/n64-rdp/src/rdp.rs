@@ -88,6 +88,9 @@ pub struct Rdp {
     /// Pictures that a front end reads from the GPU's memory, while that is on. No part of the state.
     #[cfg(unix)]
     sharing: Option<crate::share::Sharing>,
+    /// Linear DMA-BUF export buffer for zero-copy streaming hosts. No part of the state.
+    #[cfg(unix)]
+    dmabuf: Option<crate::share::DmabufState>,
     /// The number of the next shared buffer, so that none is used twice.
     #[cfg(unix)]
     next_shared: u32,
@@ -169,6 +172,8 @@ impl Rdp {
             overlaps: Overlaps::default(),
             #[cfg(unix)]
             sharing: None,
+            #[cfg(unix)]
+            dmabuf: None,
             #[cfg(unix)]
             next_shared: 0,
             failed: None,
@@ -564,6 +569,80 @@ impl Rdp {
         self.renderer.profile.exit(Work::Picture);
         result?;
         Ok(sharing.hand_out(Some((plan, buffers, picture))))
+    }
+
+    /// Renders this frame's picture directly into a cached linear DMA-BUF buffer, waits for the
+    /// GPU to finish writing it, and passes the borrowed file descriptor to `f` without `dup()`.
+    /// Passes `None` when the VI is blank.
+    ///
+    /// # Errors
+    /// The device cannot export DMA-BUFs, or Vulkan failed.
+    #[cfg(unix)]
+    pub fn dmabuf_picture<R>(
+        &mut self,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+        scaled: bool,
+        follows: bool,
+        f: impl FnOnce(Option<crate::DmabufFrame>) -> Result<R, String>,
+    ) -> Result<Result<R, String>, Error> {
+        self.check(memory)?;
+        let mut dmabuf = match self.dmabuf.take() {
+            Some(state) => state,
+            None => crate::share::DmabufState::new(self.renderer.gpu())?,
+        };
+        let rendered = self.dmabuf_one(&mut dmabuf, registers, field, memory, scaled, follows);
+        let frame = match rendered {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.dmabuf = Some(dmabuf);
+                return self.keep(Err(err));
+            }
+        };
+        let res = f(frame);
+        self.dmabuf = Some(dmabuf);
+        Ok(res)
+    }
+
+    #[cfg(unix)]
+    fn dmabuf_one(
+        &mut self,
+        dmabuf: &mut crate::share::DmabufState,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<Option<crate::DmabufFrame>, Error> {
+        if self.renderer.copy_all {
+            self.finish(memory)?;
+        } else {
+            self.send(memory)?;
+        }
+        let Some(picture) = Vi::shape(&self.renderer, registers, scaled) else {
+            dmabuf.clear_last();
+            return Ok(None);
+        };
+        let log2 = if scaled { self.renderer.upscaled.as_ref().map_or(0, |up| up.log2) } else { 0 };
+        let crate::share::Prepared { buffer: buf, last, weave, row_pixels, woven } =
+            dmabuf.prepare(picture, log2, follows)?;
+        let written = &self.written_bytes;
+        self.renderer.profile.enter();
+        let target =
+            Out::Dmabuf(crate::vi::DmabufOut { buffer: &buf, last: &last, weave, row_pixels });
+        let result =
+            self.vi.start(&mut self.renderer, (registers, field), memory, scaled, target, written);
+        self.renderer.profile.exit(Work::Picture);
+        result?;
+        self.renderer.wait_for(&buf, crate::Why::Picture)?;
+        let Some(fd) = dmabuf.fd() else { return Ok(None) };
+        Ok(Some(crate::DmabufFrame {
+            fd,
+            picture: woven,
+            stride: (row_pixels as u32) * 4,
+            offset: 0,
+        }))
     }
 
     /// Sets the scale of the upscaled picture, an extra beside the exact one: 1 (none, at power-on), 2 or 4. **Nothing exact changes:** RDRAM,

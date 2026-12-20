@@ -279,6 +279,21 @@ pub(crate) enum Out<'a> {
     Host(Slot),
     /// Into a buffer that is shared with a front end.
     Shared(Shared<'a>),
+    /// Into a linear DMA-BUF buffer with an aligned row stride in pixels.
+    #[cfg(unix)]
+    Dmabuf(DmabufOut<'a>),
+}
+
+/// A linear DMA-BUF buffer for a picture, written directly by `vi_scale`.
+#[cfg(unix)]
+pub(crate) struct DmabufOut<'a> {
+    pub(crate) buffer: &'a Arc<Buffer>,
+    /// The last field, for weaving.
+    pub(crate) last: &'a Arc<Buffer>,
+    /// 0: not interlaced. 1: woven with the last field. 2: woven with itself.
+    pub(crate) weave: u32,
+    /// Row stride in pixels (aligned to 64 pixels = 256 bytes for VA-API / NVENC).
+    pub(crate) row_pixels: i32,
 }
 
 /// A shared buffer for a picture, and how the picture is put there.
@@ -389,6 +404,8 @@ impl Vi {
         let slot = match &out {
             Out::Host(slot) => Some(*slot as usize),
             Out::Shared(_) => None,
+            #[cfg(unix)]
+            Out::Dmabuf(_) => None,
         };
         if let Some(slot) = slot {
             self.started[slot] = None;
@@ -435,6 +452,8 @@ impl Vi {
             }
             Out::Host(_) => self.image(renderer, 3, last)?,
             Out::Shared(shared) => shared.buffer.clone(),
+            #[cfg(unix)]
+            Out::Dmabuf(dmabuf) => dmabuf.buffer.clone(),
         };
 
         let fill_lines = |dst: &mut [u8]| {
@@ -566,19 +585,27 @@ impl Vi {
             shown[3],
         ]));
         // Where the rows go. Woven, this field's rows are every other row of the whole picture, and the other field's are between them.
-        let width = shown[2];
+        let row_pixels = match &out {
+            #[cfg(unix)]
+            Out::Dmabuf(dmabuf) => dmabuf.row_pixels,
+            _ => shown[2],
+        };
         let weave = match (&out, frame.field) {
             (Out::Shared(shared), Some(_)) => shared.weave,
+            #[cfg(unix)]
+            (Out::Dmabuf(dmabuf), Some(_)) => dmabuf.weave,
             _ => 0,
         };
         let (first, other, stride) = match (weave, frame.field) {
-            (0, _) | (_, None) => (0, 0, width),
-            (_, Some(Parity::Even)) => (0, width, width * 2),
-            (_, Some(Parity::Odd)) => (width, 0, width * 2),
+            (0, _) | (_, None) => (0, 0, row_pixels),
+            (_, Some(Parity::Even)) => (0, row_pixels, row_pixels * 2),
+            (_, Some(Parity::Odd)) => (row_pixels, 0, row_pixels * 2),
         };
         push.extend(numbers(&[first, stride, other, weave as i32]));
         let kept = match &out {
             Out::Shared(shared) => shared.last.clone(),
+            #[cfg(unix)]
+            Out::Dmabuf(dmabuf) => dmabuf.last.clone(),
             Out::Host(_) => result.clone(),
         };
         let sets = [all(source), Part(&lines, 0..ROWS * 32), all(&gamma), all(&result), all(&kept)];

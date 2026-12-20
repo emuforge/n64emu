@@ -342,6 +342,21 @@ impl Console {
         self.machine.shared_picture(scaled, follows)
     }
 
+    /// Renders this frame's picture directly into a cached linear DMA-BUF and passes its borrowed
+    /// file descriptor to `f` without `dup()`.
+    ///
+    /// # Errors
+    /// There is no GPU, DMA-BUF export is unavailable, or `f` returned an error.
+    #[cfg(unix)]
+    pub fn dmabuf_picture(
+        &mut self,
+        scaled: bool,
+        follows: bool,
+        f: impl FnMut(Option<crate::DmabufPicture>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.machine.dmabuf_picture(scaled, follows, f)
+    }
+
     /// **One frame later, without waiting:** puts the picture into `rgba` that the GPU made when this was last called, and starts the
     /// picture of the frame that ended last, as [`Console::picture`] would make it now. The GPU had a whole frame for it, so the console
     /// hardly ever waits. It is the same picture as [`Console::picture`] gave then, and changes nothing else. The first call, and a call

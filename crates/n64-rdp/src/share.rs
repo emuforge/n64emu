@@ -4,7 +4,7 @@
 //! OpenGL with `GL_EXT_memory_object_fd`, or in another Vulkan device). Two semaphores of each buffer, exported the same way, say when a picture
 //! in it is done and when the front end no longer reads it. **What the front end has to do is in [`Shared`].**
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 use crate::vulkan::{Buffer, Exported, Semaphore};
@@ -41,6 +41,108 @@ pub struct SharedPicture {
     pub stride: u32,
     /// Where the first row starts, a multiple of 256.
     pub offset: u64,
+}
+
+/// A picture rendered directly into a linear DMA-BUF buffer for headless streaming encoders
+/// (VA-API / NVENC). Valid for the duration of the callback passed to [`crate::Rdp::dmabuf_picture`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmabufFrame {
+    /// Borrowed Linux DRM PRIME DMA-BUF file descriptor (`DRM_FORMAT_ABGR8888`, linear).
+    pub fd: RawFd,
+    /// Woven picture metadata (for interlaced frames, `height` has both fields' rows).
+    pub picture: Picture,
+    /// Bytes from one row to the next (aligned to 256 bytes for VA-API / NVENC).
+    pub stride: u32,
+    /// Byte offset of row 0 in the DMA-BUF.
+    pub offset: u64,
+}
+
+/// What [`DmabufState::prepare`] plans for a frame.
+pub(crate) struct Prepared {
+    /// The exported buffer the frame is drawn into.
+    pub(crate) buffer: Arc<Buffer>,
+    /// The field before this one, which an interlaced frame weaves with.
+    pub(crate) last: Arc<Buffer>,
+    /// 0 for a progressive frame, 1 to weave with the field before, 2 for a field with none.
+    pub(crate) weave: u32,
+    /// Pixels in a row of the exported buffer.
+    pub(crate) row_pixels: i32,
+    /// The picture as drawn, both fields high for an interlaced one.
+    pub(crate) woven: Picture,
+}
+
+/// Persistent linear DMA-BUF buffer state for zero-copy streaming hosts.
+pub(crate) struct DmabufState {
+    gpu: Gpu,
+    exported: Option<Exported>,
+    log2: Option<u32>,
+    last_field: Option<Picture>,
+    last: Option<Arc<Buffer>>,
+}
+
+impl DmabufState {
+    pub(crate) fn new(gpu: &Gpu) -> Result<Self, Error> {
+        gpu.can_export_dmabuf()?;
+        Ok(Self { gpu: gpu.clone(), exported: None, log2: None, last_field: None, last: None })
+    }
+
+    fn largest(log2: u32) -> usize {
+        let row_pixels = ((640usize << log2) + 63) & !63;
+        row_pixels * (576usize << log2) * 4
+    }
+
+    /// Ensures the cached DMA-BUF buffer fits `log2` and plans progressive or interlaced weaving.
+    pub(crate) fn prepare(
+        &mut self,
+        picture: Picture,
+        log2: u32,
+        follows: bool,
+    ) -> Result<Prepared, Error> {
+        let row_pixels = (picture.width as usize).next_multiple_of(64);
+        let woven_height =
+            if picture.field.is_some() { picture.height * 2 } else { picture.height };
+        let needed = (row_pixels * woven_height as usize * 4).max(Self::largest(log2));
+        let realloc = self.log2 != Some(log2)
+            || self.exported.as_ref().is_none_or(|e| e.buffer.size() < needed);
+        if realloc {
+            self.exported = Some(self.gpu.exported_dmabuf_buffer(needed)?);
+            self.log2 = Some(log2);
+        }
+        let buf = self.exported.as_ref().expect("just allocated").buffer.clone();
+
+        let (weave, woven) = match picture.field {
+            None => {
+                self.last_field = None;
+                (0, picture)
+            }
+            Some(field) => {
+                let other = match field {
+                    Parity::Even => Parity::Odd,
+                    Parity::Odd => Parity::Even,
+                };
+                let size = picture.width as usize * picture.height as usize * 4;
+                let room = self.last.as_ref().is_some_and(|last| last.size() >= size);
+                let fits = follows
+                    && room
+                    && self.last_field == Some(Picture { field: Some(other), ..picture });
+                if !room {
+                    self.last = Some(self.gpu.buffer(size.next_power_of_two(), false)?);
+                }
+                self.last_field = Some(picture);
+                (if fits { 1 } else { 2 }, Picture { height: picture.height * 2, ..picture })
+            }
+        };
+        let last = self.last.clone().unwrap_or_else(|| buf.clone());
+        Ok(Prepared { buffer: buf, last, weave, row_pixels: row_pixels as i32, woven })
+    }
+
+    pub(crate) fn clear_last(&mut self) {
+        self.last_field = None;
+    }
+
+    pub(crate) fn fd(&self) -> Option<RawFd> {
+        self.exported.as_ref().map(|e| e.memory.as_raw_fd())
+    }
 }
 
 /// What [`crate::Rdp::shared_picture`] gives.
