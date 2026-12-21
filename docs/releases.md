@@ -3,6 +3,14 @@
 Versioned release notes for n64emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/n64emu/compatibility/).
 
+## 0.1.2
+
+The same emulation as 0.1.1. A game streamed from an emuforge server is encoded where the GPU drew it.
+
+- **Streaming from a server:** where emuserver streams the game, each frame goes to the GPU's video encoder
+  where it was drawn, at any render scale, as a Linux dmabuf, and is not read back. The app's own window is as before.
+- **For front ends:** core interface 0.4 (`Screen::accepts_dmabuf` and `show_dmabuf`).
+
 ## 0.1.1
 
 The same emulation as 0.1.0, with the newer shared app and core interface from `forge`.
