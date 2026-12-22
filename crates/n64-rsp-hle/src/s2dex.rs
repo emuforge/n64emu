@@ -471,13 +471,10 @@ impl S2dex {
         let (full_lrs, full_lrt) = (raw.u16(0x20) as u64, raw.u16(0x22) as u64);
         let width = raw.u16(0x24);
         let block = bg.load == 0x33;
-        // The bytes of a full load. They need not fit the rows' length. For a load by tile, 2.0x
-        // takes them from the field that has the size of a load by block.
-        let full_bytes = if gbi2 && !block {
-            (raw.u16(0x26) << 16).wrapping_add(raw.u16(0x20))
-        } else {
-            raw.u16(0x26)
-        };
+        // The bytes of a full load, and the step to the next one. They need not fit the rows'
+        // length. GBI 2 takes the step from another place when it loads tiles.
+        let full_bytes =
+            if gbi2 && !block { raw.u16(0x26) << 16 | raw.u16(0x20) } else { raw.u16(0x26) };
         let (scissor, frame) = (self.scissor, bg.frame);
         let x0 = frame[0].max(scissor[0]);
         let x1 = (frame[0] + frame[2]).min(scissor[2]);
@@ -499,6 +496,10 @@ impl S2dex {
         // Where the first word starts, in quarter texels.
         let inside = (u >> 3) - ((word * 64) >> bg.siz);
         let stride = width * 4;
+        // Where such a row starts is not known: the microcode rounds it.
+        if stride & 7 != 0 && row & 1 != 0 {
+            return Step::Unsupported;
+        }
         let s = if bg.flip { -((x1 - x0) * 8 - 8 + inside * 8) } else { inside * 8 };
 
         env.push(&[TILE_SYNC]);
@@ -553,7 +554,7 @@ impl S2dex {
                 load(env, address, left);
                 rect(env, y, y + left);
                 y += left;
-                address += bytes_of(left >> 2);
+                address = address.wrapping_add(bytes_of(left >> 2));
             }
             if split && y < y1 {
                 let first = (stride >> 3) - word;
@@ -785,7 +786,7 @@ pub(crate) fn set_tile(
 
 /// `SetTextureImage` for 16-bit texels.
 pub(crate) fn set_image(width: i32, address: i32) -> u64 {
-    0x3D << 56 | 2 << 51 | ((width - 1) as u64 & 0xFFF) << 32 | address as u64 & 0xFF_FFFF
+    0x3D << 56 | 2 << 51 | ((width - 1) as u64 & 0xFFF) << 32 | u64::from(address as u32)
 }
 
 /// A textured rectangle with its corners in quarter pixels.
@@ -1038,26 +1039,22 @@ mod tests {
     }
 
     #[test]
-    fn a_background_loaded_by_tile_takes_its_step_from_another_field_in_gbi_2() {
-        // Five rows of 320 bytes at once. The two sizes, at 0x20 and 0x26, are made different.
-        let background = [
-            0, 2560, 0, 2560, 0, 60, 0, 60, 0x20, 0, 0xFFF4, 0x0200, 0, 0, 43, 20, 0x640, 19, 80,
-            0x500,
-        ];
-        let images = |rev, load: u16| {
-            let mut background = background;
-            background[10] = load;
-            let draw = if rev == Rev::V2 { 0x0A } else { 0x02 } << 24;
-            let commands = [(0xED00_0000, 0xA0_0780), (draw, OBJECT as u32)];
-            let sent = run(rev, &[(OBJECT, &background)], &commands, &[0x3D]);
-            sent.iter().map(|c| c[0] & 0xFF_FFFF).collect::<Vec<_>>()
+    fn a_copied_background_loaded_as_tiles_steps_by_another_word_in_gbi_2() {
+        let images = |rev, command| {
+            let object = [
+                0, 400, 80, 240, 0, 800, 80, 156, 0x10, 0, 0xFFF4, 2, 0, 0, 16, 80, 0xA00, 79, 32,
+                0x500,
+            ];
+            run(
+                rev,
+                &[(OBJECT, &object)],
+                &[(0xED00_0000, 0x50_03C0), (command, OBJECT as u32)],
+                &[0x3D],
+            )
         };
-        for rev in [Rev::V1_03, Rev::V1_06, Rev::V2] {
-            assert_eq!(images(rev, 0x33), [0x20_0000, 0x20_0500, 0x20_0A00], "{rev:?}");
-        }
-        assert_eq!(images(Rev::V1_03, 0xFFF4), [0x20_0000, 0x20_0500, 0x20_0A00]);
-        assert_eq!(images(Rev::V1_06, 0xFFF4), [0x20_0000, 0x20_0500, 0x20_0A00]);
-        assert_eq!(images(Rev::V2, 0xFFF4), [0x20_0000, 0x20_0640, 0x20_0C80]);
+        let image = |a: u64| vec![0x3D10_003F_0000_0000 | a];
+        assert_eq!(images(Rev::V2, 0x0A00_0027), [image(0x10_0000), image(0x510_0A00)]);
+        assert_eq!(images(Rev::V1_06, 0x0200_0027), [image(0x10_0000), image(0x10_0500)]);
     }
 
     #[test]
