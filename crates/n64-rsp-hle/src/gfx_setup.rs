@@ -40,23 +40,51 @@ fn rsq_pos(x: u32) -> u32 {
     ((0x1_0000 | u32::from(RSQ_ROM[idx])) << 14) >> ((31 - shift) >> 1)
 }
 
-/// Direction `dir` in model space, through the rotation of `mv`: 128 is a length of 1.
-pub(crate) fn dir_to_model(mv: &Mtx, dir: [i8; 3]) -> [i32; 3] {
+/// Vector `v` in model space, through the rotation of `mv`, and what makes its length `2^31`.
+/// `cut` bits of the fractions are left out, and `low` bits of the squares. A length of nothing
+/// counts as 1.
+#[inline]
+fn rotate(mv: &Mtx, v: [i32; 3], cut: u32, low: u32) -> ([i64; 3], i64) {
     let v: [i64; 3] = std::array::from_fn(|r| {
-        (0..3).map(|c| i64::from(mv.0[r][c]) * i64::from(dir[c])).sum::<i64>() >> 8
+        (0..3).map(|c| i64::from(mv.0[r][c]) * i64::from(v[c])).sum::<i64>() >> cut
     });
-    let len2 = (v.iter().map(|x| x * x).sum::<i64>() >> 16).clamp(0, i64::from(i32::MAX)) as u32;
-    if len2 == 0 {
-        return [0; 3];
-    }
-    let r = i64::from(rsq_pos(len2));
-    v.map(|x| ((x * r) >> 32).clamp(-128, 127) as i32)
+    let len2 = v.iter().map(|x| (x * x) >> low).sum::<i64>().min(i64::from(i32::MAX)) as u32;
+    (v, if len2 == 0 { i64::from(i32::MAX) } else { i64::from(rsq_pos(len2)) })
+}
+
+/// Direction `dir` in model space, through the rotation of `mv`: 128 is a length of 1.
+pub(crate) fn dir_to_model(mv: &Mtx, dir: [i8; 3], arith: Arith) -> [i32; 3] {
+    let dir = dir.map(i32::from);
+    let v = match arith {
+        Arith::Gbi1 => {
+            let (v, scale) = rotate(mv, dir, 9, 14);
+            v.map(|x| (x * (scale & !0x3FF)) >> 31)
+        }
+        Arith::Gbi2(_) => {
+            let (v, scale) = rotate(mv, dir, 8, 16);
+            v.map(|x| (x * scale) >> 32)
+        }
+    };
+    v.map(|x| x.clamp(-128, 127) as i32)
+}
+
+/// Vector `v` in model space as F3DFLX has it: `0x8000` is a length of 1 (`v` 256), and a longer
+/// vector is cut to that length.
+pub(crate) fn vector_to_model(mv: &Mtx, v: [i16; 3]) -> [i32; 3] {
+    let (v, scale) = rotate(mv, v.map(i32::from), 16, 16);
+    v.map(|x| ((x * scale) >> 24).clamp(-0x8000, 0x7FFF) as i32)
+}
+
+/// Cosine between a normal and a vector of `vector_to_model`, in 1.15.
+#[inline(always)]
+pub(crate) fn fine_cosine(n: [i32; 3], v: [i32; 3]) -> i32 {
+    (n[0] * v[0] + n[1] * v[1] + n[2] * v[2] + 0x40) >> 7
 }
 
 /// Cosine between a normal and a direction of `dir_to_model`, in 1.15.
 #[inline(always)]
 pub(crate) fn cosine(n: [i32; 3], dir: [i32; 3]) -> i32 {
-    (2 * (n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2])).clamp(-0x8000, 0x7FFF)
+    2 * (n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2])
 }
 
 /// Texture coordinate for a cosine in 1.15 when texture generation is linear.
@@ -68,7 +96,9 @@ pub(crate) fn texgen_linear(cos: i32, arith: Arith) -> i32 {
     let (a, b) = if arith == Arith::Gbi1 { (22300, 11909) } else { (17619, 15149) };
     let x = i64::from(cos);
     let cube = (((x * x) >> 15) * b + 0x4000) >> 15;
-    ((0x4000_0000 + x * a + x * cube) >> 16).min(0x7FFF) as i32
+    // Up to 2.04 the linear part is that of a cosine of 1, whatever the cosine is.
+    let line = if arith == Arith::Gbi2(Gbi2Rev::V203) { 0x8000 * a } else { x * a };
+    ((0x4000_0000 + line + x * cube) >> 16).min(0x7FFF) as i32
 }
 
 /// Reciprocal of a positive number as the RSP gives it: about `2^31 / x`.
@@ -108,7 +138,8 @@ fn reciprocal(x: i32, arith: Arith) -> i32 {
 
 /// How far a clip plane lies from `a` to `b` in 0.16, from the distances of both to the plane.
 ///
-/// This is a guess at the rounding: the microcodes are up to two units higher or lower.
+/// This is a guess at the rounding: the microcodes are up to two units higher or lower, and GBI 1
+/// up to 60 higher where `b` is more than about 170 clip units away.
 #[inline(always)]
 pub(crate) fn crossing(a: i64, b: i64, arith: Arith) -> i64 {
     let up = if arith == Arith::Gbi1 { 2 } else { 0 };
@@ -188,7 +219,7 @@ impl Arith {
     /// Largest whole part of a slope; the fraction stays as it is.
     #[inline(always)]
     fn slope_limit(self) -> i64 {
-        if self == Self::Gbi2(Gbi2Rev::V208) { 257 } else { 461 }
+        if matches!(self, Self::Gbi2(Gbi2Rev::V207 | Gbi2Rev::V208)) { 257 } else { 461 }
     }
 }
 
@@ -280,32 +311,64 @@ pub(crate) struct TriStyle {
     pub(crate) cull_back: bool,
     /// F3DLX and F3DLP: heights are whole scanlines.
     pub(crate) whole_lines: bool,
+    /// `.Rej`: slopes have no limit, and equal heights are ordered in their own way.
+    pub(crate) reject: bool,
+    /// F3DLP: attributes are less exact and have no change per line, and textures no perspective.
+    pub(crate) low_precision: bool,
+}
+
+impl TriStyle {
+    /// F3DLX.Rej 2.08 and F3DLP.Rej 1.23 divide by the number of lines, 2.05 by its quarters.
+    #[inline(always)]
+    fn by_lines(&self) -> bool {
+        self.reject
+            && self.whole_lines
+            && matches!(self.arith, Arith::Gbi1 | Arith::Gbi2(Gbi2Rev::V208))
+    }
 }
 
 /// Slope of an edge in 16.16. A flat edge counts as one quarter of a pixel high.
 #[inline(always)]
-fn slope(dx: i32, dy: i32, arith: Arith) -> i32 {
+fn slope(dx: i32, dy: i32, style: &TriStyle) -> i32 {
+    let arith = style.arith;
     let r = i64::from(rcp(dy));
     let dx = i64::from(dx);
     let v = match arith {
+        _ if style.by_lines() => (dx * line_reciprocal(dy)) >> 2,
         Arith::Gbi2(Gbi2Rev::V203 | Gbi2Rev::V205) => (dx * (r >> 13)) >> 2,
         _ => (dx * (r >> 11)) >> 4,
     };
+    if style.reject && arith != Arith::Gbi1 {
+        return sat32(v);
+    }
     let limit = arith.slope_limit();
     ((((v >> 16).clamp(-limit, limit - 1)) << 16) | (v & 0xFFFF)) as i32
 }
 
+/// One over a height of whole lines in 0.16, from the height in quarters of a line.
+#[inline(always)]
+fn line_reciprocal(dy: i32) -> i64 {
+    i64::from(rcp(dy >> 2)) >> if dy == 0 { 13 } else { 15 }
+}
+
+/// Stops the upper half of a 16.16 number at its limit and leaves the lower half as it is.
+#[inline(always)]
+fn sat_upper(v: i64) -> i64 {
+    ((v >> 16).clamp(-0x8000, 0x7FFF) << 16) | (v & 0xFFFF)
+}
+
 /// Reciprocal of twice the area, refined once: `2^32 / area` or `2^34 / area`.
 #[inline(always)]
-fn inv_area(area: i32, arith: Arith) -> i64 {
+fn inv_area(area: i32, arith: Arith, rough: bool) -> i64 {
     let a = -i64::from(area);
     let r = i64::from(rcp(-area));
     let v = match arith {
+        // F3DLP leaves out the refinement.
+        _ if rough => 2 * r,
         Arith::Gbi1 => (2 * r * ((2 << 16) - ((a * 2 * r) >> 16))) >> 16,
         Arith::Gbi2(_) => (r * ((2 << 15) - ((a * r) >> 16))) >> 12,
     };
-    // Only the upper half stops at its limit, for the smallest areas.
-    -(((v >> 16).clamp(-0x8000, 0x7FFF) << 16) | (v & 0xFFFF))
+    -sat_upper(v) // at its limit for the smallest areas
 }
 
 /// The edges of a triangle sorted by height, as the planes of its attributes need them.
@@ -318,18 +381,20 @@ struct Plane {
     slope_h: i64,
     /// Quarters of a pixel from the scanline to the first corner.
     frac: i64,
+    /// F3DLP: one over the height in lines, which the change along the edge is taken from.
+    line: Option<i64>,
     arith: Arith,
 }
 
 impl Plane {
     /// Value at the start of the major edge, and the change per pixel, along the edge and per line.
     #[inline(always)]
-    fn solve(&self, a: [i32; 3], round: i64) -> [i32; 4] {
+    fn solve(&self, a: [i32; 3], round: i32) -> [i32; 4] {
         self.solve_scaled(a, round, 0)
     }
 
     #[inline(always)]
-    fn solve_scaled(&self, a: [i32; 3], round: i64, cut: u32) -> [i32; 4] {
+    fn solve_scaled(&self, a: [i32; 3], round: i32, cut: u32) -> [i32; 4] {
         let d1 = (i64::from(a[1]) - i64::from(a[0])) >> cut;
         let d2 = (i64::from(a[2]) - i64::from(a[0])) >> cut;
         let grad = |cross: i64| -> i64 {
@@ -339,16 +404,19 @@ impl Plane {
             };
             (i64::from(sat32(c)) * self.inv) >> 16
         };
-        let dx = i64::from(sat32(grad(d1 * self.dyh - d2 * self.dym)));
-        let dy = i64::from(sat32(grad(d2 * self.dxm - d1 * self.dxh)));
-        let de = dy + ((dx * self.slope_h) >> 16);
-        let fit = |v: i64| sat32(v << cut);
+        let dx = sat_upper(grad(d1 * self.dyh - d2 * self.dym));
+        let dy = sat_upper(grad(d2 * self.dxm - d1 * self.dxh));
+        let de = match self.line {
+            Some(r) => (d2 * r) >> 16,
+            None => dy + ((dx * self.slope_h) >> 16),
+        };
+        let fit = |v: i64| sat_upper(v << cut) as i32;
         let de = fit(de);
         let back = match self.arith {
             Arith::Gbi1 => -((self.frac * i64::from(de)) >> 2),
             Arith::Gbi2(_) => (-self.frac * i64::from(de)) >> 2,
         };
-        [sat32(i64::from(a[0]) + round + back), fit(dx), de, fit(dy)]
+        [sat32(i64::from(a[0]) + i64::from(round) + back), fit(dx), de, fit(dy)]
     }
 }
 
@@ -371,8 +439,8 @@ fn w_weights(v: &[&Vertex; 3], arith: Arith) -> [i32; 3] {
 /// microcode: F3DEX keeps the direction in which the corners run around the triangle, F3DEX2
 /// puts the later corner first at the top.
 #[inline(always)]
-fn sort_corners(mut v: [&Vertex; 3], arith: Arith, f3dex: bool) -> [&Vertex; 3] {
-    if f3dex {
+fn sort_corners(mut v: [&Vertex; 3], arith: Arith, f3dex: bool, reject: bool) -> [&Vertex; 3] {
+    if f3dex && !reject {
         let first = if v[0].y <= v[1].y && v[0].y < v[2].y {
             0
         } else if v[1].y <= v[2].y && v[1].y < v[0].y {
@@ -392,10 +460,26 @@ fn sort_corners(mut v: [&Vertex; 3], arith: Arith, f3dex: bool) -> [&Vertex; 3] 
             v.swap(0, 1);
         }
     }
-    if arith != Arith::Gbi1 && v[0].y == v[1].y {
+    if (arith != Arith::Gbi1 || reject) && v[0].y == v[1].y {
         v.swap(0, 1);
     }
+    if reject && v[1].y == v[2].y {
+        v.swap(1, 2);
+    }
     v
+}
+
+/// GBI 0 and 1 scale `s`, `t` and `w` down where `w` changes too much from pixel to pixel, which
+/// is so in slivers.
+#[inline(always)]
+fn calm(planes: [[i32; 4]; 3]) -> [[i32; 4]; 3] {
+    let [_, dx, _, dy] = planes[2].map(|v| (v >> 16).unsigned_abs());
+    let over = (dx + dy).saturating_sub(0x7FFF);
+    if over < 0x20 {
+        return planes;
+    }
+    let scale = i64::from(rcp((0x4000 + over) as i32)) << 14 >> 15;
+    planes.map(|plane| plane.map(|v| ((i64::from(v) * scale) >> 16) as i32))
 }
 
 /// Packs four attributes as the RDP takes them: integer halves, then fractions.
@@ -424,23 +508,27 @@ pub(crate) fn triangle(
     out: &mut [u64; 22],
 ) -> usize {
     let arith = style.arith;
+    let mut rounded = corners.map(|v| *v);
+    if style.whole_lines {
+        rounded.iter_mut().for_each(|v| v.y = (v.y + 2) & !3);
+    }
+    let corners = rounded.each_ref();
     let [a, b, c] = corners;
     let turn = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
     if turn == 0 || (turn < 0 && style.cull_front) || (turn > 0 && style.cull_back) {
         return 0;
     }
-    let v = sort_corners(corners, arith, f3dex);
+    let v = sort_corners(corners, arith, f3dex, style.reject);
     let [v0, v1, v2] = v;
-    let line = |y: i32| if style.whole_lines { y & !3 } else { y };
-    let (y0, y1, y2) = (line(v0.y), line(v1.y), line(v2.y));
+    let (y0, y1, y2) = (v0.y, v1.y, v2.y);
     let (dxm, dym, dxh, dyh) = (v1.x - v0.x, y1 - y0, v2.x - v0.x, y2 - y0);
     let area = dxm * dyh - dxh * dym;
     if area == 0 {
         return 0;
     }
-    let slope_h = slope(dxh, dyh, arith);
-    let slope_m = slope(dxm, dym, arith);
-    let slope_l = slope(v2.x - v1.x, y2 - y1, arith);
+    let slope_h = slope(dxh, dyh, style);
+    let slope_m = slope(dxm, dym, style);
+    let slope_l = slope(v2.x - v1.x, y2 - y1, style);
     let frac = y0 & 3;
     let start = |s: i32| -> i32 {
         let back = match arith {
@@ -470,26 +558,45 @@ pub(crate) fn triangle(
         dym: i64::from(dym),
         dxh: i64::from(dxh),
         dyh: i64::from(dyh),
-        inv: inv_area(area, arith),
+        inv: inv_area(area, arith, style.low_precision),
+        line: style.low_precision.then(|| line_reciprocal(dyh)),
         slope_h: i64::from(slope_h),
         frac: i64::from(frac),
         arith,
     };
     if style.shade {
-        let ch = if let Some(rgba) = style.flat {
-            rgba.map(|c| [(i32::from(c) << 16) + 0x8000, 0, 0, 0])
-        } else {
-            std::array::from_fn(|k| plane.solve(v.map(|v| i32::from(v.rgba[k]) << 16), 0x8000))
+        let round = if style.low_precision { 0 } else { 0x8000 };
+        // With flat shading, GBI 2 keeps the alpha smooth, and F3DFLX.Rej does not.
+        let smooth_alpha = match arith {
+            Arith::Gbi1 => false,
+            Arith::Gbi2(rev) => !(style.reject && rev == Gbi2Rev::V203),
         };
+        let ch = std::array::from_fn(|k| match style.flat {
+            Some(rgba) if k < 3 || !smooth_alpha => [(i32::from(rgba[k]) << 16) + round, 0, 0, 0],
+            _ => {
+                let [at, dx, de, dy] = plane.solve(v.map(|v| i32::from(v.rgba[k]) << 16), round);
+                [at, dx, de, if style.low_precision { 0 } else { dy }]
+            }
+        });
         pack(&mut out[len..len + 8], ch);
         len += 8;
     }
     if style.texture {
-        let w = w_weights(&v, arith);
-        let st = |k: usize| {
-            plane.solve(std::array::from_fn(|i| i32::from(v[i].st[k]).wrapping_mul(w[i])), 0)
+        let ch = if style.low_precision {
+            let st = |k: usize| {
+                let ch = plane.solve(v.map(|v| i32::from(v.st[k]) << 16), 0);
+                [ch[0], ch[1], ch[2], 0]
+            };
+            [st(0), st(1), [0x7FFF << 16, 0, 0, 0], [0; 4]]
+        } else {
+            let w = w_weights(&v, arith);
+            let st = |k: usize| {
+                plane.solve(std::array::from_fn(|i| i32::from(v[i].st[k]).wrapping_mul(w[i])), 0)
+            };
+            let planes = [st(0), st(1), plane.solve(w.map(|w| w.wrapping_mul(0x7FFF)), 0)];
+            let [s, t, w] = if arith == Arith::Gbi1 { calm(planes) } else { planes };
+            [s, t, w, [0; 4]]
         };
-        let ch = [st(0), st(1), plane.solve(w.map(|w| w.wrapping_mul(0x7FFF)), 0), [0; 4]];
         pack(&mut out[len..len + 8], ch);
         len += 8;
     }
@@ -500,4 +607,62 @@ pub(crate) fn triangle(
         len += 2;
     }
     len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style(arith: Arith, whole_lines: bool, reject: bool) -> TriStyle {
+        TriStyle {
+            arith,
+            shade: true,
+            texture: false,
+            depth: false,
+            tile_bits: 0,
+            flat: None,
+            cull_front: false,
+            cull_back: false,
+            whole_lines,
+            reject,
+            low_precision: false,
+        }
+    }
+
+    const V203: Arith = Arith::Gbi2(Gbi2Rev::V203);
+    const V207: Arith = Arith::Gbi2(Gbi2Rev::V207);
+    const V208: Arith = Arith::Gbi2(Gbi2Rev::V208);
+
+    #[test]
+    fn a_flat_edge_stops_at_the_limit_of_its_version() {
+        // 122.5 pixels to the side, as the microcodes gave it.
+        let flat = |s: TriStyle| slope(490, 0, &s) >> 16;
+        assert_eq!(flat(style(Arith::Gbi1, false, false)), 460);
+        assert_eq!(flat(style(V203, false, false)), 460);
+        assert_eq!(flat(style(V207, false, false)), 256);
+        assert_eq!(flat(style(V208, false, false)), 256);
+        assert_eq!(slope(490, 0, &style(V203, true, true)), 32_112_517);
+        assert_eq!(slope(490, 0, &style(V208, true, true)), 32_112_517);
+        assert_eq!(flat(style(V208, false, true)), 489);
+    }
+
+    #[test]
+    fn f3dlx_rej_2_08_and_f3dlp_rej_divide_by_whole_lines() {
+        for (arith, slopes) in [(Arith::Gbi1, [142_527, -499_682]), (V208, [142_527, -499_682])] {
+            let by_lines = style(arith, true, true);
+            assert_eq!([slope(87, 40, &by_lines), slope(-122, 16, &by_lines)], slopes);
+        }
+        assert_eq!(slope(87, 40, &style(Arith::Gbi1, true, false)), 142_538);
+    }
+
+    #[test]
+    fn gbi_1_scales_a_sliver_down_as_a_whole() {
+        // What F3DEX 1.21 gave beside the values before scaling.
+        let before = [137_113_512, -979_550_495, 0, i32::MIN];
+        let [_, _, after] = calm([[0; 4], [0; 4], before]);
+        assert!((after[0] - 71_716_156).abs() < 20_000, "{after:?}");
+        assert_eq!(after[1], -512_285_060);
+        let steady = [0x3FFF_0000, 0x0100_0000, 0, -0x0100_0000];
+        assert_eq!(calm([steady; 3]), [steady; 3]);
+    }
 }

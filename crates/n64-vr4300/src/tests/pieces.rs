@@ -456,6 +456,165 @@ fn an_idle_loop_that_goes_through_exceptions_and_the_mask_is_passed_exactly() {
     assert!(passed > 100_000, "{passed}");
 }
 
+/// A loop that waits while it draws random numbers, or does other calculations whose results are no steps.
+fn drawing_loop(random: &mut Random) -> Vec<u32> {
+    let offset = random.below(16) as i32 * 4;
+    let in_memory = random.below(2) == 0;
+    let mut words = Vec::new();
+    if in_memory {
+        words.push(lw(5, offset, 1));
+    }
+    for _ in 0..1 + random.below(6) {
+        let mut one = || 5 + random.below(4) as u32;
+        let (a, b, to) = (one(), one(), one());
+        let number = random.one(&[1, 5, -3, 0x41C6, 0x7FFF, 0xFF]);
+        let bits = 1 + random.below(31) as i32;
+        words.extend(match random.below(9) {
+            0..=2 => {
+                let product = special(random.below(8) as u32 + 0x18, a, b, 0, 0);
+                vec![product, special(random.one(&[0x10, 0x12]), 0, 0, to, 0), NOP, NOP]
+            }
+            3 => vec![imm(random.one(&[0x09, 0x19]), a, to, number)],
+            4 => vec![imm(random.below(5) as u32 + 0x0A, a, to, number)],
+            5 => {
+                let function = random.one(&[0, 2, 3, 0x38, 0x3A, 0x3B, 0x3C, 0x3E, 0x3F]);
+                vec![special(function, 0, b, to, bits as u32)]
+            }
+            6 => vec![special(random.one(&[4, 6, 7, 0x14, 0x16, 0x17]), a, b, to, 0)],
+            7 => vec![mfc0(to, register::COUNT), NOP],
+            _ => {
+                let all = [0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B, 0x2D, 0x2F];
+                vec![special(random.one(&all), a, b, to, 0)]
+            }
+        });
+    }
+    if in_memory {
+        words.push(random.one(&[sw(5, offset, 1), sw(6, offset, 1), sd(5, offset & !7, 1)]));
+    }
+    // Until an interrupt, or until something that it draws or that moves has a value
+    let end = random.one(&[0, 0, 0, 6, 9]);
+    words.extend([addiu(9, 9, -1), beq(end, 0, -2 - words.len() as i32), NOP]);
+    words
+}
+
+/// A loop that waits for a time in seconds, or in another unit, and what it compares with. It can begin at each of its instructions.
+fn floating_loop(random: &mut Random, count: u64, constants: &mut [f64; 3]) -> Vec<u32> {
+    let wide = random.below(2) == 0;
+    let format = if wide { 17 } else { 16 };
+    let from_long = random.below(2) == 0;
+    // f2 has the scale, f4 the end, and f8 a time that is taken away first
+    let scale = random.one(&[1.0 / 46_875.0, 3.7, 46.875, -0.3, 1000.0, 2.0, 0.0, 1e30]);
+    let function = random.below(4) as u32;
+    let time = (count + random.below(4000)) as f64;
+    let end = match function {
+        0 => time + scale,
+        1 => time - scale,
+        2 => time * scale,
+        _ => time / scale,
+    };
+    // How far it is from a time in the wait goes through 0
+    let is_apart = random.below(3) == 0;
+    let far = random.one(&[30.0, 700.0, 1e9]);
+    *constants = if is_apart {
+        [scale, [far + scale, far - scale, far * scale, far / scale][function as usize], time]
+    } else {
+        [scale, end, 0.0]
+    };
+    let compare = random.one(&[0x3C, 0x3E, 0x34, 0x32]);
+    let first = random.below(2) == 0;
+    let (a, b) = if first { (0, 4) } else { (4, 0) };
+    let mut words = vec![
+        mfc0(5, register::COUNT),
+        random.one(&[NOP, addiu(6, 6, 1)]),
+        cop(1, if from_long { 5 } else { 4 }, 5, 0),
+        NOP,
+        float(if from_long { 21 } else { 20 }, if wide { 33 } else { 32 }, 0, 0, 0),
+        if is_apart { float(format, 1, 0, 8, 0) } else { NOP },
+        float(format, function, 0, 2, 0),
+        random.one(&[NOP, float(format, 6, 0, 0, 6), float(format, 7, 0, 0, 6)]),
+        float(format, compare, a, b, 0),
+        NOP,
+    ];
+    let turn = random.below(words.len() as u64) as usize;
+    words.rotate_left(turn);
+    // On the condition: BC1F or BC1T
+    let on = random.below(2) as u32;
+    words.push(0x11 << 26 | 8 << 21 | on << 16 | (-1i32 - words.len() as i32) as u32 & 0xFFFF);
+    words.push(NOP);
+    words
+}
+
+/// Runs a program with waits that are passed, in one go, in pieces and with states, and compares all of it with each step. Gives the cycles passed while something moved.
+fn passed_as_each_step(
+    name: &str,
+    begin: &(Vr4300, Console),
+    end: u64,
+    random: &mut Random,
+) -> u64 {
+    let mut exact = begin.clone();
+    exact.0.pass_waits(false);
+    drive(&mut exact, end, How::Whole, random, &mut Seen::default());
+    let mut passed = 0;
+    for how in [How::Whole, How::Random, How::Saved] {
+        let mut other = begin.clone();
+        drive(&mut other, end, how, random, &mut Seen::default());
+        assert_eq!(other.0.registers, exact.0.registers, "{name}, {how:?}");
+        assert_eq!(other.0.cop1, exact.0.cop1, "{name}, {how:?}");
+        assert!(other.0 == exact.0, "{name}, {how:?}: something else differs");
+        assert!(other.1 == exact.1, "{name}, {how:?}: the console differs");
+        passed += other.0.wait_counts().cycles_moving;
+    }
+    passed
+}
+
+#[test]
+fn a_loop_that_draws_random_numbers_is_passed_as_each_step_would() {
+    let mut random = Random(0x5EED_0FA1_2026);
+    let (mut passed, mut programs) = (0, 0);
+    for program in 0..1500 {
+        let mut words = drawing_loop(&mut random);
+        words.extend(drawing_loop(&mut random));
+        let begin = start_with(&mut random, words);
+        let cycles = passed_as_each_step(&format!("program {program}"), &begin, 6000, &mut random);
+        (passed, programs) = (passed + cycles, programs + u64::from(cycles != 0));
+    }
+    println!("{passed} cycles passed in {programs} programs");
+    assert!(passed > 300_000 && programs > 500, "{passed} {programs}");
+}
+
+#[test]
+fn a_loop_that_compares_times_in_floating_point_is_passed_as_each_step_would() {
+    let mut random = Random(0x5EED_0FA1_2027);
+    let (mut passed, mut programs) = (0, 0);
+    for program in 0..1500 {
+        let count = random.one(&[
+            1,
+            900,
+            0xFFF0,
+            0x12_3456,
+            0x7F_FF00,
+            0x3FFF_0000,
+            0x3FFF_0000,
+            0x7FFF_F000,
+        ]);
+        let mut constants = [0.0; 3];
+        let words = floating_loop(&mut random, count, &mut constants);
+        let is_wide = words.iter().any(|word| word >> 21 == 0x11 << 5 | 17);
+        let mut begin = start_with(&mut random, words);
+        begin.0.set_system(register::COUNT, count);
+        for (number, value) in [(2, constants[0]), (4, constants[1]), (8, constants[2])] {
+            let single = u64::from((value as f32).to_bits());
+            begin.0.set_float(number, if is_wide { value.to_bits() } else { single });
+        }
+        // Mostly, a result was inexact before
+        begin.0.cop1.control = random.one(&[4, 4, 4, 0]) | random.below(4) as u32;
+        let cycles = passed_as_each_step(&format!("program {program}"), &begin, 9000, &mut random);
+        (passed, programs) = (passed + cycles, programs + u64::from(cycles != 0));
+    }
+    println!("{passed} cycles passed in {programs} programs");
+    assert!(passed > 300_000 && programs > 500, "{passed} {programs}");
+}
+
 #[test]
 fn waits_that_are_passed_leave_everything_as_each_step_would() {
     let mut random = Random(0x5EED_0FA1_1009);

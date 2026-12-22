@@ -5,10 +5,10 @@
 //! natively in Rust, then emits standard 64-bit RDP commands directly to `RealRdp`.
 
 use crate::gfx_setup::{
-    Arith, Gbi2Rev, Mtx, TriStyle, Vertex, Viewport, cosine, crossing, dir_to_model, texgen_linear,
-    triangle,
+    Arith, Gbi2Rev, Mtx, TriStyle, Vertex, Viewport, cosine, crossing, dir_to_model, fine_cosine,
+    texgen_linear, triangle, vector_to_model,
 };
-use crate::{HleBus, HleCounts, OsTask};
+use crate::{HleBus, HleCounts, OsTask, UcodeKind};
 
 // Common geometry mode bits (Fast3D / F3DEX).
 const F3D_ZBUFFER: u32 = 0x0000_0001;
@@ -27,6 +27,9 @@ const F3DEX2_CULL_FRONT: u32 = 0x0000_0200;
 const F3DEX2_CULL_BACK: u32 = 0x0000_0400;
 const F3DEX2_SHADING_SMOOTH: u32 = 0x0020_0000;
 
+/// Where F3DFLX has its table of alphas in DMEM: F-Zero X loads it there.
+const ALPHA_TABLE_AT: usize = 0x8B0;
+
 /// Per-task microcode behavior flags (near clipping, `.Rej` rejection mode, subpixel Y).
 #[derive(Clone, Copy, Debug, Default)]
 struct DlOpts {
@@ -35,6 +38,10 @@ struct DlOpts {
     no_subpixel: bool,
     /// F3DEX 0.9x: `0xB4` is `G_PERSPNORMALIZE` and `0xB5` is a quadrangle.
     early: bool,
+    /// F3DFLX: texture generation looks the alpha up in a table and leaves `s` and `t` alone.
+    alpha_table: bool,
+    /// F3DEXBG: `0x10..=0x1F` are four triangles.
+    four_triangles: bool,
 }
 
 /// GBI microcode variant.
@@ -74,6 +81,10 @@ pub struct GfxState {
     lookat_x_model: [i32; 3],
     /// Red and green of the vertical look-at vector: GBI 0 and 1 weigh `s` and `t` with them.
     lookat_y_rg: [u8; 2],
+    /// F3DFLX: the vector in the place of the vertical look-at, and the table that `G_DMA_IO` loads.
+    alpha_table: Option<Box<[u8; 256]>>,
+    alpha_vector: [i16; 3],
+    alpha_vector_model: [i32; 3],
     lookat_y_model: [i32; 3],
     lights_dirty: bool,
     num_lights: usize,
@@ -102,6 +113,45 @@ pub struct GfxState {
     pending_full_sync: bool,
 }
 
+/// How a graphics microcode reads a display list and computes.
+#[derive(Clone, Copy, Debug)]
+struct Variant {
+    gbi: Gbi,
+    arith: Arith,
+    opts: DlOpts,
+}
+
+impl Variant {
+    fn of(kind: UcodeKind) -> Option<Self> {
+        let plain = DlOpts::default();
+        let non = DlOpts { no_near_clip: true, ..plain };
+        let lines = DlOpts { no_subpixel: true, ..plain };
+        let rej = DlOpts { reject_mode: true, ..non };
+        let gbi1 = |gbi, opts| Self { gbi, arith: Arith::Gbi1, opts };
+        let gbi2 = |rev, opts| Self { gbi: Gbi::F3dex2, arith: Arith::Gbi2(rev), opts };
+        Some(match kind {
+            UcodeKind::GfxFast3D => gbi1(Gbi::Fast3D, plain),
+            UcodeKind::GfxF3dGoldenEye => gbi1(Gbi::F3dGoldenEye, non),
+            UcodeKind::GfxF3dWrus => gbi1(Gbi::F3dWrus, plain),
+            UcodeKind::GfxF3dexEarly => gbi1(Gbi::F3dex, DlOpts { early: true, ..plain }),
+            UcodeKind::GfxF3dex => gbi1(Gbi::F3dex, plain),
+            UcodeKind::GfxF3dexNoN => gbi1(Gbi::F3dex, non),
+            UcodeKind::GfxF3dlx => gbi1(Gbi::F3dex, lines),
+            UcodeKind::GfxF3dlxNoN => gbi1(Gbi::F3dex, DlOpts { no_near_clip: true, ..lines }),
+            UcodeKind::GfxF3dexRej => gbi1(Gbi::F3dex, DlOpts { no_subpixel: true, ..rej }),
+            UcodeKind::GfxF3dex2(rev) => gbi2(rev, plain),
+            UcodeKind::GfxF3dex2NoN(rev) => gbi2(rev, non),
+            UcodeKind::GfxF3dex2Rej(rev) => gbi2(rev, rej),
+            UcodeKind::GfxF3dlx2Rej(rev) => gbi2(rev, DlOpts { no_subpixel: true, ..rej }),
+            UcodeKind::GfxF3dflx2Rej(rev) => {
+                gbi2(rev, DlOpts { no_subpixel: true, alpha_table: true, ..rej })
+            }
+            UcodeKind::GfxF3dexBgNoN => gbi2(Gbi2Rev::V208, DlOpts { four_triangles: true, ..non }),
+            _ => return None,
+        })
+    }
+}
+
 impl Default for GfxState {
     fn default() -> Self {
         Self {
@@ -120,6 +170,9 @@ impl Default for GfxState {
             light_dirs_model: [[0; 3]; 8],
             lookat_x_model: [127, 0, 0],
             lookat_y_rg: [0, 128],
+            alpha_table: None,
+            alpha_vector: [0; 3],
+            alpha_vector_model: [0; 3],
             lookat_y_model: [0, 127, 0],
             lights_dirty: true,
             num_lights: 0,
@@ -165,6 +218,8 @@ impl GfxState {
         self.persp_norm = 0xFFFF;
         self.num_lights = 0;
         self.lights = [Light::default(); 10];
+        self.alpha_table = opts.alpha_table.then(|| Box::new([0; 256]));
+        self.alpha_vector = [0; 3];
         // Fast3D / F3DEX (GBI 0/1) static DMEM defaults place `(1, 0, 0)` in `G_MV_LOOKATY` (0x82),
         // `(0, 1, 0)` in `G_MV_LOOKATX` (0x84), and `(255, 0, 0)` in `G_MV_L0` (ambient when
         // `num_lights == 0`). Games that enable `G_TEXTURE_GEN` without calling `gSPLookAt`
@@ -189,6 +244,14 @@ impl GfxState {
         self.pending_words.clear();
         self.pending_lens.clear();
         self.pending_full_sync = false;
+    }
+
+    /// Drops what the task drew so far, so that the exact RSP can run it. Always `false`.
+    fn give_up(&mut self) -> bool {
+        self.pending_words.clear();
+        self.pending_lens.clear();
+        self.pending_full_sync = false;
+        false
     }
 
     #[inline(always)]
@@ -228,11 +291,16 @@ impl GfxState {
     fn ensure_lights(&mut self) {
         if self.lights_dirty {
             let n = self.num_lights.min(8);
-            for i in 0..n {
-                self.light_dirs_model[i] = dir_to_model(&self.mv, self.lights[i].dir);
+            for (model, light) in self.light_dirs_model.iter_mut().zip(&self.lights[..n]) {
+                *model = if self.alpha_table.is_some() {
+                    vector_to_model(&self.mv, light.dir.map(|c| i16::from(c) << 8))
+                } else {
+                    dir_to_model(&self.mv, light.dir, self.arith)
+                };
             }
-            self.lookat_x_model = dir_to_model(&self.mv, self.lookat_x);
-            self.lookat_y_model = dir_to_model(&self.mv, self.lookat_y);
+            self.alpha_vector_model = vector_to_model(&self.mv, self.alpha_vector);
+            self.lookat_x_model = dir_to_model(&self.mv, self.lookat_x, self.arith);
+            self.lookat_y_model = dir_to_model(&self.mv, self.lookat_y, self.arith);
             self.lights_dirty = false;
         }
     }
@@ -270,6 +338,7 @@ impl GfxState {
         if is_y {
             self.lookat_y = dir;
             self.lookat_y_rg = [raw[0], raw[1]];
+            self.alpha_vector = [8, 10, 12].map(|o| i16::from_be_bytes([raw[o], raw[o + 1]]));
         } else {
             self.lookat_x = dir;
         }
@@ -355,6 +424,8 @@ impl GfxState {
 
         let mvp = self.mvp;
         let arith = self.arith;
+        let old = arith == Arith::Gbi2(Gbi2Rev::V203);
+        let alpha_table = self.alpha_table.as_deref();
         let tex_scale = self.tex_scale.map(i32::from);
         let num_lights = self.num_lights.min(8);
         let amb = self.lights[self.num_lights.min(self.lights.len() - 1)];
@@ -375,7 +446,11 @@ impl GfxState {
                 };
                 let mut lit = amb.rgb.map(ambient);
                 for (dir, light) in self.light_dirs_model.iter().zip(&self.lights[..num_lights]) {
-                    let d = i64::from(cosine(n, *dir).max(0));
+                    let d =
+                        if alpha_table.is_some() { fine_cosine(n, *dir) } else { cosine(n, *dir) };
+                    // Up to 2.04, a cosine of 1 or more, from a normal that is too long, gives none.
+                    let d = if old && d > 0x7FFF { 0 } else { d.clamp(0, 0x7FFF) };
+                    let d = i64::from(d);
                     for (sum, c) in lit.iter_mut().zip(light.rgb) {
                         *sum += (i64::from(c) << 8) * d;
                     }
@@ -383,10 +458,18 @@ impl GfxState {
                 for (out, sum) in v.rgba.iter_mut().zip(lit) {
                     *out = (sum >> 23).min(255) as u8;
                 }
-                v.rgba[3] = (ambient(raw[15]) >> 23) as u8;
-                if texgen {
-                    let [x, y] =
-                        [self.lookat_x_model, self.lookat_y_model].map(|axis| cosine(n, axis));
+                if let Some(table) = alpha_table {
+                    v.rgba[3] = raw[15];
+                    if texgen {
+                        let at = 128 + (fine_cosine(n, self.alpha_vector_model) >> 8);
+                        v.rgba[3] = table[at.clamp(0, 255) as usize];
+                    }
+                } else {
+                    v.rgba[3] = (ambient(raw[15]) >> 23) as u8;
+                }
+                if texgen && alpha_table.is_none() {
+                    let [x, y] = [self.lookat_x_model, self.lookat_y_model]
+                        .map(|axis| cosine(n, axis).clamp(-0x8000, 0x7FFF));
                     let cos = if arith == Arith::Gbi1 {
                         let [r, g] = self.lookat_y_rg.map(i32::from);
                         [(x + ((y * r) >> 7)).clamp(-0x8000, 0x7FFF), (y * g) >> 7]
@@ -444,15 +527,20 @@ impl GfxState {
             cull_front,
             cull_back,
             whole_lines: opts.no_subpixel,
+            reject: opts.reject_mode,
+            low_precision: opts.reject_mode && opts.no_subpixel && self.arith == Arith::Gbi1,
         };
         let f3dex = gbi == Gbi::F3dex;
 
         let cr = i64::from(self.clip_ratio);
         let clip = [v0, v1, v2].map(|v| v.clip.map(i64::from));
         if opts.reject_mode {
-            // `.Rej` microcodes never clip: a corner outside the box drops the triangle.
-            let out =
-                |[x, y, z, w]: [i64; 4]| w <= 0 || x.abs() > w * cr || y.abs() > w * cr || z > w;
+            // `.Rej` microcodes never clip: a corner outside the box drops the triangle. In GBI 2
+            // the clip ratio widens the box in depth too, on both sides.
+            let deep = |z: i64, w| if gbi == Gbi::F3dex2 { z.abs() > w * cr } else { z > w };
+            let out = |[x, y, z, w]: [i64; 4]| {
+                w <= 0 || x.abs() > w * cr || y.abs() > w * cr || deep(z, w)
+            };
             if !clip.into_iter().any(out) {
                 self.emit_tri([&v0, &v1, &v2], &style, f3dex);
             }
@@ -1047,16 +1135,43 @@ impl GfxState {
                         let b0 = ((w1 >> 17) & 0x7F) as usize;
                         let b1 = ((w1 >> 9) & 0x7F) as usize;
                         let b2 = ((w1 >> 1) & 0x7F) as usize;
-                        self.draw_tri([b0, b1, b2], 0, gbi, opts);
-                        self.draw_tri([a0, a1, a2], 0, gbi, opts);
+                        // `.Rej` draws them in the order of the command, the others the last first.
+                        let tris = [[a0, a1, a2], [b0, b1, b2]];
+                        let first = usize::from(!opts.reject_mode);
+                        self.draw_tri(tris[first], 0, gbi, opts);
+                        self.draw_tri(tris[1 - first], 0, gbi, opts);
+                    }
+                    0x10..=0x1F if opts.four_triangles => {
+                        // Twelve numbers of 5 bits; the last of the fourth triangle is in two parts.
+                        let five = |w: u32, at: u32| (w >> at & 0x1F) as usize;
+                        let last = (w0 >> 13 & 0x1C | w1 >> 30) as usize;
+                        for tri in [
+                            [five(w1, 25), five(w1, 20), five(w1, 15)],
+                            [five(w1, 10), five(w1, 5), five(w1, 0)],
+                            [five(w0, 10), five(w0, 5), five(w0, 0)],
+                            [five(w0, 23), five(w0, 18), last],
+                        ] {
+                            self.draw_tri(tri, 0, gbi, opts);
+                        }
                     }
                     0x09 | 0xD5 | 0xDD => {
                         // Unsupported Sprite2D (0x09), G_SPECIAL_1 (0xD5), or G_LOAD_UCODE (0xDD):
                         // discard buffered RDP commands and fall back cleanly to LLE RSP.
-                        self.pending_words.clear();
-                        self.pending_lens.clear();
-                        self.pending_full_sync = false;
-                        return false;
+                        return self.give_up();
+                    }
+                    0xD6 if opts.alpha_table => {
+                        // G_DMA_IO: bits 13..=22 are the address in DMEM in units of 8 bytes.
+                        let (to_ram, at) = (w0 >> 23 & 1 != 0, (w0 >> 13 & 0x3FF) as usize * 8);
+                        let len = (w0 & 0xFFF) as usize + 1;
+                        let slot = at.checked_sub(ALPHA_TABLE_AT).map(|at| at..at + len);
+                        let from = self.seg_addr(w1);
+                        let table = self.alpha_table.as_deref_mut();
+                        let part = slot.zip(table).and_then(|(slot, table)| table.get_mut(slot));
+                        if let Some(part) = part.filter(|_| !to_ram) {
+                            bus.rdram_read(from, part);
+                        } else {
+                            return self.give_up();
+                        }
                     }
                     0xD7 => {
                         // G_TEXTURE
@@ -1316,79 +1431,19 @@ fn blend(a: &Vertex, b: &Vertex, t: i64) -> Vertex {
     }
 }
 
-/// Executes a Fast3D (GBI 0) display list. Returns `true` if handled.
-pub fn run_fast3d<B: HleBus>(
+/// Executes a display list with the graphics microcode `kind`. Returns `false` when the exact RSP
+/// has to run the task.
+pub fn run<B: HleBus>(
     state: &mut GfxState,
+    kind: UcodeKind,
     task: &OsTask,
     bus: &mut B,
     counts: &mut HleCounts,
 ) -> bool {
-    state.arith = Arith::Gbi1;
-    state.run_dl(task, Gbi::Fast3D, DlOpts::default(), bus, counts)
-}
-
-/// Executes Rare's Fast3D variant with `G_TRI4` (`0xB1`). Returns `true` if handled.
-pub fn run_f3d_goldeneye<B: HleBus>(
-    state: &mut GfxState,
-    task: &OsTask,
-    bus: &mut B,
-    counts: &mut HleCounts,
-) -> bool {
-    state.arith = Arith::Gbi1;
-    let opts = DlOpts { no_near_clip: true, ..DlOpts::default() };
-    state.run_dl(task, Gbi::F3dGoldenEye, opts, bus, counts)
-}
-
-/// Executes a Wave Race 64 `F3DWRUS` display list. Returns `true` if handled.
-pub fn run_f3dwrus<B: HleBus>(
-    state: &mut GfxState,
-    task: &OsTask,
-    bus: &mut B,
-    counts: &mut HleCounts,
-) -> bool {
-    state.arith = Arith::Gbi1;
-    state.run_dl(task, Gbi::F3dWrus, DlOpts::default(), bus, counts)
-}
-
-/// Executes an F3DEX / F3DLX (GBI 1) display list. Returns `true` if handled.
-pub fn run_f3dex<B: HleBus>(
-    state: &mut GfxState,
-    task: &OsTask,
-    bus: &mut B,
-    counts: &mut HleCounts,
-    no_near_clip: bool,
-    reject_mode: bool,
-    no_subpixel: bool,
-) -> bool {
-    let opts = DlOpts { no_near_clip, reject_mode, no_subpixel, early: false };
-    state.arith = Arith::Gbi1;
-    state.run_dl(task, Gbi::F3dex, opts, bus, counts)
-}
-
-/// Executes a display list of F3DEX 0.9x, whose `0xB4` and `0xB5` differ from 1.x.
-pub fn run_f3dex_early<B: HleBus>(
-    state: &mut GfxState,
-    task: &OsTask,
-    bus: &mut B,
-    counts: &mut HleCounts,
-) -> bool {
-    state.arith = Arith::Gbi1;
-    state.run_dl(task, Gbi::F3dex, DlOpts { early: true, ..DlOpts::default() }, bus, counts)
-}
-
-/// Executes an F3DEX2 (GBI 2) display list. Returns `true` if handled.
-pub fn run_f3dex2<B: HleBus>(
-    state: &mut GfxState,
-    task: &OsTask,
-    bus: &mut B,
-    counts: &mut HleCounts,
-    no_near_clip: bool,
-    reject_mode: bool,
-    rev: Gbi2Rev,
-) -> bool {
-    let opts = DlOpts { no_near_clip, reject_mode, ..DlOpts::default() };
-    state.arith = Arith::Gbi2(rev);
-    state.run_dl(task, Gbi::F3dex2, opts, bus, counts)
+    Variant::of(kind).is_some_and(|variant| {
+        state.arith = variant.arith;
+        state.run_dl(task, variant.gbi, variant.opts, bus, counts)
+    })
 }
 
 #[cfg(test)]
@@ -1543,6 +1598,14 @@ mod tests {
             let mut st = GfxState { arith, ..GfxState::default() };
             let gbi = if self.gbi2 { Gbi::F3dex2 } else { Gbi::F3dex };
             assert!(st.run_dl(&task, gbi, opts, &mut self.bus, &mut HleCounts::default()));
+            self.bus.rdp_cmds
+        }
+
+        /// Runs the list as the microcode `kind`.
+        fn run_as(mut self, kind: UcodeKind) -> Vec<Vec<u64>> {
+            let task = self.task();
+            let mut st = GfxState::default();
+            assert!(run(&mut st, kind, &task, &mut self.bus, &mut HleCounts::default()));
             self.bus.rdp_cmds
         }
 
@@ -1786,9 +1849,17 @@ mod tests {
         // A turn about Y with three times the depth.
         let mv =
             Mtx([[64103, 0, 13625, 0], [0, ONE, 0, 0], [-40875, 0, 192_309, 0], [0, 0, 0, ONE]]);
-        assert_eq!(dir_to_model(&mv, [0, 127, 0]), [0, 127, 0]);
-        let d = dir_to_model(&mv, [127, 0, 0]);
+        assert_eq!(dir_to_model(&mv, [0, 127, 0], Arith::Gbi1), [0, 127, 0]);
+        let d = dir_to_model(&mv, [127, 0, 0], Arith::Gbi1);
         assert_eq!(d, [107, 0, -69]);
+    }
+
+    #[test]
+    fn a_direction_under_a_small_matrix_is_as_long_as_the_microcode_makes_it() {
+        let small = Mtx([[-337, 362, -276, 0], [-467, 155, 32, 0], [313, -297, 336, 0], [0; 4]]);
+        let dir = |arith| dir_to_model(&small, [111, -30, 45], arith);
+        assert_eq!(dir(Arith::Gbi1), [-119, -108, 113]);
+        assert_eq!(dir(Arith::Gbi2(Gbi2Rev::V208)), [-119, -108, 114]);
     }
 
     fn normals(arith: Arith, mode: u32, normals: &[[i8; 3]]) -> Vec<Vertex> {
@@ -1836,6 +1907,113 @@ mod tests {
     }
 
     #[test]
+    fn up_to_2_04_linear_texture_generation_lacks_the_linear_part() {
+        let at = |cos| texgen_linear(cos, Arith::Gbi2(Gbi2Rev::V203));
+        for (cos, coord) in [(-0x8000, 17618), (0, 25192), (14984, 25916), (29904, 30950)] {
+            assert!((at(cos) - coord).abs() <= 1, "{cos}: {}", at(cos));
+        }
+    }
+
+    #[test]
+    fn up_to_2_04_a_normal_that_is_too_long_is_not_lit() {
+        let red = |rev, normal: [i8; 3]| {
+            let mut l = List::flat(true);
+            l.geometry_mode(F3D_LIGHTING);
+            let light = l.put(&[255, 0, 0, 0, 255, 0, 0, 0, 73, 73, 73, 0, 0, 0, 0, 0]);
+            let ambient = l.put(&[0; 16]);
+            l.move_word(2, 0, 24);
+            l.command(0xDC08_060A << 32 | light);
+            l.command(0xDC08_090A << 32 | ambient);
+            l.vertices(&[([0; 3], [0; 2], [normal[0] as u8, normal[1] as u8, normal[2] as u8, 0])]);
+            let task = l.task();
+            let mut st = GfxState { arith: Arith::Gbi2(rev), ..GfxState::default() };
+            let mut counts = HleCounts::default();
+            st.run_dl(&task, Gbi::F3dex2, DlOpts::default(), &mut l.bus, &mut counts);
+            st.vtx[0].rgba[0]
+        };
+        assert_eq!(red(Gbi2Rev::V203, [100; 3]), 0);
+        assert!(red(Gbi2Rev::V203, [70; 3]) > 230);
+        assert!(red(Gbi2Rev::V205, [100; 3]) > 250);
+    }
+
+    #[test]
+    fn f3dflx_takes_the_alpha_of_a_lit_corner_from_its_table() {
+        let kind = UcodeKind::GfxF3dflx2Rej(Gbi2Rev::V203);
+        // What the microcode gave for a table that holds its own index.
+        for (vector, normal, alpha) in [
+            ([0x7F, 0, 0], [127, 0, 0], 191),
+            ([0x7F, 0, 0], [73, 73, 73], 164),
+            ([0x7F, 0, 0], [-127, 0, 0], 65),
+            ([0, 0x7F00, 0], [73, 73, 73], 200),
+            ([0, 0x7F00, 0], [0, -127, 0], 1),
+        ] {
+            let mut l = List::flat(true);
+            l.geometry_mode(F3D_LIGHTING | F3D_TEXTURE_GEN);
+            let table: Vec<u8> = (0..=255).collect();
+            let table = l.put(&table);
+            l.command(0xD622_C0FF << 32 | table);
+            let mut look_at = [0u8; 16];
+            for (at, half) in look_at[8..].chunks_mut(2).zip(vector) {
+                at.copy_from_slice(&i16::to_be_bytes(half));
+            }
+            let look_at = l.put(&look_at);
+            l.command(0xDC08_030A << 32 | look_at);
+            let [x, y, z] = normal.map(|c: i8| c as u8);
+            l.vertices(&[([0; 3], [640, 320], [x, y, z, 9])]);
+            let task = l.task();
+            let mut st = GfxState::default();
+            assert!(run(&mut st, kind, &task, &mut l.bus, &mut HleCounts::default()));
+            assert_eq!(st.vtx[0].rgba[3], alpha, "{vector:x?} {normal:?}");
+            assert_eq!(st.vtx[0].st, [639, 319]);
+        }
+    }
+
+    #[test]
+    fn f3dexbg_draws_four_triangles_with_one_command() {
+        let mut l = List::flat(true);
+        // Each corner has its own height: number `i` is at line `120 - 10 * i`.
+        let v: Vec<RawVertex> =
+            (0..10).map(|i| ([i % 3 * 20, i * 10, 0], [0; 2], [255; 4])).collect();
+        l.vertices(&v);
+        l.command(0x1424_9907_C862_98E5); // (4,6,5) (6,7,5) (6,8,7) (8,9,7)
+        let cmds = l.run_as(UcodeKind::GfxF3dexBgNoN);
+        let lines: Vec<[i32; 3]> = heights(&cmds).iter().map(|h| h.map(|y| 12 - y / 40)).collect();
+        assert_eq!(lines, [[6, 5, 4], [7, 6, 5], [8, 7, 6], [9, 8, 7]]);
+    }
+
+    #[test]
+    fn with_flat_shading_only_gbi_2_keeps_the_alpha_smooth() {
+        let slopes = |gbi2, kind| {
+            let mut l = List::flat(gbi2);
+            l.geometry_mode(F3D_SHADE);
+            if gbi2 {
+                l.command(0xD9DF_FFFF << 32);
+            }
+            let corner = |x, y, a| ([x, y, 0], [0; 2], [a, a, a, a]);
+            l.vertices(&[corner(0, 0, 0), corner(40, 0, 80), corner(0, 40, 160)]);
+            l.triangle([0, 1, 2]);
+            let cmd = l.run_as(kind).remove(0);
+            // Red and alpha of the change per pixel.
+            [(cmd[5] >> 48) as i16, cmd[5] as i16]
+        };
+        assert_eq!(slopes(true, UcodeKind::GfxF3dex2(Gbi2Rev::V208)), [0, 2]);
+        assert_eq!(slopes(true, UcodeKind::GfxF3dlx2Rej(Gbi2Rev::V208)), [0, 2]);
+        assert_eq!(slopes(true, UcodeKind::GfxF3dflx2Rej(Gbi2Rev::V203)), [0, 0]);
+        assert_eq!(slopes(false, UcodeKind::GfxF3dex), [0, 0]);
+    }
+
+    #[test]
+    fn f3dflx_leaves_other_transfers_to_the_exact_rsp() {
+        let mut l = List::flat(true);
+        l.command(0xD600_00FF << 32);
+        let task = l.task();
+        let mut counts = HleCounts::default();
+        let kind = UcodeKind::GfxF3dflx2Rej(Gbi2Rev::V203);
+        assert!(!run(&mut GfxState::default(), kind, &task, &mut l.bus, &mut counts));
+        assert!(l.bus.rdp_cmds.is_empty());
+    }
+
+    #[test]
     fn a_vertex_behind_the_camera_has_no_fog() {
         for arith in FAMILIES {
             let mut l = List::flat(arith != Arith::Gbi1);
@@ -1879,7 +2057,13 @@ mod tests {
         l.command(0xB100_0032_0000_2010);
         let task = l.task();
         let mut st = GfxState::default();
-        assert!(run_f3d_goldeneye(&mut st, &task, &mut l.bus, &mut HleCounts::default()));
+        assert!(run(
+            &mut st,
+            UcodeKind::GfxF3dGoldenEye,
+            &task,
+            &mut l.bus,
+            &mut HleCounts::default()
+        ));
         assert_eq!(heights(&l.bus.rdp_cmds).len(), 2);
     }
 
@@ -1903,8 +2087,14 @@ mod tests {
         st.pending_lens.len()
     }
 
-    const REJ: DlOpts =
-        DlOpts { no_near_clip: true, reject_mode: true, no_subpixel: true, early: false };
+    const REJ: DlOpts = DlOpts {
+        no_near_clip: true,
+        reject_mode: true,
+        no_subpixel: true,
+        early: false,
+        alpha_table: false,
+        four_triangles: false,
+    };
 
     #[test]
     fn rej_ignores_front_culling_and_clip_ratios_start_as_their_gbi_has_them() {
@@ -1926,6 +2116,63 @@ mod tests {
     }
 
     #[test]
+    fn in_gbi_2_the_box_of_rej_is_as_deep_as_it_is_wide() {
+        let at = |z| [[-5, -5, 0], [5, -5, 0], [0, 5, z]];
+        for (z, drawn) in [(-19, 1), (-21, 0), (19, 1), (21, 0)] {
+            assert_eq!(draw(Gbi::F3dex2, REJ, F3D_SHADE, None, at(z)), drawn, "{z}");
+        }
+        for (z, drawn) in [(-21, 1), (9, 1), (11, 0)] {
+            assert_eq!(draw(Gbi::F3dex, REJ, F3D_SHADE, None, at(z)), drawn, "{z}");
+        }
+    }
+
+    /// Two triangles with their tops at lines 100 and 110, in one command.
+    fn pair_of_triangles(kind: UcodeKind, gbi2: bool) -> Vec<Vec<u64>> {
+        let mut l = List::flat(gbi2);
+        let corner = |x, y| ([x, y, 0], [32, 32], [200, 100, 50, 255]);
+        l.vertices(&[corner(0, 20), corner(20, 0), corner(0, 0), corner(20, 10)]);
+        l.move_word(0x0E, 0, 0xFFFF);
+        l.command(if gbi2 { 0xD700_0002 } else { 0xBB00_0001 } << 32 | 0xFFFF_FFFF);
+        l.command(if gbi2 { 0x0600_0204_0004_0206 } else { 0xB100_0204_0004_0206 });
+        l.run_as(kind)
+    }
+
+    #[test]
+    fn rej_draws_the_first_triangle_of_a_pair_first_in_gbi_2_only() {
+        let tops = |kind, gbi2| -> Vec<i32> {
+            heights(&pair_of_triangles(kind, gbi2)).iter().map(|h| h[0] / 4).collect()
+        };
+        assert_eq!(tops(UcodeKind::GfxF3dex2Rej(Gbi2Rev::V208), true), [100, 110]);
+        assert_eq!(tops(UcodeKind::GfxF3dex2(Gbi2Rev::V208), true), [110, 100]);
+        assert_eq!(tops(UcodeKind::GfxF3dexRej, false), [110, 100]);
+    }
+
+    #[test]
+    fn f3dlp_draws_textures_without_perspective_and_nothing_per_line() {
+        let cmds = pair_of_triangles(UcodeKind::GfxF3dexRej, false);
+        assert_eq!(cmds.len(), 2);
+        for cmd in cmds {
+            // The upper halves of the changes per line, for shades and for `s`, `t` and `w`.
+            assert_eq!([cmd[9], cmd[11], cmd[17], cmd[19]], [0; 4]);
+            assert_eq!(cmd[12] & 0xFFFF_0000, 0x7FFF_0000);
+            assert_eq!((cmd[12] >> 48, cmd[14] >> 48), (31, 0));
+        }
+    }
+
+    #[test]
+    fn whole_lines_are_the_nearest_ones() {
+        let top = |y: i16| {
+            let mut l = List::flat(false);
+            l.matrix(&[[103, 0, 0, 0], [0, 137, 0, 0], [0, 0, 64, 0], [0, 0, 0, ONE]], true);
+            let corner = |x, y| ([x, y, 0], [0; 2], [255; 4]);
+            l.vertices(&[corner(0, -y), corner(80, -40), corner(0, -80)]);
+            l.triangle([0, 1, 2]);
+            heights(&l.run_as(UcodeKind::GfxF3dlx))[0][0]
+        };
+        assert_eq!([0, 1, 2, 5, 6].map(top), [480, 480, 484, 484, 488]);
+    }
+
+    #[test]
     fn f3dex2_clips_even_when_bit_23_is_zero() {
         let pos = [[-5, -5, 0], [5, -5, 0], [0, 5, 20]];
         let mode = F3D_ZBUFFER | F3D_SHADE;
@@ -1939,7 +2186,7 @@ mod tests {
             let mut st = GfxState::default();
             st.reset_task(Gbi::F3dex, opts);
             let corner = |x, y| Vertex { x, y, w: ONE, inv_w: ONE, ..Vertex::default() };
-            for (v, c) in st.vtx.iter_mut().zip([(40, 41), (80, 42), (60, 43)]) {
+            for (v, c) in st.vtx.iter_mut().zip([(40, 42), (80, 43), (60, 45)]) {
                 *v = corner(c.0, c.1);
                 v.clip[3] = ONE;
             }
@@ -1968,7 +2215,7 @@ mod tests {
         let task = l.task();
         let mut st = GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(run_f3dex(&mut st, &task, &mut l.bus, &mut counts, false, false, false));
+        assert!(run(&mut st, UcodeKind::GfxF3dex, &task, &mut l.bus, &mut counts));
         assert_eq!(st.vtx[0].clip, [ONE / 2, 0, 0, ONE]);
     }
 
@@ -2050,7 +2297,7 @@ mod tests {
         l.command(0xDF00_0000_0000_0000);
         let mut st = GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(run_f3dex2(&mut st, &task, &mut l.bus, &mut counts, false, false, Gbi2Rev::V208));
+        assert!(run(&mut st, UcodeKind::GfxF3dex2(Gbi2Rev::V208), &task, &mut l.bus, &mut counts));
         assert_eq!(l.bus.rdp_cmds, [[0xFB00_0000_1122_3344]]);
     }
 }

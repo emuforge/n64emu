@@ -204,7 +204,10 @@ for each unit. 1,200 frames from power-on without a hot list, three runs of each
 | Conker's Bad Fur Day (USA) | 231 to 337 ms | 21 to 29 ms, 1.2 ms at most for one unit |
 | The slowest frame | 101 to 158 ms | 33 to 44 ms |
 
-It takes 1.2% more instructions in all in both, as the interpreter runs more. The table before this one was measured without it.
+Star Wars: Rogue Squadron (USA), 1,300 frames, six runs of each in turn: the slowest frame is 60 to 66 ms when the game waits, always one of the
+same few, and 22 to 36 ms with the thread.
+
+It takes 1.2% more instructions in all in the first two, as the interpreter runs more. The table before this one was measured without it.
 
 ## High-level emulation (`n64-rsp-hle`)
 
@@ -214,8 +217,8 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
 - **Task interception and transparent fallback:** when the processor clears `SP_STATUS` halt with no SP DMA in flight, `KeptRsp` reads the
   64-byte `OSTask` header from `DMEM[0xFC0..0x1000]` and classifies the microcode by its `ucode_data` banner, full 4 KiB code hash, and
   2 KiB code prefix hash (which ignores trailing linker padding past the end of `aspMain` / `n_aspMain`). Standard F3DEX2 microcodes carry
-  `"F3DEX"` banners with `"2.0x"` versions (`fifo 2.` / `xbus 2.`) and route to `GfxF3dex2` (or `GfxF3dex2NoN` for `.NoN` / `.Rej`), while
-  custom or specialized variants (`S2DEX`, `L3DEX`, `ZSort`, `F3DEXBG`, `F3DAM`) and unrecognized microcodes return `TaskOutcome::Fallback`
+  `"F3DEX"` banners with `"2.0x"` versions (`fifo 2.` / `xbus 2.`) and route to `GfxF3dex2`, or to a kind of their own for `.NoN`, `.Rej`,
+  `F3DFLX` and `F3DEXBG`. Other microcodes (`S2DEX`, `L3DEX`, `ZSort`, `F3DAM`, and those not recognized) return `TaskOutcome::Fallback`
   and run bit-exactly on LLE `n64-rsp` / `n64-rsp-jit` without changing game behavior.
 - **Graphics HLE (`Fast3D`, `F3DWRUS`, `F3DEX`, `F3DEX2`):** executes display lists natively in Rust (matrix stacks, `G_MV_MATRIX` /
   `G_MW_FORCEMTX`, `G_MODIFYVTX` `RGBA`/`ST`/`XYSCREEN`/`ZSCREEN`, directional lighting, spherical and linear `G_TEXTURE_GEN`, fog, frustum
@@ -230,7 +233,7 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
 
   | | Fast3D, F3DEX | F3DEX2 2.03 and 2.04 | 2.05 and 2.06 | 2.07 | 2.08 |
   |---|---|---|---|---|---|
-  | limit of an edge's slope, in pixels per line | 461 | 461 | 461 | 461 (assumed) | 257 |
+  | limit of an edge's slope, in pixels per line | 461 | 461 | 461 | 257 | 257 |
   | bits of the reciprocal in a slope | 21 | 19 | 19 | 21 | 21 |
   | order of the clip planes | near, far, top, right, bottom, left | bottom, top, left, right, then depth | as 2.04 | as 2.04 | as 2.04 |
   | corner that the pieces of a clipped triangle share | first | first | last | last | last |
@@ -239,14 +242,31 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   - The second triangle of `G_TRI2` and `G_QUAD` is drawn first, in F3DEX and F3DEX2.
   - `0xB5` draws a quadrangle only in F3DEX 0.9x (and, as a guess, in `F3DWRUS`). It is cut along the diagonal that spans fewer lines.
   - F3DEX2 multiplies the ambient light, and the alpha of a lit vertex, by `0x7FFF / 0x8000`: 255 becomes 254.
-  - Linear texture generation is a cubic, `x * a + x^3 * b`: `a` is 0.340 and `b` 0.182 in Fast3D and F3DEX, 0.269 and 0.231 in F3DEX2.
+  - Linear texture generation is a cubic, `x * a + x^3 * b`: `a` is 0.340 and `b` 0.182 in Fast3D and F3DEX, 0.269 and 0.231 in F3DEX2. F3DEX2 up
+    to 2.04 takes the first part as if `x` were 1, so its coordinates lie between 17,618 and 32,767. It also gives no light at all to a normal that
+    is so long that its cosine passes 1.
+  - With flat shading, F3DEX2 keeps the alpha smooth. Fast3D, F3DEX and F3DFLX.Rej take all four from the first corner.
+  - Fast3D and F3DEX scale `s`, `t` and `w` of a triangle down together when `w` changes by more than its own range from pixel to pixel, which is so
+    in slivers.
   - Without `gSPLookAt`, Fast3D and F3DEX take `s` from the normal's `y` and `t` from its `x` (Mario Kart 64's spinning Nintendo logo needs this),
     and F3DEX2 gives the middle of the texture. In Fast3D and F3DEX the red and green of the vertical look-at vector weigh it in `s` and `t`.
   - GoldenEye's Fast3D has no near plane.
 
-  Known differences from LLE: the place of a corner made by clipping is up to 2 / 65536 of the edge off, a lit colour can be one level off, linear
-  texture coordinates one unit, and Fast3D scales the texture gradients of some slivers down. F3DEX2 up to 2.06 with a near plane loses a corner when
-  an edge that it clips spans less than 1.0 in clip space; this is not imitated.
+  What the variants do, each found on the microcodes named:
+
+  | | |
+  |---|---|
+  | whole lines: F3DLX 1.21 and 1.23, F3DLP.Rej 1.23, F3DLX.Rej 2.05 and 2.08, F3DFLX.Rej | the height of a corner is rounded to the nearest line |
+  | `.Rej` | a triangle with a corner outside the clip box is not drawn, and none is cut. In F3DEX2 the clip ratio (2) widens the box in depth too, on both sides; in F3DEX only the far plane counts |
+  | `.Rej`, F3DEX2 | the first triangle of a pair is drawn first, and slopes have no limit |
+  | F3DLX.Rej 2.08, F3DLP.Rej 1.23 | slopes are the width times 65536 / lines, without a fraction |
+  | F3DLP.Rej 1.23 | textures have no perspective (`w` is `0x7FFF`), attributes have no change per line, and one over the area is taken straight from the RSP's table |
+  | F3DFLX.Rej 2.03F (F-Zero X) | `G_DMA_IO` loads a table of 256 bytes to `0x8B0` in DMEM. Texture generation leaves `s` and `t` alone and takes the alpha of the corner from the table, at 128 plus the cosine between the normal and the vector at byte 8 of the vertical look-at slot (three halves of 16 bits, 256 is a length of 1, longer ones are shortened). Lights have finer directions |
+  | F3DEXBG.NoN 2.08 (Conker's Bad Fur Day) | `0x10` to `0x1F` draw four triangles, with twelve numbers of 5 bits. Its `G_MOVEWORD` `0x10` and its two lights with positions are not imitated: they changed nothing in the lists seen, which had no lighting |
+
+  Known differences from LLE: the place of a corner made by clipping is up to 2 / 65536 of the edge off, and in Fast3D and F3DEX up to 60 / 65536 when
+  the edge ends more than about 170 clip units outside; linear texture coordinates can be one unit off. F3DEX2 up to 2.06 with a near plane loses a
+  corner when an edge that it clips spans less than 1.0 in clip space; this is not imitated.
 - **Audio HLE (`AudioAbi1` & `AudioAbi2`):** executes classic `aspMain` ABI 1 (VADPCM decode with 32-byte history prefix, 64-phase 4-tap
   Kaiser-windowed sinc polyphase resampling, exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) and
   `n_aspMain` N-Audio ABI 2 (fixed 184-sample frames, packed `n_aResample` `(flags<<30)|(pitch<<14)|(in_dmem<<2)|out_sel` where bit 0
