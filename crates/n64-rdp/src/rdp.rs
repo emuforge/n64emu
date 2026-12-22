@@ -263,8 +263,10 @@ impl Rdp {
         let batch = std::mem::take(&mut self.batch);
         self.generation += 1;
         let first = self.registers.primitives.wrapping_sub(batch.primitives() as u32);
-        let result = self.renderer.run(&batch, first, memory, &self.written_bytes);
-        for range in std::mem::take(&mut self.batch_written_bytes) {
+        let result =
+            self.renderer.run(&batch, first, memory, &self.batch_used, &self.written_bytes);
+        self.batch = batch.emptied();
+        for range in self.batch_written_bytes.drain(..) {
             add_bytes(&mut self.written_bytes, &range, self.size);
         }
         result

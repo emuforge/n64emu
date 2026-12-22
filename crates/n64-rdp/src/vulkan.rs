@@ -9,10 +9,11 @@
 //! - **The shaders are trusted.** They are this crate's own, and their indices have to stay inside of what is bound.
 #![allow(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::ops::Range;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
@@ -606,8 +607,8 @@ impl Gpu {
         self.0.parts.lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Makes a buffer. One for the host can be read and written by this process.
-    pub(crate) fn buffer(&self, size: usize, host: bool) -> Result<Arc<Buffer>, Error> {
+    /// A buffer without memory. Dropping it frees what is there.
+    fn unbound(&self, size: usize) -> Result<(Buffer, vk::MemoryRequirements), Error> {
         let d = &self.0.device;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
@@ -617,27 +618,25 @@ impl Gpu {
         // SAFETY: the device is valid, and `info` is complete.
         let buffer =
             unsafe { d.create_buffer(&info, None) }.map_err(|e| error("making a buffer", e))?;
-        // From here on, dropping `made` frees what is there.
-        let mut made = Buffer {
+        let made = Buffer {
             gpu: self.clone(),
             buffer,
-            memory: vk::DeviceMemory::null(),
+            memory: None,
             size,
             host: Mutex::default(),
+            kept: AtomicU64::new(0),
         };
         // SAFETY: the buffer is this device's.
         let needs = unsafe { d.get_buffer_memory_requirements(buffer) };
-        type Flags = vk::MemoryPropertyFlags;
-        let coherent = Flags::HOST_VISIBLE | Flags::HOST_COHERENT;
-        let wanted: &[Flags] = if host {
-            &[
-                Flags::DEVICE_LOCAL | coherent | Flags::HOST_CACHED,
-                coherent | Flags::HOST_CACHED,
-                coherent,
-            ]
-        } else {
-            &[Flags::DEVICE_LOCAL, Flags::empty()]
-        };
+        Ok((made, needs))
+    }
+
+    /// Takes memory of the first kind in `wanted` that `needs` allows.
+    fn allocate(
+        &self,
+        needs: &vk::MemoryRequirements,
+        wanted: &[vk::MemoryPropertyFlags],
+    ) -> Result<Arc<Allocation>, Error> {
         let kinds = &self.0.memory.memory_types[..self.0.memory.memory_type_count as usize];
         let kind = wanted
             .iter()
@@ -650,22 +649,81 @@ impl Gpu {
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(needs.size)
             .memory_type_index(kind as u32);
-        // SAFETY: the size and the kind of memory are what the buffer needs, and nothing else was bound to either.
-        unsafe {
-            made.memory =
-                d.allocate_memory(&info, None).map_err(|e| error("allocating memory", e))?;
-            d.bind_buffer_memory(buffer, made.memory, 0).map_err(|e| error("binding memory", e))?;
+        // SAFETY: the device is valid, and the kind of memory is one that it has.
+        let memory = unsafe { self.0.device.allocate_memory(&info, None) }
+            .map_err(|e| error("allocating memory", e))?;
+        Ok(Arc::new(Allocation { gpu: self.clone(), memory }))
+    }
+
+    /// Makes buffers of the GPU's own, one for each size, in one piece of memory: a driver lists each piece that a submission uses, so
+    /// fewer of them make a submission cheaper. Where so much cannot be had in one piece, each buffer gets its own.
+    pub(crate) fn buffers<const N: usize>(
+        &self,
+        sizes: [usize; N],
+    ) -> Result<[Arc<Buffer>; N], Error> {
+        match self.buffers_in_one_piece(&sizes) {
+            Ok(made) => made.try_into().map_err(|_| misuse("a buffer is missing")),
+            Err(_) => {
+                let made: Vec<_> =
+                    sizes.iter().map(|size| self.buffer(*size, false)).collect::<Result<_, _>>()?;
+                made.try_into().map_err(|_| misuse("a buffer is missing"))
+            }
         }
+    }
+
+    fn buffers_in_one_piece(&self, sizes: &[usize]) -> Result<Vec<Arc<Buffer>>, Error> {
+        let mut all = vk::MemoryRequirements { memory_type_bits: u32::MAX, ..Default::default() };
+        let mut made = Vec::with_capacity(sizes.len());
+        for size in sizes {
+            let (buffer, needs) = self.unbound(*size)?;
+            let at = all.size.next_multiple_of(needs.alignment.max(1));
+            all.size = at + needs.size;
+            all.memory_type_bits &= needs.memory_type_bits;
+            made.push((buffer, at));
+        }
+        let memory = self.allocate(&all, OWN_MEMORY)?;
+        made.into_iter()
+            .map(|(mut buffer, at)| {
+                // SAFETY: the memory is of a kind that every one of these buffers takes, `at` is aligned as this one needs, and what it
+                // needs from there on is inside of the memory and no other buffer's. Nothing was bound to this buffer.
+                unsafe { self.0.device.bind_buffer_memory(buffer.buffer, memory.memory, at) }
+                    .map_err(|e| error("binding memory", e))?;
+                buffer.memory = Some(memory.clone());
+                Ok(Arc::new(buffer))
+            })
+            .collect()
+    }
+
+    /// Makes a buffer. One for the host can be read and written by this process.
+    pub(crate) fn buffer(&self, size: usize, host: bool) -> Result<Arc<Buffer>, Error> {
+        let d = &self.0.device;
+        let (mut made, needs) = self.unbound(size)?;
+        type Flags = vk::MemoryPropertyFlags;
+        let coherent = Flags::HOST_VISIBLE | Flags::HOST_COHERENT;
+        let wanted: &[Flags] = if host {
+            &[
+                Flags::DEVICE_LOCAL | coherent | Flags::HOST_CACHED,
+                coherent | Flags::HOST_CACHED,
+                coherent,
+            ]
+        } else {
+            OWN_MEMORY
+        };
+        let memory = self.allocate(&needs, wanted)?;
+        // SAFETY: the memory is what the buffer needs, and nothing else was bound to either.
+        unsafe { d.bind_buffer_memory(made.buffer, memory.memory, 0) }
+            .map_err(|e| error("binding memory", e))?;
         if host {
             // SAFETY: this kind of memory can be mapped, and it is mapped once. It is unmapped when it is freed.
             let pointer = unsafe {
-                d.map_memory(made.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                d.map_memory(memory.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
             };
             let pointer = pointer.map_err(|e| error("mapping memory", e))?.cast::<u8>();
             // SAFETY: at least `size` bytes are mapped there, and no GPU work uses them yet. Zeros make each byte initialized.
             unsafe { pointer.write_bytes(0, size) };
             made.host = Mutex::new(Host { pointer: NonNull::new(pointer), users: 0 });
         }
+        made.memory = Some(memory);
         Ok(Arc::new(made))
     }
 }
@@ -812,9 +870,10 @@ impl Gpu {
         let mut made = Buffer {
             gpu: self.clone(),
             buffer,
-            memory: vk::DeviceMemory::null(),
+            memory: None,
             size,
             host: Mutex::default(),
+            kept: AtomicU64::new(0),
         };
         // SAFETY: the buffer is this device's.
         let needs = unsafe { d.get_buffer_memory_requirements(buffer) };
@@ -834,12 +893,14 @@ impl Gpu {
             .push_next(&mut export);
         // SAFETY: the size and the kind of memory are what the buffer needs, the dedicated allocation names this buffer, which nothing was bound to,
         // and the handle type is the buffer's. What `info` links lives until the call is over.
-        unsafe {
-            made.memory =
-                d.allocate_memory(&info, None).map_err(|e| error("allocating memory", e))?;
-            d.bind_buffer_memory(buffer, made.memory, 0).map_err(|e| error("binding memory", e))?;
-        }
-        let get = vk::MemoryGetFdInfoKHR::default().memory(made.memory).handle_type(handle_type);
+        let memory =
+            unsafe { d.allocate_memory(&info, None) }.map_err(|e| error("allocating memory", e))?;
+        let memory = Arc::new(Allocation { gpu: self.clone(), memory });
+        made.memory = Some(memory.clone());
+        // SAFETY: as above.
+        unsafe { d.bind_buffer_memory(buffer, memory.memory, 0) }
+            .map_err(|e| error("binding memory", e))?;
+        let get = vk::MemoryGetFdInfoKHR::default().memory(memory.memory).handle_type(handle_type);
         // SAFETY: the memory was allocated to be exported with this handle type. Each call gives a new descriptor, which belongs to the caller.
         let fd = unsafe { external.memory.get_memory_fd(&get) }
             .map_err(|e| error("exporting memory", e))?;
@@ -896,22 +957,40 @@ struct Host {
 // SAFETY: the pointer is to memory that belongs to the buffer alone, and any thread can use a mapping. It is only used under the buffer's lock.
 unsafe impl Send for Host {}
 
-/// A buffer with its own memory.
+/// The kinds of memory for a buffer that only the GPU uses, the best one first.
+const OWN_MEMORY: &[vk::MemoryPropertyFlags] =
+    &[vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty()];
+
+/// A piece of the device's memory, which one buffer or more are in.
+struct Allocation {
+    gpu: Gpu,
+    memory: vk::DeviceMemory,
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        // SAFETY: each buffer in it keeps an `Arc` of it until that buffer is destroyed, so nothing uses it. Freeing memory also unmaps it.
+        unsafe { self.gpu.0.device.free_memory(self.memory, None) };
+    }
+}
+
+/// A buffer.
 pub(crate) struct Buffer {
     gpu: Gpu,
     buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
+    /// It is there once memory was bound.
+    memory: Option<Arc<Allocation>>,
     size: usize,
     host: Mutex<Host>,
+    /// The number of the recorder that kept it last, so that asking again costs little.
+    kept: AtomicU64,
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // SAFETY: recorders and submissions keep an `Arc` of it, so no GPU work uses it. Freeing memory also unmaps it. A null handle is allowed.
-        unsafe {
-            self.gpu.0.device.destroy_buffer(self.buffer, None);
-            self.gpu.0.device.free_memory(self.memory, None);
-        }
+        // SAFETY: recorders and submissions keep an `Arc` of it, so no GPU work uses it. Its memory goes after it.
+        unsafe { self.gpu.0.device.destroy_buffer(self.buffer, None) };
+        self.memory = None;
     }
 }
 
@@ -1034,6 +1113,8 @@ pub(crate) struct Pipeline {
     sets: Vec<vk::DescriptorSetLayout>,
     bindings: Vec<u32>,
     push: usize,
+    /// The number of the recorder that kept it last.
+    kept: AtomicU64,
 }
 
 impl Drop for Pipeline {
@@ -1094,6 +1175,7 @@ impl Pipeline {
             sets,
             bindings: bindings.to_vec(),
             push,
+            kept: AtomicU64::new(0),
         }))
     }
 }
@@ -1131,11 +1213,7 @@ struct Used {
     fence: vk::Fence,
     descriptors: Vec<vk::DescriptorPool>,
     buffers: Vec<Arc<Buffer>>,
-    /// Deduplication set of `Arc::as_ptr` addresses in `buffers`, cleared on reuse.
-    buffer_ptrs: HashSet<usize>,
     pipelines: Vec<Arc<Pipeline>>,
-    /// Deduplication set of `Arc::as_ptr` addresses in `pipelines`, cleared on reuse.
-    pipeline_ptrs: HashSet<usize>,
     /// The GPU can still be using them.
     running: bool,
     /// Timestamps, when passes are measured: the pool and the name of each one after the first. A name is the pass before it.
@@ -1233,6 +1311,16 @@ pub(crate) struct Recorder {
     pools_begun: usize,
     /// Whether compute dispatches have been recorded since the last transfer-visible barrier.
     has_compute: bool,
+    /// Its own number, which no other recorder of this process has, and never 0. What it keeps is marked with it.
+    number: u64,
+    /// Whether passes were measured when it began.
+    measures: bool,
+}
+
+/// The number of the next [`Recorder`].
+fn next_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The objects of a submission that the GPU is done with, emptied, for the next [`Recorder`]: making a command pool, a descriptor pool
@@ -1251,9 +1339,7 @@ impl Recorder {
             fence: vk::Fence::null(),
             descriptors: Vec::new(),
             buffers: Vec::new(),
-            buffer_ptrs: HashSet::new(),
             pipelines: Vec::new(),
-            pipeline_ptrs: HashSet::new(),
             running: false,
             queries: vk::QueryPool::null(),
             labels: Vec::new(),
@@ -1286,10 +1372,7 @@ impl Recorder {
                 .map_err(|e| error("beginning a command buffer", e))?;
             commands
         };
-        let mut recorder =
-            Recorder { used, commands, sets_left: 0, pools_begun: 0, has_compute: false };
-        recorder.mark("start");
-        Ok(recorder)
+        Ok(Recorder::begun(used, commands))
     }
 
     /// A recorder with the objects of a finished submission, which were emptied.
@@ -1301,19 +1384,32 @@ impl Recorder {
         // only this recorder uses it.
         unsafe { used.gpu.0.device.begin_command_buffer(commands, &begin) }
             .map_err(|e| error("beginning a command buffer", e))?;
-        let mut recorder =
-            Recorder { used, commands, sets_left: 0, pools_begun: 0, has_compute: false };
+        Ok(Recorder::begun(used, commands))
+    }
+
+    /// A recorder whose command buffer was begun.
+    fn begun(used: Used, commands: vk::CommandBuffer) -> Recorder {
+        let measures = used.gpu.measuring();
+        let mut recorder = Recorder {
+            used,
+            commands,
+            sets_left: 0,
+            pools_begun: 0,
+            has_compute: false,
+            number: next_number(),
+            measures,
+        };
         recorder.mark("start");
-        Ok(recorder)
+        recorder
     }
 
     /// **For developers:** marks the end of a pass by its name, when passes are measured. The first mark of a recorder starts the clock.
     pub(crate) fn mark(&mut self, label: &'static str) {
         const MOST: u32 = 1024;
-        let gpu = self.used.gpu.clone();
-        if !gpu.measuring() || self.used.labels.len() as u32 >= MOST - 1 {
+        if !self.measures || self.used.labels.len() as u32 >= MOST - 1 {
             return;
         }
+        let gpu = self.used.gpu.clone();
         let d = &gpu.0.device;
         if self.used.queries == vk::QueryPool::null() {
             let info = vk::QueryPoolCreateInfo::default()
@@ -1345,17 +1441,21 @@ impl Recorder {
         if !Arc::ptr_eq(&buffer.gpu.0, &self.used.gpu.0) {
             return Err(misuse("a buffer is another device's"));
         }
-        if self.used.buffer_ptrs.insert(Arc::as_ptr(buffer) as usize) {
+        // Only this recorder writes its number, so a buffer that has it is in `used`. Another recorder can write its own over it: then the
+        // buffer is there twice, and is let go of twice.
+        if buffer.kept.load(Ordering::Relaxed) != self.number {
             buffer.lock().users += 1;
             self.used.buffers.push(buffer.clone());
+            buffer.kept.store(self.number, Ordering::Relaxed);
         }
         Ok(())
     }
 
     /// Keeps a pipeline until the work is done.
     fn keep_pipeline(&mut self, pipeline: &Arc<Pipeline>) {
-        if self.used.pipeline_ptrs.insert(Arc::as_ptr(pipeline) as usize) {
+        if pipeline.kept.load(Ordering::Relaxed) != self.number {
             self.used.pipelines.push(pipeline.clone());
+            pipeline.kept.store(self.number, Ordering::Relaxed);
         }
     }
 
@@ -1902,23 +2002,23 @@ impl Submitted {
             .map_err(|e| error("asking the GPU", e))
     }
 
-    /// Waits until it is done. After that, this process can use its buffers again. Gives its objects, emptied, for another
+    /// Waits until it is done, if [`Submitted::is_done`] did not say that it is (`done`). After that, this process can use its buffers again. Gives its objects, emptied, for another
     /// [`Recorder`], or nothing when they could not be emptied (then they are destroyed).
-    pub(crate) fn wait(self) -> Result<Option<Spare>, Error> {
+    pub(crate) fn wait(self, done: bool) -> Result<Option<Spare>, Error> {
+        if !done {
+            // SAFETY: the fence was submitted with this work, and nobody else changes it.
+            unsafe { self.0.gpu.0.device.wait_for_fences(&[self.0.fence], true, u64::MAX) }
+                .map_err(|e| error("waiting for the GPU", e))?;
+        }
         let Submitted(mut used, commands) = self;
         let gpu = used.gpu.clone();
         let d = &gpu.0.device;
-        // SAFETY: the fence was submitted with this work, and nobody else changes it.
-        unsafe { d.wait_for_fences(&[used.fence], true, u64::MAX) }
-            .map_err(|e| error("waiting for the GPU", e))?;
         used.running = false;
         used.add_times();
         for buffer in std::mem::take(&mut used.buffers) {
             buffer.lock().users -= 1;
         }
-        used.buffer_ptrs.clear();
         used.pipelines.clear();
-        used.pipeline_ptrs.clear();
         used.waits.clear();
         used.signals.clear();
         used.labels.clear();

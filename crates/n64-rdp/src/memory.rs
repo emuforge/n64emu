@@ -71,7 +71,20 @@ impl Pages {
         }
     }
 
+    /// Adds the marked pages of `set` to `out`, in order. They are not marked any more.
+    pub(crate) fn take_all(&mut self, set: &PageSet, out: &mut Vec<usize>) {
+        for (i, (marked, wanted)) in self.0.iter_mut().zip(&set.0).enumerate() {
+            let mut bits = *marked & wanted;
+            *marked &= !wanted;
+            while bits != 0 {
+                out.push(i * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+    }
+
     /// Whether this page was marked since the last time that this was asked for it. It is not marked any more.
+    #[cfg(test)]
     pub(crate) fn take(&mut self, page: usize) -> bool {
         let Some(word) = self.0.get_mut(page / 64) else { return false };
         let bit = 1 << (page % 64);
@@ -82,7 +95,7 @@ impl Pages {
 }
 
 /// A set of pages of RDRAM, one bit for each. Adding to it and listing it need no sorting, and it is never made larger.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PageSet(Vec<u64>);
 
 impl PageSet {
@@ -372,6 +385,21 @@ mod tests {
                 assert_eq!(pages, expected, "{all:x?}");
             }
         }
+    }
+
+    #[test]
+    fn taking_the_changed_pages_of_a_set_takes_those_and_leaves_the_rest_marked() {
+        let mut memory = clean();
+        for page in [0, 5, 63, 64, 200, 4095] {
+            memory.write(page * PAGE..page * PAGE + 1).fill(1);
+        }
+        let mut set = PageSet::new(SIZE);
+        set.add(&(5 * PAGE..65 * PAGE), SIZE);
+        set.add(&(SIZE - 1..SIZE), SIZE);
+        let mut taken = vec![7];
+        memory.changed.take_all(&set, &mut taken);
+        assert_eq!(taken, [7, 5, 63, 64, 4095]);
+        assert_eq!(marked(&mut memory.changed), [0, 200]);
     }
 
     #[test]
