@@ -15,10 +15,10 @@ use n64_vr4300::recompile::{
 };
 use n64_vr4300::{Bus, Vr4300};
 
-use crate::plan::{is_likely_branch, is_unconditional, static_target};
+use crate::plan::{is_likely_branch, is_load, is_unconditional, is_wait, static_target};
 use crate::x64::{Asm, Cc, DualCodeHeap, Label, Reg, patch_rel32};
 
-/// Emulated VR4300 cycles charged per guest instruction in fast HLE mode (matches real hardware ~2 CPI average
+/// **A power of two.** Emulated VR4300 cycles charged per guest instruction in fast HLE mode (matches real hardware ~2 CPI average
 /// including cache misses, preventing audio/timer runaway and halving busy-wait iterations).
 const CYCLES_PER_INSN: i32 = 2;
 
@@ -31,6 +31,11 @@ const FAST_HEAP_BYTES: usize = 32 << 20;
 /// Flat PC->code table size: 2,097,152 entries * 8 bytes = 16 MiB virtual (covers full 8 MiB RDRAM at 4-byte granularity).
 const PC_TABLE_ENTRIES: usize = (8 << 20) / 4;
 const PC_TABLE_BYTES: usize = PC_TABLE_ENTRIES * std::mem::size_of::<*const u8>();
+
+/// How many 4 KiB pages 32-bit virtual addresses have.
+const VIRTUAL_PAGES: usize = 1 << 20;
+/// How many instructions a 4 KiB page has.
+const PAGE_WORDS: usize = 1024;
 
 // SysV callee-saved host registers pinned across ALL compiled blocks (survive C helper calls!):
 const CPU: Reg = Reg::Rbx; // *mut Vr4300
@@ -102,12 +107,16 @@ pub struct FastCounts {
     pub page_invalidations: u64,
     /// Guest VR4300 instructions executed inside compiled code.
     pub compiled_instructions: u64,
+    /// Guest instructions of loops that wait, which were passed and not executed.
+    pub passed_instructions: u64,
     /// Guest VR4300 instructions stepped via interpreter fallback.
     pub interp_steps: u64,
     /// In-JIT cycle-limit sync hits.
     pub limit_hits: u64,
     /// Slow memory helper calls (MMIO, ROM, TLB, partial loads/stores).
     pub mem_slow_calls: u64,
+    /// How often the TLB or the address space changed.
+    pub tlb_changes: u64,
     /// Host nanoseconds spent compiling blocks.
     pub compile_nanos: u64,
     /// Bytes of hot machine code allocated.
@@ -131,6 +140,7 @@ struct FastHelpers {
     mult_div: unsafe extern "C" fn(*mut Vr4300, u32),
     smc_inval: unsafe extern "C" fn(*mut c_void, u32),
     icache_inval: unsafe extern "C" fn(*mut c_void, *mut Vr4300, u64, u32),
+    system: unsafe extern "C" fn(*mut c_void, *mut Vr4300, u32) -> u64,
     limit_trampoline: *const u8,
     mem_slow_trampoline: *const u8,
     exit_trampoline: *const u8,
@@ -142,9 +152,10 @@ const HLP_FLOAT_OP: i32 = 16;
 const HLP_MULT_DIV: i32 = 24;
 const HLP_SMC_INVAL: i32 = 32;
 const HLP_ICACHE_INVAL: i32 = 40;
-const HLP_LIMIT_TRAMP: i32 = 48;
-const HLP_MEM_TRAMP: i32 = 56;
-const HLP_EXIT_TRAMP: i32 = 64;
+const HLP_SYSTEM: i32 = 48;
+const HLP_LIMIT_TRAMP: i32 = 56;
+const HLP_MEM_TRAMP: i32 = 64;
+const HLP_EXIT_TRAMP: i32 = 72;
 
 /// Shared runtime context pointed to by `CTX` (`r10`) and `[rsp + STK_CTX]` during native execution.
 #[repr(C)]
@@ -162,6 +173,15 @@ struct FastCtx {
     rdp_write_mask: u64,
     dirty_pages: [u64; 32],
     code_pages: [u64; 32],
+    /// [`DataMap::read`] and [`DataMap::write`].
+    read_map: *const u32,
+    write_map: *const u32,
+    /// [`CodeMap::pages`] of the active mode.
+    code_map: *const *const CodePage,
+    /// Not 0 when a device was read since a loop that waits set it to 0.
+    device_reads: u64,
+    /// [`FastCounts::passed_instructions`].
+    passed: u64,
 }
 
 const CTX_LIMIT: i32 = 0;
@@ -174,6 +194,11 @@ const CTX_JIT_PTR: i32 = 64;
 const CTX_RDP_WRITE_MASK: i32 = 80;
 const CTX_DIRTY: i32 = 88;
 const CTX_CODE: i32 = 88 + 256;
+const CTX_READ_MAP: i32 = 88 + 512;
+const CTX_WRITE_MAP: i32 = 88 + 520;
+const CTX_CODE_MAP: i32 = 88 + 528;
+const CTX_DEVICE_READS: i32 = 88 + 536;
+const CTX_PASSED: i32 = 88 + 544;
 
 const _: () = {
     assert!(std::mem::offset_of!(FastCtx, limit) == CTX_LIMIT as usize);
@@ -186,6 +211,11 @@ const _: () = {
     assert!(std::mem::offset_of!(FastCtx, rdp_write_mask) == CTX_RDP_WRITE_MASK as usize);
     assert!(std::mem::offset_of!(FastCtx, dirty_pages) == CTX_DIRTY as usize);
     assert!(std::mem::offset_of!(FastCtx, code_pages) == CTX_CODE as usize);
+    assert!(std::mem::offset_of!(FastCtx, read_map) == CTX_READ_MAP as usize);
+    assert!(std::mem::offset_of!(FastCtx, write_map) == CTX_WRITE_MAP as usize);
+    assert!(std::mem::offset_of!(FastCtx, code_map) == CTX_CODE_MAP as usize);
+    assert!(std::mem::offset_of!(FastCtx, device_reads) == CTX_DEVICE_READS as usize);
+    assert!(std::mem::offset_of!(FastCtx, passed) == CTX_PASSED as usize);
 };
 
 type FastTrampolineFn = unsafe extern "C" fn(entry: *const u8, cpu: *mut Vr4300, ctx: *mut FastCtx);
@@ -219,6 +249,8 @@ unsafe extern "C" fn helper_icache_inval(
         // Hit_Invalidate_I: invalidate the specific virtual address's 4 KiB page.
         if let Some(phys) = cpu.hle_code_phys(addr & !3, jit.rdram_size) {
             jit.invalidate_page((phys >> 12) as usize);
+        } else {
+            jit.invalidate_written_code_pages();
         }
     } else {
         // Index_Invalidate_I (`0x00`, used by libultra `osInvalICache` for >=16 KiB overlays)
@@ -228,6 +260,23 @@ unsafe extern "C" fn helper_icache_inval(
     }
 }
 
+/// The instruction of CP0 that ends a block ([`FastOp::System`]). It returns where ERET goes.
+unsafe extern "C" fn helper_system(jit_ptr: *mut c_void, cpu: *mut Vr4300, word: u32) -> u64 {
+    // SAFETY: valid pointers to live `FastmemJit` and `Vr4300`.
+    let (jit, cpu) = unsafe { (&mut *jit_ptr.cast::<FastmemJit>(), &mut *cpu) };
+    let target = cpu.hle_system(word);
+    jit.follow_tlb(cpu);
+    // The next block sees the limit first. So an interrupt is taken there, and a mode that it is not for leaves the compiled code.
+    if u64::from(cpu.hle_mode()) == jit.ctx.expected_mode {
+        jit.ctx.limit = cpu.limit();
+    } else {
+        jit.ctx.limit = 0;
+    }
+    target
+}
+
+/// The processor has come to the limit at `pc`. It returns 0 at the stop of the run, 1 if the compiled code goes on, and 2 if it is no more for
+/// the state that the processor is in.
 unsafe extern "C" fn helper_hle_limit<B: Bus>(
     jit_ptr: *mut c_void,
     cpu: *mut Vr4300,
@@ -253,8 +302,9 @@ unsafe extern "C" fn helper_hle_limit<B: Bus>(
         return 0;
     }
     if !cpu.hle_can_enter() || u64::from(cpu.hle_mode()) != jit.ctx.expected_mode {
-        return 0;
+        return 2;
     }
+    jit.follow_tlb(cpu);
     jit.ctx.limit = cpu.limit();
     1
 }
@@ -294,14 +344,13 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
         &mut jit.ctx.dirty_pages,
         bus_log,
     );
-    if is_write && status == 0 {
-        // KUSEG / KSEG1 / partial RDRAM store: invalidate any compiled code page that was overwritten.
-        if let Some(phys) = cpu.hle_code_phys(addr & !3, jit.rdram_size) {
-            let page = (phys >> 12) as usize;
-            if page < 2048 && (jit.ctx.code_pages[page >> 6] & (1u64 << (page & 63))) != 0 {
-                jit.invalidate_page(page);
+    match cpu.hle_reached(addr, is_write) {
+        Some(phys) if phys < jit.rdram_size => {
+            if status == 0 {
+                jit.data_map.fill(addr, phys, is_write);
             }
         }
+        _ => jit.ctx.device_reads += 1,
     }
     if !jit.lockstep && status == 0 {
         jit.sync_dma_dirty(bus);
@@ -311,13 +360,15 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
             jit.sync_dma_dirty(bus);
         }
         // Refresh limit from bus & timer; if interrupts changed or limit <= now, force immediate re-sync.
-        let stop = bus.stop_at().min(jit.ctx.until);
-        if bus.interrupts() != 0 {
-            jit.ctx.limit = cpu.now();
-        } else {
-            jit.ctx.limit = stop.min(cpu.limit());
+        let pins = bus.interrupts();
+        cpu.hle_see_pins(pins);
+        if pins != 0 {
+            cpu.hle_lower_limit(0);
         }
     }
+    // Also a read can bring the next stop nearer, as it brings the RSP up to now.
+    cpu.hle_lower_limit(bus.stop_at().min(jit.ctx.until));
+    jit.ctx.limit = cpu.limit();
     jit.ctx.rdp_write_mask = bus.fastmem_rdp_write_mask();
     status
 }
@@ -383,10 +434,169 @@ impl Drop for PcTable {
     }
 }
 
+/// An array of zeros that the host only gives memory for where it is written.
+struct Zeroed<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T: Copy> Zeroed<T> {
+    fn new(len: usize) -> Option<Self> {
+        // SAFETY: an anonymous mapping, which is all zeros, and is checked below.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len * std::mem::size_of::<T>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        (ptr != libc::MAP_FAILED).then(|| Self { ptr: ptr.cast::<T>(), len })
+    }
+
+    fn get(&self, index: usize) -> T {
+        assert!(index < self.len);
+        // SAFETY: inside of the mapping. `T` is an integer or a raw pointer, for which zeros are a value.
+        unsafe { *self.ptr.add(index) }
+    }
+
+    fn set(&mut self, index: usize, value: T) {
+        assert!(index < self.len);
+        // SAFETY: inside of the mapping.
+        unsafe { *self.ptr.add(index) = value }
+    }
+}
+
+impl<T> Drop for Zeroed<T> {
+    fn drop(&mut self) {
+        // SAFETY: the mapping that `new` made, with its size.
+        unsafe {
+            libc::munmap(self.ptr.cast::<c_void>(), self.len * std::mem::size_of::<T>());
+        }
+    }
+}
+
+/// The page number of an address that is a 32-bit one with its sign extended.
+fn virtual_page(address: u64) -> Option<usize> {
+    (address as i32 as u64 == address).then_some((address as u32 >> 12) as usize)
+}
+
+/// Whether the TLB maps this page of 32-bit addresses: all but kseg0 and kseg1.
+const fn is_mapped(page: usize) -> bool {
+    page < 0x8_0000 || page >= 0xC_0000
+}
+
+/// **Where loads and stores outside of kseg0 find RDRAM.** An entry is for one virtual page: the bits in which its address and the physical
+/// one differ, and bit 0 set. 0 is a page that has to go to [`Vr4300::hle_mem_slow`]: one that was not used yet, that is no RDRAM, or
+/// whose access raises an exception. All entries that depend on the TLB go when the processor's translations do ([`FastmemJit::follow_tlb`]).
+struct DataMap {
+    read: Zeroed<u32>,
+    write: Zeroed<u32>,
+    mapped: Vec<u32>,
+    direct: Vec<u32>,
+    epoch: u32,
+}
+
+impl DataMap {
+    fn new() -> Option<Self> {
+        Some(Self {
+            read: Zeroed::new(VIRTUAL_PAGES)?,
+            write: Zeroed::new(VIRTUAL_PAGES)?,
+            mapped: Vec::new(),
+            direct: Vec::new(),
+            epoch: 0,
+        })
+    }
+
+    fn fill(&mut self, address: u64, physical: u32, is_write: bool) {
+        let Some(page) = virtual_page(address) else { return };
+        let entry = (address as u32 ^ physical) & !0xFFF | 1;
+        let map = if is_write { &mut self.write } else { &mut self.read };
+        if map.get(page) != entry {
+            map.set(page, entry);
+            let list = if is_mapped(page) { &mut self.mapped } else { &mut self.direct };
+            list.push(page as u32);
+        }
+    }
+
+    fn forget_mapped(&mut self) {
+        for page in self.mapped.drain(..) {
+            self.read.set(page as usize, 0);
+            self.write.set(page as usize, 0);
+        }
+    }
+
+    fn forget_all(&mut self) {
+        self.forget_mapped();
+        for page in self.direct.drain(..) {
+            self.read.set(page as usize, 0);
+            self.write.set(page as usize, 0);
+        }
+    }
+}
+
+/// The compiled blocks that start in one page of code that the TLB maps, by the word that they start at.
+type CodePage = [*const u8; PAGE_WORDS];
+
+/// **Where jumps find code that the TLB maps.** A block knows its virtual address, and its words come from a physical page. So blocks are kept for
+/// each pair of these, also while the TLB does not have it. `pages` has the pairs that the TLB has now, as far as they were used.
+struct CodeMap {
+    pages: Zeroed<*const CodePage>,
+    filled: Vec<u32>,
+    epoch: u32,
+    kept: HashMap<u64, Box<CodePage>, BuildPhysHasher>,
+}
+
+impl CodeMap {
+    fn new() -> Option<Self> {
+        Some(Self {
+            pages: Zeroed::new(VIRTUAL_PAGES)?,
+            filled: Vec::new(),
+            epoch: 0,
+            kept: HashMap::default(),
+        })
+    }
+
+    fn forget_pages(&mut self) {
+        for page in self.filled.drain(..) {
+            self.pages.set(page as usize, std::ptr::null());
+        }
+    }
+
+    /// The block at a virtual page and a physical address. The TLB has this pair now, so jumps find it from now on.
+    fn enter(&mut self, page: usize, physical: u32) -> *const u8 {
+        let kept = self
+            .kept
+            .entry(link_key(Some(page as u32), physical & !0xFFF))
+            .or_insert_with(|| Box::new([std::ptr::null(); PAGE_WORDS]));
+        let found: *const CodePage = &raw const **kept;
+        if self.pages.get(page) != found {
+            self.pages.set(page, found);
+            self.filled.push(page as u32);
+        }
+        kept[(physical >> 2) as usize % PAGE_WORDS]
+    }
+
+    fn set(&mut self, page: u32, physical: u32, code: *const u8) {
+        if let Some(kept) = self.kept.get_mut(&link_key(Some(page), physical & !0xFFF)) {
+            kept[(physical >> 2) as usize % PAGE_WORDS] = code;
+        }
+    }
+}
+
+/// What a block is found by: its physical address, and its virtual page if the TLB maps it.
+fn link_key(page: Option<u32>, physical: u32) -> u64 {
+    page.map_or(0, |page| (u64::from(page) + 1) << 32) | u64::from(physical)
+}
+
 /// Metadata for one compiled block in a 4 KiB page so unchanged blocks survive DMA / `CACHE` sweeps.
 #[derive(Clone, Copy)]
 struct CompiledBlockMeta {
     phys: u32,
+    /// Its virtual page, if the TLB maps it.
+    page: Option<u32>,
     len_words: u16,
     hash: u64,
 }
@@ -419,10 +629,10 @@ struct ModeCache {
     pc_table: PcTable,
     /// Compiled blocks per 4 KiB RDRAM page (`0..2048`) for O(touched) content-verified invalidation.
     page_pcs: Vec<Vec<CompiledBlockMeta>>,
-    /// Separate map for TLB-mapped KUSEG code (e.g. GoldenEye `0x7000_xxxx`) so virtual PCs never collide with KSEG0 `pc_table`.
-    kuseg_blocks: HashMap<(u64, u32), *const u8, BuildPhysHasher>,
-    /// Direct `jmp rel32` patch sites keyed by target physical address (KSEG0/KSEG1 only).
-    incoming_links: HashMap<u32, Vec<(*mut u8, *const u8)>, BuildPhysHasher>,
+    /// Code that the TLB maps.
+    code_map: CodeMap,
+    /// Direct `jmp rel32` patch sites by the block that they go to ([`link_key`]).
+    incoming_links: HashMap<u64, Vec<(*mut u8, *const u8)>, BuildPhysHasher>,
 }
 
 impl ModeCache {
@@ -430,9 +640,25 @@ impl ModeCache {
         Some(Self {
             pc_table: PcTable::new()?,
             page_pcs: vec![Vec::new(); 2048],
-            kuseg_blocks: HashMap::default(),
+            code_map: CodeMap::new()?,
             incoming_links: HashMap::default(),
         })
+    }
+
+    /// Takes a block away: nothing finds it any more, and what jumped to it leaves the compiled code there.
+    fn unlink(&mut self, meta: CompiledBlockMeta) {
+        match meta.page {
+            Some(page) => self.code_map.set(page, meta.phys, std::ptr::null()),
+            None => self.pc_table.clear_entry(meta.phys),
+        }
+        if let Some(links) = self.incoming_links.get(&link_key(meta.page, meta.phys)) {
+            for &(site, miss) in links {
+                // SAFETY: `site` and `miss` live in our `DualCodeHeap`.
+                unsafe {
+                    patch_rel32(site, miss);
+                }
+            }
+        }
     }
 }
 
@@ -448,6 +674,7 @@ pub struct FastmemJit {
     asm: Asm,
     ctx: Box<FastCtx>,
     rdram_size: u32,
+    data_map: DataMap,
     active_mode: u8,
     active_mode_idx: usize,
     dcache_flushed: bool,
@@ -455,6 +682,8 @@ pub struct FastmemJit {
     /// the last `Index_Invalidate_I` (`osInvalICache` >=16 KiB overlay flush).
     written_code_pages: [u64; 32],
     counts: FastCounts,
+    /// Whether loops that wait are passed ([`Vr4300::pass_waits`]).
+    passes_waits: bool,
     /// When true, exits after every single basic block and compares all registers & memory against LLE interpreter.
     lockstep: bool,
     /// First lockstep divergence observed, if any.
@@ -486,6 +715,7 @@ impl FastmemJit {
         let mut heap = DualCodeHeap::new(FAST_HEAP_BYTES).ok_or(Error::NoMemory)?;
         let default_mode = ModeCache::new().ok_or(Error::NoMemory)?;
         let default_pc_table_ptr = default_mode.pc_table.ptr;
+        let data_map = DataMap::new().ok_or(Error::NoMemory)?;
         let mut asm = Asm::new();
         let l = layout();
 
@@ -578,12 +808,16 @@ impl FastmemJit {
         asm.xor32_ri(Reg::Rcx, 0x8000_0000_u32 as i32);
         asm.cmp64_rm(Reg::Rcx, CTX, CTX_RDRAM_SIZE);
         let l_miss = asm.label();
-        asm.jcc(Cc::AE, l_miss);
+        let l_mapped = asm.label();
+        asm.jcc(Cc::AE, l_mapped);
         asm.mov64_rm(Reg::Rdx, CTX, CTX_PC_TABLE);
         asm.mov64_rm_idx(Reg::Rax, Reg::Rdx, Reg::Rcx, 2, 0);
         asm.test64_rr(Reg::Rax, Reg::Rax);
         asm.jcc(Cc::E, l_miss);
         asm.jmp_r(Reg::Rax);
+
+        asm.bind(l_mapped);
+        emit_mapped_lookup(&mut asm, Reg::Rsi, l_miss);
 
         asm.bind(l_miss);
         asm.mov64_rm(Reg::Rdx, CTX, CTX_EXIT);
@@ -592,10 +826,17 @@ impl FastmemJit {
         asm.ret();
 
         asm.bind(l_stop);
+        let l_reenter = asm.label();
         asm.mov64_rm(Reg::Rdx, CTX, CTX_EXIT);
+        asm.test32_ri(Reg::Rax, 2);
+        asm.jcc(Cc::NE, l_reenter);
         asm.mov32_mi(Reg::Rdx, 0, EXIT_LIMIT);
         asm.mov64_rm(Reg::Rsi, CPU, l.pipe_pc as i32);
         asm.mov64_mr(Reg::Rdx, 8, Reg::Rsi);
+        asm.ret();
+        asm.bind(l_reenter);
+        asm.mov32_mi(Reg::Rdx, 0, EXIT_REENTER);
+        asm.mov64_mi32(Reg::Rdx, 8, 0);
         asm.ret();
         let limit_trampoline = heap.push_trampoline(asm.finish()).ok_or(Error::Full)?;
 
@@ -648,6 +889,11 @@ impl FastmemJit {
             rdp_write_mask: 0,
             dirty_pages: [0; 32],
             code_pages: [0; 32],
+            read_map: data_map.read.ptr,
+            write_map: data_map.write.ptr,
+            code_map: default_mode.code_map.pages.ptr,
+            device_reads: 0,
+            passed: 0,
         });
 
         Ok(Self {
@@ -660,11 +906,13 @@ impl FastmemJit {
             asm,
             ctx,
             rdram_size: 0,
+            data_map,
             active_mode: u8::MAX,
             active_mode_idx: 0,
             dcache_flushed: false,
             written_code_pages: [0; 32],
             counts: FastCounts::default(),
+            passes_waits: true,
             lockstep: false,
             lockstep_error: None,
             lockstep_checked_blocks: 0,
@@ -701,6 +949,7 @@ impl FastmemJit {
     /// Clears all compiled code mappings (e.g. after loading a savestate or mode change).
     pub fn forget(&mut self) {
         self.clear_all_blocks();
+        self.data_map.forget_all();
         self.ctx.rdram_ptr = std::ptr::null_mut();
         self.rdram_size = 0;
         self.dcache_flushed = false;
@@ -710,24 +959,15 @@ impl FastmemJit {
     fn clear_all_blocks(&mut self) {
         self.lockstep_blocks.clear();
         for mc in self.modes.iter_mut().flatten() {
-            mc.kuseg_blocks.clear();
             for page in 0..2048 {
-                let bit = 1u64 << (page & 63);
-                if self.ctx.code_pages[page >> 6] & bit == 0 {
-                    continue;
-                }
-                for meta in mc.page_pcs[page].drain(..) {
-                    mc.pc_table.clear_entry(meta.phys);
-                    if let Some(links) = mc.incoming_links.get(&meta.phys) {
-                        for &(site, miss) in links {
-                            // SAFETY: `site` and `miss` live in our `DualCodeHeap`.
-                            unsafe {
-                                patch_rel32(site, miss);
-                            }
-                        }
+                if self.ctx.code_pages[page >> 6] & (1u64 << (page & 63)) != 0 {
+                    for meta in std::mem::take(&mut mc.page_pcs[page]) {
+                        mc.unlink(meta);
                     }
                 }
             }
+            mc.code_map.forget_pages();
+            mc.code_map.kept.clear();
         }
         self.ctx.code_pages = [0; 32];
         self.written_code_pages = [0; 32];
@@ -736,7 +976,13 @@ impl FastmemJit {
     /// Snapshot of diagnostic counters.
     #[must_use]
     pub fn counts(&self) -> FastCounts {
-        FastCounts { code_bytes: self.heap.hot_used() as u64, ..self.counts }
+        let passed = self.ctx.passed;
+        FastCounts {
+            code_bytes: self.heap.hot_used() as u64,
+            compiled_instructions: self.counts.compiled_instructions - passed,
+            passed_instructions: passed,
+            ..self.counts
+        }
     }
 
     /// Invalidates ONLY compiled blocks in 4 KiB RDRAM `page` whose words in RDRAM actually changed!
@@ -754,29 +1000,17 @@ impl FastmemJit {
         let mut invalidated_any = false;
         let mut still_has_code = false;
         for mc in self.modes.iter_mut().flatten() {
-            let pc_table = &mut mc.pc_table;
-            let kuseg_blocks = &mut mc.kuseg_blocks;
-            let incoming = &mc.incoming_links;
-            mc.page_pcs[page].retain(|meta| {
-                let cur_hash = hash_rdram_words(rdram, meta.phys, usize::from(meta.len_words));
-                if cur_hash == meta.hash {
-                    return true;
+            let mut kept = std::mem::take(&mut mc.page_pcs[page]);
+            kept.retain(|&meta| {
+                let same =
+                    hash_rdram_words(rdram, meta.phys, usize::from(meta.len_words)) == meta.hash;
+                if !same {
+                    invalidated_any = true;
+                    mc.unlink(meta);
                 }
-                invalidated_any = true;
-                pc_table.clear_entry(meta.phys);
-                if !kuseg_blocks.is_empty() {
-                    kuseg_blocks.retain(|&(_, phys), _| phys != meta.phys);
-                }
-                if let Some(links) = incoming.get(&meta.phys) {
-                    for &(site, miss) in links {
-                        // SAFETY: `site` and `miss` live in our `DualCodeHeap`.
-                        unsafe {
-                            patch_rel32(site, miss);
-                        }
-                    }
-                }
-                false
+                same
             });
+            mc.page_pcs[page] = kept;
             if !mc.page_pcs[page].is_empty() {
                 still_has_code = true;
             }
@@ -802,6 +1036,24 @@ impl FastmemJit {
                 bits &= bits - 1;
                 self.invalidate_page(chunk_idx * 64 + b);
             }
+        }
+    }
+
+    /// Drops what was remembered of the TLB, if the processor has dropped its own translations since: an entry of the TLB was written, or the
+    /// address space or the size of addresses is another one.
+    #[inline]
+    fn follow_tlb(&mut self, cpu: &Vr4300) {
+        let epoch = cpu.hle_translations();
+        if self.data_map.epoch != epoch {
+            self.data_map.epoch = epoch;
+            self.data_map.forget_mapped();
+            self.counts.tlb_changes += 1;
+        }
+        if let Some(mc) = self.modes[self.active_mode_idx].as_mut()
+            && mc.code_map.epoch != epoch
+        {
+            mc.code_map.epoch = epoch;
+            mc.code_map.forget_pages();
         }
     }
 
@@ -861,6 +1113,12 @@ impl FastmemJit {
             self.dcache_flushed = true;
             self.lockstep_shadow_dirty = true;
         }
+        // The pins and the stop can be others since the last run.
+        cpu.hle_lower_limit(0);
+        if self.passes_waits != cpu.hle_passes_waits() {
+            self.passes_waits = !self.passes_waits;
+            self.clear_all_blocks();
+        }
 
         if self.lockstep {
             bus.fastmem_prepare_rdp();
@@ -883,6 +1141,7 @@ impl FastmemJit {
             mult_div: helper_mult_div,
             smc_inval: helper_smc_inval,
             icache_inval: helper_icache_inval,
+            system: helper_system,
             limit_trampoline: self.limit_trampoline,
             mem_slow_trampoline: self.mem_slow_trampoline,
             exit_trampoline: self.exit_trampoline,
@@ -953,6 +1212,7 @@ impl FastmemJit {
                 self.active_mode_idx = mode_idx;
                 if let Some(mc) = self.modes[mode_idx].as_ref() {
                     self.ctx.pc_table = mc.pc_table.ptr;
+                    self.ctx.code_map = mc.code_map.pages.ptr;
                 }
             }
 
@@ -960,20 +1220,25 @@ impl FastmemJit {
                 continue;
             };
 
-            let is_direct_pc = pc.wrapping_sub(KSEG0_BASE) < u64::from(self.rdram_size)
-                || pc.wrapping_sub(KSEG0_BASE + 0x2000_0000) < u64::from(self.rdram_size);
-            let existing = if let Some(mc) = self.modes[self.active_mode_idx].as_ref() {
-                if is_direct_pc {
-                    mc.pc_table.get(phys)
-                } else {
-                    mc.kuseg_blocks.get(&(pc, phys)).copied()
+            self.follow_tlb(cpu);
+            // `None` is an address with 64 bits, which is left to the interpreter.
+            let place = match virtual_page(pc) {
+                Some(page) if is_mapped(page) => Some(Some(page as u32)),
+                Some(_) => Some(None),
+                None => None,
+            };
+            let existing = match (place, self.modes[self.active_mode_idx].as_mut()) {
+                (Some(Some(page)), Some(mc)) => {
+                    let code = mc.code_map.enter(page as usize, phys);
+                    (!code.is_null()).then_some(code)
                 }
-            } else {
-                None
+                (Some(None), Some(mc)) => mc.pc_table.get(phys),
+                _ => None,
             };
             let code = if let Some(c) = existing {
                 c
-            } else if let Some(c) = self.compile_block(pc, phys, mode, is_direct_pc) {
+            } else if let Some(c) = place.and_then(|page| self.compile_block(pc, phys, mode, page))
+            {
                 c
             } else {
                 // Non-compiled instruction at `pc` (COP0, TLB, ERET, SYSCALL, CTC1, etc.): step 1 insn in interpreter.
@@ -1160,7 +1425,7 @@ impl FastmemJit {
         start_pc: u64,
         start_phys: u32,
         mode: u8,
-        is_direct_pc: bool,
+        page: Option<u32>,
     ) -> Option<*const u8> {
         // SAFETY: `self.ctx.rdram_ptr` is valid for `self.rdram_size` bytes.
         let rdram =
@@ -1177,6 +1442,7 @@ impl FastmemJit {
         let start_page = start_phys >> 12;
         let mut words = Vec::with_capacity(MAX_FAST_INSNS);
         let mut ends_with_branch = false;
+        let mut ends_with_system = false;
 
         for k in 0..MAX_FAST_INSNS {
             let p = start_phys.wrapping_add((k as u32) * 4);
@@ -1184,8 +1450,21 @@ impl FastmemJit {
                 break;
             }
             let word = read_be32(p)?;
-            let kind = classify_fast(word);
+            let kind = match classify_fast(word) {
+                // What changes the TLB or the address space can take away the page that the block is in.
+                FastOp::System if page.is_some() && !is_status(word) => FastOp::Interp,
+                // The interpreter counts cycles in another way.
+                FastOp::ReadSystem if self.lockstep && Instruction(word).rd() == COUNT => {
+                    FastOp::Interp
+                }
+                kind => kind,
+            };
             match kind {
+                FastOp::System => {
+                    words.push(word);
+                    ends_with_system = true;
+                    break;
+                }
                 FastOp::Interp => {
                     if k == 0 {
                         return None;
@@ -1195,8 +1474,18 @@ impl FastmemJit {
                 FastOp::Branch => {
                     // Need delay slot too!
                     let dp = p.wrapping_add(4);
+                    // The next page of code that the TLB maps can be anywhere, and change on its own.
+                    if page.is_some() && dp >> 12 != start_page {
+                        if k == 0 {
+                            return None;
+                        }
+                        break;
+                    }
                     let delay_word = read_be32(dp)?;
-                    if matches!(classify_fast(delay_word), FastOp::Interp | FastOp::Branch) {
+                    if matches!(
+                        classify_fast(delay_word),
+                        FastOp::Interp | FastOp::Branch | FastOp::System | FastOp::ReadSystem
+                    ) {
                         if k == 0 {
                             return None;
                         }
@@ -1226,9 +1515,19 @@ impl FastmemJit {
             wide_addr: mode & MODE_WIDE_ADDR != 0,
             fr: mode & MODE_FR != 0,
             rdram_size: self.rdram_size,
+            page: page.map(|page| (page, start_phys & !0xFFF)),
             words: &words,
             ends_with_branch,
+            ends_with_system,
             lockstep: self.lockstep,
+            waits: self.passes_waits
+                && !self.lockstep
+                && ends_with_branch
+                && static_target(
+                    words[words.len() - 2],
+                    start_pc.wrapping_add(words.len() as u64 * 4 - 8),
+                ) == Some(start_pc)
+                && is_wait(&words),
             cu1_checked: false,
             rax_holds_gpr: None,
             stubs: Vec::new(),
@@ -1251,31 +1550,40 @@ impl FastmemJit {
 
         // Register in flat PC table (KSEG0/KSEG1) or `kuseg_blocks` (TLB-mapped KUSEG) and mark code page(s)!
         let block_hash = hash_rdram_words(rdram, start_phys, words.len());
-        let meta =
-            CompiledBlockMeta { phys: start_phys, len_words: words.len() as u16, hash: block_hash };
+        let meta = CompiledBlockMeta {
+            phys: start_phys,
+            page,
+            len_words: words.len() as u16,
+            hash: block_hash,
+        };
         if self.lockstep {
             self.lockstep_blocks.insert(code as usize, (words.clone(), ends_with_branch));
         }
         let mc = self.modes[self.active_mode_idx].as_mut()?;
-        if is_direct_pc {
-            mc.pc_table.set(start_phys, code);
-        } else {
-            mc.kuseg_blocks.insert((start_pc, start_phys), code);
+        match page {
+            Some(page) => {
+                // The heap was full if its page is not there any more.
+                mc.code_map.enter(page as usize, start_phys);
+                mc.code_map.set(page, start_phys, code);
+            }
+            None => mc.pc_table.set(start_phys, code),
         }
         let last_phys = start_phys.wrapping_add(((words.len() - 1) as u32) * 4);
         let p0 = (start_phys >> 12) as usize;
         let p1 = (last_phys >> 12) as usize;
         for pg in p0..=p1.min(2047) {
             self.ctx.code_pages[pg >> 6] |= 1u64 << (pg & 63);
-            if let Some(existing) = mc.page_pcs[pg].iter_mut().find(|m| m.phys == start_phys) {
+            if let Some(existing) =
+                mc.page_pcs[pg].iter_mut().find(|m| m.phys == start_phys && m.page == page)
+            {
                 *existing = meta;
             } else {
                 mc.page_pcs[pg].push(meta);
             }
         }
 
-        // Patch any existing incoming direct links targeting `start_phys` (KSEG0/KSEG1 only)!
-        if is_direct_pc && let Some(in_list) = mc.incoming_links.get(&start_phys) {
+        // Patch any existing incoming direct links targeting this block!
+        if let Some(in_list) = mc.incoming_links.get(&link_key(page, start_phys)) {
             for &(site, _) in in_list {
                 // SAFETY: `site` and `code` live in our `DualCodeHeap`.
                 unsafe {
@@ -1286,21 +1594,42 @@ impl FastmemJit {
 
         // Link outgoing direct jumps from this new block!
         for link in links {
+            // A block only has links to its own page of code that the TLB maps.
             let target_phys = link.target_key as u32;
-            if let Some(target_code) = mc.pc_table.get(target_phys) {
-                // SAFETY: `link.patch_site` and `target_code` live in our `DualCodeHeap`.
+            let target = match page {
+                Some(page) => mc.code_map.enter(page as usize, target_phys),
+                None => mc.pc_table.get(target_phys).unwrap_or(std::ptr::null()),
+            };
+            if !target.is_null() {
+                // SAFETY: `link.patch_site` and `target` live in our `DualCodeHeap`.
                 unsafe {
-                    patch_rel32(link.patch_site, target_code);
+                    patch_rel32(link.patch_site, target);
                 }
             }
             mc.incoming_links
-                .entry(target_phys)
+                .entry(link.target_key)
                 .or_default()
                 .push((link.patch_site, link.miss_target));
         }
 
         Some(code)
     }
+}
+
+/// Jumps to the block at the 32-bit address in `target`, if [`CodeMap`] has it. It uses `rax`, `rcx` and `rdx`.
+fn emit_mapped_lookup(a: &mut Asm, target: Reg, miss: Label) {
+    a.mov32_rr(Reg::Rcx, target);
+    a.shr32_imm(Reg::Rcx, 12);
+    a.mov64_rm(Reg::Rdx, CTX, CTX_CODE_MAP);
+    a.mov64_rm_idx(Reg::Rdx, Reg::Rdx, Reg::Rcx, 8, 0);
+    a.test64_rr(Reg::Rdx, Reg::Rdx);
+    a.jcc(Cc::E, miss);
+    a.mov32_rr(Reg::Rcx, target);
+    a.and32_ri(Reg::Rcx, 0xFFC);
+    a.mov64_rm_idx(Reg::Rax, Reg::Rdx, Reg::Rcx, 2, 0);
+    a.test64_rr(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, miss);
+    a.jmp_r(Reg::Rax);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1315,7 +1644,23 @@ enum FastOp {
     MultDiv,
     CacheOp,
     Branch,
+    /// MFC0 of a register that [`FastCompiler::emit_read_system`] knows.
+    ReadSystem,
+    /// MTC0, ERET and the instructions of the TLB, which [`Vr4300::hle_system`] does. It ends a block.
+    System,
     Interp,
+}
+
+/// Registers of CP0 (NEC's manual, table 1-2).
+const COUNT: usize = 9;
+const STATUS: usize = 12;
+const CAUSE: usize = 13;
+const EPC: usize = 14;
+
+/// Whether an instruction that is [`FastOp::System`] is MTC0 to a register that has nothing to do with the TLB, or ERET.
+const fn is_status(word: u32) -> bool {
+    let i = Instruction(word);
+    if i.rs() == 4 { matches!(i.rd(), COUNT | 11..=14) } else { i.function() == 0x18 }
 }
 
 #[inline]
@@ -1354,6 +1699,12 @@ const fn classify_fast(word: u32) -> FastOp {
         },
         0x02..=0x07 | 0x14..=0x17 => FastOp::Branch,
         0x08..=0x0F | 0x18 | 0x19 => FastOp::Alu,
+        0x10 => match i.rs() {
+            0 if matches!(i.rd(), COUNT | STATUS | CAUSE | EPC) => FastOp::ReadSystem,
+            4 => FastOp::System,
+            16.. if matches!(i.function(), 0x01 | 0x02 | 0x06 | 0x08 | 0x18) => FastOp::System,
+            _ => FastOp::Interp,
+        },
         0x11 => match i.rs() {
             0 | 1 | 2 | 4 | 5 => FastOp::Alu,
             8 => FastOp::Branch,
@@ -1442,9 +1793,14 @@ struct FastCompiler<'a> {
     wide_addr: bool,
     fr: bool,
     rdram_size: u32,
+    /// The virtual page and the physical address of the page that the block is in, if the TLB maps it.
+    page: Option<(u32, u32)>,
     words: &'a [u32],
     ends_with_branch: bool,
+    ends_with_system: bool,
     lockstep: bool,
+    /// Whether the block is a loop that waits ([`is_wait`]).
+    waits: bool,
     cu1_checked: bool,
     rax_holds_gpr: Option<usize>,
     stubs: Vec<FastStub>,
@@ -1622,21 +1978,32 @@ impl FastCompiler<'_> {
         self.stubs.push(FastStub::Limit { label: l_limit, pc: self.start_pc });
         self.a.cmp64_rr(NOW, LIMIT);
         self.a.jcc(Cc::AE, l_limit);
+        if self.waits && self.words.iter().any(|&word| is_load(word)) {
+            self.a.mov64_mi32(CTX, CTX_DEVICE_READS, 0);
+        }
 
         // 2. Emit main body instructions!
-        let main_end = if self.ends_with_branch { n - 2 } else { n };
+        let main_end = if self.ends_with_branch {
+            n - 2
+        } else if self.ends_with_system {
+            n - 1
+        } else {
+            n
+        };
         for k in 0..main_end {
             self.emit_insn(k, false);
         }
 
         // 3. Emit block terminator + advance NOW & instructions ONCE!
-        if !self.ends_with_branch {
+        if self.ends_with_system {
+            self.a.add64_ri(NOW, total_cycles);
+            self.a.add64_mi(CPU, self.l.instructions as i32, n as i32);
+            self.emit_system(self.words[n - 1], self.start_pc.wrapping_add((n as u64) * 4));
+        } else if !self.ends_with_branch {
             self.a.add64_ri(NOW, total_cycles);
             self.a.add64_mi(CPU, self.l.instructions as i32, n as i32);
             let fall_pc = self.start_pc.wrapping_add((n as u64) * 4);
-            let off = fall_pc.wrapping_sub(KSEG0_BASE) & !0x2000_0000;
-            let fall_phys = if off < u64::from(self.rdram_size) { off as u32 } else { u32::MAX };
-            self.emit_static_chain(fall_pc, fall_phys);
+            self.emit_static_chain(fall_pc, self.direct_physical(fall_pc));
         } else {
             self.emit_branch_and_delay_slot(total_cycles, n as i32);
         }
@@ -1645,12 +2012,124 @@ impl FastCompiler<'_> {
         self.emit_stubs();
     }
 
+    /// The physical address of code in kseg0 or kseg1, or `u32::MAX`.
+    fn direct_physical(&self, pc: u64) -> u32 {
+        let offset = pc.wrapping_sub(KSEG0_BASE) & !0x2000_0000;
+        if offset < u64::from(self.rdram_size) { offset as u32 } else { u32::MAX }
+    }
+
+    /// The instruction of CP0 that ends the block, after the time of the whole block, and where the program goes on.
+    fn emit_system(&mut self, word: u32, next_pc: u64) {
+        let i = Instruction(word);
+        if i.rs() == 4
+            && let Some(preg) = pinned_reg(i.rt())
+        {
+            self.a.mov64_mr(CPU, self.gpr_off(i.rt()), preg);
+        }
+        self.a.mov64_mr(CPU, self.l.now as i32, NOW);
+        self.a.mov64_rm(Reg::Rdi, CTX, CTX_JIT_PTR);
+        self.a.mov64_rr(Reg::Rsi, CPU);
+        self.a.mov32_ri(Reg::Rdx, word);
+        self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+        self.a.call_rm64(Reg::Rax, HLP_SYSTEM);
+        self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
+        self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+        self.rax_holds_gpr = None;
+        if i.rs() == 16 && i.function() == 0x18 {
+            self.a.mov64_rr(Reg::Rdi, Reg::Rax);
+            self.emit_dynamic_chain(Reg::Rdi);
+        } else {
+            self.emit_static_chain(next_pc, self.direct_physical(next_pc));
+        }
+    }
+
+    /// MFC0 of Count, Status, Cause and EPC.
+    fn emit_read_system(&mut self, k: usize, word: u32) {
+        let i = Instruction(word);
+        if i.rt() == 0 {
+            return;
+        }
+        let dst = pinned_reg(i.rt()).unwrap_or(Reg::Rax);
+        self.rax_holds_gpr = None;
+        match i.rd() {
+            COUNT => {
+                self.a.lea64(dst, NOW, k as i32 * CYCLES_PER_INSN);
+                self.a.shr64_imm(dst, 1);
+                self.a.add32_rm(dst, CPU, self.l.cop0_count_base as i32);
+                self.a.movsxd(dst, dst);
+            }
+            CAUSE => {
+                self.a.mov32_rm(dst, CPU, self.l.cop0_cause as i32);
+                self.a.or32_rm(dst, CPU, self.l.cop0_pins as i32);
+                self.a.movsxd(dst, dst);
+            }
+            STATUS => self.a.movsxd_rm(dst, CPU, self.l.cop0_status as i32),
+            // The low half of its 64 bits
+            EPC => self.a.movsxd_rm(dst, CPU, self.l.cop0_epc as i32),
+            _ => unreachable!(),
+        }
+        self.store_gpr(i.rt(), dst);
+    }
+
+    /// **At the end of a round of a loop that waits,** passes the rounds that start before the limit: nothing changes what they load before that,
+    /// as only this processor and the bus's events write to RDRAM, and an access to a device is not one that is passed. What is left is as
+    /// if each round had been run.
+    fn emit_pass_rounds(&mut self, cycles: i32, instructions: i32) {
+        let l_chain = self.a.label();
+        if self.words.iter().any(|&word| is_load(word)) {
+            self.a.mov64_rm(Reg::Rax, CTX, CTX_DEVICE_READS);
+            self.a.test64_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::NE, l_chain);
+        }
+        self.a.mov64_rr(Reg::Rax, LIMIT);
+        self.a.sub64_rr(Reg::Rax, NOW);
+        self.a.jcc(Cc::BE, l_chain);
+        self.a.add64_ri(Reg::Rax, cycles - 1);
+        self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        self.a.mov32_ri(Reg::Rcx, cycles as u32);
+        self.a.div64_r(Reg::Rcx);
+        self.a.mov32_ri(Reg::Rcx, instructions as u32);
+        self.a.mul64_r(Reg::Rcx);
+        self.a.add64_mr(CPU, self.l.instructions as i32, Reg::Rax);
+        self.a.add64_mr(CTX, CTX_PASSED, Reg::Rax);
+        // A block takes the same number of cycles for each instruction
+        self.a.shl64_imm(Reg::Rax, CYCLES_PER_INSN.trailing_zeros() as u8);
+        self.a.add64_rr(NOW, Reg::Rax);
+        self.a.bind(l_chain);
+    }
+
+    /// The chain to the target of the branch that ends the block.
+    fn emit_taken_chain(&mut self, pc: u64, phys: u32, cycles: i32, instructions: i32) {
+        if self.waits {
+            self.emit_pass_rounds(cycles, instructions);
+        }
+        self.emit_static_chain(pc, phys);
+    }
+
     /// Emits a single 5-byte patchable `jmp rel32` to static KSEG0/KSEG1 RDRAM target.
     fn emit_static_chain(&mut self, target_pc: u64, target_phys: u32) {
         let l_miss = self.a.label();
         self.stubs.push(FastStub::Exit { label: l_miss, kind: EXIT_MISS_PC, next_pc: target_pc });
-        if !self.lockstep && target_phys < self.rdram_size && (target_pc & 3) == 0 {
+        let target_page = virtual_page(target_pc).filter(|&page| is_mapped(page));
+        if self.lockstep {
+            self.a.jmp(l_miss);
+        } else if target_phys < self.rdram_size && (target_pc & 3) == 0 {
             self.a.jmp_link(u64::from(target_phys), l_miss);
+        } else if let (Some((page, physical)), Some(target)) = (self.page, target_page)
+            && page as usize == target
+        {
+            // While this block runs, the TLB has its page. So it also has the target, which is in the same one.
+            let key = link_key(Some(page), physical | target_pc as u32 & 0xFFC);
+            self.a.jmp_link(key, l_miss);
+        } else if let Some(target) = target_page {
+            self.a.mov64_rm(Reg::Rdx, CTX, CTX_CODE_MAP);
+            self.a.mov64_rm(Reg::Rdx, Reg::Rdx, (target * 8) as i32);
+            self.a.test64_rr(Reg::Rdx, Reg::Rdx);
+            self.a.jcc(Cc::E, l_miss);
+            self.a.mov64_rm(Reg::Rax, Reg::Rdx, (target_pc as i32 & 0xFFC) * 2);
+            self.a.test64_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::E, l_miss);
+            self.a.jmp_r(Reg::Rax);
         } else {
             self.a.jmp(l_miss);
         }
@@ -1664,16 +2143,34 @@ impl FastCompiler<'_> {
             self.a.jmp(l_miss);
             return;
         }
+        if self.wide_addr {
+            self.a.movsxd(Reg::Rax, target);
+            self.a.cmp64_rr(Reg::Rax, target);
+            self.a.jcc(Cc::NE, l_miss);
+        }
+        // Mapped code mostly jumps to mapped code, and the other way around.
+        let l_other = self.a.label();
+        if self.page.is_some() {
+            self.a.cmp32_ri(target, 0);
+            self.a.jcc(Cc::L, l_other);
+            emit_mapped_lookup(self.a, target, l_miss);
+            self.a.bind(l_other);
+        }
+        let l_mapped = self.a.label();
         self.a.mov32_rr(Reg::Rcx, target);
         self.a.and32_ri(Reg::Rcx, 0xDFFF_FFFC_u32 as i32);
         self.a.xor32_ri(Reg::Rcx, 0x8000_0000_u32 as i32);
         self.a.cmp32_ri(Reg::Rcx, self.rdram_size as i32);
-        self.a.jcc(Cc::AE, l_miss);
+        self.a.jcc(Cc::AE, l_mapped);
         self.a.mov64_rm(Reg::Rdx, CTX, CTX_PC_TABLE);
         self.a.mov64_rm_idx(Reg::Rax, Reg::Rdx, Reg::Rcx, 2, 0);
         self.a.test64_rr(Reg::Rax, Reg::Rax);
         self.a.jcc(Cc::E, l_miss);
         self.a.jmp_r(Reg::Rax);
+        self.a.enter_cold();
+        self.a.bind(l_mapped);
+        emit_mapped_lookup(self.a, target, l_miss);
+        self.a.enter_hot();
     }
 
     fn emit_cu1_guard(&mut self, k: usize) {
@@ -1752,7 +2249,8 @@ impl FastCompiler<'_> {
                     self.rax_holds_gpr = None;
                 }
             }
-            FastOp::Branch | FastOp::Interp => unreachable!(),
+            FastOp::ReadSystem => self.emit_read_system(k, word),
+            FastOp::Branch | FastOp::System | FastOp::Interp => unreachable!(),
         }
     }
 
@@ -1808,6 +2306,8 @@ impl FastCompiler<'_> {
         };
         let l_slow = self.a.label();
         let l_resume = self.a.label();
+        let l_other = self.a.label();
+        let l_found = self.a.label();
         self.stubs.push(FastStub::MemSlow {
             label: l_slow,
             resume: l_resume,
@@ -1842,12 +2342,12 @@ impl FastCompiler<'_> {
             self.a.lea32(Reg::Rcx, Reg::R8, i32::MIN); // ecx = addr32 ^ 0x8000_0000
             if shift == 0 {
                 self.a.cmp32_ri(Reg::Rcx, self.rdram_size as i32);
-                self.a.jcc(Cc::AE, l_slow);
+                self.a.jcc(Cc::AE, l_other);
             } else {
                 self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
                 self.a.ror32_imm(Reg::Rdx, shift);
                 self.a.cmp32_ri(Reg::Rdx, (self.rdram_size >> shift) as i32);
-                self.a.jcc(Cc::AE, l_slow);
+                self.a.jcc(Cc::AE, l_other);
             }
         } else {
             self.calc_addr(Reg::R8, i.rs(), i.signed());
@@ -1855,14 +2355,38 @@ impl FastCompiler<'_> {
             self.a.sub64_ri(Reg::Rcx, i32::MIN);
             if shift == 0 {
                 self.a.cmp64_ri(Reg::Rcx, self.rdram_size as i32);
-                self.a.jcc(Cc::AE, l_slow);
+                self.a.jcc(Cc::AE, l_other);
             } else {
                 self.a.mov64_rr(Reg::Rdx, Reg::Rcx);
                 self.a.ror64_imm(Reg::Rdx, shift);
                 self.a.cmp64_ri(Reg::Rdx, (self.rdram_size >> shift) as i32);
-                self.a.jcc(Cc::AE, l_slow);
+                self.a.jcc(Cc::AE, l_other);
             }
         }
+
+        // Other addresses find their RDRAM in the maps. `rax` can hold a register here.
+        self.a.enter_cold();
+        self.a.bind(l_other);
+        if shift != 0 {
+            self.a.test32_ri(Reg::R8, u32::from(bytes) - 1);
+            self.a.jcc(Cc::NE, l_slow);
+        }
+        if self.wide_addr {
+            self.a.movsxd(Reg::Rdx, Reg::R8);
+            self.a.cmp64_rr(Reg::Rdx, Reg::R8);
+            self.a.jcc(Cc::NE, l_slow);
+        }
+        self.a.mov32_rr(Reg::Rdx, Reg::R8);
+        self.a.shr32_imm(Reg::Rdx, 12);
+        self.a.mov64_rm(Reg::R9, CTX, if is_store { CTX_WRITE_MAP } else { CTX_READ_MAP });
+        self.a.mov32_rm_idx(Reg::Rcx, Reg::R9, Reg::Rdx, 4, 0);
+        self.a.test32_ri(Reg::Rcx, 1);
+        self.a.jcc(Cc::E, l_slow);
+        self.a.and32_ri(Reg::Rcx, !1);
+        self.a.xor32_rr(Reg::Rcx, Reg::R8);
+        self.a.jmp(l_found);
+        self.a.enter_hot();
+        self.a.bind(l_found);
 
         // 1b. If the RDP has pending GPU writes to this 128 KiB RDRAM region, route through `l_slow`
         // so `Memory::prepare` finishes the GPU pass once before the CPU reads/writes framebuffer memory.
@@ -2975,7 +3499,7 @@ impl FastCompiler<'_> {
                 }
                 self.a.add64_ri(NOW, total_cycles);
                 self.a.add64_mi(CPU, self.l.instructions as i32, total_insns);
-                self.emit_static_chain(st, st_phys);
+                self.emit_taken_chain(st, st_phys, total_cycles, total_insns);
             } else if !likely && self.words[s_idx] != 0 {
                 // Non-likely conditional branch with non-NOP delay slot: evaluate condition into STK_TARGET_PC,
                 // run delay slot ONCE, then branch to static `st` or `fall_pc`!
@@ -3004,7 +3528,7 @@ impl FastCompiler<'_> {
                 self.a.jcc(Cc::E, l_taken);
                 self.emit_static_chain(fall_pc, fall_phys);
                 self.a.bind(l_taken);
-                self.emit_static_chain(st, st_phys);
+                self.emit_taken_chain(st, st_phys, total_cycles, total_insns);
             } else {
                 // Conditional branch (either likely OR NOP delay slot): tightest possible branch!
                 let cc_taken = self.emit_branch_cond(b_word);
@@ -3030,7 +3554,7 @@ impl FastCompiler<'_> {
                 }
                 self.a.add64_ri(NOW, total_cycles);
                 self.a.add64_mi(CPU, self.l.instructions as i32, total_insns);
-                self.emit_static_chain(st, st_phys);
+                self.emit_taken_chain(st, st_phys, total_cycles, total_insns);
 
                 // Not taken (delay slot is either nullified for likely or NOP!)
                 self.a.bind(l_not_taken);
@@ -3320,11 +3844,15 @@ mod tests {
 
     struct RamBus {
         ram: Vec<u8>,
+        stop: u64,
+        pins: u8,
+        /// When a device was last written to.
+        written_at: u64,
     }
 
     impl RamBus {
         fn new(size: usize) -> Self {
-            Self { ram: vec![0; size] }
+            Self { ram: vec![0; size], stop: u64::MAX, pins: 0, written_at: 0 }
         }
         fn write_word(&mut self, phys: usize, word: u32) {
             self.ram[phys..phys + 4].copy_from_slice(&word.to_be_bytes());
@@ -3332,8 +3860,13 @@ mod tests {
     }
 
     impl Bus for RamBus {
-        fn read(&mut self, _at: u64, address: u32, size: Size) -> (u64, u32) {
+        fn read(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
             let p = address as usize;
+            if p >= self.ram.len() {
+                // A device whose next event is 100 cycles after a read of it
+                self.stop = at + 100;
+                return (0, 0);
+            }
             let v = match size {
                 Size::Byte => u64::from(self.ram[p]),
                 Size::Half => u64::from(u16::from_be_bytes([self.ram[p], self.ram[p + 1]])),
@@ -3347,8 +3880,18 @@ mod tests {
             };
             (v, 0)
         }
-        fn write(&mut self, _at: u64, address: u32, size: Size, value: u64) -> u32 {
+        fn write(&mut self, at: u64, address: u32, size: Size, value: u64) -> u32 {
             let p = address as usize;
+            if p >= self.ram.len() {
+                // A device that takes its interrupt back, and that has its next event 100 cycles after a write to its first register
+                self.written_at = at;
+                if p & 4 == 0 {
+                    self.stop = at + 100;
+                } else {
+                    self.pins = 0;
+                }
+                return 0;
+            }
             match size {
                 Size::Byte => self.ram[p] = value as u8,
                 Size::Half => self.ram[p..p + 2].copy_from_slice(&(value as u16).to_be_bytes()),
@@ -3381,10 +3924,10 @@ mod tests {
             0
         }
         fn stop_at(&self) -> u64 {
-            u64::MAX
+            self.stop
         }
         fn interrupts(&self) -> u8 {
-            0
+            self.pins
         }
         fn fastmem_rdram(&mut self) -> Option<(*mut u8, u32)> {
             Some((self.ram.as_mut_ptr(), self.ram.len() as u32))
@@ -3421,5 +3964,200 @@ mod tests {
         assert_eq!(jit.lockstep_error(), None);
         assert!(jit.lockstep_checked_blocks() >= 2);
         assert_eq!(cpu.float(6) as u32, 0x3F7F_FFFF);
+    }
+
+    fn processor() -> Vr4300 {
+        let mut cpu = Vr4300::new();
+        cpu.set_system(12, 0x2400_0000);
+        cpu.set_pc(KSEG0_BASE);
+        cpu
+    }
+
+    /// The word of an instruction with an immediate.
+    const fn immediate(op: u32, rs: u32, rt: u32, value: u16) -> u32 {
+        op << 26 | rs << 21 | rt << 16 | value as u32
+    }
+
+    #[test]
+    fn code_and_data_that_the_tlb_maps_follow_each_change_of_an_entry() {
+        const NOP: u32 = 0;
+        let mut bus = RamBus::new(0x10000);
+        // The same virtual page is at 0x2000 and at 0x4000 in turn. Each has a function that adds its own number to $5, and what a word of
+        // its page has to $6, and that has a branch and a jump inside of the page.
+        for (at, number) in [(0x2000, 1), (0x4000, 0x100)] {
+            let function = [
+                immediate(0x0D, 0, 7, 2),      // ori $7, $0, 2
+                immediate(0x09, 5, 5, number), // addiu $5, $5, number
+                immediate(0x09, 7, 7, 0xFFFF), // addiu $7, $7, -1
+                immediate(0x05, 7, 0, 0xFFFD), // bne $7, $0, -3
+                NOP,
+                immediate(0x23, 4, 8, 0x800), // lw $8, 0x800($4)
+                0x00C8_3021,                  // addu $6, $6, $8
+                immediate(0x2B, 4, 6, 0x804), // sw $6, 0x804($4)
+                0x03E0_0008,                  // jr $31
+                NOP,
+            ];
+            for (i, word) in function.into_iter().enumerate() {
+                bus.write_word(at + i * 4, word);
+            }
+            bus.write_word(at + 0x800, u32::from(number) * 3);
+        }
+        let entry = |physical: u32| (physical >> 6 | 7) as u16;
+        let main = [
+            immediate(0x0F, 0, 4, 0x0010),        // lui $4, 0x0010
+            0x4084_5000,                          // mtc0 $4, EntryHi
+            0x4080_2800,                          // mtc0 $0, PageMask
+            immediate(0x0D, 0, 3, 1),             // ori $3, $0, 1
+            0x4083_1800,                          // mtc0 $3, EntryLo1
+            immediate(0x0D, 0, 9, entry(0x2000)), // ori $9, $0, the first page
+            immediate(0x0D, 0, 11, 6),            // ori $11, $0, 6
+            0x4089_1000,                          // loop: mtc0 $9, EntryLo0
+            NOP,
+            NOP,
+            0x4200_0002, // tlbwi
+            NOP,
+            NOP,
+            0x0080_F809, // jalr $4
+            NOP,
+            immediate(0x0E, 9, 9, entry(0x2000) ^ entry(0x4000)), // xori: the other page
+            immediate(0x09, 11, 11, 0xFFFF),                      // addiu $11, $11, -1
+            immediate(0x05, 11, 0, 0xFFF5),                       // bne $11, $0, loop
+            NOP,
+            0x1000_FFFF, // beq $0, $0, .
+            NOP,
+        ];
+        for (i, word) in main.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+
+        let mut jit = FastmemJit::new().expect("jit");
+        let mut cpu = processor();
+        jit.run(&mut cpu, &mut bus, 20_000);
+        assert_eq!(cpu.register(11), 0);
+        assert_eq!(cpu.register(5), 3 * 2 * (1 + 0x100));
+        assert_eq!(cpu.register(6), 3 * 3 * (1 + 0x100));
+        // The sums that each page kept
+        assert_eq!(bus.ram[0x2804..0x2808], (3 * 3 + 2 * 3 * 0x100_u32).to_be_bytes());
+        assert_eq!(bus.ram[0x4804..0x4808], (3 * 3 + 3 * 3 * 0x100_u32).to_be_bytes());
+        assert!(jit.counts().blocks_compiled < 30, "blocks are kept for both pages");
+    }
+
+    #[test]
+    fn a_read_that_brings_the_next_stop_nearer_ends_the_run_there() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x0F, 0, 4, 0xA400), // lui $4, 0xA400
+            immediate(0x23, 4, 8, 0),      // lw $8, 0($4)
+            immediate(0x09, 5, 5, 1),      // addiu $5, $5, 1
+            0x1000_FFFE,                   // beq $0, $0, the one before
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        let mut cpu = processor();
+        FastmemJit::new().expect("jit").run(&mut cpu, &mut bus, 100_000);
+        assert!(cpu.now() < bus.stop + 64, "{} after {}", cpu.now(), bus.stop);
+    }
+
+    #[test]
+    fn passing_a_loop_that_waits_leaves_what_running_each_round_does() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x0D, 0, 5, 7),      // ori $5, $0, 7
+            immediate(0x23, 4, 8, 0x100),  // lw $8, 0x100($4)
+            immediate(0x0C, 8, 8, 1),      // andi $8, $8, 1
+            immediate(0x04, 8, 0, 0xFFFD), // beq $8, $0, the load
+            0,
+            immediate(0x09, 5, 5, 1), // addiu $5, $5, 1
+            0x1000_FFFF,              // beq $0, $0, .
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        let run = |bus: &mut RamBus, passes: bool| {
+            let mut cpu = processor();
+            cpu.set_register(4, KSEG0_BASE);
+            cpu.pass_waits(passes);
+            let mut jit = FastmemJit::new().expect("jit");
+            let mut places = Vec::new();
+            for (until, flag) in [(1001, 0), (1002, 0), (50_001, 1), (90_003, 1)] {
+                bus.write_word(0x100, flag);
+                jit.run(&mut cpu, bus, until);
+                places.push((cpu.now(), cpu.instructions(), cpu.pc()));
+            }
+            (places, cpu.register(5), cpu.register(8), jit.counts().passed_instructions)
+        };
+        let (each, passed) = (run(&mut bus, false), run(&mut bus, true));
+        assert_eq!((&each.0, each.1, each.2), (&passed.0, passed.1, passed.2));
+        assert_eq!((each.1, each.2), (8, 1));
+        assert_eq!(each.3, 0);
+        assert!(passed.3 > 40_000);
+    }
+
+    #[test]
+    fn a_loop_that_reads_a_device_is_not_passed() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x23, 4, 8, 0),      // lw $8, 0($4)
+            immediate(0x04, 8, 0, 0xFFFE), // beq $8, $0, the load
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        let mut cpu = processor();
+        cpu.set_register(4, 0xFFFF_FFFF_A400_0000);
+        let mut jit = FastmemJit::new().expect("jit");
+        jit.run(&mut cpu, &mut bus, 10_000);
+        assert!(jit.counts().mem_slow_calls > 0);
+        assert_eq!(jit.counts().passed_instructions, 0);
+    }
+
+    #[test]
+    fn an_interrupt_that_comes_between_two_runs_is_taken_at_once_and_compiled_code_handles_it() {
+        let mut bus = RamBus::new(0x10000);
+        let main = [
+            immediate(0x0F, 0, 4, 0xA400), // lui $4, 0xA400
+            immediate(0x0F, 0, 9, 0x2400), // lui $9, 0x2400
+            immediate(0x0D, 9, 9, 0x0401), // ori $9, $9, 0x0401
+            0x4089_6000,                   // mtc0 $9, Status
+            immediate(0x2B, 4, 0, 0),      // sw $0, 0($4)
+            0x1000_FFFF,                   // beq $0, $0, .
+            0,
+        ];
+        let handler = [
+            immediate(0x09, 5, 5, 1), // addiu $5, $5, 1
+            0x4006_6800,              // mfc0 $6, Cause
+            0x4007_7000,              // mfc0 $7, EPC
+            immediate(0x2B, 4, 0, 4), // sw $0, 4($4)
+            0x4008_6800,              // mfc0 $8, Cause
+            0x400A_6000,              // mfc0 $10, Status
+            0x4200_0018,              // eret
+        ];
+        for (at, words) in [(0, &main[..]), (0x180, &handler[..])] {
+            for (i, &word) in words.iter().enumerate() {
+                bus.write_word(at + i * 4, word);
+            }
+        }
+        let mut cpu = processor();
+        let mut jit = FastmemJit::new().expect("jit");
+        // The write brings the first stop nearer than it was when the block began
+        bus.stop = 5000;
+        jit.run(&mut cpu, &mut bus, u64::MAX);
+        let first = cpu.now();
+        assert!(first < 200, "it stopped at {first}");
+        (bus.pins, bus.stop) = (1, 5000);
+        jit.run(&mut cpu, &mut bus, u64::MAX);
+        assert_eq!(cpu.register(5), 1);
+        assert_eq!(cpu.register(6) & 0xFF7C, 0x400);
+        assert_eq!(cpu.register(7), KSEG0_BASE + 5 * 4);
+        assert_eq!(cpu.register(8) & 0xFF7C, 0);
+        assert_eq!(cpu.register(10) & 3, 3);
+        assert_eq!(cpu.system(12) & 3, 1);
+        assert_eq!(cpu.pc(), KSEG0_BASE + 5 * 4);
+        assert!(bus.written_at < first + 50, "{} after {first}", bus.written_at);
+        assert_eq!(jit.counts().interp_steps, 0);
     }
 }

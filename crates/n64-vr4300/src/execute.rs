@@ -525,7 +525,7 @@ impl Vr4300 {
 
     /// TLBR, TLBWI, TLBWR, TLBP and ERET. Their results are there for the next instruction: **chapter 19 asks for some instructions between
     /// them, and what one in between sees is not known.**
-    fn tlb_instruction(&mut self, i: Instruction) -> Outcome {
+    pub(crate) fn tlb_instruction(&mut self, i: Instruction) -> Outcome {
         let index = self.cop0.index as usize & 31;
         match i.function() {
             0x01 if !self.scratch.probing => {
