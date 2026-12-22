@@ -117,7 +117,11 @@ that uses the rest of the console, and is the reference. It is our own; what eac
 - **Nodes:** the steps from a place up to a branch and its delay slot, timed and paired when compiling by the interpreter's own rules
   (`n64_rsp::recompile::plan_step`). A node runs only whole: if a step of it would start at or after the limit, the interpreter runs those steps. The scalar
   registers are Cranelift values within a node and are written back at its end; the vector unit is `i16x8` SIMD for its common calculations, and the
-  interpreter's own functions for the others. A jump to an address in a register goes on through a table of the unit's nodes.
+  interpreter's own functions for the others. A jump to an address in a register goes on through a table of the unit's nodes. DMEM is at a fixed
+  place while a unit runs, and an access at any address that does not pass its end is one load or store. SP_STATUS, SP_DMA_FULL and SP_DMA_BUSY are
+  read, and the DMA's two addresses written, in place.
+- **A unit that leaves for a key of another unit is followed by that one at once** (`FrontEnd::EXIT_IS_KEY`), without going back to the dispatcher's
+  loop: 99% of the leaves in Super Mario 64, Banjo-Kazooie and Star Wars: Rogue Squadron (USA). In lockstep each node comes back.
 - **It never calls the console.** It leaves before each step that would (MFC0 from and MTC0 to the RDP's registers, MTC0 that can start a DMA, set the
   interrupt or halt, and BREAK), and `n64-rsp` runs that step with the console, so `run_to`, `run_to_call`, `run_to_signal`, `mark` and `rewind` keep
   the interpreter's protocol. After a branch back it does the interpreter's check for loops that wait; after a round that read the RDP's registers it leaves
@@ -173,8 +177,34 @@ MTC2 of whole lanes; a key that is a place inside a node no longer gets a piece 
 16 contents of IMEM. In Super Mario 64 (USA), 1200 frames of `n64emu-dev --gpu Arc --pictures` (Ryzen 9 5950X), 228 units are compiled in play
 against 1,762, and the whole run takes 103.6G instructions against 151.5G at build `079fc30` (about 8.9 s against
 12.2 s), with the same hashes of memory, sound, state and picture in every frame, and in 900 frames each of F-Zero X, The Legend of Zelda: Ocarina
-of Time and GoldenEye 007 (USA). **What limits it now is the dispatcher:** units still leave about 17.5 million times in those frames, mostly at
-targets of JR that are not in the unit and at branches into another piece.
+of Time and GoldenEye 007 (USA). Units leave about 17 million times in those frames, mostly at targets of JR that are not in the unit and at
+branches into another piece.
+
+**What the RSP takes, 600 frames from power-on** (`n64emu-dev --gpu Arc --frames 600`, instructions in user mode, sampled by function with `perf`, the mean of
+three runs, 2026-12-22; runs differ by up to 0.23G in the RSP's side and 0.04G in the whole program). The RSP's side is compiled code, Cranelift and the functions of `n64-rsp`, `n64-rsp-jit` and `n64-jit`. The hashes of all 600
+frames are the same in both builds, in these and in eight more games:
+
+| | release 0.1.2 (`8d2f74b`): RSP's side, whole program | with units that follow each other, and shorter nodes |
+|---|---|---|
+| Super Mario 64 (USA) | 7.86G of 30.14G | 6.24G of 28.45G |
+| Star Wars: Rogue Squadron (USA) | 6.75G of 30.78G | 5.02G of 29.13G |
+
+**On a first run, compiling is the largest part after compiled code itself:** 1.4G and 2.1G of the 6.24G in Super Mario 64. Star Wars: Rogue Squadron goes on
+meeting new places in its microcode: 173 units after 600 frames, 908 after 1,200 and about 1,400 after 4,800, 1.2 s of compiling in all.
+
+**Another thread makes the machine code during play** (`Jit::set_compile_in_background`, `n64-jit`'s `worker.rs`). The emulation thread makes a unit's IR,
+and copies its code to the heap between runs when it is there; until then the interpreter runs its keys, and no other key of that microcode is
+asked about. So what comes out is the same, and only when a unit is entered depends on the host. Lockstep and the hot list at the start wait
+for each unit. 1,200 frames from power-on without a hot list, three runs of each in turn on a Ryzen 9 5950X with other work on it (2026-12-22):
+
+| | the game waits for each unit | another thread compiles |
+|---|---|---|
+| The game's time in compiling, Super Mario 64 (USA) | 185 to 211 ms | 22 to 28 ms, 1.1 ms at most for one unit |
+| The slowest frame | 45 to 55 ms | 28 to 38 ms |
+| Conker's Bad Fur Day (USA) | 231 to 337 ms | 21 to 29 ms, 1.2 ms at most for one unit |
+| The slowest frame | 101 to 158 ms | 33 to 44 ms |
+
+It takes 1.2% more instructions in all in both, as the interpreter runs more. The table before this one was measured without it.
 
 ## High-level emulation (`n64-rsp-hle`)
 
@@ -188,16 +218,35 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   custom or specialized variants (`S2DEX`, `L3DEX`, `ZSort`, `F3DEXBG`, `F3DAM`) and unrecognized microcodes return `TaskOutcome::Fallback`
   and run bit-exactly on LLE `n64-rsp` / `n64-rsp-jit` without changing game behavior.
 - **Graphics HLE (`Fast3D`, `F3DWRUS`, `F3DEX`, `F3DEX2`):** executes display lists natively in Rust (matrix stacks, `G_MV_MATRIX` /
-  `G_MW_FORCEMTX`, `G_MODIFYVTX` `RGBA`/`ST`/`XYSCREEN`/`ZSCREEN`, directional lighting, spherical and linear `G_TEXTURE_GEN`, frustum
-  clipping with optional `.NoN` / `.Rej` near-plane bypass, 1/4-pixel quantized RDP edge setup, perspective-correct `S/T/W` and `Z` plane
-  gradients) and buffers RDP commands atomically per task before emitting authentic 64-bit commands directly to `n64-rdp`, preserving full
-  RDP accuracy and upscaling. Light and `LookAt` directions are transformed into model space via the upper-left 3x3 of `MV` and normalized
-  (matching real RSP behavior under non-uniformly scaled modelview matrices, without re-normalizing signed-byte vertex normals),
-  `G_TEXTURE_GEN` / `G_TEXTURE_GEN_LINEAR` (`0.5 + asin(dot) / pi`) map `[0, 1]` to `tex_scale * 1024` texels (`32768 / 32`), and GBI 0/1
-  tasks initialize the static DMEM defaults (`G_MV_LOOKATY = (1, 0, 0)`, `G_MV_LOOKATX = (0, 1, 0)`, `G_MV_L0 = (255, 0, 0)`) relied on by
-  titles that omit `gSPLookAt` (such as Mario Kart 64's spinning Nintendo logo). Tasks encountering `G_LOAD_UCODE` (`0xDD` / `0xAF`),
+  `G_MW_FORCEMTX`, `G_MODIFYVTX` `RGBA`/`ST`/`XYSCREEN`/`ZSCREEN`, directional lighting, spherical and linear `G_TEXTURE_GEN`, fog, frustum
+  clipping with optional `.NoN` / `.Rej` near-plane bypass, and triangle setup) and buffers RDP commands atomically per task before emitting
+  authentic 64-bit commands directly to `n64-rdp`, preserving full RDP accuracy and upscaling. Tasks encountering `G_LOAD_UCODE` (`0xDD` / `0xAF`),
   `G_SPRITE2D_BASE` (`0x09`), `G_SPECIAL_1` (`0xD5`), or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
   buffered commands and fall back cleanly to LLE `n64-rsp`.
+- **Graphics arithmetic (`gfx_setup.rs`):** vertices and triangles are computed in the fixed point of the RSP, with its reciprocal and
+  reciprocal square root tables. The formulas were found by running synthetic display lists on the LLE RSP with the microcode of a game as a
+  closed box, and fitting the RDP commands that came out ([how to compare](../development.md#verifying-hle-against-lle)). Most triangles have
+  the same bits as LLE gives. What depends on the version in the banner:
+
+  | | Fast3D, F3DEX | F3DEX2 2.03 and 2.04 | 2.05 and 2.06 | 2.07 | 2.08 |
+  |---|---|---|---|---|---|
+  | limit of an edge's slope, in pixels per line | 461 | 461 | 461 | 461 (assumed) | 257 |
+  | bits of the reciprocal in a slope | 21 | 19 | 19 | 21 | 21 |
+  | order of the clip planes | near, far, top, right, bottom, left | bottom, top, left, right, then depth | as 2.04 | as 2.04 | as 2.04 |
+  | corner that the pieces of a clipped triangle share | first | first | last | last | last |
+  | alpha of a clipped corner with fog | from its own depth | blend | blend | blend | blend |
+
+  - The second triangle of `G_TRI2` and `G_QUAD` is drawn first, in F3DEX and F3DEX2.
+  - `0xB5` draws a quadrangle only in F3DEX 0.9x (and, as a guess, in `F3DWRUS`). It is cut along the diagonal that spans fewer lines.
+  - F3DEX2 multiplies the ambient light, and the alpha of a lit vertex, by `0x7FFF / 0x8000`: 255 becomes 254.
+  - Linear texture generation is a cubic, `x * a + x^3 * b`: `a` is 0.340 and `b` 0.182 in Fast3D and F3DEX, 0.269 and 0.231 in F3DEX2.
+  - Without `gSPLookAt`, Fast3D and F3DEX take `s` from the normal's `y` and `t` from its `x` (Mario Kart 64's spinning Nintendo logo needs this),
+    and F3DEX2 gives the middle of the texture. In Fast3D and F3DEX the red and green of the vertical look-at vector weigh it in `s` and `t`.
+  - GoldenEye's Fast3D has no near plane.
+
+  Known differences from LLE: the place of a corner made by clipping is up to 2 / 65536 of the edge off, a lit colour can be one level off, linear
+  texture coordinates one unit, and Fast3D scales the texture gradients of some slivers down. F3DEX2 up to 2.06 with a near plane loses a corner when
+  an edge that it clips spans less than 1.0 in clip space; this is not imitated.
 - **Audio HLE (`AudioAbi1` & `AudioAbi2`):** executes classic `aspMain` ABI 1 (VADPCM decode with 32-byte history prefix, 64-phase 4-tap
   Kaiser-windowed sinc polyphase resampling, exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) and
   `n_aspMain` N-Audio ABI 2 (fixed 184-sample frames, packed `n_aResample` `(flags<<30)|(pitch<<14)|(in_dmem<<2)|out_sel` where bit 0

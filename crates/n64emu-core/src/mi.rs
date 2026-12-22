@@ -59,6 +59,16 @@ impl Mi {
         self.interrupts & self.mask != 0
     }
 
+    /// The interrupts, as MI_INTERRUPT has them.
+    pub(crate) const fn interrupts(&self) -> u8 {
+        self.interrupts
+    }
+
+    /// Which ones reach the processor, as MI_MASK has them.
+    pub(crate) const fn mask(&self) -> u8 {
+        self.mask
+    }
+
     /// Accesses to the memory are the usual ones.
     pub(crate) fn plain(&self) -> bool {
         !(self.repeat || self.ebus || self.upper)

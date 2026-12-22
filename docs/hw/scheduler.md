@@ -219,8 +219,9 @@ They count only; build `37666c4`, the same 900 frames as above, per frame:
 ### 1. A waiting processor stays parked across every event that it cannot see
 
 **What it rests on:** a loop that waits uses nothing of the bus (`n64-vr4300`'s `wait.rs`: no access around the caches, no miss, no write
-that leaves the buffer, no CACHE or TLB instruction, no read of Count or Random). So until `Processor::waits_until`, it sees only its
-interrupt pins (the MI's line after its mask, and the reset button's warning), the PIF's NMI and freeze, and nothing else. **An event that
+that leaves the buffer, no CACHE or TLB instruction, no read of Random), but for MI_INTERRUPT and MI_MASK. So until `Processor::waits_until`, it sees only its
+interrupt pins (the MI's line after its mask, and the reset button's warning), the PIF's NMI and freeze, and nothing else. For a loop that writes the mask,
+the MI's interrupts take the place of the pins (`Processor::seen`). **An event that
 leaves these as they were cannot change what it does,** so it can happen while the processor stays behind, as the RSP's stops already
 do (`Machine::parked`).
 
@@ -259,7 +260,8 @@ RDP's fetches (the channel is first come, first served), never bring them earlie
 
 **How:** at a lead's start, the RDP's interface is brought up to now (as before any use of the memory), and the lead is run with a bus of
 its own. It answers a read of the RDP's registers at a cycle before their steady time with their value now, and `dpc_steady_until` with
-that steady time, so that the RSP's loops that wait for the RDP are passed as when it does not lead. **Every other call ends the lead
+that steady time, so that the RSP's loops that wait for the RDP are passed as when it does not lead. **The RSP can ask for the time of its last read
+only after its run was cut,** when a register has changed since. Then the answer is the cycle after that read (`Dpc::changed_after`), and it reads again. **Every other call ends the lead
 before it,** as now. The lead is undone as before.
 
 **This needed two things of n64-rsp that its public interface did not have** (asked of the RSP's port on 2026-12-02, and built since):

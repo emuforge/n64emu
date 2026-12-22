@@ -263,8 +263,10 @@ impl Rdp {
         let batch = std::mem::take(&mut self.batch);
         self.generation += 1;
         let first = self.registers.primitives.wrapping_sub(batch.primitives() as u32);
-        let result = self.renderer.run(&batch, first, memory, &self.written_bytes);
-        for range in std::mem::take(&mut self.batch_written_bytes) {
+        let result =
+            self.renderer.run(&batch, first, memory, &self.batch_used, &self.written_bytes);
+        self.batch = batch.emptied();
+        for range in self.batch_written_bytes.drain(..) {
             add_bytes(&mut self.written_bytes, &range, self.size);
         }
         result
@@ -315,7 +317,7 @@ impl Rdp {
             }
             if taken == Taken::SyncFull {
                 self.run_batch(memory)?;
-                self.renderer.submit()?;
+                self.renderer.full_sync()?;
             }
         }
         Ok(())
@@ -831,6 +833,12 @@ impl Rdp {
     #[doc(hidden)]
     pub fn copy_all(&mut self, all: bool) {
         self.renderer.copy_all = all;
+    }
+
+    /// For tests: commands are put together for the GPU for as long as they can be, also right after a wait.
+    #[doc(hidden)]
+    pub fn never_hurry(&mut self) {
+        self.renderer.never_hurry();
     }
 
     /// For tests: fills each buffer that holds only the work of one batch or one picture with `value` before it. A result that changes with it

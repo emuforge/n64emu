@@ -43,6 +43,7 @@ mod processor;
 pub mod recompile;
 mod space;
 mod state;
+mod steps;
 #[cfg(test)]
 pub mod testkit;
 #[cfg(test)]
@@ -146,6 +147,25 @@ pub trait Bus {
     fn pass_stop(&mut self, waiting: bool) -> bool {
         let _ = waiting;
         false
+    }
+
+    /// **Whether a loop that waits may repeat an access of 32 bits to this address** ([`crate`]'s waits): it takes the same time whenever it comes, but for the
+    /// wait for the bus's clock. A read gives what follows from [`Bus::kept`] and [`Bus::raised`], and a write only changes [`Bus::kept`], in a way that
+    /// follows from the value and from these two. The default is none.
+    fn repeats(&self, address: u32) -> bool {
+        let _ = address;
+        false
+    }
+
+    /// What accesses that a loop may repeat can change. Nothing else changes it but a call above. It is looked at right after such an access.
+    fn kept(&self) -> u32 {
+        0
+    }
+
+    /// What such accesses, and the interrupt pins together with [`Bus::kept`], depend on, and others change: while the processor is not running, or in
+    /// [`Bus::pass_stop`].
+    fn raised(&self) -> u32 {
+        0
     }
 
     /// Whether the answer to the last [`Bus::read`] or [`Bus::read_line`] was an error: a bus error exception (6.4.9). It is called once, right

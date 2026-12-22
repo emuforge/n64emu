@@ -7,7 +7,7 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    Block, Function, InstBuilder, MemFlags, SigRef, Signature, Type, Value, types,
+    Block, BlockArg, Function, InstBuilder, MemFlags, SigRef, Signature, Type, Value, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 
@@ -29,6 +29,10 @@ pub struct Emit<'a> {
     state: Value,
     entries: Vec<Block>,
     region_vars: Vec<(Variable, Variable)>,
+    /// The regions' sizes and where they are, when neither changes ([`FrontEnd::FIXED`](crate::FrontEnd::FIXED)).
+    fixed: Vec<(Value, u32)>,
+    /// The one block that all exits go through, once there is one.
+    exit: Option<Block>,
     call_signature: SigRef,
     state_size: usize,
     regions: usize,
@@ -48,6 +52,7 @@ impl<'a> Emit<'a> {
         state_size: usize,
         regions: usize,
         calls: usize,
+        fixed_sizes: Option<&[u32]>,
         entries: u32,
         lockstep: bool,
     ) -> Self {
@@ -60,7 +65,14 @@ impl<'a> Emit<'a> {
         let state = b.ins().load(pointer, MemFlags::trusted(), frame, offset::STATE);
         let region_count = regions.min(crate::frame::REGIONS);
         let mut region_vars = Vec::with_capacity(region_count);
+        let mut fixed = Vec::new();
         for r in 0..region_count {
+            if let Some(&size) = fixed_sizes.and_then(|sizes| sizes.get(r)) {
+                let at = offset::REGIONS + (r as i32) * offset::REGION_SIZE + offset::REGION_BASE;
+                let base = b.ins().load(pointer, MemFlags::trusted(), frame, at);
+                fixed.push((base, size));
+                continue;
+            }
             let base_var = b.declare_var(pointer);
             let mask_var = b.declare_var(types::I64);
             let at = offset::REGIONS + (r as i32) * offset::REGION_SIZE;
@@ -73,6 +85,7 @@ impl<'a> Emit<'a> {
         }
         let blocks: Vec<Block> = (0..entries).map(|_| b.create_block()).collect();
         let none = b.create_block();
+        b.set_cold_block(none);
         let mut switch = Switch::new();
         for (at, &block) in blocks.iter().enumerate() {
             switch.set_entry(at as u128, block);
@@ -88,6 +101,8 @@ impl<'a> Emit<'a> {
             state,
             entries: blocks,
             region_vars,
+            fixed,
+            exit: None,
             call_signature,
             state_size,
             regions,
@@ -243,8 +258,34 @@ impl<'a> Emit<'a> {
         }
     }
 
-    /// The address of `bytes` at `index` in a region: masked so that it is inside it, and aligned to `bytes`.
-    fn region_address(&mut self, region: RegionId, index: Value, bytes: u32) -> Option<Value> {
+    /// An index into a region as 64 bits.
+    fn region_index(&mut self, index: Value) -> Option<Value> {
+        match self.b.func.dfg.value_type(index) {
+            types::I64 => Some(index),
+            ty if ty.is_int() && ty.bits() < 64 => Some(self.b.ins().uextend(types::I64, index)),
+            ty => {
+                self.fault(format!("an index of type {ty} into a region"));
+                None
+            }
+        }
+    }
+
+    /// Where a region starts, and `index` masked so that it is inside it, at a multiple of `bytes`, a power of two.
+    fn region_place(
+        &mut self,
+        region: RegionId,
+        index: Value,
+        bytes: u32,
+    ) -> Option<(Value, Value)> {
+        let index = self.region_index(index)?;
+        let align = !(i64::from(bytes) - 1);
+        if let Some(&(base, size)) = self.fixed.get(usize::from(region.0)) {
+            if !size.is_power_of_two() || size < bytes {
+                self.fault(format!("{bytes} bytes of a region of {size}"));
+                return None;
+            }
+            return Some((base, self.b.ins().band_imm(index, i64::from(size - 1) & align)));
+        }
         let Some(&(base_var, mask_var)) = self.region_vars.get(usize::from(region.0)) else {
             self.fault(format!(
                 "region {} is not one of the front end's {}",
@@ -254,22 +295,72 @@ impl<'a> Emit<'a> {
         };
         let base = self.b.use_var(base_var);
         let mask = self.b.use_var(mask_var);
-        let index = match self.b.func.dfg.value_type(index) {
-            types::I64 => index,
-            ty if ty.is_int() && ty.bits() < 64 => self.b.ins().uextend(types::I64, index),
-            ty => {
-                self.fault(format!("an index of type {ty} into a region"));
-                return None;
-            }
-        };
-        let mask = if bytes == 1 {
-            mask
-        } else {
-            let align = !(i64::from(bytes) - 1);
-            self.b.ins().band_imm(mask, align)
-        };
-        let index = self.b.ins().band(index, mask);
+        let mask = if bytes == 1 { mask } else { self.b.ins().band_imm(mask, align) };
+        Some((base, self.b.ins().band(index, mask)))
+    }
+
+    /// The address of `bytes` at `index` in a region: masked so that it is inside it, and aligned to `bytes`.
+    fn region_address(&mut self, region: RegionId, index: Value, bytes: u32) -> Option<Value> {
+        let (base, index) = self.region_place(region, index, bytes)?;
         Some(self.b.ins().iadd(base, index))
+    }
+
+    /// **Goes to `inside` when `bytes` bytes from `index` on do not pass the end of a region** of fixed size
+    /// ([`FrontEnd::FIXED`](crate::FrontEnd::FIXED)), with the index masked into it, and to `past` when they do. The builder is in no block
+    /// after it. It gives the address, for the accesses of the block `inside`.
+    fn region_span(
+        &mut self,
+        region: RegionId,
+        index: Value,
+        bytes: u32,
+        past: Block,
+    ) -> Option<Value> {
+        let Some(&(base, size)) = self.fixed.get(usize::from(region.0)) else {
+            self.fault(format!("region {} has no fixed size", region.0));
+            return None;
+        };
+        if !size.is_power_of_two() || size < bytes {
+            self.fault(format!("{bytes} bytes of a region of {size}"));
+            return None;
+        }
+        let index = self.region_index(index)?;
+        let index = self.b.ins().band_imm(index, i64::from(size - 1));
+        let over =
+            self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, index, i64::from(size - bytes));
+        let inside = self.b.create_block();
+        self.b.ins().brif(over, past, &[], inside, &[]);
+        self.b.switch_to_block(inside);
+        Some(self.b.ins().iadd(base, index))
+    }
+
+    /// **Reads a value of type `ty` from a region of fixed size at any index,** masked into it, which need not be a multiple of the type's
+    /// size. Where the value would pass the region's end, the code goes to `past` in its place, a block of the front end's. The builder is
+    /// where the value was read.
+    pub fn load_region_at_any(
+        &mut self,
+        region: RegionId,
+        ty: Type,
+        index: Value,
+        past: Block,
+    ) -> Value {
+        match self.region_span(region, index, ty.bytes(), past) {
+            Some(address) => self.b.ins().load(ty, MemFlags::new().with_notrap(), address, 0),
+            None => self.zero(ty),
+        }
+    }
+
+    /// Writes a value to a region of fixed size at any index, as [`Emit::load_region_at_any`] reads it.
+    pub fn store_region_at_any(
+        &mut self,
+        region: RegionId,
+        index: Value,
+        value: Value,
+        past: Block,
+    ) {
+        let bytes = self.b.func.dfg.value_type(value).bytes();
+        if let Some(address) = self.region_span(region, index, bytes, past) {
+            self.b.ins().store(MemFlags::new().with_notrap(), value, address, 0);
+        }
     }
 
     /// Reads a value of type `ty` from a region, at `index` bytes from its start, **masked into it and aligned to the type's size.** The
@@ -325,6 +416,7 @@ impl<'a> Emit<'a> {
         if let Some(next) = may_stop {
             let contact = self.b.ins().load(types::I32, flags, self.frame, offset::CONTACT);
             let (stop, go_on) = (self.b.create_block(), self.b.create_block());
+            self.b.set_cold_block(stop);
             self.b.ins().brif(contact, stop, &[], go_on, &[]);
             self.b.switch_to_block(stop);
             self.exit_at(Stop::Contact, next);
@@ -333,11 +425,16 @@ impl<'a> Emit<'a> {
         result
     }
 
-    /// **Leaves the unit** with this stop, going on at `next`.
+    /// **Leaves the unit** with this stop, going on at `next`. All exits share one block that returns.
     pub fn exit(&mut self, stop: Stop, next: Value) {
-        self.b.ins().store(MemFlags::trusted(), next, self.frame, offset::NEXT);
+        let exit = *self.exit.get_or_insert_with(|| {
+            let exit = self.b.create_block();
+            self.b.append_block_param(exit, types::I64);
+            self.b.append_block_param(exit, types::I32);
+            exit
+        });
         let stop = self.b.ins().iconst(types::I32, i64::from(stop as u32));
-        self.b.ins().return_(&[stop]);
+        self.b.ins().jump(exit, &[BlockArg::Value(next), BlockArg::Value(stop)]);
     }
 
     /// The same, at a key known when compiling.
@@ -352,6 +449,23 @@ impl<'a> Emit<'a> {
         let left = self.left();
         let left = self.b.ins().isub(left, cycles);
         self.b.ins().store(MemFlags::trusted(), left, self.frame, offset::LEFT);
+    }
+
+    /// **Spends the cycles of a block and goes on at `then`,** a block of this unit that looks at the time itself before anything else runs
+    /// ([`Emit::begin_block`]): then the end of this one need not, as with no time left the unit leaves there with the same stop and key.
+    /// The current block is ended. In lockstep, use [`Emit::end_block`], as the unit has to leave.
+    pub fn go_on(&mut self, cycles: u32, then: Block) {
+        self.spend_known(cycles);
+        self.b.ins().jump(then, &[]);
+    }
+
+    /// [`Emit::spend`] with cycles known when compiling.
+    pub fn spend_known(&mut self, cycles: u32) {
+        if cycles != 0 {
+            let left = self.left();
+            let left = self.b.ins().iadd_imm(left, -i64::from(cycles));
+            self.b.ins().store(MemFlags::trusted(), left, self.frame, offset::LEFT);
+        }
     }
 
     /// **Notes a number for the front end's counters** ([`Exit::note`](crate::Exit::note)), such as why the unit leaves next: an `i32`.
@@ -369,6 +483,7 @@ impl<'a> Emit<'a> {
         let left = self.left();
         let short = self.b.ins().icmp_imm(IntCC::SignedLessThan, left, i64::from(cycles));
         let (stop, go_on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(stop);
         self.b.ins().brif(short, stop, &[], go_on, &[]);
         self.b.switch_to_block(stop);
         self.exit_at(Stop::Limit, key);
@@ -387,6 +502,7 @@ impl<'a> Emit<'a> {
         let left = self.left();
         let short = self.b.ins().icmp(IntCC::SignedLessThan, left, cycles);
         let (stop, go_on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(stop);
         self.b.ins().brif(short, stop, &[], go_on, &[]);
         self.b.switch_to_block(stop);
         leaving(self);
@@ -400,22 +516,6 @@ impl<'a> Emit<'a> {
     pub fn end_block(&mut self, cycles: u32, next: u64, then: Option<Block>) {
         let next_value = self.b.ins().iconst(types::I64, next.cast_signed());
         self.end_block_to(cycles, next_value, then);
-    }
-
-    /// The same as [`Emit::end_block`] with no in-unit successor, leaving with `stop` when time remains (or [`Stop::Leave`] in lockstep).
-    pub fn end_block_stop(&mut self, cycles: u32, next: u64, stop: Stop) {
-        let flags = MemFlags::trusted();
-        let left = self.left();
-        let left = self.b.ins().iadd_imm(left, -i64::from(cycles));
-        self.b.ins().store(flags, left, self.frame, offset::LEFT);
-        let over = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, left, 0);
-        let (limit, go_on) = (self.b.create_block(), self.b.create_block());
-        self.b.ins().brif(over, limit, &[], go_on, &[]);
-        self.b.switch_to_block(limit);
-        self.exit_at(Stop::Limit, next);
-        self.b.switch_to_block(go_on);
-        let stop = if self.lockstep { Stop::Leave } else { stop };
-        self.exit_at(stop, next);
     }
 
     /// The same, at a key known only when it runs (a jump to an address in a register): `then`, if any, has to start at that key.
@@ -440,6 +540,7 @@ impl<'a> Emit<'a> {
         self.b.ins().store(flags, left, self.frame, offset::LEFT);
         let over = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, left, 0);
         let (limit, go_on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(limit);
         self.b.ins().brif(over, limit, &[], go_on, &[]);
         self.b.switch_to_block(limit);
         leaving(self);
@@ -458,6 +559,12 @@ impl<'a> Emit<'a> {
 
     /// Ends the function: seals its blocks and gives the first fault, if there was one.
     pub(crate) fn finish(mut self) -> Result<(), Error> {
+        if let Some(exit) = self.exit {
+            self.b.switch_to_block(exit);
+            let (next, stop) = (self.b.block_params(exit)[0], self.b.block_params(exit)[1]);
+            self.b.ins().store(MemFlags::trusted(), next, self.frame, offset::NEXT);
+            self.b.ins().return_(&[stop]);
+        }
         self.b.seal_all_blocks();
         self.b.finalize();
         self.error.map_or(Ok(()), Err)

@@ -192,7 +192,7 @@ impl Vr4300 {
 
     /// Whether a load or store can use the data cache at once: its address is in kseg0, and its line is there.
     #[inline(always)]
-    fn hits(&self, address: u64, shift: u32) -> bool {
+    pub(crate) fn hits(&self, address: u64, shift: u32) -> bool {
         let offset = address.wrapping_sub(KSEG0);
         offset.rotate_right(shift) < (self.scratch.direct >> shift)
             && self.data.has(DataCache::line(address), offset as u32)
@@ -200,7 +200,7 @@ impl Vr4300 {
 
     /// Whether an aligned `kuseg`/`xuseg` load or store (`WRITE`) hits both [`NeedsCache::pages`] and the data cache.
     #[inline(always)]
-    fn hits_user<const WRITE: bool>(&self, address: u64, shift: u32) -> bool {
+    pub(crate) fn hits_user<const WRITE: bool>(&self, address: u64, shift: u32) -> bool {
         if address.rotate_right(shift) >= (self.scratch.user_direct >> shift) {
             return false;
         }
@@ -274,8 +274,9 @@ impl Vr4300 {
     fn load_past<B: Bus>(&mut self, bus: &mut B, physical: u32, size: Size) -> Outcome<u64> {
         self.pipe.stage = Stage::Data;
         let at = self.turn_to_read(bus)?;
+        let repeats = size == Size::Word && self.repeats(bus, physical);
         let (value, wait) = bus.read(at, physical, size);
-        let failed = self.take_answer(bus, at, wait)?;
+        let failed = self.take_answer(bus, at, wait, repeats)?;
         self.buffer.free_at = at + u64::from(wait);
         self.end_data(self.buffer.free_at + timing::FROM_SYSAD);
         if failed { Err(Halt::Raised(Exception::DataBus)) } else { Ok(value & size.mask()) }
@@ -415,9 +416,28 @@ impl Vr4300 {
         Err(Halt::Paused)
     }
 
-    /// What has to be done after each use of the bus, as it can change the stop and the pins.
-    fn note_use<B: Bus>(&mut self, bus: &B, at: u64) {
-        self.scratch.effects += 1;
+    /// Whether a loop that waits may repeat an access of 32 bits that comes now. If something else changed [`Bus::kept`] since the last one, that is an effect.
+    fn repeats<B: Bus>(&mut self, bus: &B, address: u32) -> bool {
+        let repeats = bus.repeats(address);
+        if repeats && bus.kept() != self.scratch.bus_kept {
+            self.scratch.effects += 1;
+        }
+        repeats
+    }
+
+    /// What has to be done after each use of the bus, as it can change the stop and the pins. `repeats` is for an access that a loop that waits may
+    /// repeat ([`Bus::repeats`]).
+    fn note_use<B: Bus>(&mut self, bus: &B, at: u64, repeats: bool) {
+        if repeats {
+            let raised = bus.raised();
+            if raised != self.scratch.bus_raised {
+                self.scratch.effects += 1;
+            }
+            (self.scratch.bus_kept, self.scratch.bus_raised) = (bus.kept(), raised);
+            self.scratch.watch.uses_bus = true;
+        } else {
+            self.scratch.effects += 1;
+        }
         debug_assert!(bus.stop_at() >= at, "the stop is before the access that set it");
         self.scratch.used_at = at;
         self.scratch.limit = 0;
@@ -428,6 +448,7 @@ impl Vr4300 {
         debug_assert!(at <= self.now && self.now - at <= BEHIND, "{at} at {}", self.now);
         let write = self.buffer.pop();
         let Write { address, data: [value, rest], .. } = write;
+        let repeats = write.kind == Kind::Word && self.repeats(bus, address);
         let wait = match write.kind {
             Kind::Byte => bus.write(at, address, Size::Byte, value),
             Kind::Half => bus.write(at, address, Size::Half, value),
@@ -441,7 +462,7 @@ impl Vr4300 {
         };
         self.buffer.free_at = at + u64::from(wait);
         self.buffer.leaving = write.doublewords();
-        self.note_use(bus, at);
+        self.note_use(bus, at, repeats);
     }
 
     /// Waits until a read can use the bus, and gives that time. All writes that wait are made first, as requests go out in order
@@ -459,10 +480,16 @@ impl Vr4300 {
     }
 
     /// Looks at the answer to a read: whether it is an error. Without one, the processor stops.
-    fn take_answer<B: Bus>(&mut self, bus: &mut B, at: u64, wait: u32) -> Outcome<bool> {
+    fn take_answer<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        at: u64,
+        wait: u32,
+        repeats: bool,
+    ) -> Outcome<bool> {
         let has_answer = wait != NO_ANSWER;
         let failed = has_answer && bus.failed();
-        self.note_use(bus, at);
+        self.note_use(bus, at, repeats && has_answer && !failed);
         self.buffer.leaving = 0;
         if has_answer {
             return Ok(failed);
@@ -542,7 +569,7 @@ impl Vr4300 {
         let at = self.turn_to_read(bus)?;
         let mut words = [0; 4];
         let wait = bus.read_line(at, physical & !15, &mut words);
-        let failed = self.take_answer(bus, at, wait)?;
+        let failed = self.take_answer(bus, at, wait, false)?;
         let first = at + u64::from(wait);
         let whole = first + timing::REST_OF_LINE;
         self.buffer.free_at = whole;
@@ -712,7 +739,7 @@ impl Vr4300 {
         let at = self.turn_to_read(bus)?;
         let mut words = [0; 8];
         let wait = bus.read_line(at, physical & !31, &mut words);
-        let failed = self.take_answer(bus, at, wait)?;
+        let failed = self.take_answer(bus, at, wait, false)?;
         self.buffer.free_at = at + u64::from(wait);
         // After an error, the whole line is filled too (4.7.8). **That it is not valid then is a guess.**
         self.code.tags[line] = if failed { 0 } else { physical & !0xFFF | cache::VALID };
@@ -871,7 +898,7 @@ impl Vr4300 {
     fn fetch_past<B: Bus>(&mut self, bus: &mut B, physical: u32, ahead: u64) -> Option<u32> {
         let at = self.turn_to_read(bus).ok()?;
         let (value, wait) = bus.read(at, physical, Size::Word);
-        let failed = self.take_answer(bus, at, wait).ok()?;
+        let failed = self.take_answer(bus, at, wait, false).ok()?;
         self.buffer.free_at = at + u64::from(wait);
         self.end_fetch(self.buffer.free_at + timing::FROM_SYSAD);
         if failed { self.keep_fault(Fault::Bus, ahead) } else { Some(value as u32) }

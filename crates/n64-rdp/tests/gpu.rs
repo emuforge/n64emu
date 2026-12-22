@@ -1214,6 +1214,57 @@ fn with_texture_writes(scene: &Scene) -> Scene {
     Scene { steps, ..scene.clone() }
 }
 
+/// Each scene's commands and writes many times over with a picture now and then, so that more is put together than one submission takes.
+#[test]
+fn commands_put_together_for_the_gpu_give_the_same_as_commands_given_at_each_full_sync() {
+    let sums = |gpu: &Gpu, scene: &Scene, pictures: bool, together: bool| {
+        let (mut rdp, mut memory) = Rdp::new(gpu, scene.size).unwrap();
+        if together {
+            rdp.never_hurry();
+        }
+        let (mut sums, mut rgba) = (Vec::new(), Vec::new());
+        for turn in 0..12u8 {
+            for step in &scene.steps {
+                match step {
+                    Step::Write(at, bytes) => {
+                        let range = *at..*at + bytes.len() as u32;
+                        if rdp.pending().iter().any(|r| r.start < range.end && range.start < r.end)
+                        {
+                            rdp.finish(&mut memory).unwrap();
+                        }
+                        let new: Vec<u8> = bytes.iter().map(|b| b.wrapping_add(turn)).collect();
+                        memory.write(range).copy_from_slice(&new);
+                    }
+                    Step::Commands(words) => rdp.commands(words, &mut memory).unwrap(),
+                    Step::Picture(registers) if pictures && turn % 4 == 3 => {
+                        let registers = n64_rdp::ViRegisters(*registers);
+                        rdp.picture(&registers, turn.into(), &mut memory, &mut rgba).unwrap();
+                        sums.push(checksum(&rgba));
+                    }
+                    Step::Finish | Step::Picture(_) => {}
+                }
+            }
+        }
+        let state = rdp.save(&mut memory).unwrap();
+        sums.extend([checksum(memory.bytes()), checksum(memory.ninth()), checksum(state.tmem())]);
+        sums
+    };
+    for (name, kind, gpu) in gpus() {
+        let random = device::random_allowed(kind, &name);
+        for scene in lists::all(1) {
+            if scene.name.starts_with("long") || scene.name.starts_with("wild") && !random {
+                continue;
+            }
+            assert_eq!(
+                sums(&gpu, &scene, random, false),
+                sums(&gpu, &scene, random, true),
+                "{} on {name}",
+                scene.name
+            );
+        }
+    }
+}
+
 #[test]
 fn a_write_where_commands_only_read_needs_only_send_and_gives_the_same_as_finishing_first() {
     let scenes = lists::all(1);

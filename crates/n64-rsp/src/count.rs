@@ -161,6 +161,56 @@ impl Accesses {
     }
 }
 
+/// **For developers: how the console calls the RSP while it has a recompiler:** the calls of [`Rsp::run_to`] and the others in which a
+/// program ran, and the RSP's cycles in each.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Calls {
+    /// Calls.
+    pub calls: u64,
+    /// Cycles in all.
+    pub cycles: u64,
+    /// Calls by the cycles that each ran: `[0]` for 0, `[n]` for `2^(n-1)` up to `2^n - 1`, and the last for all that are more.
+    pub by_length: [u64; 24],
+}
+
+impl Calls {
+    /// Counts a call that ran these cycles.
+    #[inline(always)]
+    pub(crate) fn add(&mut self, cycles: u64) {
+        self.calls += 1;
+        self.cycles += cycles;
+        let bucket = (u64::BITS - cycles.leading_zeros()) as usize;
+        self.by_length[bucket.min(self.by_length.len() - 1)] += 1;
+    }
+
+    /// Text of one line that starts with `rsp_jit calls`.
+    #[must_use]
+    pub fn report(&self) -> String {
+        let lengths = self
+            .by_length
+            .iter()
+            .enumerate()
+            .filter(|&(_, &n)| n > 0)
+            .map(|(bucket, n)| {
+                format!("{}:{n}", if bucket == 0 { 0 } else { 1u64 << (bucket - 1) })
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mean = if self.calls > 0 { self.cycles as f64 / self.calls as f64 } else { 0.0 };
+        format!(
+            "rsp_jit calls {} cycles {} per_call {mean:.1} by_length [{lengths}]\n",
+            self.calls, self.cycles
+        )
+    }
+}
+
+/// It says nothing about the state.
+impl PartialEq for Calls {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// It says nothing about the state.
 impl PartialEq for Accesses {
     fn eq(&self, _: &Self) -> bool {
