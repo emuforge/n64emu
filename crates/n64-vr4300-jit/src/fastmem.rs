@@ -379,19 +379,13 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
             }
         }
     }
-    if !jit.lockstep && status == 0 {
+    if !jit.lockstep && status < 2 {
         jit.sync_dma_dirty(bus);
     }
-    if status == 1 {
-        if !jit.lockstep {
-            jit.sync_dma_dirty(bus);
-        }
-        // Refresh limit from bus & timer; if interrupts changed or limit <= now, force immediate re-sync.
-        let pins = bus.interrupts();
-        cpu.hle_see_pins(pins);
-        if pins != 0 {
-            cpu.hle_lower_limit(0);
-        }
+    // Any access can bring a device up to now, and its interrupt with that. It comes before the next block: a game that reads that the RSP
+    // has ended may not start it again before that.
+    if status < 2 && device.is_some() {
+        cpu.hle_see_pins(bus.interrupts());
     }
     // Also a read can bring the next stop nearer, as it brings the RSP up to now.
     cpu.hle_lower_limit(bus.stop_at().min(jit.ctx.until));
@@ -2401,23 +2395,7 @@ impl FastCompiler<'_> {
             FastOp::FloatStore(bytes) => {
                 self.emit_fast_mem(k, word, bytes, false, true, true, is_delay_slot);
             }
-            FastOp::PartMem => {
-                let i = Instruction(word);
-                self.calc_addr(Reg::R8, i.rs(), i.signed());
-                let l_slow = self.a.label();
-                let l_resume = self.a.label();
-                self.stubs.push(FastStub::MemSlow {
-                    label: l_slow,
-                    resume: l_resume,
-                    k,
-                    word,
-                    is_delay_slot,
-                    reload_gpr: None,
-                });
-                self.a.jmp(l_slow);
-                self.a.bind(l_resume);
-                self.rax_holds_gpr = None;
-            }
+            FastOp::PartMem => self.emit_part_mem(k, word, is_delay_slot),
             FastOp::FloatOp => self.emit_sse2_float(word),
             FastOp::MultDiv => self.emit_mult_div(word),
             FastOp::CacheOp => {
@@ -2474,25 +2452,18 @@ impl FastCompiler<'_> {
         }
     }
 
-    /// Emits ~32-48 byte direct-RDRAM fastmem load/store (KSEG0 -> `[RDRAM + phys]` with `bswap` + dirty/SMC bitmaps!).
-    #[allow(clippy::too_many_arguments)]
-    fn emit_fast_mem(
+    /// `rcx` gets the physical address in RDRAM of a load or store that is aligned to `1 << shift` bytes. All others are left to the helper,
+    /// which goes on at the label that this returns. `r8` has the address, and `rax` stays.
+    fn emit_find_ram(
         &mut self,
         k: usize,
         word: u32,
-        bytes: u8,
-        signed: bool,
+        shift: u8,
         is_store: bool,
-        is_float: bool,
+        reload_gpr: Option<usize>,
         is_delay_slot: bool,
-    ) {
+    ) -> Label {
         let i = Instruction(word);
-        let shift = bytes.trailing_zeros() as u8;
-        let reload_gpr = if !is_store && !is_float && i.rt() != 0 && pinned_reg(i.rt()).is_none() {
-            Some(i.rt())
-        } else {
-            None
-        };
         let l_slow = self.a.label();
         let l_resume = self.a.label();
         let l_other = self.a.label();
@@ -2557,7 +2528,7 @@ impl FastCompiler<'_> {
         self.a.enter_cold();
         self.a.bind(l_other);
         if shift != 0 {
-            self.a.test32_ri(Reg::R8, u32::from(bytes) - 1);
+            self.a.test32_ri(Reg::R8, (1 << shift) - 1);
             self.a.jcc(Cc::NE, l_slow);
         }
         if self.wide_addr {
@@ -2594,6 +2565,100 @@ impl FastCompiler<'_> {
         self.a.jmp(l_free);
         self.a.enter_hot();
         self.a.bind(l_free);
+        l_resume
+    }
+
+    /// LWL, LWR, LDL, LDR, SWL, SWR, SDL and SDR. **What is moved is shifted to its place, and the rest stays as it was.**
+    fn emit_part_mem(&mut self, k: usize, word: u32, is_delay_slot: bool) {
+        let i = Instruction(word);
+        let op = i.opcode();
+        let is_store = op >= 0x28;
+        let wide = matches!(op, 0x1A | 0x1B | 0x2C | 0x2D);
+        // The ones that begin at the end of the word count the shift from there
+        let from_end = matches!(op, 0x26 | 0x1B | 0x2E | 0x2D);
+        let up = from_end == is_store;
+        let l_resume = self.emit_find_ram(k, word, 0, is_store, None, is_delay_slot);
+        self.rax_holds_gpr = None;
+        let last = if wide { 7 } else { 3 };
+        self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
+        self.a.and32_ri(Reg::Rdx, !last);
+        self.a.and32_ri(Reg::Rcx, last);
+        if from_end {
+            self.a.xor32_ri(Reg::Rcx, last);
+        }
+        self.a.shl32_imm(Reg::Rcx, 3);
+        // `rax` is moved into `r8`, where `r9` has ones
+        let (register, memory) = if is_store { (Reg::Rax, Reg::R8) } else { (Reg::R8, Reg::Rax) };
+        self.load_gpr(register, i.rt());
+        if wide {
+            self.a.mov64_rm_idx(memory, RDRAM, Reg::Rdx, 1, 0);
+            self.a.bswap64(memory);
+        } else {
+            self.a.mov32_rm_idx(memory, RDRAM, Reg::Rdx, 1, 0);
+            self.a.bswap32(memory);
+        }
+        self.a.mov64_ri(Reg::R9, if wide { u64::MAX } else { u64::from(u32::MAX) });
+        for reg in [Reg::Rax, Reg::R9] {
+            match (wide, up) {
+                (true, true) => self.a.shl64_cl(reg),
+                (true, false) => self.a.shr64_cl(reg),
+                (false, true) => self.a.shl32_cl(reg),
+                (false, false) => self.a.shr32_cl(reg),
+            }
+        }
+        self.a.not64(Reg::R9);
+        self.a.and64_rr(Reg::R8, Reg::R9);
+        self.a.or64_rr(Reg::Rax, Reg::R8);
+        if is_store {
+            if wide {
+                self.a.bswap64(Reg::Rax);
+                self.a.mov64_mr_idx(RDRAM, Reg::Rdx, 1, 0, Reg::Rax);
+            } else {
+                self.a.bswap32(Reg::Rax);
+                self.a.mov32_mr_idx(RDRAM, Reg::Rdx, 1, 0, Reg::Rax);
+            }
+            self.a.shr32_imm(Reg::Rdx, 12);
+            self.a.bts32_mr(CTX, CTX_DIRTY, Reg::Rdx);
+        } else if i.rt() != 0 {
+            let l_kept = self.a.label();
+            if op == 0x26 && !self.wide_addr {
+                // LWR of less than the whole word leaves the upper 32 bits as they are, in 32-bit mode
+                self.a.test32_ri(Reg::Rcx, 31);
+                self.a.jcc(Cc::NE, l_kept);
+            }
+            if !wide {
+                self.a.movsxd(Reg::Rax, Reg::Rax);
+            }
+            self.a.bind(l_kept);
+            match pinned_reg(i.rt()) {
+                Some(reg) => self.a.mov64_rr(reg, Reg::Rax),
+                None => self.a.mov64_mr(CPU, self.gpr_off(i.rt()), Reg::Rax),
+            }
+        }
+        self.a.bind(l_resume);
+        self.rax_holds_gpr = None;
+    }
+
+    /// Emits ~32-48 byte direct-RDRAM fastmem load/store (KSEG0 -> `[RDRAM + phys]` with `bswap` + dirty/SMC bitmaps!).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fast_mem(
+        &mut self,
+        k: usize,
+        word: u32,
+        bytes: u8,
+        signed: bool,
+        is_store: bool,
+        is_float: bool,
+        is_delay_slot: bool,
+    ) {
+        let i = Instruction(word);
+        let shift = bytes.trailing_zeros() as u8;
+        let reload_gpr = if !is_store && !is_float && i.rt() != 0 && pinned_reg(i.rt()).is_none() {
+            Some(i.rt())
+        } else {
+            None
+        };
+        let l_resume = self.emit_find_ram(k, word, shift, is_store, reload_gpr, is_delay_slot);
 
         // 2. Direct host-memory access on `[RDRAM + rcx]` (big-endian RDRAM -> bswap)!
         if is_store {
@@ -4056,6 +4121,9 @@ mod tests {
     /// The physical address of a device whose reads do nothing.
     const STEADY: u32 = 0x0470_0000;
 
+    /// The physical address of a device that is brought up to now by a read of it: it is found to have ended, and raises its interrupt.
+    const ENDS: u32 = 0x0404_0010;
+
     impl RamBus {
         fn new(size: usize) -> Self {
             Self {
@@ -4080,6 +4148,11 @@ mod tests {
             }
             if address == MI_MASK {
                 return (0, 0);
+            }
+            if address == ENDS {
+                // It has ended by itself, and its interrupt came with that
+                self.pins = 1;
+                return (1, 0);
             }
             if p >= self.ram.len() {
                 // A device whose next event is 100 cycles after a read of it
@@ -4122,7 +4195,13 @@ mod tests {
             }
             0
         }
-        fn write_masked(&mut self, _at: u64, _address: u32, _value: u64, _mask: u8) -> u32 {
+        fn write_masked(&mut self, _at: u64, address: u32, value: u64, mask: u8) -> u32 {
+            let start = address as usize & !7;
+            for (i, byte) in value.to_be_bytes().into_iter().enumerate() {
+                if mask & 0x80 >> i != 0 {
+                    self.ram[start + i] = byte;
+                }
+            }
             0
         }
         fn read_line(&mut self, _at: u64, address: u32, line: &mut [u32]) -> u32 {
@@ -4333,6 +4412,80 @@ mod tests {
         assert!(passed.3 > 40_000);
     }
 
+    #[test]
+    fn an_interrupt_that_a_read_of_a_device_brings_comes_before_the_next_block() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x23, 4, 8, 0),      // lw $8, 0($4)
+            immediate(0x04, 8, 0, 0xFFFE), // beq $8, $0, the load
+            0,
+            immediate(0x09, 0, 9, 1), // addiu $9, $0, 1
+            0x1000_FFFF,              // beq $0, $0, .
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        bus.write_word(0x180, 0x1000_FFFF); // the handler: beq $0, $0, .
+        // The first run links the blocks: one that is new is looked for with the pins as they are
+        let mut jit = FastmemJit::new().expect("jit");
+        for (status, came) in [(0x400, false), (0x401, true)] {
+            bus.pins = 0;
+            let mut cpu = processor();
+            cpu.set_system(12, status);
+            cpu.set_register(4, 0xFFFF_FFFF_A000_0000 | u64::from(ENDS));
+            jit.run(&mut cpu, &mut bus, 2000);
+            assert_eq!((cpu.register(8), cpu.register(9)), (1, u64::from(!came)));
+            assert_eq!(cpu.pc() == KSEG0_BASE + 0x180, came);
+        }
+    }
+
+    #[test]
+    fn loads_and_stores_of_a_part_of_a_word_do_as_the_exact_processor_does() {
+        // How they run: in the exact processor, in compiled code, and in the helper, as the RDP has drawn there
+        let run = |way: usize, status: u64, op: u32, at: u16, register: u32| {
+            let mut bus = RamBus::new(0x10000);
+            let program = [
+                immediate(op, 4, register, 0x100 + at),
+                immediate(0x37, 4, 9, 0x100), // ld $9, 0x100($4)
+                0x1000_FFFF,                  // beq $0, $0, .
+                0,
+            ];
+            for (i, word) in program.into_iter().enumerate() {
+                bus.write_word(i * 4, word);
+            }
+            bus.write_word(0x100, 0x8192_A3B4);
+            bus.write_word(0x104, 0xC5D6_E7F8);
+            bus.rdp_writes = if way == 2 { 0..0x1000 } else { 0..0 };
+            let mut cpu = processor();
+            cpu.set_system(12, status);
+            cpu.set_register(4, KSEG0_BASE);
+            cpu.set_register(register as usize, 0x0102_0304_F506_0708);
+            if way == 0 {
+                cpu.run(&mut bus, 1000);
+            } else {
+                let mut jit = FastmemJit::new().expect("jit");
+                jit.run(&mut cpu, &mut bus, 100);
+                assert_eq!(jit.counts().mem_slow_calls != 0, way == 2);
+            }
+            (cpu.register(register as usize), cpu.register(9))
+        };
+        // Addresses of 32 and of 64 bits
+        for status in [0x2400_0000, 0x2400_0080] {
+            // LDL, LDR, LWL, LWR, SWL, SDL, SDR and SWR
+            for op in [0x1A, 0x1B, 0x22, 0x26, 0x2A, 0x2C, 0x2D, 0x2E] {
+                // $29 has a host register of its own
+                for (at, register) in (0..8).flat_map(|at| [(at, 8), (at, 29)]) {
+                    let [exact, compiled, helped] =
+                        [0, 1, 2].map(|way| run(way, status, op, at, register));
+                    let what = format!("{status:x} {op:x} {at} {register}");
+                    assert_eq!(exact, compiled, "{what}");
+                    assert_eq!(exact, helped, "{what}");
+                }
+            }
+        }
+    }
+
     /// A loop of two blocks that adds `step` to a word, reads and writes the MI's mask, and leaves all registers as they were. It gives where
     /// the processor is and the word after two runs up to `until`, and how many instructions were passed.
     fn mask_loop(step: u16, passes: bool, until: u64) -> (Vec<(u64, u64, u64, u32)>, u64) {
@@ -4532,6 +4685,96 @@ mod tests {
         let mut jit = FastmemJit::new().expect("jit");
         jit.run(&mut cpu, &mut bus, 2000);
         assert_eq!(cpu.register(7), 2);
+    }
+
+    /// A program calls a function, writes to it, does `cache` at `cache_at`, and calls it again. This is what each call gave.
+    fn calls_around_a_write_to_code(
+        way: usize,
+        store: (u32, u16, u64),
+        store_at: u64,
+        cache: Option<u32>,
+        cache_at: u64,
+    ) -> (u64, u64) {
+        let (op, offset, value) = store;
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            0x4200_0002, // tlbwi
+            0,
+            0,
+            0x0C00_0400, // jal 0x1000
+            0,
+            0x00E0_6025,                                      // or $12, $7, $0
+            immediate(op, 5, 6, offset),                      // the store of $6 at $5
+            immediate(0x2F, 10, 0x19, 0),                     // cache Hit_Write_Back_D, 0($10)
+            cache.map_or(0, |op| immediate(0x2F, 11, op, 0)), // cache op, 0($11)
+            0x0C00_0400,                                      // jal 0x1000
+            0,
+            0x1000_FFFF, // beq $0, $0, .
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        bus.write_word(0x1000, 0x2407_0001); // addiu $7, $0, 1
+        bus.write_word(0x1004, 0x03E0_0008); // jr $31
+        bus.rdp_writes = if way == 2 { 0..0x10000 } else { 0..0 };
+        let mut cpu = processor();
+        // The page at 0x0010_1000 is the function's
+        for (register, value) in [(0, 0), (2, 1), (3, 0x1000 >> 6 | 7), (5, 0), (10, 0x0010_0000)] {
+            cpu.set_system(register, value);
+        }
+        cpu.set_register(5, store_at);
+        cpu.set_register(6, value);
+        cpu.set_register(10, KSEG0_BASE + 0x1000);
+        cpu.set_register(11, cache_at);
+        if way == 0 {
+            cpu.run(&mut bus, 5000);
+        } else {
+            FastmemJit::new().expect("jit").run(&mut cpu, &mut bus, 5000);
+        }
+        assert!((11 * 4..=12 * 4).contains(&(cpu.pc() - KSEG0_BASE)), "the program has ended");
+        (cpu.register(12), cpu.register(7))
+    }
+
+    #[test]
+    fn code_that_any_store_changes_runs_after_each_cache_instruction_that_drops_it() {
+        const KSEG1: u64 = 0xFFFF_FFFF_A000_1000;
+        const MAPPED: u64 = 0x0010_1000;
+        const KSEG0: u64 = KSEG0_BASE + 0x1000;
+        // The function gives 2 after these, or 0x101. The last four leave a part of the word as it was.
+        let stores = [
+            ((0x2B, 0, 0x2407_0002), 2),           // SW
+            ((0x3F, 0, 0x2407_0002_03E0_0008), 2), // SD
+            ((0x29, 2, 0x0002), 2),                // SH
+            ((0x28, 3, 0x02), 2),                  // SB
+            ((0x2A, 1, 0x0700_0200), 2),           // SWL
+            ((0x2E, 2, 0x0024_0701), 0x101),       // SWR
+            ((0x2C, 1, 0x0700_0203_E000_0800), 2), // SDL
+            ((0x2D, 2, 0x0024_0701), 0x101),       // SDR
+        ];
+        // Index_Invalidate_I, Index_Store_Tag_I, Hit_Invalidate_I and Fill_I
+        let caches = [Some(0x00), Some(0x08), Some(0x10), Some(0x14)];
+        for (store, new) in stores {
+            for store_at in [KSEG0, KSEG1, MAPPED] {
+                for cache_at in [KSEG0, MAPPED] {
+                    // In the exact processor, in compiled code, and through the helper
+                    for way in 0..3 {
+                        let run = |cache| {
+                            calls_around_a_write_to_code(way, store, store_at, cache, cache_at)
+                        };
+                        let what = format!("{store:x?} {store_at:x} {cache_at:x} {way}");
+                        for cache in caches {
+                            assert_eq!(run(cache), (1, new), "{what} {cache:x?}");
+                        }
+                        assert_eq!(
+                            run(None),
+                            (1, 1),
+                            "{what}: the instruction cache has the old code"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

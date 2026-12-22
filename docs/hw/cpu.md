@@ -239,7 +239,7 @@ commit `bae7f7d`. What it was, and what was learned:
   decompressed overlays hash-verify and invalidate only overwritten code pages without flushing the rest of the JIT cache), checks a
   64-bit `rdp_write_mask` (1 bit per 128 KiB) inline on fastmem loads and stores so CPU framebuffer/Z-buffer reads or writes flush pending GPU
   renders once on demand without stalling normal memory traffic (in such a region, each 4 KiB page that the RDP does not write to is asked for
-  once, until the RDP's writes change), delegates MMIO, ROM, TLB misses, partial loads/stores (`LWL`/`LWR`/`SWL`/`SWR`) and
+  once, until the RDP's writes change), delegates MMIO, ROM, TLB misses and
   `CACHE Index_Load_Tag` to `n64-vr4300`, guards inline SSE2 floating-point ops with a runtime `FCR31.RM != 0` fallback
   to exact `n64-vr4300` rounding, and charges each kind of guest instruction a fixed number of cycles with coarse RCP synchronization. It trades away cycle-exact
   cache-tag and pipeline stall timing in exchange for low host CPU overhead; games that depend on exact CPU timing or D-cache coherency can switch
@@ -257,6 +257,9 @@ commit `bae7f7d`. What it was, and what was learned:
 - **A loop of any number of blocks that writes the MI's mask is passed too** (`pass_round`), as an idle loop through a game's operating system does
   in each round. Two rounds have to begin with the same registers and leave the same bytes in all pages that they write to, at most 4, and use no
   other device, Count or CACHE. Any other loop that counts, stores or calls something is run.
+- **An interrupt that an access to a device brings comes before the next block.** A read of SP_STATUS brings the RSP up to now and can find that it
+  has ended. A game that polls it may not start its next task before it has that interrupt: Ogre Battle 64 waits forever if it does. What is left of
+  the block still runs first.
 - **An interrupt of the RSP can come late:** the RSP stops the processor no earlier than 4096 of its cycles (65 microseconds) after the last access to a
   device. A loop that is passed makes no accesses, so it sees the interrupt at the end of that time. With `--quantum 1`, which takes this away, frames
   are the same as with `--exact-waits`.

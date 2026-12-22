@@ -3,6 +3,7 @@
 
 use std::mem::offset_of;
 
+use crate::alu;
 use crate::cache;
 use crate::cop0::{Cop0, register, status};
 use crate::cop1::Cop1;
@@ -235,6 +236,7 @@ impl Vr4300 {
         now: u64,
         rdram: &[u8],
     ) -> bool {
+        self.scratch.watch.leave_interpreter();
         self.now = now;
         self.pipe.pc = pc;
         self.pipe.next = pc.wrapping_add(4);
@@ -387,53 +389,20 @@ impl Vr4300 {
                     let v = u64::from_be_bytes(rdram[p..p + 8].try_into().unwrap());
                     self.cop1.registers[fp_dbl_idx(i.rt())] = v;
                 }
-                0x22 => {
-                    // LWL
-                    let ap = p & !3;
-                    let w = u32::from_be_bytes([
-                        rdram[ap],
-                        rdram[ap + 1],
-                        rdram[ap + 2],
-                        rdram[ap + 3],
-                    ]);
-                    let sh = (p & 3) * 8;
-                    let old = self.get(i.rt()) as u32;
-                    let mask = if sh == 0 { 0 } else { !0u32 >> (32 - sh) };
-                    let res = (w << sh) | (old & mask);
-                    self.set(i.rt(), i64::from(res as i32) as u64);
+                0x22 | 0x26 => {
+                    let memory = u32::from_be_bytes(rdram[p & !3..][..4].try_into().unwrap());
+                    let (old, byte) = (self.get(i.rt()), p as u64);
+                    let value = if i.opcode() == 0x22 {
+                        alu::lwl(old, memory, byte)
+                    } else {
+                        alu::lwr(old, memory, byte, self.scratch.space.wide)
+                    };
+                    self.set(i.rt(), value);
                 }
-                0x26 => {
-                    // LWR
-                    let ap = p & !3;
-                    let w = u32::from_be_bytes([
-                        rdram[ap],
-                        rdram[ap + 1],
-                        rdram[ap + 2],
-                        rdram[ap + 3],
-                    ]);
-                    let sh = (3 - (p & 3)) * 8;
-                    let old = self.get(i.rt()) as u32;
-                    let mask = if sh == 0 { 0 } else { !0u32 << (32 - sh) };
-                    let res = (w >> sh) | (old & mask);
-                    self.set(i.rt(), i64::from(res as i32) as u64);
-                }
-                0x1A => {
-                    // LDL
-                    let ap = p & !7;
-                    let d = u64::from_be_bytes(rdram[ap..ap + 8].try_into().unwrap());
-                    let sh = (p & 7) * 8;
-                    let old = self.get(i.rt());
-                    let mask = if sh == 0 { 0 } else { !0u64 >> (64 - sh) };
-                    self.set(i.rt(), (d << sh) | (old & mask));
-                }
-                0x1B => {
-                    // LDR
-                    let ap = p & !7;
-                    let d = u64::from_be_bytes(rdram[ap..ap + 8].try_into().unwrap());
-                    let sh = (7 - (p & 7)) * 8;
-                    let old = self.get(i.rt());
-                    let mask = if sh == 0 { 0 } else { !0u64 << (64 - sh) };
-                    self.set(i.rt(), (d >> sh) | (old & mask));
+                0x1A | 0x1B => {
+                    let memory = u64::from_be_bytes(rdram[p & !7..][..8].try_into().unwrap());
+                    let part = if i.opcode() == 0x1A { alu::ldl } else { alu::ldr };
+                    self.set(i.rt(), part(self.get(i.rt()), memory, p as u64));
                 }
                 0x28 => {
                     rdram[p] = self.get(i.rt()) as u8;
@@ -619,6 +588,9 @@ impl Vr4300 {
     /// Cause has the interrupt pins as they are after an access to a device.
     pub fn hle_see_pins(&mut self, pins: u8) {
         self.cop0.pins = u32::from(pins & 0x1F) << 10;
+        if self.cop0.has_interrupt() {
+            self.scratch.limit = 0;
+        }
     }
 
     /// MTC0, ERET, TLBR, TLBWI, TLBWR or TLBP, after its own time and with its number counted. **What it writes is there at once.** It

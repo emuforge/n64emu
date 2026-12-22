@@ -300,6 +300,16 @@ impl Watch {
         self.next_skip = (self.next_skip * 2).min(LONGEST_SKIP);
     }
 
+    /// **Compiled code runs from here, which does not say what it changes.** So nothing holds of a loop that the interpreter was in, and a round that is followed ends:
+    /// it keeps the limit at 0, at which compiled code would come back here for ever.
+    pub(crate) fn leave_interpreter(&mut self) {
+        match self.stage {
+            Stage::Nothing => {}
+            Stage::Compares | Stage::Follows => self.refuse(),
+            Stage::Seen | Stage::Waits => self.forget(),
+        }
+    }
+
     /// The lines that are written to from now on are noted.
     fn log(&mut self) {
         self.logs = true;

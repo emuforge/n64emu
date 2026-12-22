@@ -939,6 +939,27 @@ impl Vr4300 {
     /// Takes an exception of the current instruction (figures 6-14 and 6-15).
     #[cold]
     pub(crate) fn raise(&mut self, exception: Exception) {
+        if !matches!(exception, Exception::Interrupt) {
+            std::thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+            let n = N.with(|n| {
+                n.set(n.get() + 1);
+                n.get()
+            });
+            if n <= 12 {
+                eprintln!(
+                    "EXC {n} now {} ins {} {exception:?} pc {:x} word {:08x} delayed {} status {:x} bad {:x} ra {:x} sp {:x}",
+                    self.now,
+                    self.instructions,
+                    self.pipe.pc,
+                    self.pipe.word,
+                    self.pipe.delayed,
+                    self.cop0.status,
+                    self.cop0.bad_vaddr,
+                    self.registers.general[31],
+                    self.registers.general[29]
+                );
+            }
+        }
         if let Some(steps) = &mut self.scratch.watch.steps {
             // What an exception changes is not followed
             steps.fail();
