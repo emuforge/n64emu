@@ -66,8 +66,8 @@ hardware notes (naming the test workload, GPU/host, and options):
   `n64emu-dev --gpu Arc --frames 600 --hle`, `perf` user instructions, on a machine that was busy):** GoldenEye 007 183 G to
   6.5 G, Conker's Bad Fur Day 153 G to 10.7 G, Indiana Jones and the Infernal Machine 113 G to 13.3 G, Quake II 38.5 G to
   5.8 G, WWF No Mercy 12.4 G to 8.6 G, Super Mario 64 8.6 G to 6.7 G. With `--cpu-hle` alone it executes fewer instructions than
-  `Accurate` in each of 53 games: half of them in the median, and 0.74 of them at most (FIFA Soccer 64). For 300 frames from 20 savestates
-  in play, it is 0.77 of them at most (Doom 64 and Quake II) ([Fast HLE dynarec](hw/cpu.md#fast-hle-dynarec-n64-vr4300-jit)).
+  `Accurate` in each of 53 games: half of them in the median, and 0.79 of them at most (Cruis'n USA). For 300 frames from 20 savestates
+  in play, it is 0.78 of them at most (Quake II) ([Fast HLE dynarec](hw/cpu.md#fast-hle-dynarec-n64-vr4300-jit)).
 
 ## How to measure and verify
 
