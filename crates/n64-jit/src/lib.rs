@@ -59,6 +59,7 @@ mod frame;
 mod heap;
 mod hot;
 mod jit;
+mod worker;
 
 pub use cache::{CodeCache, Directory, Source, UnitId};
 pub use calls::{Call, CallFn, Slots};

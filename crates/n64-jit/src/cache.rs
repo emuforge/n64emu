@@ -108,6 +108,12 @@ impl CodeCache {
         id
     }
 
+    /// Gives a unit that was added as [`Unit::PENDING`] its code.
+    pub(crate) fn finish(&mut self, id: UnitId, unit: Unit) {
+        self.units[id.0 as usize].1 = unit;
+        self.codes[id.0 as usize] = unit;
+    }
+
     /// A unit, its source and its entries' keys.
     #[must_use]
     pub fn get(&self, id: UnitId) -> Option<(&Source, Unit, &[u64])> {

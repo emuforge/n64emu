@@ -32,8 +32,12 @@ pub struct Counts {
     pub compiled_at_start: u64,
     /// **Units compiled during play:** the target is none after the first run of a game.
     pub compiled_in_play: u64,
-    /// The host's time that compiling took, in nanoseconds. **It is the host's clock,** only reported.
+    /// The host's time that compiling took, in nanoseconds, on all threads. **It is the host's clock,** only reported.
     pub compile_nanos: u64,
+    /// The part of it in which the game waited: all of it, but for what another thread did ([`Jit::set_compile_in_background`](crate::Jit::set_compile_in_background)).
+    pub held_nanos: u64,
+    /// The longest time that the game waited for one unit.
+    pub longest_held_nanos: u64,
     /// **Units compiled as pieces** beside others of the same source, for a key that none of them had (included in
     /// [`Counts::compiled_in_play`]).
     pub pieces: u64,

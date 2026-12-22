@@ -192,6 +192,20 @@ frames are the same in both builds, in these and in eight more games:
 **On a first run, compiling is the largest part after compiled code itself:** 1.4G and 2.1G of the 6.24G in Super Mario 64. Star Wars: Rogue Squadron goes on
 meeting new places in its microcode: 173 units after 600 frames, 908 after 1,200 and about 1,400 after 4,800, 1.2 s of compiling in all.
 
+**Another thread makes the machine code during play** (`Jit::set_compile_in_background`, `n64-jit`'s `worker.rs`). The emulation thread makes a unit's IR,
+and copies its code to the heap between runs when it is there; until then the interpreter runs its keys, and no other key of that microcode is
+asked about. So what comes out is the same, and only when a unit is entered depends on the host. Lockstep and the hot list at the start wait
+for each unit. 1,200 frames from power-on without a hot list, three runs of each in turn on a Ryzen 9 5950X with other work on it (2026-12-22):
+
+| | the game waits for each unit | another thread compiles |
+|---|---|---|
+| The game's time in compiling, Super Mario 64 (USA) | 185 to 211 ms | 22 to 28 ms, 1.1 ms at most for one unit |
+| The slowest frame | 45 to 55 ms | 28 to 38 ms |
+| Conker's Bad Fur Day (USA) | 231 to 337 ms | 21 to 29 ms, 1.2 ms at most for one unit |
+| The slowest frame | 101 to 158 ms | 33 to 44 ms |
+
+It takes 1.2% more instructions in all in both, as the interpreter runs more. The table before this one was measured without it.
+
 ## High-level emulation (`n64-rsp-hle`)
 
 **Off by default** (`RSP mode = Accurate`). Selecting `RSP mode = Fast (HLE)` in settings (or `--rsp-hle` / `--hle` in `n64emu-dev`) enables

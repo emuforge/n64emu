@@ -899,13 +899,15 @@ impl RspJit {
             settings.heap_bytes = 4 << 30;
         }
         let front = Front::new(options.check == Check::Lockstep);
-        Ok(Self {
-            jit: Jit::new(front, settings, options.check)?,
-            slots: Slots::new(),
-            epoch: None,
-            more: More::default(),
-            failed: None,
-        })
+        let mut jit = Jit::new(front, settings, options.check)?;
+        jit.set_compile_in_background(true);
+        Ok(Self { jit, slots: Slots::new(), epoch: None, more: More::default(), failed: None })
+    }
+
+    /// Whether another thread compiles while the interpreter goes on ([`Jit::set_compile_in_background`]), which is the default. Without it,
+    /// which units run is the same on every host, for tests of that.
+    pub fn set_compile_in_background(&mut self, on: bool) {
+        self.jit.set_compile_in_background(on);
     }
 
     /// What it did, in `n64-jit`'s counters.
@@ -972,13 +974,15 @@ impl RspJit {
         );
         let _ = writeln!(
             text,
-            "rsp_jit units_compiled_in_play {} at_start {} pieces {} found_again {} code_changes {} compile_ms {:.1} code_bytes {} compared {}",
+            "rsp_jit units_compiled_in_play {} at_start {} pieces {} found_again {} code_changes {} compile_ms {:.1} held_ms {:.1} longest_held_ms {:.1} code_bytes {} compared {}",
             counts.compiled_in_play,
             counts.compiled_at_start,
             counts.pieces,
             counts.found_again,
             more.code_changes,
             counts.compile_nanos as f64 / 1e6,
+            counts.held_nanos as f64 / 1e6,
+            counts.longest_held_nanos as f64 / 1e6,
             counts.code_bytes,
             counts.compared,
         );
