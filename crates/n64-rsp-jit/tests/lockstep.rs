@@ -134,9 +134,12 @@ fn access(rsp: &mut Rsp, console: &mut Console, at: u64, kind: u32, value: u32) 
     0
 }
 
-/// The recompiler, with these checks.
+/// The recompiler, with these checks. It waits for each unit, so that the same ones run on every host.
 fn recompiler(check: Check) -> Box<RspJit> {
-    Box::new(RspJit::new(Options { check, verify: true }).expect("a host that Cranelift supports"))
+    let mut jit =
+        RspJit::new(Options { check, verify: true }).expect("a host that Cranelift supports");
+    jit.set_compile_in_background(false);
+    Box::new(jit)
 }
 
 /// The numbers of the report's line that starts with `rsp_jit WORD`, after it.
@@ -168,14 +171,32 @@ fn every_node_of_compiled_code_leaves_the_state_as_the_interpreter_does() {
 
 #[test]
 fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces() {
+    let (compiled, followed) = whole_runs(false);
+    assert!(compiled > 50_000, "only {compiled} cycles ran in compiled code");
+    assert!(followed > 1_000, "only {followed} units were followed by another at once");
+}
+
+#[test]
+fn runs_give_the_same_while_another_thread_compiles() {
+    let (compiled, _) = whole_runs(true);
+    assert!(compiled > 0, "no unit was made in time");
+}
+
+/// Whole runs against the interpreter; gives the cycles in compiled code, and how many units were followed by another at once.
+fn whole_runs(in_background: bool) -> (u64, u64) {
     let mut random = Random::new(12);
     let (mut compiled, mut followed) = (0, 0);
     for round in 0..120 {
         let (mut plain, mut console) = start(&mut random, [0, 5, 40][round % 3]);
         let (mut fast, mut other) = (plain.clone(), console.clone());
-        fast.set_recompiler(Some(recompiler(Check::Off)));
+        let mut jit = recompiler(Check::Off);
+        jit.set_compile_in_background(in_background);
+        fast.set_recompiler(Some(jit));
         let mut at = 10;
         for _ in 0..random.below(20) + 1 {
+            if in_background {
+                std::thread::sleep(std::time::Duration::from_micros(300));
+            }
             match random.below(4) {
                 // A lead that is taken back, as the console's.
                 0 => {
@@ -234,8 +255,7 @@ fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces(
         compiled += reported(&fast, "compiled_cycles");
         followed += reported(&fast, "followed");
     }
-    assert!(compiled > 50_000, "only {compiled} cycles ran in compiled code");
-    assert!(followed > 1_000, "only {followed} units were followed by another at once");
+    (compiled, followed)
 }
 
 /// A program of mostly loads and stores of the vector unit, with any base register, offset and element, between moves of a lane, a few

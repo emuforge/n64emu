@@ -29,15 +29,16 @@
 //!   interpreter's steps at keys without a unit count down a number in that table. Only a key that is new, or asked about again, reaches
 //!   the map, the front end's source, the cache and the compiler.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::cache::{CodeCache, Directory, Looked, Source, UnitId};
 use crate::calls::{CallFn, Slots};
 use crate::counts::Counts;
 use crate::emit::Emit;
-use crate::engine::{Engine, Error, Settings};
+use crate::engine::{Engine, Error, Settings, Unit};
 use crate::frame::{REGIONS, RawRegion, Stop};
 use crate::hot::HotList;
+use crate::worker::Worker;
 
 /// **One processor that is recompiled,** such as the RSP's front end in `n64-rsp-jit`. See the crate's docs. What does not depend on
 /// the host is here; what does is in [`OnHost`], once for each type of host that the front end runs on, so that one [`Jit`] and its units
@@ -223,6 +224,22 @@ pub enum RunEnd {
     Failed(Error),
 }
 
+/// The host's nanoseconds since then.
+fn nanos_since(began: std::time::Instant) -> u64 {
+    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// A unit whose machine code is being made. Until it is there, the interpreter runs its keys.
+struct Pending {
+    id: UnitId,
+    entries: u32,
+    /// The directory that it was wanted in.
+    directory: usize,
+    /// Keys of that directory that no unit has, and that nobody was asked about meanwhile: the interpreter gets to places inside the unit's
+    /// blocks, which are no entries.
+    put_off: Vec<u64>,
+}
+
 /// **A recompiler for one processor of one game:** the engine, the units, the directory, the hot list and the counters. It is in no state:
 /// a copy of a console gets a new one.
 pub struct Jit<F: FrontEnd> {
@@ -236,6 +253,12 @@ pub struct Jit<F: FrontEnd> {
     check: Check,
     /// Whether units are compiled during play, or only at the start from the hot list (developers: to see the cost of each).
     compile_in_play: bool,
+    /// Whether another thread makes the machine code of the units of play.
+    in_background: bool,
+    /// That thread, from the first such unit on.
+    worker: Option<Worker>,
+    /// The units that it has not made yet, in their order.
+    pending: VecDeque<Pending>,
     /// Whether [`Jit::prepare`] makes pieces, as play does, instead of one whole unit for each source.
     prepare_as_pieces: bool,
     /// For each unit, by its number: the keys of its entries that were entered, or that a hot list had, for [`Jit::hot_list`].
@@ -266,6 +289,9 @@ impl<F: FrontEnd> Jit<F> {
             counts: Counts::default(),
             check,
             compile_in_play: true,
+            in_background: false,
+            worker: None,
+            pending: VecDeque::new(),
             prepare_as_pieces: false,
             hot: Vec::new(),
         })
@@ -280,6 +306,13 @@ impl<F: FrontEnd> Jit<F> {
     /// Whether units are made during play when a key has none. Off: only those of the hot list are made, and the interpreter runs the rest.
     pub fn set_compile_in_play(&mut self, on: bool) {
         self.compile_in_play = on;
+    }
+
+    /// **Whether another thread makes the machine code of the units that play needs** (off by default). The interpreter runs their keys until it
+    /// is there, so what comes out is the same, and the game does not wait for Cranelift. When a unit is there depends on the host, and with
+    /// it the counters. [`Check::Lockstep`] and [`Jit::prepare`] always wait.
+    pub fn set_compile_in_background(&mut self, on: bool) {
+        self.in_background = on;
     }
 
     /// **Runs the state up to `limit`** (the guest's time, in its own cycles) on a host of type `H`, or until a call into Rust asks the
@@ -305,6 +338,11 @@ impl<F: FrontEnd> Jit<F> {
         F: OnHost<H>,
     {
         self.counts.runs += 1;
+        if !self.pending.is_empty()
+            && let Err(error) = self.collect(false)
+        {
+            return RunEnd::Failed(error);
+        }
         let began = F::now(state);
         let end = match self.check {
             Check::Off => self.dispatch::<H, false>(state, host, slots, limit),
@@ -509,6 +547,13 @@ impl<F: FrontEnd> Jit<F> {
     #[cold]
     #[inline(never)]
     fn resolve(&mut self, key: u64, state: &mut F::State) -> Result<Option<(UnitId, u32)>, Error> {
+        if let Some(pending) =
+            self.pending.iter_mut().find(|pending| pending.directory == self.active_dir)
+        {
+            pending.put_off.push(key);
+            self.directories[self.active_dir].interpret(key);
+            return Ok(None);
+        }
         let Some(source) = self.front.source(state, key) else {
             self.directories[self.active_dir].interpret(key);
             return Ok(None);
@@ -518,6 +563,10 @@ impl<F: FrontEnd> Jit<F> {
         for id in self.cache.all(&source).collect::<Vec<_>>() {
             let unit_keys = &self.cache.units[id.0 as usize].2;
             if let Some(entry) = unit_keys.iter().position(|&other| other == key) {
+                if self.cache.codes[id.0 as usize].is_pending() {
+                    self.directories[self.active_dir].interpret(key);
+                    return Ok(None);
+                }
                 self.counts.found_again += 1;
                 self.learn(&source);
                 return Ok(Some(self.enters(key, id, entry)));
@@ -542,6 +591,11 @@ impl<F: FrontEnd> Jit<F> {
         if !known.is_empty() {
             self.counts.pieces += 1;
         }
+        if self.in_background && self.check == Check::Off && self.has_worker() {
+            self.directories[self.active_dir].interpret(key);
+            self.compile_later(source, keys, &known, key)?;
+            return Ok(None);
+        }
         match self.compile(source, keys, &known, false) {
             Ok(id) => {
                 let source = self.cache.units[id.0 as usize].0.clone();
@@ -561,7 +615,10 @@ impl<F: FrontEnd> Jit<F> {
     fn learn(&mut self, source: &Source) {
         let ids: Vec<UnitId> = self.cache.all(source).collect();
         for id in ids {
-            let Some((_, _, keys)) = self.cache.units.get(id.0 as usize) else { continue };
+            let Some((_, unit, keys)) = self.cache.units.get(id.0 as usize) else { continue };
+            if unit.is_pending() {
+                continue;
+            }
             for (entry, &key) in keys.iter().enumerate() {
                 if self.directories[self.active_dir].find(key).is_none() {
                     self.directories[self.active_dir].set(
@@ -606,15 +663,98 @@ impl<F: FrontEnd> Jit<F> {
                 front.build_beside(&source, &keys, known, emit)
             }
         })?;
-        self.counts.compile_nanos += u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let took = nanos_since(began);
+        self.counts.compile_nanos += took;
         if at_start {
             self.counts.compiled_at_start += 1;
         } else {
             self.counts.compiled_in_play += 1;
+            self.held(took);
         }
         let id = self.cache.add(source, unit, keys);
         self.hot.resize(self.cache.len(), Vec::new());
         Ok(id)
+    }
+
+    /// Counts time that the game waited for a unit.
+    fn held(&mut self, nanos: u64) {
+        self.counts.held_nanos += nanos;
+        self.counts.longest_held_nanos = self.counts.longest_held_nanos.max(nanos);
+    }
+
+    /// Whether there is a thread that compiles; it is started when there is none. Without one, the game waits for each unit.
+    fn has_worker(&mut self) -> bool {
+        if self.worker.is_none() {
+            self.worker = Worker::new(self.engine.isa());
+            self.in_background = self.worker.is_some();
+        }
+        self.in_background
+    }
+
+    /// **Has the other thread compile a unit** that was wanted for `key`: its IR is made here. The unit has its number and keys at once, so
+    /// that no other is made with them, and its code when it is there ([`Jit::collect`]).
+    fn compile_later(
+        &mut self,
+        source: Source,
+        keys: Vec<u64>,
+        known: &[u64],
+        key: u64,
+    ) -> Result<(), Error> {
+        let began = std::time::Instant::now();
+        let entries =
+            u32::try_from(keys.len()).map_err(|_| Error::FrontEnd("too many entries".into()))?;
+        let front = &mut self.front;
+        let ir = self.engine.ir::<F>(entries, |emit| {
+            if known.is_empty() {
+                front.build(&source, &keys, emit)
+            } else {
+                front.build_beside(&source, &keys, known, emit)
+            }
+        })?;
+        if let Some(worker) = &self.worker {
+            worker.send(ir)?;
+        }
+        let id = self.cache.add(source, Unit::PENDING, keys);
+        self.hot.resize(self.cache.len(), Vec::new());
+        self.hot[id.0 as usize].push(key);
+        self.pending.push_back(Pending {
+            id,
+            entries,
+            directory: self.active_dir,
+            put_off: Vec::new(),
+        });
+        let took = nanos_since(began);
+        self.counts.compile_nanos += took;
+        self.held(took);
+        Ok(())
+    }
+
+    /// **Takes in the units that the other thread has made;** with `wait`, all that are pending. Their keys, and those that were put off, are
+    /// looked at again when they come next.
+    #[cold]
+    #[inline(never)]
+    fn collect(&mut self, wait: bool) -> Result<(), Error> {
+        while !self.pending.is_empty() {
+            let Some(worker) = &self.worker else { break };
+            let Some((code, took)) = worker.next(wait)? else { break };
+            let Some(pending) = self.pending.pop_front() else { break };
+            let began = std::time::Instant::now();
+            self.counts.compile_nanos += took;
+            self.counts.compiled_in_play += 1;
+            let unit = self.engine.add::<F>(pending.entries, &code?)?;
+            self.cache.finish(pending.id, unit);
+            let directory = &mut self.directories[pending.directory];
+            let keys = &self.cache.units[pending.id.0 as usize].2;
+            for &key in keys.iter().chain(&pending.put_off) {
+                if directory.find(key).is_none() {
+                    directory.remove(key);
+                }
+            }
+            let took = nanos_since(began);
+            self.counts.compile_nanos += took;
+            self.held(took);
+        }
+        Ok(())
     }
 
     /// **Compiles the units of a hot list,** at the start, before the game runs: **one whole unit for each source** (or pieces, as play
@@ -632,6 +772,7 @@ impl<F: FrontEnd> Jit<F> {
         if hot.front_end != F::NAME {
             return Err(Error::FrontEnd("a hot list of another front end".into()));
         }
+        self.collect(true)?;
         for (source, keys) in &hot.units {
             if self.prepare_as_pieces {
                 self.prepare_pieces(source, keys)?;

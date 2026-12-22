@@ -608,6 +608,16 @@ fn jit(fault: bool, check: Check) -> Jit<Front> {
 /// Runs both from the same state, run after run with limits that look random, and checks that each run ends alike, with the same state
 /// and what the host was given. Gives the number of runs.
 fn same_as_the_interpreter(jit: &mut Jit<Front>, numbers: &mut Numbers, runs: u64) {
+    same_with_pauses(jit, numbers, runs, std::time::Duration::ZERO);
+}
+
+/// The same, with this time after each run for the thread that compiles.
+fn same_with_pauses(
+    jit: &mut Jit<Front>,
+    numbers: &mut Numbers,
+    runs: u64,
+    pause: std::time::Duration,
+) {
     let (mut toy, mut host) = start(numbers);
     let (mut alone, mut alone_host) = (toy.clone(), host.clone());
     let mut reference = Front::new(false);
@@ -618,6 +628,9 @@ fn same_as_the_interpreter(jit: &mut Jit<Front>, numbers: &mut Numbers, runs: u6
         assert_eq!(end, expected, "run {run}");
         assert_eq!(toy, alone, "run {run}");
         assert_eq!(host.log, alone_host.log, "run {run}");
+        if !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
     }
 }
 
@@ -645,6 +658,29 @@ fn runs_give_what_the_interpreter_alone_gives_for_the_same_limits() {
         "{counts:?}"
     );
     assert!(counts.entries < counts.compiled_cycles / 4, "units do not chain: {counts:?}");
+}
+
+#[test]
+fn runs_are_the_same_while_another_thread_compiles_and_its_units_are_entered() {
+    let mut numbers = Numbers(0xC0FFEE);
+    let mut jit = jit(false, Check::Off);
+    jit.set_compile_in_background(true);
+    // Until units came in time for the program that wanted them; how many do depends on the host
+    let mut rounds = 0;
+    while jit.counts().entries < 1_000 || jit.counts().followed < 10 {
+        same_with_pauses(&mut jit, &mut numbers, 60, std::time::Duration::from_micros(200));
+        rounds += 1;
+        assert!(rounds < 1_000, "{:?}", jit.counts());
+    }
+    let counts = jit.counts();
+    assert!(counts.held_nanos < counts.compile_nanos, "{counts:?}");
+    // Its list has the keys of units that were never entered too, and whoever is given the list has all of them at the start
+    let list = jit.hot_list();
+    let mut second = self::jit(false, Check::Off);
+    second.set_compile_in_background(true);
+    second.prepare(&list).unwrap();
+    assert_eq!(second.counts().compiled_in_play, 0);
+    assert!(second.counts().compiled_at_start as usize == list.units.len());
 }
 
 #[test]

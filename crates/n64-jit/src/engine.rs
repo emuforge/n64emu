@@ -5,7 +5,7 @@ use std::fmt;
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{AbiParam, Signature, types};
-use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 
@@ -78,6 +78,15 @@ pub struct Unit {
 }
 
 impl Unit {
+    /// A unit whose code is not made yet. It is no engine's, so [`Engine::enter`] refuses it.
+    pub(crate) const PENDING: Self =
+        Self { code: std::ptr::null(), entries: 0, bytes: 0, engine: 0, made_for: (0, 0, 0) };
+
+    /// Whether its code is not made yet.
+    pub(crate) const fn is_pending(&self) -> bool {
+        self.engine == 0
+    }
+
     /// Whether it can run with front end `F`: its state is at least as large, and it has at least as many regions and calls as the unit
     /// was made for.
     pub(crate) fn fits<F: FrontEnd>(&self) -> bool {
@@ -96,6 +105,21 @@ impl Unit {
     pub const fn bytes(&self) -> u32 {
         self.bytes
     }
+}
+
+/// The machine code of a function. It is copied as it is, and runs at another address than Cranelift's, so it may not need to be told where
+/// it is.
+pub(crate) fn machine_code<'a>(
+    context: &'a mut Context,
+    isa: &dyn TargetIsa,
+) -> Result<&'a [u8], Error> {
+    let compiled = context
+        .compile(isa, &mut ControlPlane::default())
+        .map_err(|why| Error::Ir(format!("{:?}", why.inner)))?;
+    if !compiled.buffer.relocs().is_empty() {
+        return Err(Error::Ir("the code needs relocations, which the heap does not make".into()));
+    }
+    Ok(compiled.code_buffer())
 }
 
 /// The type of a unit's function.
@@ -200,6 +224,40 @@ impl Engine {
         lockstep: bool,
         build: impl FnOnce(&mut Emit<'_>) -> Result<(), Error>,
     ) -> Result<Unit, Error> {
+        self.emit::<F>(entries, lockstep, build)?;
+        let code = machine_code(&mut self.context, &*self.isa)?;
+        let code = self.heap.add(code).map(|at| (at, code.len())).ok_or(Error::Full)?;
+        Ok(self.unit::<F>(entries, code))
+    }
+
+    /// The first half of [`Engine::compile`]: a unit's IR, for [`Worker`](crate::worker::Worker) to compile.
+    pub(crate) fn ir<F: FrontEnd>(
+        &mut self,
+        entries: u32,
+        build: impl FnOnce(&mut Emit<'_>) -> Result<(), Error>,
+    ) -> Result<Context, Error> {
+        self.emit::<F>(entries, false, build)?;
+        Ok(std::mem::replace(&mut self.context, Context::new()))
+    }
+
+    /// The second half: a unit of machine code that was made of [`Engine::ir`] for the same front end and number of entries.
+    pub(crate) fn add<F: FrontEnd>(&mut self, entries: u32, code: &[u8]) -> Result<Unit, Error> {
+        let at = self.heap.add(code).ok_or(Error::Full)?;
+        Ok(self.unit::<F>(entries, (at, code.len())))
+    }
+
+    /// The setup for the host, for another thread.
+    pub(crate) fn isa(&self) -> OwnedTargetIsa {
+        self.isa.clone()
+    }
+
+    /// Emits a unit's function into [`Engine::context`].
+    fn emit<F: FrontEnd>(
+        &mut self,
+        entries: u32,
+        lockstep: bool,
+        build: impl FnOnce(&mut Emit<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let signature = self.unit_signature();
         let call_signature = self.call_signature();
         self.context.clear();
@@ -217,21 +275,14 @@ impl Engine {
             lockstep,
         );
         build(&mut emit)?;
-        emit.finish()?;
-        let compiled = self
-            .context
-            .compile(&*self.isa, &mut ControlPlane::default())
-            .map_err(|why| Error::Ir(format!("{:?}", why.inner)))?;
-        // The code is copied as it is, and runs at another address than Cranelift's: it may not need to be told where it is
-        if !compiled.buffer.relocs().is_empty() {
-            return Err(Error::Ir(
-                "the code needs relocations, which the heap does not make".into(),
-            ));
-        }
-        let code = self.heap.add(compiled.code_buffer()).ok_or(Error::Full)?;
-        let bytes = u32::try_from(compiled.code_buffer().len()).unwrap_or(u32::MAX);
+        emit.finish()
+    }
+
+    /// A unit for front end `F` whose code is in the heap at an address, with so many bytes.
+    fn unit<F: FrontEnd>(&self, entries: u32, (code, bytes): (*const u8, usize)) -> Unit {
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
         let made_for = (size_of::<F::State>(), F::REGIONS, F::CALL_COUNT);
-        Ok(Unit { code, entries, bytes, engine: self.id, made_for })
+        Unit { code, entries, bytes, engine: self.id, made_for }
     }
 
     /// **Enters a unit** at one of its entries, on a host of type `H`, with `left` guest cycles before the limit, and returns when it
