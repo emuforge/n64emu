@@ -463,8 +463,11 @@ impl S2dex {
         let (line, full_rows) = (raw.u16(0x1C), raw.u16(0x1E) >> 2);
         let (full_lrs, full_lrt) = (raw.u16(0x20) as u64, raw.u16(0x22) as u64);
         let width = raw.u16(0x24);
-        // The bytes of a full load. They need not fit the rows' length.
-        let full_bytes = raw.u16(0x26);
+        let block = bg.load == 0x33;
+        // The bytes of a full load, and the step to the next one. They need not fit the rows'
+        // length. GBI 2 takes the step from another place when it loads tiles.
+        let full_bytes =
+            if gbi2 && !block { raw.u16(0x26) << 16 | raw.u16(0x20) } else { raw.u16(0x26) };
         let (scissor, frame) = (self.scissor, bg.frame);
         let x0 = frame[0].max(scissor[0]);
         let x1 = (frame[0] + frame[2]).min(scissor[2]);
@@ -476,7 +479,6 @@ impl S2dex {
         if full_rows == 0 || bg.size[1] < 4 {
             return Step::Unsupported;
         }
-        let block = bg.load == 0x33;
         // A mirrored image also skips what the scissor cuts off at its other side.
         let skipped = x0 - frame[0] + if bg.flip { frame[0] + frame[2] - x1 } else { 0 };
         let u = (bg.at[0] & !31) + skipped * 8;
@@ -487,6 +489,10 @@ impl S2dex {
         // Where the first word starts, in quarter texels.
         let inside = (u >> 3) - ((word * 64) >> bg.siz);
         let stride = width * 4;
+        // Where such a row starts is not known: the microcode rounds it.
+        if stride & 7 != 0 && row & 1 != 0 {
+            return Step::Unsupported;
+        }
         let s = if bg.flip { -((x1 - x0) * 8 - 8 + inside * 8) } else { inside * 8 };
 
         env.push(&[TILE_SYNC]);
@@ -497,7 +503,7 @@ impl S2dex {
             env.push(&[PIPE_SYNC]);
             env.push(&rectangle(0, [x0, y, x1 - 1, end - 1], [s, 0], [0x1000, 0x400]));
         };
-        let bytes_of = |rows: i32| full_bytes - (full_rows - rows) * stride;
+        let bytes_of = |rows: i32| full_bytes.wrapping_sub((full_rows - rows) * stride);
         let load = |env: &mut Env<B>, address: i32, lines: i32| {
             let full = lines >= full_rows * 4;
             env.push(&[LOAD_SYNC]);
@@ -534,14 +540,14 @@ impl S2dex {
                 rect(env, y, y + lines);
                 y += lines;
                 row += full_rows;
-                address += full_bytes;
+                address = address.wrapping_add(full_bytes);
                 continue;
             }
             if left > 0 {
                 load(env, address, left);
                 rect(env, y, y + left);
                 y += left;
-                address += bytes_of(left >> 2);
+                address = address.wrapping_add(bytes_of(left >> 2));
             }
             if split && y < y1 {
                 let first = (stride >> 3) - word;
@@ -773,7 +779,7 @@ pub(crate) fn set_tile(
 
 /// `SetTextureImage` for 16-bit texels.
 pub(crate) fn set_image(width: i32, address: i32) -> u64 {
-    0x3D << 56 | 2 << 51 | ((width - 1) as u64 & 0xFFF) << 32 | address as u64 & 0xFF_FFFF
+    0x3D << 56 | 2 << 51 | ((width - 1) as u64 & 0xFFF) << 32 | u64::from(address as u32)
 }
 
 /// A textured rectangle with its corners in quarter pixels.
@@ -1018,6 +1024,25 @@ mod tests {
                 vec![0x3300_0000_0723_F080],
             ]
         );
+    }
+
+    #[test]
+    fn a_copied_background_loaded_as_tiles_steps_by_another_word_in_gbi_2() {
+        let images = |rev, command| {
+            let object = [
+                0, 400, 80, 240, 0, 800, 80, 156, 0x10, 0, 0xFFF4, 2, 0, 0, 16, 80, 0xA00, 79, 32,
+                0x500,
+            ];
+            run(
+                rev,
+                &[(OBJECT, &object)],
+                &[(0xED00_0000, 0x50_03C0), (command, OBJECT as u32)],
+                &[0x3D],
+            )
+        };
+        let image = |a: u64| vec![0x3D10_003F_0000_0000 | a];
+        assert_eq!(images(Rev::V2, 0x0A00_0027), [image(0x10_0000), image(0x510_0A00)]);
+        assert_eq!(images(Rev::V1_06, 0x0200_0027), [image(0x10_0000), image(0x10_0500)]);
     }
 
     #[test]
