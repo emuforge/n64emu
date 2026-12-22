@@ -182,6 +182,8 @@ struct FastCtx {
     device_reads: u64,
     /// [`FastCounts::passed_instructions`].
     passed: u64,
+    /// The 4 KB pages of regions in `rdp_write_mask` that the RDP writes nothing to.
+    rdp_spares: [u64; 32],
 }
 
 const CTX_LIMIT: i32 = 0;
@@ -199,6 +201,7 @@ const CTX_WRITE_MAP: i32 = 88 + 520;
 const CTX_CODE_MAP: i32 = 88 + 528;
 const CTX_DEVICE_READS: i32 = 88 + 536;
 const CTX_PASSED: i32 = 88 + 544;
+const CTX_RDP_SPARES: i32 = 88 + 552;
 
 const _: () = {
     assert!(std::mem::offset_of!(FastCtx, limit) == CTX_LIMIT as usize);
@@ -216,6 +219,7 @@ const _: () = {
     assert!(std::mem::offset_of!(FastCtx, code_map) == CTX_CODE_MAP as usize);
     assert!(std::mem::offset_of!(FastCtx, device_reads) == CTX_DEVICE_READS as usize);
     assert!(std::mem::offset_of!(FastCtx, passed) == CTX_PASSED as usize);
+    assert!(std::mem::offset_of!(FastCtx, rdp_spares) == CTX_RDP_SPARES as usize);
 };
 
 type FastTrampolineFn = unsafe extern "C" fn(entry: *const u8, cpu: *mut Vr4300, ctx: *mut FastCtx);
@@ -293,7 +297,7 @@ unsafe extern "C" fn helper_hle_limit<B: Bus>(
         unsafe { std::slice::from_raw_parts(jit.ctx.rdram_ptr, jit.rdram_size as usize) };
     let keep = cpu.hle_attend(bus, jit.ctx.until, pc, cpu.now(), rdram_slice);
     jit.sync_dma_dirty(bus);
-    jit.ctx.rdp_write_mask = bus.fastmem_rdp_write_mask();
+    jit.see_rdp(bus);
     if !keep {
         return 0;
     }
@@ -327,12 +331,17 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
     // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus` for this call.
     let rdram_slice =
         unsafe { std::slice::from_raw_parts_mut(jit.ctx.rdram_ptr, jit.rdram_size as usize) };
-    let bus_log = jit.lockstep.then_some(&mut jit.lockstep_bus_log);
     let op = Instruction(word).opcode();
     let is_write = matches!(
         op,
         0x28 | 0x29 | 0x2A | 0x2B | 0x2C | 0x2D | 0x2E | 0x38 | 0x39 | 0x3C | 0x3D | 0x3F
     );
+    let reached = cpu.hle_reached(addr, is_write);
+    let device = reached.filter(|&phys| phys >= jit.rdram_size);
+    if device.is_some_and(|phys| jit.lockstep || !bus.fastmem_is_apart(phys, is_write)) {
+        jit.commit_dirty(bus);
+    }
+    let bus_log = jit.lockstep.then_some(&mut jit.lockstep_bus_log);
     let status = cpu.hle_mem_slow(
         bus,
         word,
@@ -344,12 +353,15 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
         &mut jit.ctx.dirty_pages,
         bus_log,
     );
-    match cpu.hle_reached(addr, is_write) {
+    let mut in_region = None;
+    match reached {
         Some(phys) if phys < jit.rdram_size => {
             if status == 0 {
                 jit.data_map.fill(addr, phys, is_write);
+                in_region = (jit.ctx.rdp_write_mask >> (phys >> 17) & 1 != 0).then_some(phys);
             }
         }
+        Some(phys) if !is_write && bus.fastmem_is_steady(cpu.now(), phys) => {}
         _ => jit.ctx.device_reads += 1,
     }
     if !jit.lockstep && status == 0 {
@@ -369,7 +381,12 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
     // Also a read can bring the next stop nearer, as it brings the RSP up to now.
     cpu.hle_lower_limit(bus.stop_at().min(jit.ctx.until));
     jit.ctx.limit = cpu.limit();
-    jit.ctx.rdp_write_mask = bus.fastmem_rdp_write_mask();
+    jit.see_rdp(bus);
+    if let Some(phys) = in_region
+        && !bus.fastmem_rdp_writes(phys & !0xFFF, 1 << 12)
+    {
+        jit.ctx.rdp_spares[phys as usize >> 18] |= 1 << (phys >> 12 & 63);
+    }
     status
 }
 
@@ -681,6 +698,8 @@ pub struct FastmemJit {
     /// Bitmap of 4 KiB RDRAM pages that had compiled code and were written by CPU JIT stores since
     /// the last `Index_Invalidate_I` (`osInvalICache` >=16 KiB overlay flush).
     written_code_pages: [u64; 32],
+    /// What [`Bus::fastmem_rdp_changes`] was when `ctx.rdp_spares` began.
+    rdp_changes: u64,
     counts: FastCounts,
     /// Whether loops that wait are passed ([`Vr4300::pass_waits`]).
     passes_waits: bool,
@@ -887,6 +906,7 @@ impl FastmemJit {
             jit_ptr: std::ptr::null_mut(),
             rdram_ptr: std::ptr::null_mut(),
             rdp_write_mask: 0,
+            rdp_spares: [0; 32],
             dirty_pages: [0; 32],
             code_pages: [0; 32],
             read_map: data_map.read.ptr,
@@ -911,6 +931,7 @@ impl FastmemJit {
             active_mode_idx: 0,
             dcache_flushed: false,
             written_code_pages: [0; 32],
+            rdp_changes: 0,
             counts: FastCounts::default(),
             passes_waits: true,
             lockstep: false,
@@ -1057,6 +1078,18 @@ impl FastmemJit {
         }
     }
 
+    /// Compiled code knows what the RDP will still write to.
+    #[inline]
+    fn see_rdp<B: Bus>(&mut self, bus: &B) {
+        self.ctx.rdp_write_mask = bus.fastmem_rdp_write_mask();
+        let changes = bus.fastmem_rdp_changes();
+        if self.rdp_changes != changes {
+            self.rdp_changes = changes;
+            self.ctx.rdp_spares = [0; 32];
+        }
+    }
+
+    /// The bus learns which pages the processor wrote. **Code in them is noted too,** for the next CACHE instruction that drops it.
     #[inline]
     fn commit_dirty<B: Bus>(&mut self, bus: &mut B) {
         let mut any = false;
@@ -1263,7 +1296,7 @@ impl FastmemJit {
             self.ctx.until = until;
             self.ctx.expected_mode = u64::from(mode);
             self.ctx.jit_ptr = (self as *mut Self).cast::<c_void>();
-            self.ctx.rdp_write_mask = bus.fastmem_rdp_write_mask();
+            self.see_rdp(bus);
 
             let lockstep_before = if self.lockstep {
                 self.commit_dirty(bus);
@@ -2021,6 +2054,24 @@ impl FastCompiler<'_> {
     /// The instruction of CP0 that ends the block, after the time of the whole block, and where the program goes on.
     fn emit_system(&mut self, word: u32, next_pc: u64) {
         let i = Instruction(word);
+        let (l_call, l_done) = (self.a.label(), self.a.label());
+        let is_status = i.rs() == 4 && i.rd() == STATUS;
+        if is_status {
+            // The same as in `Vr4300::hle_system`, if no interrupt can come now.
+            self.load_gpr(Reg::Rax, i.rt());
+            self.a.mov32_rm(Reg::Rcx, CPU, self.l.cop0_status as i32);
+            self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+            self.a.test32_ri(Reg::Rcx, !0xFF01);
+            self.a.jcc(Cc::NE, l_call);
+            self.a.mov32_rm(Reg::Rcx, CPU, self.l.cop0_cause as i32);
+            self.a.or32_rm(Reg::Rcx, CPU, self.l.cop0_pins as i32);
+            self.a.and32_rr(Reg::Rcx, Reg::Rax);
+            self.a.test32_ri(Reg::Rcx, 0xFF00);
+            self.a.jcc(Cc::NE, l_call);
+            self.a.mov32_mr(CPU, self.l.cop0_status as i32, Reg::Rax);
+            self.a.enter_cold();
+            self.a.bind(l_call);
+        }
         if i.rs() == 4
             && let Some(preg) = pinned_reg(i.rt())
         {
@@ -2034,6 +2085,11 @@ impl FastCompiler<'_> {
         self.a.call_rm64(Reg::Rax, HLP_SYSTEM);
         self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
         self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+        if is_status {
+            self.a.jmp(l_done);
+            self.a.enter_hot();
+        }
+        self.a.bind(l_done);
         self.rax_holds_gpr = None;
         if i.rs() == 16 && i.function() == 0x18 {
             self.a.mov64_rr(Reg::Rdi, Reg::Rax);
@@ -2072,11 +2128,13 @@ impl FastCompiler<'_> {
     }
 
     /// **At the end of a round of a loop that waits,** passes the rounds that start before the limit: nothing changes what they load before that,
-    /// as only this processor and the bus's events write to RDRAM, and an access to a device is not one that is passed. What is left is as
-    /// if each round had been run.
+    /// as only this processor and the bus's events write to RDRAM, and a device is asked only if its answer stays the same
+    /// ([`Bus::fastmem_is_steady`]). What is left is as if each round had been run. A round that loads and that the limit is in is run, as a
+    /// device answers in the middle of it.
     fn emit_pass_rounds(&mut self, cycles: i32, instructions: i32) {
         let l_chain = self.a.label();
-        if self.words.iter().any(|&word| is_load(word)) {
+        let loads = self.words.iter().any(|&word| is_load(word));
+        if loads {
             self.a.mov64_rm(Reg::Rax, CTX, CTX_DEVICE_READS);
             self.a.test64_rr(Reg::Rax, Reg::Rax);
             self.a.jcc(Cc::NE, l_chain);
@@ -2084,7 +2142,9 @@ impl FastCompiler<'_> {
         self.a.mov64_rr(Reg::Rax, LIMIT);
         self.a.sub64_rr(Reg::Rax, NOW);
         self.a.jcc(Cc::BE, l_chain);
-        self.a.add64_ri(Reg::Rax, cycles - 1);
+        if !loads {
+            self.a.add64_ri(Reg::Rax, cycles - 1);
+        }
         self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
         self.a.mov32_ri(Reg::Rcx, cycles as u32);
         self.a.div64_r(Reg::Rcx);
@@ -2394,7 +2454,17 @@ impl FastCompiler<'_> {
         self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
         self.a.shr32_imm(Reg::Rdx, 17);
         self.a.bt64_rr(Reg::R9, Reg::Rdx);
-        self.a.jcc(Cc::B, l_slow);
+        let (l_region, l_free) = (self.a.label(), self.a.label());
+        self.a.jcc(Cc::B, l_region);
+        self.a.enter_cold();
+        self.a.bind(l_region);
+        self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
+        self.a.shr32_imm(Reg::Rdx, 12);
+        self.a.bt32_mr(CTX, CTX_RDP_SPARES, Reg::Rdx);
+        self.a.jcc(Cc::AE, l_slow);
+        self.a.jmp(l_free);
+        self.a.enter_hot();
+        self.a.bind(l_free);
 
         // 2. Direct host-memory access on `[RDRAM + rcx]` (big-endian RDRAM -> bswap)!
         if is_store {
@@ -3848,11 +3918,25 @@ mod tests {
         pins: u8,
         /// When a device was last written to.
         written_at: u64,
+        /// The part that the RDP will still write, all in the first region of 128 KB.
+        rdp_writes: std::ops::Range<u32>,
+        /// What the device at `STEADY` answers, which changes between runs only.
+        steady: u64,
     }
+
+    /// The physical address of a device whose reads do nothing.
+    const STEADY: u32 = 0x0470_0000;
 
     impl RamBus {
         fn new(size: usize) -> Self {
-            Self { ram: vec![0; size], stop: u64::MAX, pins: 0, written_at: 0 }
+            Self {
+                ram: vec![0; size],
+                stop: u64::MAX,
+                pins: 0,
+                written_at: 0,
+                rdp_writes: 0..0,
+                steady: 0,
+            }
         }
         fn write_word(&mut self, phys: usize, word: u32) {
             self.ram[phys..phys + 4].copy_from_slice(&word.to_be_bytes());
@@ -3862,6 +3946,9 @@ mod tests {
     impl Bus for RamBus {
         fn read(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
             let p = address as usize;
+            if address == STEADY {
+                return (self.steady, 0);
+            }
             if p >= self.ram.len() {
                 // A device whose next event is 100 cycles after a read of it
                 self.stop = at + 100;
@@ -3928,6 +4015,21 @@ mod tests {
         }
         fn interrupts(&self) -> u8 {
             self.pins
+        }
+        fn fastmem_is_steady(&self, _at: u64, phys: u32) -> bool {
+            phys == STEADY
+        }
+        fn fastmem_rdp_write_mask(&self) -> u64 {
+            u64::from(!self.rdp_writes.is_empty())
+        }
+        fn fastmem_rdp_changes(&self) -> u64 {
+            u64::from(self.rdp_writes.start) << 32 | u64::from(self.rdp_writes.end)
+        }
+        fn fastmem_rdp_writes(&self, phys: u32, len: u32) -> bool {
+            phys < self.rdp_writes.end && self.rdp_writes.start < phys + len
+        }
+        fn fastmem_commit_dirty(&mut self, dirty_pages: &mut [u64; 32]) {
+            *dirty_pages = [0; 32];
         }
         fn fastmem_rdram(&mut self) -> Option<(*mut u8, u32)> {
             Some((self.ram.as_mut_ptr(), self.ram.len() as u32))
@@ -4097,6 +4199,40 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_that_waits_for_a_steady_device_is_passed_and_ends_where_running_it_does() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x23, 4, 8, 0),      // lw $8, 0($4)
+            immediate(0x04, 8, 0, 0xFFFE), // beq $8, $0, the load
+            0,
+            immediate(0x09, 5, 5, 1), // addiu $5, $5, 1
+            0x1000_FFFF,              // beq $0, $0, .
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        for until in 5000..5012 {
+            let mut run = |passes: bool| {
+                let mut cpu = processor();
+                cpu.set_register(4, 0xFFFF_FFFF_A000_0000 | u64::from(STEADY));
+                cpu.pass_waits(passes);
+                let mut jit = FastmemJit::new().expect("jit");
+                let mut places = Vec::new();
+                for (until, answer) in [(until, 0), (2 * until, 1)] {
+                    bus.steady = answer;
+                    jit.run(&mut cpu, &mut bus, until);
+                    places.push((cpu.now(), cpu.instructions(), cpu.pc(), cpu.register(5)));
+                }
+                (places, jit.counts().mem_slow_calls)
+            };
+            let (each, passed) = (run(false), run(true));
+            assert_eq!(each.0, passed.0);
+            assert!(passed.1 < 5 && each.1 > 500, "{} and {}", passed.1, each.1);
+        }
+    }
+
+    #[test]
     fn a_loop_that_reads_a_device_is_not_passed() {
         let mut bus = RamBus::new(0x10000);
         let program = [
@@ -4159,5 +4295,62 @@ mod tests {
         assert_eq!(cpu.pc(), KSEG0_BASE + 5 * 4);
         assert!(bus.written_at < first + 50, "{} after {first}", bus.written_at);
         assert_eq!(jit.counts().interp_steps, 0);
+    }
+
+    #[test]
+    fn code_that_was_written_before_an_access_to_a_device_is_dropped_by_the_next_cache_instruction()
+    {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x0F, 0, 4, 0xA400),    // lui $4, 0xA400
+            immediate(0x0F, 0, 5, 0x8000),    // lui $5, 0x8000
+            immediate(0x0F, 0, 6, 0x2407),    // lui $6, 0x2407
+            immediate(0x0D, 6, 6, 2),         // ori $6, $6, 2
+            0x0C00_0400,                      // jal 0x1000
+            0,                                //
+            immediate(0x2B, 5, 6, 0x1000),    // sw $6, 0x1000($5): addiu $7, $0, 2
+            immediate(0x2B, 4, 0, 4),         // sw $0, 4($4)
+            immediate(0x2F, 5, 0x00, 0),      // cache Index_Invalidate_I, 0($5)
+            immediate(0x2F, 5, 0x00, 0x1000), // cache Index_Invalidate_I, 0x1000($5)
+            0x0C00_0400,                      // jal 0x1000
+            0,
+            0x1000_FFFF, // beq $0, $0, .
+            0,
+        ];
+        for (i, &word) in program.iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        bus.write_word(0x1000, 0x2407_0001); // addiu $7, $0, 1
+        bus.write_word(0x1004, 0x03E0_0008); // jr $31
+        let mut cpu = processor();
+        let mut jit = FastmemJit::new().expect("jit");
+        jit.run(&mut cpu, &mut bus, 2000);
+        assert_eq!(cpu.register(7), 2);
+    }
+
+    #[test]
+    fn only_pages_that_the_rdp_will_write_are_asked_for_at_each_access() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x0F, 0, 5, 0x8000),       // lui $5, 0x8000
+            immediate(0x09, 0, 6, 100),          // addiu $6, $0, 100
+            immediate(0x23, 5, 7, 0x3000),       // lw $7, 0x3000($5)
+            immediate(0x09, 6, 6, -1i16 as u16), // addiu $6, $6, -1
+            0x14C0_FFFD,                         // bne $6, $0, the lw
+            0,
+            0x1000_FFFF, // beq $0, $0, .
+            0,
+        ];
+        for (i, &word) in program.iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        for (writes, calls) in [(0x4000..0x5000, 1), (0x3800..0x5000, 100)] {
+            bus.rdp_writes = writes;
+            let mut cpu = processor();
+            let mut jit = FastmemJit::new().expect("jit");
+            jit.run(&mut cpu, &mut bus, 5000);
+            assert_eq!(cpu.register(6), 0);
+            assert_eq!(jit.counts().mem_slow_calls, calls);
+        }
     }
 }

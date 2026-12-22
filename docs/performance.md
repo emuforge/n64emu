@@ -56,6 +56,12 @@ hardware notes (naming the test workload, GPU/host, and options):
   wall time dropped from 3.70 s (`Accurate`) to 2.03 s (`--cpu-hle`), 1.65 s (`--rsp-hle`), and
   0.74 s (`--hle`, roughly 5.0x speedup).
 
+- **`CPU mode = Fast (HLE)` with mapped code, waits and system instructions compiled (against 0.1.2, Intel Arc A750,
+  `n64emu-dev --gpu Arc --frames 600 --hle`, `perf` user instructions, on a machine that was busy):** GoldenEye 007 183 G to
+  6.7 G, Conker's Bad Fur Day 153 G to 10.7 G, Indiana Jones and the Infernal Machine 113 G to 23.5 G, Quake II 38.5 G to
+  13.1 G, WWF No Mercy 12.4 G to 8.4 G, Super Mario 64 8.6 G to 6.9 G. It executes fewer instructions than `Accurate` in each of
+  24 games, with the same RSP mode in both ([Fast HLE dynarec](hw/cpu.md#fast-hle-dynarec-n64-vr4300-jit)).
+
 ## How to measure and verify
 
 ```sh

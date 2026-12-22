@@ -88,6 +88,9 @@ pub const fn layout() -> Layout {
     }
 }
 
+/// The mode in Status, where 0 is Kernel mode (NEC's manual, figure 6-6).
+const KSU: u32 = 3 << 3;
+
 impl Vr4300 {
     /// Current cycle limit (`attend` is required once `now >= limit`).
     #[inline(always)]
@@ -515,8 +518,6 @@ impl Vr4300 {
         if at >= stop {
             return 2;
         }
-        // Commit CPU dirty RDRAM pages before any MMIO access that could trigger DMA or RDP/RSP/VI!
-        bus.fastmem_commit_dirty(dirty_pages);
         self.scratch.used_at = at;
 
         let size = match op {
@@ -603,6 +604,11 @@ impl Vr4300 {
             } else {
                 self.set_system_internal(i.rd(), value);
             }
+        } else if i.function() == 0x18 && self.cop0.status & (status::ERL | KSU) == 0 {
+            // ERET to Kernel mode, which this mode already is: all that depends on Status stays.
+            self.cop0.status &= !status::EXL;
+            self.registers.linked = false;
+            target = self.address(self.cop0.epc, 0);
         } else if self.tlb_instruction(i) == Err(Halt::Returned) {
             target = self.scratch.target;
         }
