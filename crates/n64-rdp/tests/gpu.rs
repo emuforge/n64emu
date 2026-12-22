@@ -1062,6 +1062,7 @@ fn a_front_end_s_own_device_draws_the_same_and_stays_the_front_end_s() {
         assert_eq!(memory.bytes()[0x2000..0x2004], [0x12, 0x34, 0x56, 0x78]);
         assert_eq!(memory.bytes()[0x2000 + 32 * 32 * 2 - 2..0x2000 + 32 * 32 * 2], [0x56, 0x78]);
     }
+    assert_eq!(std::sync::Arc::strong_count(&queue_lock), 1, "something still has the device");
     // SAFETY: nothing of the RDP is left, and the crate does not close a front end's device.
     unsafe {
         device.device_wait_idle().unwrap();
