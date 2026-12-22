@@ -11,6 +11,7 @@ pub mod audio;
 pub mod compare;
 pub mod gfx;
 mod gfx_setup;
+mod point_light;
 pub mod probe;
 mod s2dex;
 mod sprite2d;
@@ -196,6 +197,8 @@ pub enum UcodeKind {
     GfxF3dflx2Rej(Gbi2Rev),
     /// Graphics F3DEXBG.NoN 2.08 (Conker's Bad Fur Day): F3DEX.NoN with a command for four triangles.
     GfxF3dexBgNoN,
+    /// The microcode with the banner of F3DEX.NoN 2.08 that Conker's Bad Fur Day draws figures with.
+    GfxF3dexNoNConker,
     /// Graphics S2DEX (backgrounds and sprites; 1.0x with GBI 1, 2.0x with GBI 2).
     GfxS2dex(S2dexRev),
     /// Graphics L3DEX 1.x (F3DEX for lines). A list that draws is left to the LLE RSP.
@@ -566,6 +569,8 @@ fn classify_ucode(
                 UcodeKind::Unknown
             } else if banner.contains("F3DEXBG.NoN fifo 2.08") {
                 UcodeKind::GfxF3dexBgNoN
+            } else if code_hash == 0x6c93_2455 {
+                UcodeKind::GfxF3dexNoNConker
             } else if banner.contains("F3DEX2")
                 || banner.contains("F3DZEX")
                 || banner.contains("F3DLX2")

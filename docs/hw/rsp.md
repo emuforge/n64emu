@@ -229,10 +229,19 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   | F3DLX.Rej 2.08, F3DLP.Rej 1.23 | slopes are the width times 65536 / lines, without a fraction |
   | F3DLP.Rej 1.23 | textures have no perspective (`w` is `0x7FFF`), attributes have no change per line, and one over the area is taken straight from the RSP's table |
   | F3DFLX.Rej 2.03F (F-Zero X) | `G_DMA_IO` loads a table of 256 bytes to `0x8B0` in DMEM. Texture generation leaves `s` and `t` alone and takes the alpha of the corner from the table, at 128 plus the cosine between the normal and the vector at byte 8 of the vertical look-at slot (three halves of 16 bits, 256 is a length of 1, longer ones are shortened). Lights have finer directions |
-  | F3DEXBG.NoN 2.08 (Conker's Bad Fur Day) | `0x10` to `0x1F` draw four triangles, with twelve numbers of 5 bits. Its `G_MOVEWORD` `0x10` and its two lights with positions are not imitated: they changed nothing in the lists seen, which had no lighting |
+  | F3DEXBG.NoN 2.08 and a second microcode with the banner of F3DEX.NoN 2.08, known by the hash of its code (both Conker's Bad Fur Day) | `0x10` to `0x1F` draw four triangles, with twelve numbers of 5 bits. Lights have positions, below |
+
+  **Conker's lights (`point_light.rs`)** take 48 bytes: the colour, a direction, a power at byte 12, and at byte 40 a position with four
+  coordinates. The last light has a direction only, and there has to be an odd number: with an even one the microcode hangs. A corner's place among
+  them is `(clip + offset) * scale`, with both from `G_MOVEWORD` `0x10`. A light gives `power * 2048 / distance^2` of its colour, at most all of it. The
+  ambient light and the sum are multiplied by the vertex colour. The second microcode also has normals: `z` is the byte after the position, and `x` and
+  `y` come from a table for 32 vertices that `G_MOVEMEM` loads under the number of `G_MV_MATRIX`. They count for the last light, and for the others when
+  geometry mode `0x40_0000` is on. A vertex is not lit when the 16 bits after its position are negative. The microcode reads the scale, offset and lights in
+  two copies, and HLE uses the second; that they are always the same is a guess from the lists seen.
 
   Known differences from LLE: the place of a corner made by clipping is up to 2 / 65536 of the edge off, and in Fast3D and F3DEX up to 60 / 65536 when
-  the edge ends more than about 170 clip units outside; linear texture coordinates can be one unit off. F3DEX2 up to 2.06 with a near plane loses a
+  the edge ends more than about 170 clip units outside; linear texture coordinates can be one unit off, and so can a colour under
+  many of Conker's lights. F3DEX2 up to 2.06 with a near plane loses a
   corner when an edge that it clips spans less than 1.0 in clip space; this is not imitated.
 - **Switching microcodes (`G_LOAD_UCODE`, `0xDD` / `0xAF`):** the display list goes on with the microcode at the given address when it is one
   that the HLE knows. Watched with our own display lists on F3DZEX and S2DEX 2.08: segments, matrices and their stack, the viewport, the

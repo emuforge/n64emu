@@ -8,6 +8,7 @@ use crate::gfx_setup::{
     Arith, Gbi2Rev, Mtx, TriStyle, Vertex, Viewport, cosine, crossing, dir_to_model, fine_cosine,
     texgen_linear, triangle, vector_to_model,
 };
+use crate::point_light::{Corner, LIGHT_SIZE, PointLights};
 use crate::s2dex::{self, S2dex, Step};
 use crate::sprite2d::Sprite2d;
 use crate::{
@@ -31,6 +32,9 @@ const F3DEX2_CULL_FRONT: u32 = 0x0000_0200;
 const F3DEX2_CULL_BACK: u32 = 0x0000_0400;
 const F3DEX2_SHADING_SMOOTH: u32 = 0x0020_0000;
 
+/// Conker's microcode with normals: lights with positions count the normal too.
+const CONKER_LIGHT_NORMALS: u32 = 0x0040_0000;
+
 /// Where F3DFLX has its table of alphas in DMEM: F-Zero X loads it there.
 const ALPHA_TABLE_AT: usize = 0x8B0;
 
@@ -44,8 +48,10 @@ struct DlOpts {
     early: bool,
     /// F3DFLX: texture generation looks the alpha up in a table and leaves `s` and `t` alone.
     alpha_table: bool,
-    /// F3DEXBG: `0x10..=0x1F` are four triangles.
-    four_triangles: bool,
+    /// Conker's microcodes: `0x10..=0x1F` are four triangles, and lights have positions.
+    conker: bool,
+    /// The one of the two that has normals.
+    normal_table: bool,
 }
 
 /// GBI microcode variant.
@@ -87,6 +93,8 @@ pub struct GfxState {
     lookat_y_rg: [u8; 2],
     /// F3DFLX: the vector in the place of the vertical look-at, and the table that `G_DMA_IO` loads.
     alpha_table: Option<Box<[u8; 256]>>,
+    /// The lights of Conker's microcodes.
+    point_lights: Option<Box<PointLights>>,
     alpha_vector: [i16; 3],
     alpha_vector_model: [i32; 3],
     lookat_y_model: [i32; 3],
@@ -171,7 +179,10 @@ impl Variant {
             UcodeKind::GfxF3dflx2Rej(rev) => {
                 gbi2(rev, DlOpts { no_subpixel: true, alpha_table: true, ..rej })
             }
-            UcodeKind::GfxF3dexBgNoN => gbi2(Gbi2Rev::V208, DlOpts { four_triangles: true, ..non }),
+            UcodeKind::GfxF3dexBgNoN => gbi2(Gbi2Rev::V208, DlOpts { conker: true, ..non }),
+            UcodeKind::GfxF3dexNoNConker => {
+                gbi2(Gbi2Rev::V208, DlOpts { conker: true, normal_table: true, ..non })
+            }
             UcodeKind::GfxL3dex => Self { lines: true, ..gbi1(Gbi::F3dex, plain) },
             UcodeKind::GfxL3dex2 => Self { lines: true, ..gbi2(Gbi2Rev::V208, plain) },
             UcodeKind::GfxS2dex(rev) => {
@@ -205,6 +216,7 @@ impl Default for GfxState {
             lookat_x_model: [127, 0, 0],
             lookat_y_rg: [0, 128],
             alpha_table: None,
+            point_lights: None,
             alpha_vector: [0; 3],
             alpha_vector_model: [0; 3],
             lookat_y_model: [0, 127, 0],
@@ -246,6 +258,7 @@ impl GfxState {
         self.force_mtx_raw = [0; 64];
         self.other_mode_h = 0x0008_0C00; // G_TP_PERSP | G_TC_FILT (never YUV G_TC_CONV!)
         self.other_mode_l = 0;
+        self.persp_norm = 0xFFFF;
         self.reset_ucode_data(gbi, opts);
         self.rdp_half_1 = 0;
         self.rdp_half_2 = 0;
@@ -264,10 +277,10 @@ impl GfxState {
         self.tex_tile = 0;
         self.tex_level = 0;
         self.tex_scale = [0xFFFF; 2];
-        self.persp_norm = 0xFFFF;
         self.num_lights = 0;
         self.lights = [Light::default(); 10];
         self.alpha_table = opts.alpha_table.then(|| Box::new([0; 256]));
+        self.point_lights = opts.conker.then(|| Box::new(PointLights::new(opts.normal_table)));
         self.alpha_vector = [0; 3];
         // Fast3D / F3DEX (GBI 0/1) static DMEM defaults place `(1, 0, 0)` in `G_MV_LOOKATY` (0x82),
         // `(0, 1, 0)` in `G_MV_LOOKATX` (0x84), and `(255, 0, 0)` in `G_MV_L0` (ambient when
@@ -341,6 +354,9 @@ impl GfxState {
                 } else {
                     dir_to_model(&self.mv, light.dir, self.arith)
                 };
+            }
+            if let Some(lights) = &mut self.point_lights {
+                lights.turn(&self.mv);
             }
             self.alpha_vector_model = vector_to_model(&self.mv, self.alpha_vector);
             self.lookat_x_model = dir_to_model(&self.mv, self.lookat_x, self.arith);
@@ -470,11 +486,12 @@ impl GfxState {
         let arith = self.arith;
         let old = arith == Arith::Gbi2(Gbi2Rev::V203);
         let alpha_table = self.alpha_table.as_deref();
+        let point_lights = self.point_lights.as_deref();
         let tex_scale = self.tex_scale.map(i32::from);
         let num_lights = self.num_lights.min(8);
         let amb = self.lights[self.num_lights.min(self.lights.len() - 1)];
 
-        for (slot, raw) in self.vtx[v0..v0 + n].iter_mut().zip(raw.as_chunks::<16>().0) {
+        for ((i, slot), raw) in (v0..).zip(&mut self.vtx[v0..v0 + n]).zip(raw.as_chunks::<16>().0) {
             let at = |o: usize| i16::from_be_bytes([raw[o], raw[o + 1]]);
             let mut v = Vertex { clip: mvp.transform([at(0), at(2), at(4)]), ..Vertex::default() };
             v.project(&self.viewport, self.persp_norm, arith);
@@ -482,34 +499,51 @@ impl GfxState {
             let mut st = [i32::from(at(8)), i32::from(at(10))];
             v.rgba = [raw[12], raw[13], raw[14], raw[15]];
             if lighting {
-                let n = [12, 13, 14].map(|o| i32::from(raw[o] as i8));
+                let n = match point_lights {
+                    Some(lights) => lights.normal(i, raw[7] as i8),
+                    None => [12, 13, 14].map(|o| i32::from(raw[o] as i8)),
+                };
                 // F3DEX2 takes its ambient light and alpha times 0x7FFF / 0x8000.
                 let ambient = |c: u8| match arith {
                     Arith::Gbi1 => i64::from(c) << 23,
                     Arith::Gbi2(_) => (i64::from(c) << 8) * 0x7FFF + 0x8000,
                 };
-                let mut lit = amb.rgb.map(ambient);
-                for (dir, light) in self.light_dirs_model.iter().zip(&self.lights[..num_lights]) {
-                    let d =
-                        if alpha_table.is_some() { fine_cosine(n, *dir) } else { cosine(n, *dir) };
-                    // Up to 2.04, a cosine of 1 or more, from a normal that is too long, gives none.
-                    let d = if old && d > 0x7FFF { 0 } else { d.clamp(0, 0x7FFF) };
-                    let d = i64::from(d);
-                    for (sum, c) in lit.iter_mut().zip(light.rgb) {
-                        *sum += (i64::from(c) << 8) * d;
-                    }
-                }
-                for (out, sum) in v.rgba.iter_mut().zip(lit) {
-                    *out = (sum >> 23).min(255) as u8;
-                }
-                if let Some(table) = alpha_table {
-                    v.rgba[3] = raw[15];
-                    if texgen {
-                        let at = 128 + (fine_cosine(n, self.alpha_vector_model) >> 8);
-                        v.rgba[3] = table[at.clamp(0, 255) as usize];
+                if let Some(lights) = point_lights {
+                    // The sign of the 16 bits after the position turns lighting off for a vertex.
+                    if raw[6] < 0x80 {
+                        let rgb = [raw[12], raw[13], raw[14]];
+                        let by_normal = gm & CONKER_LIGHT_NORMALS != 0;
+                        let corner = Corner { clip: v.clip, normal: n, rgb, by_normal };
+                        v.rgba[..3].copy_from_slice(&lights.light(&corner));
                     }
                 } else {
-                    v.rgba[3] = (ambient(raw[15]) >> 23) as u8;
+                    let mut lit = amb.rgb.map(ambient);
+                    for (dir, light) in self.light_dirs_model.iter().zip(&self.lights[..num_lights])
+                    {
+                        let d = if alpha_table.is_some() {
+                            fine_cosine(n, *dir)
+                        } else {
+                            cosine(n, *dir)
+                        };
+                        // Up to 2.04, a cosine of 1 or more, from a normal that is too long, gives none.
+                        let d = if old && d > 0x7FFF { 0 } else { d.clamp(0, 0x7FFF) };
+                        let d = i64::from(d);
+                        for (sum, c) in lit.iter_mut().zip(light.rgb) {
+                            *sum += (i64::from(c) << 8) * d;
+                        }
+                    }
+                    for (out, sum) in v.rgba.iter_mut().zip(lit) {
+                        *out = (sum >> 23).min(255) as u8;
+                    }
+                    if let Some(table) = alpha_table {
+                        v.rgba[3] = raw[15];
+                        if texgen {
+                            let at = 128 + (fine_cosine(n, self.alpha_vector_model) >> 8);
+                            v.rgba[3] = table[at.clamp(0, 255) as usize];
+                        }
+                    } else {
+                        v.rgba[3] = (ambient(raw[15]) >> 23) as u8;
+                    }
                 }
                 if texgen && alpha_table.is_none() {
                     let [x, y] = [self.lookat_x_model, self.lookat_y_model]
@@ -1296,7 +1330,7 @@ impl GfxState {
                         self.draw_tri(tris[first], 0, gbi, opts);
                         self.draw_tri(tris[1 - first], 0, gbi, opts);
                     }
-                    0x10..=0x1F if opts.four_triangles => {
+                    0x10..=0x1F if opts.conker => {
                         // Twelve numbers of 5 bits; the last of the fourth triangle is in two parts.
                         let five = |w: u32, at: u32| (w >> at & 0x1F) as usize;
                         let last = (w0 >> 13 & 0x1C | w1 >> 30) as usize;
@@ -1357,6 +1391,11 @@ impl GfxState {
                         match index {
                             0x02 => {
                                 // G_MW_NUMLIGHT: F3DEX2 stores `num_lights * 24`
+                                if let Some(lights) = &mut self.point_lights
+                                    && !lights.set_count(w1)
+                                {
+                                    return self.give_up();
+                                }
                                 self.num_lights = ((w1 / 24) as usize).min(8);
                                 self.lights_dirty = true;
                             }
@@ -1386,6 +1425,11 @@ impl GfxState {
                                 }
                             }
                             0x0E => self.persp_norm = w1 as u16, // G_MW_PERSPNORM
+                            0x10 => {
+                                if let Some(lights) = &mut self.point_lights {
+                                    lights.set_space(usize::from(offset), w1);
+                                }
+                            }
                             0x0C => {
                                 // G_MW_FORCEMTX: marks pre-multiplied MVP loaded by G_MV_MATRIX as current.
                                 self.mvp_dirty = false;
@@ -1403,21 +1447,36 @@ impl GfxState {
                             0x0A => {
                                 // G_MV_LIGHT: offset 0=lookat_x, 3=lookat_y, >=6=lights (`(offset*8 - 48)/24`)
                                 let byte_off = offset * 8;
+                                if let Some(lights) = &mut self.point_lights
+                                    && let Some(at) = byte_off.checked_sub(2 * LIGHT_SIZE)
+                                {
+                                    let mut raw = [0; LIGHT_SIZE];
+                                    bus.rdram_read(addr, &mut raw);
+                                    lights.set_light(at / LIGHT_SIZE, &raw);
+                                    self.lights_dirty = true;
+                                    continue;
+                                }
+                                let second = if opts.conker { LIGHT_SIZE } else { 24 };
                                 if byte_off == 0 {
                                     self.load_lookat(false, addr, bus);
-                                } else if byte_off == 24 {
+                                } else if byte_off == second {
                                     self.load_lookat(true, addr, bus);
-                                } else if byte_off >= 48 {
+                                } else if byte_off >= 48 && !opts.conker {
                                     let idx = (byte_off - 48) / 24;
                                     self.load_light(idx, addr, bus);
                                 }
                             }
                             0x0E => {
                                 // G_MV_MATRIX (`gSPForceMatrix`): load pre-multiplied 64-byte MVP directly.
+                                // Conker's microcodes have a table of normals under this number.
                                 let mut raw = [0u8; 64];
                                 bus.rdram_read(addr, &mut raw);
-                                self.mvp = Mtx::from_bytes(&raw);
-                                self.mvp_dirty = false;
+                                if let Some(lights) = &mut self.point_lights {
+                                    lights.set_normals(&raw);
+                                } else {
+                                    self.mvp = Mtx::from_bytes(&raw);
+                                    self.mvp_dirty = false;
+                                }
                             }
                             _ => {}
                         }
@@ -2247,7 +2306,8 @@ mod tests {
         no_subpixel: true,
         early: false,
         alpha_table: false,
-        four_triangles: false,
+        conker: false,
+        normal_table: false,
     };
 
     #[test]
@@ -2540,6 +2600,16 @@ mod tests {
             assert_eq!(st.other_mode_h & 0x0030_0000, 0x0010_0000);
         }
         (handled, bus)
+    }
+
+    #[test]
+    fn the_perspective_scale_stays_when_a_list_loads_a_microcode() {
+        let mut l = List::flat(true);
+        l.bus.write_bytes(0xC000, b"RSP Gfx ucode F3DEX.NoN   fifo 2.08  ");
+        l.move_word(0x0E, 0, 26);
+        l.command(0xE100_0000_0000_C000);
+        l.command(0xDD00_07FF_0000_D000);
+        assert_eq!(l.state(Arith::Gbi2(Gbi2Rev::V208)).persp_norm, 26);
     }
 
     #[test]

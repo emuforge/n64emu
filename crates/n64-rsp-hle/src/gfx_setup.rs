@@ -111,7 +111,7 @@ fn rcp_pos(x: u32) -> u32 {
 
 /// Reciprocal of a signed number as the RSP gives it.
 #[inline(always)]
-fn rcp(x: i32) -> i32 {
+pub(crate) fn rcp(x: i32) -> i32 {
     match x {
         0 => i32::MAX,
         -0x8000 => -0x1_0000,
