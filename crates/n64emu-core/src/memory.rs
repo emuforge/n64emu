@@ -393,6 +393,8 @@ pub(crate) struct Memory<R> {
     /// Conservative 128 KiB-chunk bitmasks for `rdp.pending_writes()` and `rdp.unsent()`.
     pending_write_mask: u64,
     unsent_mask: u64,
+    /// It goes up with each change of `bounds` and of `rdp.pending_writes()`.
+    pub(crate) rdp_changes: u64,
     /// The RDP has nothing that is not finished.
     quiet: bool,
     /// Why the RDP cannot go on. Then the memory is not what it would have left.
@@ -425,6 +427,7 @@ impl<R: Rdp> Memory<R> {
             bounds: StartedBounds::default(),
             pending_write_mask: 0,
             unsent_mask: 0,
+            rdp_changes: 0,
             quiet: true,
             error: None,
             ninth_bits: crate::timing::NINTH_BITS,
@@ -456,6 +459,7 @@ impl<R: Rdp> Memory<R> {
     pub(crate) fn replaced(&mut self, result: Result<(), String>) {
         self.started.clear();
         self.bounds = StartedBounds::default();
+        self.rdp_changes += 1;
         self.pending_write_mask = 0;
         self.unsent_mask = 0;
         self.quiet = true;
@@ -468,6 +472,7 @@ impl<R: Rdp> Memory<R> {
 
     #[inline]
     fn refresh_rdp_masks(&mut self) {
+        self.rdp_changes += 1;
         if self.quiet {
             self.pending_write_mask = 0;
             self.unsent_mask = 0;
@@ -485,6 +490,7 @@ impl<R: Rdp> Memory<R> {
         }
         if let Some(&first) = words.first() {
             self.bounds.note(first, self.size);
+            self.rdp_changes += 1;
         }
         self.started.extend_from_slice(words);
         if self.started.len() >= KEPT {
@@ -791,6 +797,14 @@ impl<R: Rdp> Memory<R> {
     #[inline]
     pub(crate) fn fastmem_rdp_write_mask(&self) -> u64 {
         self.pending_write_mask | self.bounds.write_mask
+    }
+
+    /// Whether the RDP will still write to any of these bytes, as far as it is known.
+    pub(crate) fn fastmem_rdp_writes(&self, phys: u32, len: u32) -> bool {
+        self.range(phys, len as usize).is_none_or(|range| {
+            self.bounds.may_touch(&range, false)
+                || !self.quiet && overlaps(self.rdp.pending_writes(), &range)
+        })
     }
 
     /// Ensures any pending RDP GPU writes overlapping `[phys, phys + len)` have finished into RDRAM.

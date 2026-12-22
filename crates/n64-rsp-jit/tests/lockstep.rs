@@ -134,9 +134,12 @@ fn access(rsp: &mut Rsp, console: &mut Console, at: u64, kind: u32, value: u32) 
     0
 }
 
-/// The recompiler, with these checks.
+/// The recompiler, with these checks. It waits for each unit, so that the same ones run on every host.
 fn recompiler(check: Check) -> Box<RspJit> {
-    Box::new(RspJit::new(Options { check, verify: true }).expect("a host that Cranelift supports"))
+    let mut jit =
+        RspJit::new(Options { check, verify: true }).expect("a host that Cranelift supports");
+    jit.set_compile_in_background(false);
+    Box::new(jit)
 }
 
 /// The numbers of the report's line that starts with `rsp_jit WORD`, after it.
@@ -168,14 +171,171 @@ fn every_node_of_compiled_code_leaves_the_state_as_the_interpreter_does() {
 
 #[test]
 fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces() {
+    let (compiled, followed) = whole_runs(false);
+    assert!(compiled > 50_000, "only {compiled} cycles ran in compiled code");
+    assert!(followed > 1_000, "only {followed} units were followed by another at once");
+}
+
+#[test]
+fn runs_give_the_same_while_another_thread_compiles() {
+    let (compiled, _) = whole_runs(true);
+    assert!(compiled > 0, "no unit was made in time");
+}
+
+/// Both from the same start, the second with a recompiler that waits for each unit.
+fn beside_the_interpreter(random: &mut Random) -> [(Rsp, Console); 2] {
+    let (plain, console) = start(random, 0);
+    let (mut fast, other) = (plain.clone(), console.clone());
+    fast.set_recompiler(Some(recompiler(Check::Off)));
+    [(plain, console), (fast, other)]
+}
+
+#[test]
+fn a_limit_at_any_cycle_of_units_that_follow_each_other_stops_where_the_interpreter_does() {
+    let mut random = Random::new(17);
+    let mut followed = 0;
+    for round in 0..30 {
+        let [(mut plain, mut console), (mut fast, mut other)] = beside_the_interpreter(&mut random);
+        // The same 400 cycles twelve times over, so that their units are made, and then once for each limit in them
+        for limit in (0..12).map(|_| 410).chain(10..410) {
+            plain.mark();
+            fast.mark();
+            let ends = plain.run_to_call(limit, &mut console);
+            assert_eq!(ends, fast.run_to_call(limit, &mut other), "round {round} to {limit}");
+            assert!(
+                plain == fast,
+                "round {round} to {limit}: {:?}",
+                n64_rsp_jit::difference(&plain, &fast)
+            );
+            assert_eq!(plain.rewind(), fast.rewind());
+            assert!(plain == fast, "round {round}, back from {limit}");
+        }
+        followed += reported(&fast, "followed");
+    }
+    assert!(followed > 1_000, "only {followed} units were followed by another at once");
+}
+
+#[test]
+fn code_that_changes_where_the_next_unit_starts_is_not_run_from_the_old_unit() {
+    let mut random = Random::new(18);
+    let (mut followed, mut changes) = (0, 0);
+    for round in 0..60 {
+        let [(mut plain, mut console), (mut fast, mut other)] = beside_the_interpreter(&mut random);
+        let words: Vec<u32> =
+            plain.imem.as_chunks::<4>().0.iter().map(|word| u32::from_be_bytes(*word)).collect();
+        let mut places = Vec::new();
+        let mut at = 10;
+        for piece in 0..400 {
+            at += u64::from(random.below(120)) + 1;
+            plain.run_to(at, &mut console);
+            fast.run_to(at, &mut other);
+            assert!(
+                plain == fast,
+                "round {round}, piece {piece} to {at}: {:?}",
+                n64_rsp_jit::difference(&plain, &fast)
+            );
+            assert_eq!(console, other, "round {round}, piece {piece} to {at}");
+            // Three places that the program was about to run get another instruction and their first one again and again, so that there are
+            // units of both
+            if random.below(4) == 0 {
+                if places.len() < 3 {
+                    places.push((u32::from(plain.scalar.pc) + 4 * random.below(4)) & 0xffc);
+                }
+                let place = places[random.below(places.len() as u32) as usize];
+                let first = words[place as usize / 4];
+                let now = u32::from_be_bytes(
+                    plain.imem[place as usize..place as usize + 4].try_into().unwrap(),
+                );
+                let word = if now == first { addiu(1 + random.below(8), 0, 7) } else { first };
+                plain.write(at, IMEM + place, word, &mut console);
+                fast.write(at, IMEM + place, word, &mut other);
+                changes += 1;
+            }
+        }
+        followed += reported(&fast, "followed");
+    }
+    assert!(changes > 1_000 && followed > 1_000, "{changes} changes, {followed} followed");
+}
+
+/// Code of so many instructions that add to registers 1 to 20, and a return to register 31.
+fn adds(random: &mut Random, length: usize) -> Vec<u32> {
+    let mut code: Vec<u32> = (0..length)
+        .map(|n| addiu(1 + random.below(20), 1 + random.below(20), n as i32 + 1))
+        .collect();
+    code.extend([jr(31), NOP]);
+    code
+}
+
+#[test]
+fn code_in_two_places_that_two_microcodes_know_half_of_each_gets_one_that_has_both() {
+    const FIRST: u32 = 0x400;
+    const SECOND: u32 = 0x800;
+    /// Only a return, for a place that is not run.
+    const NOTHING: u32 = 0x200;
+    let mut random = Random::new(19);
+    // A loop that jumps to two places by registers, so that a unit does not have what is there
+    let mut program = vec![NOP; 1024];
+    program[..6].copy_from_slice(&[ori(31, 0, 12), jr(21), NOP, ori(31, 0, 0), jr(22), NOP]);
+    program[NOTHING as usize / 4] = jr(31);
+    let first = [adds(&mut random, 100), adds(&mut random, 100)];
+    let second = [adds(&mut random, 30), adds(&mut random, 30)];
+    let (mut plain, mut console) = start_with(&mut random, &program);
+    plain.write(10, STATUS, 1 << 1, &mut console);
+    plain.write(10, PC, 0, &mut console);
+    let (mut fast, mut other) = (plain.clone(), console.clone());
+    fast.set_recompiler(Some(recompiler(Check::Off)));
+    let mut at = 20;
+    // Loads both places, and runs the loop with these two targets
+    let mut run = |code: [&Vec<u32>; 2], targets: [u32; 2]| {
+        for (rsp, console) in [(&mut plain, &mut console), (&mut fast, &mut other)] {
+            rsp.write(at, STATUS, 1 << 1, console);
+            rsp.write(at, PC, 0, console);
+            for (place, code) in [FIRST, SECOND].into_iter().zip(code) {
+                for (n, &word) in code.iter().enumerate() {
+                    rsp.write(at, IMEM + place + 4 * n as u32, word, console);
+                }
+            }
+            (rsp.scalar.r[21], rsp.scalar.r[22]) = (targets[0], targets[1]);
+            rsp.write(at, STATUS, 1, console);
+            rsp.run_to(at + 400, console);
+        }
+        at += 400;
+        assert!(plain == fast, "at {at}: {:?}", n64_rsp_jit::difference(&plain, &fast));
+        reported(&fast, "not_compiled_steps")
+    };
+    // One microcode that knows the first place, and one that knows the second. What each has in the other place was never run.
+    for _ in 0..100 {
+        run([&first[0], &second[1]], [FIRST, NOTHING]);
+    }
+    for _ in 0..100 {
+        run([&first[1], &second[0]], [NOTHING, SECOND]);
+    }
+    // What both know is loaded, in turn with other code
+    let mut stepped = [0; 2];
+    for half in &mut stepped {
+        for _ in 0..500 {
+            run([&first[0], &second[0]], [FIRST, SECOND]);
+            *half = run([&first[1], &second[1]], [FIRST, SECOND]);
+        }
+    }
+    assert!(stepped[1] - stepped[0] < 1_000, "{stepped:?} steps were left to the interpreter");
+}
+
+/// Whole runs against the interpreter; gives the cycles in compiled code, and how many units were followed by another at once.
+fn whole_runs(in_background: bool) -> (u64, u64) {
     let mut random = Random::new(12);
-    let mut compiled = 0;
+    let (mut compiled, mut followed) = (0, 0);
     for round in 0..120 {
         let (mut plain, mut console) = start(&mut random, [0, 5, 40][round % 3]);
         let (mut fast, mut other) = (plain.clone(), console.clone());
-        fast.set_recompiler(Some(recompiler(Check::Off)));
+        let mut jit = recompiler(Check::Off);
+        jit.set_compile_in_background(in_background);
+        fast.set_recompiler(Some(jit));
         let mut at = 10;
         for _ in 0..random.below(20) + 1 {
+            if in_background {
+                std::thread::sleep(std::time::Duration::from_micros(300));
+            }
             match random.below(4) {
                 // A lead that is taken back, as the console's.
                 0 => {
@@ -222,6 +382,8 @@ fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces(
                     .collect::<Vec<_>>()
             );
             assert_eq!(console, other, "round {round} at {at}");
+            // Reads can differ: the rounds of a loop that waits are counted only when they are run.
+            assert_eq!(plain.accesses().writes, fast.accesses().writes, "round {round} at {at}");
             assert_eq!(plain.next_event(), fast.next_event());
             if random.below(3) == 0 {
                 let (kind, value) = (random.next(), random.next());
@@ -230,8 +392,9 @@ fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces(
             }
         }
         compiled += reported(&fast, "compiled_cycles");
+        followed += reported(&fast, "followed");
     }
-    assert!(compiled > 50_000, "only {compiled} cycles ran in compiled code");
+    (compiled, followed)
 }
 
 /// A program of mostly loads and stores of the vector unit, with any base register, offset and element, between moves of a lane, a few

@@ -49,12 +49,16 @@ pub struct FastCounts {
     pub page_invalidations: u64,
     /// Guest VR4300 instructions executed inside compiled code.
     pub compiled_instructions: u64,
+    /// Guest instructions of loops that wait, which were passed and not executed.
+    pub passed_instructions: u64,
     /// Guest VR4300 instructions stepped via interpreter fallback.
     pub interp_steps: u64,
     /// In-JIT cycle-limit sync hits.
     pub limit_hits: u64,
     /// Slow memory helper calls (MMIO, ROM, TLB, partial loads/stores).
     pub mem_slow_calls: u64,
+    /// How often the TLB or the address space changed.
+    pub tlb_changes: u64,
     /// Host nanoseconds spent compiling blocks.
     pub compile_nanos: u64,
     /// Bytes of hot machine code allocated.

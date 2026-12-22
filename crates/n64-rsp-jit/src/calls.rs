@@ -21,12 +21,17 @@ pub const WRITE: u32 = 3;
 /// end of the step that were not spent yet.
 pub const ARRIVE: u32 = 4;
 
+/// The `b` bytes of DMEM (up to 8) from the address `a` on, where they go on at its start: the first one in the lowest bits.
+pub const LOAD_ACROSS: u32 = 5;
+/// Stores the bytes of `b` to DMEM, the lowest one first, where they go on at its start: `a` is the address, and from bit 32 on how many.
+pub const STORE_ACROSS: u32 = 6;
+
 /// How many there are.
-pub const COUNT: usize = 5;
+pub const COUNT: usize = 7;
 
 /// The table, in the order of the numbers above.
 pub fn table() -> [CallFn<Front, ()>; COUNT] {
-    [store, execute, read, write, arrive]
+    [store, execute, read, write, arrive, load_across, store_across]
 }
 
 fn store(call: &mut Call<'_, Front, ()>, address: u64, _: u64) -> u64 {
@@ -48,11 +53,25 @@ fn write(call: &mut Call<'_, Front, ()>, register: u64, value: u64) -> u64 {
     0
 }
 
+fn load_across(call: &mut Call<'_, Front, ()>, address: u64, bytes: u64) -> u64 {
+    (0..bytes.min(8)).fold(0, |value, n| {
+        value | u64::from(call.state.dmem[((address + n) & 0xfff) as usize]) << (8 * n)
+    })
+}
+
+fn store_across(call: &mut Call<'_, Front, ()>, place: u64, value: u64) -> u64 {
+    for n in 0..(place >> 32).min(8) {
+        call.state.dmem[((place + n) & 0xfff) as usize] = (value >> (8 * n)) as u8;
+    }
+    0
+}
+
 /// **What the interpreter does after a step with a jump or branch back that was taken** ([`n64_rsp::Rsp::arrive_compiled`]), which can
 /// pass rounds of a loop that waits and move the time on. The unit wrote back all registers and the count of instructions for it first.
 ///
-/// It spends the node's cycles up to the end of the step, and the rounds that were passed. **If no step may start after that** (the limit
-/// was reached by passing rounds), it asks the unit to stop now, in the delay slot ([`Call::stop_now`]): the state is then left as the
+/// It spends the rounds that were passed; the unit spends the node's cycles at its end. **If no step may start after that** (the limit
+/// was reached by passing rounds), it spends the node's cycles up to the end of the step too, and asks the unit to stop now, in the delay
+/// slot ([`Call::stop_now`]): the state is then left as the
 /// interpreter's is there (the program counter in the delay slot, the target next, the pipeline after the step), and the unit leaves with
 /// [`Stop::Contact`](n64_jit::Stop::Contact) at [`key::NONE`].
 fn arrive(call: &mut Call<'_, Front, ()>, slot: u64, packed: u64) -> u64 {
@@ -77,10 +96,11 @@ fn arrive(call: &mut Call<'_, Front, ()>, slot: u64, packed: u64) -> u64 {
     }
     let reached = rsp.clock;
     rsp.clock = entry;
-    call.spend(reached - entry - spent);
     if reached >= limit || deferred {
+        call.spend(reached - entry - spent);
         call.stop_now();
     } else {
+        call.spend(reached - now);
         call.state.scalar.delay = false;
     }
     0

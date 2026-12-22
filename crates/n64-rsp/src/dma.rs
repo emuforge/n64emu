@@ -27,10 +27,11 @@ use crate::{Bus, Rsp};
 
 /// Which way a transfer goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Direction {
     /// There is no transfer.
     #[default]
-    None,
+    None = 0,
     /// From RDRAM to DMEM or IMEM.
     Read,
     /// From DMEM or IMEM to RDRAM.

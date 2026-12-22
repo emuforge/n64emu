@@ -31,8 +31,8 @@ Players can toggle two independent live settings in the menu (both default to `A
   with coarse RCP synchronization. Verified at the instruction/block level via
   `n64emu-dev --cpu-hle-lockstep` against the LLE VR4300 interpreter ([Verifying HLE against LLE](development.md#verifying-hle-against-lle)).
 - **`RSP mode = Fast (HLE)` (`crates/n64-rsp-hle`):** clean-room high-level implementation of
-  standard Audio ABI 1 and Fast3D / F3DEX / F3DEX2 graphics microcodes emitting authentic 64-bit
-  commands to `n64-rdp`, with transparent LLE fallback for unrecognized or Audio ABI 2 microcodes.
+  the common audio microcodes and of Fast3D / F3DEX / F3DEX2 graphics microcodes emitting authentic 64-bit
+  commands to `n64-rdp`, with transparent LLE fallback for unrecognized microcodes.
   Verified per `OSTask` against LLE using `n64emu-dev --rsp-hle-compare`.
 
 ## Measured results
@@ -61,6 +61,13 @@ hardware notes (naming the test workload, GPU/host, and options):
 - **Optional Fast (HLE) modes (Intel Arc A750, `n64emu-dev`, 600 frames of Super Mario 64 at `4x`):**
   wall time dropped from 3.70 s (`Accurate`) to 2.03 s (`--cpu-hle`), 1.65 s (`--rsp-hle`), and
   0.74 s (`--hle`, roughly 5.0x speedup).
+
+- **`CPU mode = Fast (HLE)` with mapped code, waits and system instructions compiled (against 0.1.2, Intel Arc A750,
+  `n64emu-dev --gpu Arc --frames 600 --hle`, `perf` user instructions, on a machine that was busy):** GoldenEye 007 183 G to
+  6.5 G, Conker's Bad Fur Day 153 G to 10.7 G, Indiana Jones and the Infernal Machine 113 G to 13.3 G, Quake II 38.5 G to
+  5.8 G, WWF No Mercy 12.4 G to 8.6 G, Super Mario 64 8.6 G to 6.7 G. With `--cpu-hle` alone it executes fewer instructions than
+  `Accurate` in each of 53 games: half of them in the median, and 0.79 of them at most (Cruis'n USA). For 300 frames from 20 savestates
+  in play, it is 0.78 of them at most (Quake II) ([Fast HLE dynarec](hw/cpu.md#fast-hle-dynarec-n64-vr4300-jit)).
 
 ## How to measure and verify
 

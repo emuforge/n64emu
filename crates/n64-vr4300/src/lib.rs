@@ -191,6 +191,28 @@ pub trait Bus {
     /// Ensures any pending RDP GPU writes overlapping `[phys, phys + len)` have completed in RDRAM.
     fn fastmem_prepare_rdp_range(&mut self, _phys: u32, _len: u32, _write: bool) {}
 
+    /// A number that is another one after each change of what the RDP will still write to RDRAM.
+    fn fastmem_rdp_changes(&self) -> u64 {
+        0
+    }
+
+    /// Whether the RDP will still write to any of these bytes of RDRAM. The answer is good until [`Bus::fastmem_rdp_changes`] is another number.
+    fn fastmem_rdp_writes(&self, _phys: u32, _len: u32) -> bool {
+        true
+    }
+
+    /// Whether reads at this address outside of RDRAM do nothing, and give the same from cycle `at` to [`Bus::stop_at`]. Then a loop that waits
+    /// for another answer can be passed up to there.
+    fn fastmem_is_steady(&self, _at: u64, _phys: u32) -> bool {
+        false
+    }
+
+    /// Whether an access to this address outside of RDRAM neither starts nor continues anything that uses RDRAM. Then the pages that the
+    /// processor wrote need not be told before it ([`Bus::fastmem_commit_dirty`]).
+    fn fastmem_is_apart(&self, _phys: u32, _write: bool) -> bool {
+        false
+    }
+
     /// Marks the 4 KiB RDRAM pages set in `dirty_pages` as written by the CPU (for RDP coherence) and clears `dirty_pages`.
     fn fastmem_commit_dirty(&mut self, _dirty_pages: &mut [u64; 32]) {}
 

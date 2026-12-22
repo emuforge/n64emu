@@ -23,6 +23,9 @@ through MoltenVK). As extras: a picture at two or four times the size, and pictu
 5. **Before the console can read its results, it calls `finish`.** That waits for the GPU and copies what the batches wrote to RDRAM. The picture
    needs no `finish` (below).
 
+**When the GPU gets its work:** a full sync gives the GPU its work at once, unless it is at most 160,000 pixels and nothing waited for the GPU in the last
+64 full syncs. Then it is held until more comes, or a picture or `finish` needs it. What comes out is the same either way.
+
 ## RDRAM is there twice
 
 The console's RDRAM is ordinary memory, and the GPU has its own copy. The base can also share the console's memory with the GPU (host
