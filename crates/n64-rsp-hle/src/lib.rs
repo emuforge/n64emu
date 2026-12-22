@@ -188,6 +188,10 @@ pub enum UcodeKind {
     GfxF3dex2Rej,
     /// Graphics S2DEX (backgrounds and sprites; 1.0x with GBI 1, 2.0x with GBI 2).
     GfxS2dex(S2dexRev),
+    /// Graphics L3DEX 1.x (F3DEX for lines). A list that draws is left to the LLE RSP.
+    GfxL3dex,
+    /// Graphics L3DEX 2.0x (GBI 2).
+    GfxL3dex2,
     /// Unrecognized microcode (fall back to LLE RSP).
     Unknown,
 }
@@ -530,8 +534,9 @@ fn classify_ucode(
         1 => {
             if banner.contains("S2DEX") {
                 UcodeKind::GfxS2dex(S2dexRev::of(banner))
-            } else if banner.contains("L3DEX")
-                || banner.contains("ZSort")
+            } else if banner.contains("L3DEX") {
+                if banner.contains(" 2.") { UcodeKind::GfxL3dex2 } else { UcodeKind::GfxL3dex }
+            } else if banner.contains("ZSort")
                 || banner.contains("F3DEXBG")
                 || banner.contains("F3DAM")
             {
@@ -945,7 +950,7 @@ mod tests {
                 0,
                 0
             ),
-            UcodeKind::Unknown
+            UcodeKind::GfxL3dex2
         );
     }
 

@@ -241,12 +241,14 @@ struct Variant {
     gbi: Gbi,
     opts: DlOpts,
     s2dex: Option<s2dex::Rev>,
+    /// L3DEX, which draws lines, also for the sides of a triangle.
+    lines: bool,
 }
 
 impl Variant {
     fn new(gbi: Gbi, no_near_clip: bool, reject_mode: bool, no_subpixel: bool) -> Self {
         let opts = DlOpts { no_near_clip, reject_mode, no_subpixel };
-        Self { gbi, opts, s2dex: None }
+        Self { gbi, opts, s2dex: None, lines: false }
     }
 
     fn of(kind: UcodeKind) -> Option<Self> {
@@ -262,6 +264,12 @@ impl Variant {
             UcodeKind::GfxF3dex2 => Self::new(Gbi::F3dex2, false, false, false),
             UcodeKind::GfxF3dex2NoN => Self::new(Gbi::F3dex2, true, false, false),
             UcodeKind::GfxF3dex2Rej => Self::new(Gbi::F3dex2, true, true, false),
+            UcodeKind::GfxL3dex => {
+                Self { lines: true, ..Self::new(Gbi::F3dex, false, false, false) }
+            }
+            UcodeKind::GfxL3dex2 => {
+                Self { lines: true, ..Self::new(Gbi::F3dex2, false, false, false) }
+            }
             UcodeKind::GfxS2dex(rev) => {
                 let gbi = if rev == s2dex::Rev::V2 { Gbi::F3dex2 } else { Gbi::F3dex };
                 Self { s2dex: Some(rev), ..Self::new(gbi, false, false, false) }
@@ -1188,7 +1196,7 @@ impl GfxState {
     fn run_dl_walk<B: HleBus>(
         &mut self,
         task: &OsTask,
-        Variant { mut gbi, mut opts, s2dex }: Variant,
+        Variant { mut gbi, mut opts, s2dex, mut lines }: Variant,
         bus: &mut B,
         counts: &mut HleCounts,
     ) -> bool {
@@ -1236,6 +1244,11 @@ impl GfxState {
                     Step::Unsupported => return self.give_up(),
                 }
             }
+            let draws =
+                if gbi2 { (0x05..=0x08).contains(&op) } else { matches!(op, 0xB1 | 0xB5 | 0xBF) };
+            if lines && draws {
+                return self.give_up();
+            }
             // From the first sprite on, two numbers of Fast3D mean the commands for sprites.
             if gbi == Gbi::Fast3D && (op == 0x09 || sprite.is_some() && matches!(op, 0xBD | 0xBE)) {
                 let mut env = s2dex::Env {
@@ -1260,7 +1273,7 @@ impl GfxState {
                 // G_LOAD_UCODE: the RDPHALF_1 before it has the address of the data.
                 let kind = self.loaded_kind(w1, self.rdp_half_1, w0 & 0xFFFF, bus);
                 let Some(variant) = Variant::of(kind) else { return self.give_up() };
-                (gbi, opts) = (variant.gbi, variant.opts);
+                (gbi, opts, lines) = (variant.gbi, variant.opts, variant.lines);
                 self.load_ucode(variant);
                 sprite = None;
                 continue;
@@ -2457,9 +2470,21 @@ mod tests {
 
     #[test]
     fn a_list_that_loads_an_unknown_microcode_is_left_to_the_exact_rsp_as_a_whole() {
-        let (handled, bus) = after_load("RSP Gfx ucode L3DEX       fifo 2.08  ");
+        let (handled, bus) = after_load("RSP Gfx ucode F3DEXBG     fifo 2.08  ");
         assert!(!handled);
         assert!(bus.rdp_cmds.is_empty());
+    }
+
+    #[test]
+    fn a_list_for_lines_is_taken_unless_it_draws() {
+        for (command, handled) in [(0xFA00_0000_1234_5678, true), (0x0800_0200_0000_0000, false)] {
+            let mut bus = MockBus::new();
+            bus.write_u64(0x1000, command);
+            bus.write_u64(0x1008, 0xDF00_0000_0000_0000);
+            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+            assert_eq!(run(&mut st, UcodeKind::GfxL3dex2, &task, &mut bus, &mut counts), handled);
+        }
     }
 
     #[test]

@@ -6,8 +6,10 @@
 //! (`n64emu-dev --gfx-probe`) and reading what the exact RSP sent to the RDP. The arithmetic was
 //! fitted to such recordings with random values. No code of a microcode was read.
 //!
-//! Known differences from the exact RSP, all from scales that are not a power of two: an edge can
+//! Known differences from the exact RSP. From scales that are not a power of two, an edge can
 //! be a quarter of a pixel off, and a strip of a scaled background can load a row more or less.
+//! 2.05 and 2.08 also send their scissor again before a texture rectangle, the whole screen of
+//! 320 by 240 when the list set none.
 
 use crate::HleBus;
 

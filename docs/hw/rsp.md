@@ -185,7 +185,7 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   64-byte `OSTask` header from `DMEM[0xFC0..0x1000]` and classifies the microcode by its `ucode_data` banner, full 4 KiB code hash, and
   2 KiB code prefix hash (which ignores trailing linker padding past the end of `aspMain` / `n_aspMain`). Standard F3DEX2 microcodes carry
   `"F3DEX"` banners with `"2.0x"` versions (`fifo 2.` / `xbus 2.`) and route to `GfxF3dex2` (or `GfxF3dex2NoN` for `.NoN` / `.Rej`), while
-  `S2DEX` goes to `GfxS2dex`; custom or specialized variants (`L3DEX`, `ZSort`, `F3DEXBG`, `F3DAM`) and unrecognized microcodes return `TaskOutcome::Fallback`
+  `S2DEX` goes to `GfxS2dex`; custom or specialized variants (`ZSort`, `F3DEXBG`, `F3DAM`) and unrecognized microcodes return `TaskOutcome::Fallback`
   and run bit-exactly on LLE `n64-rsp` / `n64-rsp-jit` without changing game behavior.
 - **Graphics HLE (`Fast3D`, `F3DWRUS`, `F3DEX`, `F3DEX2`):** executes display lists natively in Rust (matrix stacks, `G_MV_MATRIX` /
   `G_MW_FORCEMTX`, `G_MODIFYVTX` `RGBA`/`ST`/`XYSCREEN`/`ZSCREEN`, directional lighting, spherical and linear `G_TEXTURE_GEN`, frustum
@@ -211,6 +211,7 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
 - **Sprites of Fast3D 2.0H (`sprite2d.rs`, `G_SPRITE2D_BASE`):** learnt and confirmed in the same way. Unscaled sprites on whole lines are the
   same as the exact RSP's in every random case, other than bits that the RDP does not use. Scaled ones, and ones that start inside a line, are left to
   the exact RSP.
+- **L3DEX:** lists that only set state are handled as F3DEX. One that draws a line or a triangle is left to the exact RSP.
 - **Audio HLE (`AudioAbi1` & `AudioAbi2`):** executes classic `aspMain` ABI 1 (VADPCM decode with 32-byte history prefix, 64-phase 4-tap
   Kaiser-windowed sinc polyphase resampling, exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) and
   `n_aspMain` N-Audio ABI 2 (fixed 184-sample frames, packed `n_aResample` `(flags<<30)|(pitch<<14)|(in_dmem<<2)|out_sel` where bit 0
