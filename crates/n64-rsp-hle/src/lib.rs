@@ -10,6 +10,7 @@
 pub mod audio;
 pub mod compare;
 pub mod gfx;
+pub mod probe;
 
 use std::collections::HashMap;
 
@@ -357,6 +358,15 @@ impl RspHle {
             ));
         }
         out
+    }
+
+    /// **For developers:** a task's banner and the hash of its code, as [`SeenUcode`] has them.
+    pub fn signature<B: HleBus>(task: &OsTask, bus: &mut B) -> (String, u32) {
+        let mut code = vec![0u8; (task.ucode_size as usize).clamp(64, 4096)];
+        bus.rdram_read(task.ucode & 0x1FFF_FFFF, &mut code);
+        let mut data = vec![0u8; (task.ucode_data_size as usize).clamp(64, 2048)];
+        bus.rdram_read(task.ucode_data & 0x1FFF_FFFF, &mut data);
+        (extract_banner(&data), fnv1a_32(&code))
     }
 
     fn identify<B: HleBus>(&mut self, task: &OsTask, bus: &mut B) -> UcodeKind {
