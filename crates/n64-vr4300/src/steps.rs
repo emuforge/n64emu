@@ -8,6 +8,7 @@
 //! - Sums, moves and shifts give a step, as they are linear.
 //! - A comparison, and anything else that is not linear, gives the same in each round only as long as its operands stay on the same side of something.
 //!   That is so for a number of rounds, and the least of these numbers is the [`Steps::bound`].
+//! - Floating point numbers that are made from such a value have their own way to a bound ([`floats`]).
 //! - What gives neither is [`Value::Unknown`]. **It may not decide anything:** an address, a branch, what goes to the bus, to CP0 or to CP1.
 //!
 //! At the end of the round, each value that the round used from before it has to have moved by its step, with the same step as at the start. Then the next
@@ -15,14 +16,23 @@
 //! writes before it reads it does not matter: it is written again in the next round before anything reads it. So after some rounds were passed, one
 //! more is always run, inside of the bound, and it leaves these values as they would have been.
 //!
+//! **Some values do not move by a step, and decide nothing** ([`made`]). Which ones these are is found from two rounds that moved them by different steps, and then one more
+//! round is followed, in which nothing is said of what these values are. They may only become what the same few instructions give from them in each round.
+//!
 //! Anything that is not covered here ends the look at the loop, and it is run as usual.
+
+mod floats;
+mod made;
 
 use crate::cache::DataCache;
 use crate::cop0::register;
+use crate::cop1::Cop1;
 use crate::instruction::Instruction;
-use crate::processor::Vr4300;
+use crate::processor::{Registers, Vr4300};
 use crate::space::Segment;
 use crate::{Size, alu};
+use floats::{Floats, Half};
+use made::{Id, Made, Operand, Operation};
 
 /// HI and LO, after the general registers.
 const HI: usize = 32;
@@ -37,12 +47,30 @@ const CELLS: usize = 160;
 enum Value {
     /// It moves by this, modulo 2^64.
     Step(u64),
+    /// It is what this gives in each round.
+    Made(Id),
+    /// Bits of a floating point number.
+    Float(Half),
     /// Nothing is known of it in later rounds.
     Unknown,
 }
 
 /// It is the same in each round.
 const SAME: Value = Value::Step(0);
+
+/// Where a value is: a register, or a word of the data cache after all of them.
+type Place = u16;
+/// The first word's place.
+const WORDS: Place = 64;
+
+/// The values that did not move by the same step in two rounds.
+#[derive(Clone, Debug, Default)]
+pub struct Wild {
+    /// One bit for each register.
+    registers: u64,
+    /// Words of the data cache.
+    words: Vec<u16>,
+}
 
 /// A word of the data cache, or two of them that hold one value.
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +108,17 @@ pub enum Moving {
     Double(u16, u64),
 }
 
+/// What moves in each round.
+#[derive(Clone, Debug, Default)]
+pub struct Moves {
+    steps: Vec<Moving>,
+    made: Made,
+    /// The numbers of CP1, if a round uses one that the round before made.
+    floats: Option<Floats>,
+    /// For how many rounds after the one that was followed it is certain.
+    pub rounds: u64,
+}
+
 /// A round that is being followed.
 #[derive(Clone, Debug)]
 pub struct Steps {
@@ -93,6 +132,9 @@ pub struct Steps {
     cells: Vec<Cell>,
     /// The lines that the round before wrote to, as they were before it.
     before: Vec<Line>,
+    wild: Wild,
+    made: Made,
+    floats: Floats,
     /// What Count moves by.
     count: u64,
     /// For how many rounds everything goes the same way, with this one.
@@ -102,12 +144,17 @@ pub struct Steps {
     last: (u64, u64),
 }
 
+/// A register's value, or HI or LO.
+const fn value_in(registers: &Registers, n: usize) -> u64 {
+    match n {
+        HI => registers.hi,
+        LO => registers.lo,
+        _ => registers.general[n],
+    }
+}
+
 fn registers(processor: &Vr4300) -> [u64; REGISTERS] {
-    std::array::from_fn(|n| match n {
-        HI => processor.registers.hi,
-        LO => processor.registers.lo,
-        _ => processor.registers.general[n],
-    })
+    std::array::from_fn(|n| value_in(&processor.registers, n))
 }
 
 /// Two words of the data cache as one value.
@@ -120,30 +167,63 @@ impl Steps {
     /// `cycles` is how long that round was. It is even if the loop reads Count.
     pub fn new(
         processor: &Vr4300,
-        before: &crate::processor::Registers,
+        (before, cop1): (&Registers, &Cop1),
         lines: &[Line],
         cycles: u64,
+        wild: Wild,
     ) -> Self {
         let start = registers(processor);
-        let old = |n| match n {
-            HI => before.hi,
-            LO => before.lo,
-            _ => before.general[n],
-        };
-        let start_step: [u64; REGISTERS] = std::array::from_fn(|n| start[n].wrapping_sub(old(n)));
+        let start_step: [u64; REGISTERS] =
+            std::array::from_fn(|n| start[n].wrapping_sub(value_in(before, n)));
+        let mut made = Made::default();
+        let values = std::array::from_fn(|n| {
+            if wild.registers >> n & 1 != 0 {
+                made.start(n as Place).map_or(Value::Unknown, Value::Made)
+            } else {
+                Value::Step(start_step[n])
+            }
+        });
         Self {
             start,
             start_step,
-            values: start_step.map(Value::Step),
+            values,
             used: 0,
             written: 0,
             cells: Vec::new(),
             before: lines.to_vec(),
+            wild,
+            made,
+            floats: Floats::new(&processor.cop1, cop1),
             count: cycles / 2,
             bound: u64::MAX,
             failed: false,
             last: (0, 0),
         }
+    }
+
+    /// **After a round that was no wait: which values moved by another step than in the round before.** `lines` is what the round that was followed wrote to, as it was
+    /// before. Nothing if there are none, or if they were known for this round.
+    pub fn wild(&self, processor: &Vr4300, lines: &[Line]) -> Option<Wild> {
+        if self.wild.registers != 0 || !self.wild.words.is_empty() {
+            return None;
+        }
+        let mut wild = Wild::default();
+        for (n, now) in registers(processor).into_iter().enumerate() {
+            let differs = now != self.start[n].wrapping_add(self.start_step[n]);
+            wild.registers |= u64::from(differs) << n;
+        }
+        for line in lines {
+            for (n, &middle) in line.words.iter().enumerate() {
+                let at = usize::from(line.line) * 4 + n;
+                let now = processor.data.words[at];
+                let old = self.before.iter().find(|old| old.line == line.line);
+                let old = old.map_or(middle, |old| old.words[n]);
+                if now.wrapping_sub(middle) != middle.wrapping_sub(old) {
+                    wild.words.push(at as u16);
+                }
+            }
+        }
+        (wild.registers != 0 || !wild.words.is_empty()).then_some(wild)
     }
 
     /// Whether something was seen that this does not cover, or something decides that changes at once.
@@ -152,14 +232,20 @@ impl Steps {
     }
 
     /// The round is over. What moves in each one, and for how many rounds after it that is certain. Nothing if it is not certain for any.
-    pub fn finish(&self, processor: &Vr4300) -> Option<(Vec<Moving>, u64)> {
+    pub fn finish(&self, processor: &Vr4300, before: &Cop1) -> Option<Moves> {
         if self.has_failed() {
             return None;
         }
-        let mut moving = Vec::new();
+        let bound = self.bound.min(self.floats.finish(&processor.cop1, before)?);
+        let (mut moving, mut made) = (Vec::new(), self.made.clone());
         for (n, now) in registers(processor).into_iter().enumerate() {
             let is_new = self.written >> n & 1 != 0 && self.used >> n & 1 == 0;
             if is_new {
+                continue;
+            }
+            if self.wild.registers >> n & 1 != 0 {
+                let id = Self::made(&mut made, now, self.values[n])?;
+                made.result(n as Place, id);
                 continue;
             }
             let step = self.start_step[n];
@@ -173,6 +259,12 @@ impl Steps {
         for cell in self.cells.iter().filter(|cell| cell.used) {
             let words = &processor.data.words;
             let at = usize::from(cell.at);
+            if !cell.wide && self.wild.words.contains(&cell.at) {
+                let now = alu::word(words[at].into());
+                let id = Self::made(&mut made, now, cell.value)?;
+                made.result(WORDS + cell.at, id);
+                continue;
+            }
             let (step, same) = if cell.wide {
                 let moved = cell.start.wrapping_add(cell.start_step);
                 (cell.start_step, double(&words[at..at + 2]) == moved)
@@ -189,7 +281,30 @@ impl Steps {
                 (_, false) => moving.push(Moving::Word(cell.at, step as u32)),
             }
         }
-        Some((moving, self.bound - 1))
+        (bound > 2).then(|| Moves {
+            steps: moving,
+            made: made.only_needed(),
+            floats: self.floats.is_carried().then(|| self.floats.clone()),
+            rounds: bound - 1,
+        })
+    }
+
+    /// A value that has this at the end of the round, as something that is made in each one.
+    fn made(made: &mut Made, now: u64, value: Value) -> Option<Id> {
+        match value {
+            Value::Made(id) => Some(id),
+            Value::Step(step) => made.moves(now, step),
+            Value::Float(_) | Value::Unknown => None,
+        }
+    }
+
+    /// What an operation makes of two values. If any of it is not known, the result is not.
+    fn make(&mut self, operation: Operation, (a, x): (u64, Value), (b, y): (u64, Value)) -> Value {
+        let id = Self::made(&mut self.made, a, x).and_then(|x| {
+            let y = Self::made(&mut self.made, b, y)?;
+            self.made.by(operation, x, y)
+        });
+        id.map_or(Value::Unknown, Value::Made)
     }
 
     /// This loop is not covered.
@@ -315,6 +430,17 @@ impl Steps {
         }
     }
 
+    /// The value that a word has at the start, and its step.
+    fn first(&mut self, processor: &Vr4300, at: usize) -> (Value, u64) {
+        let word = processor.data.words[at];
+        let step = alu::word(word.wrapping_sub(self.old(processor, at)[at & 1]).into());
+        if self.wild.words.contains(&(at as u16)) {
+            let start = self.made.start(WORDS + at as Place);
+            return (start.map_or(Value::Unknown, Value::Made), step);
+        }
+        (Value::Step(step), step)
+    }
+
     fn load_word(&mut self, processor: &Vr4300, at: usize) -> Value {
         if let Some(cell) = self.find(at, false) {
             return self.cells[cell].value;
@@ -324,8 +450,7 @@ impl Steps {
             return if is_same { SAME } else { Value::Unknown };
         }
         let word = processor.data.words[at];
-        let step = alu::word(word.wrapping_sub(self.old(processor, at)[at & 1]).into());
-        let value = Value::Step(step);
+        let (value, step) = self.first(processor, at);
         let at = at as u16;
         self.add(Cell { at, wide: false, used: true, start: word.into(), start_step: step, value });
         value
@@ -338,7 +463,8 @@ impl Steps {
         let known = self.find(at, false).is_some() || self.find(at + 1, false).is_some();
         let words = double(&processor.data.words[at..at + 2]);
         let step = words.wrapping_sub(double(&self.old(processor, at)));
-        if known || step == 0 {
+        let is_wild = |at: usize| self.wild.words.contains(&(at as u16));
+        if known || step == 0 || is_wild(at) || is_wild(at + 1) {
             let both = (self.load_word(processor, at), self.load_word(processor, at + 1));
             return if both == (SAME, SAME) { SAME } else { Value::Unknown };
         }
@@ -351,7 +477,7 @@ impl Steps {
     fn store_word(&mut self, at: usize, value: Value) {
         let value = match value {
             Value::Step(step) => Value::Step(alu::word(step)),
-            Value::Unknown => Value::Unknown,
+            other => other,
         };
         if let Some(cell) = self.find(at & !1, true) {
             let cell = &mut self.cells[cell];
@@ -409,7 +535,8 @@ impl Steps {
                     self.stays(word.into(), step, 0, u32::MAX.into());
                     Value::Step(step)
                 }
-                Value::Unknown => Value::Unknown,
+                value @ Value::Made(_) => self.make(Operation::Word(signed), (0, value), (0, SAME)),
+                other => other,
             },
             Size::Byte | Size::Half => match self.load_word(processor, at) {
                 SAME => SAME,
@@ -462,6 +589,9 @@ impl Steps {
     fn or(&mut self, (a, x): (u64, Value), (b, y): (u64, Value)) -> Value {
         let (value, step, other) = match (x, y) {
             (SAME, SAME) => return SAME,
+            // A move
+            (value @ (Value::Made(_) | Value::Float(_)), SAME) if b == 0 => return value,
+            (SAME, value @ (Value::Made(_) | Value::Float(_))) if a == 0 => return value,
             (Value::Step(step), SAME) => (a, step, b),
             (SAME, Value::Step(step)) => (b, step, a),
             _ => return Value::Unknown,
@@ -484,7 +614,7 @@ impl Steps {
             SAME => SAME,
             Value::Step(step) if wide => Value::Step(step << by),
             Value::Step(step) => self.word(result, step << by),
-            Value::Unknown => Value::Unknown,
+            _ => Value::Unknown,
         }
     }
 
@@ -493,7 +623,7 @@ impl Steps {
         let step = match step {
             SAME => return SAME,
             Value::Step(step) => step,
-            Value::Unknown => return Value::Unknown,
+            _ => return Value::Unknown,
         };
         // What is shifted, as a number
         let (number, low, high) = match (wide, signed) {
@@ -554,6 +684,13 @@ impl Steps {
         let i = Instruction(processor.pipe.word);
         let (rs, rt) = (processor.get(i.rs()), processor.get(i.rt()));
         let (signed, unsigned) = (i.signed(), i.unsigned());
+        let calculates = made::operation(i).map(|(operation, a, b, to)| {
+            let operand = |operand| match operand {
+                Operand::Register(n) => (processor.get(n), self.values[n]),
+                Operand::Number(number) => (number, SAME),
+            };
+            (operation, operand(a), operand(b), to)
+        });
         match i.opcode() {
             0x00 => self.special(i, rs, rt),
             // Branches on a sign, and traps
@@ -592,7 +729,8 @@ impl Steps {
             }
             0x09 => {
                 let result = alu::word(rs.wrapping_add(signed));
-                let value = self.sum(result, i.rs(), 0, false, false);
+                let value = self.read(i.rs());
+                let value = self.sum(result, value, SAME, false, false);
                 self.write(i.rt(), value);
             }
             0x0A | 0x0B => {
@@ -612,17 +750,10 @@ impl Steps {
             }
             0x0F => self.write(i.rt(), SAME),
             0x10 => self.system(processor, i),
-            // CP1 has nothing that moves. What reads a general register: MTC1, DMTC1 and CTC1
-            0x11 => match i.rs() {
-                0..=2 => self.write(i.rt(), SAME),
-                4..=6 => {
-                    let value = self.read(i.rt());
-                    self.same(value);
-                }
-                _ => {}
-            },
+            0x11 => self.float(processor, i, rt),
             0x19 => {
                 let value = self.read(i.rs());
+                let value = self.sum(0, value, SAME, false, true);
                 self.write(i.rt(), value);
             }
             0x20..=0x21 | 0x23..=0x25 | 0x27 | 0x31 | 0x35 | 0x37 => self.loads(processor, i, rs),
@@ -630,15 +761,22 @@ impl Steps {
             // Loads and stores of parts, and all else
             _ => self.fail(),
         }
+        if let Some((operation, a, b, to)) = calculates
+            && self.values[to] == Value::Unknown
+        {
+            self.values[to] = self.make(operation, a, b);
+        }
     }
 
-    /// A sum or a difference of two registers.
-    fn sum(&mut self, result: u64, a: usize, b: usize, minus: bool, wide: bool) -> Value {
-        let (Value::Step(a), Value::Step(b)) = (self.read(a), self.read(b)) else {
-            return Value::Unknown;
-        };
-        let step = if minus { a.wrapping_sub(b) } else { a.wrapping_add(b) };
-        if wide || step == 0 { Value::Step(step) } else { self.word(result, step) }
+    /// A sum or a difference of two values.
+    fn sum(&mut self, result: u64, x: Value, y: Value, minus: bool, wide: bool) -> Value {
+        match (x, y) {
+            (Value::Step(x), Value::Step(y)) => {
+                let step = if minus { x.wrapping_sub(y) } else { x.wrapping_add(y) };
+                if wide || step == 0 { Value::Step(step) } else { self.word(result, step) }
+            }
+            _ => Value::Unknown,
+        }
     }
 
     fn loads(&mut self, processor: &Vr4300, i: Instruction, rs: u64) {
@@ -653,7 +791,19 @@ impl Steps {
         };
         let value = self.load(processor, address, size, i.opcode() != 0x27);
         if matches!(i.opcode(), 0x31 | 0x35) {
-            self.same(value);
+            let fr = processor.has_wide_floats();
+            let wide = i.opcode() == 0x35;
+            let bits = match processor.cached_word(address) {
+                Some(at) if wide => double(&processor.data.words[at & !1..][..2]),
+                Some(at) => processor.data.words[at].into(),
+                None => 0,
+            };
+            let half = self.for_float(bits, value, wide);
+            if wide {
+                self.floats.write_double(i.rt(), fr, half);
+            } else {
+                self.floats.write_half(i.rt(), fr, half);
+            }
         } else {
             self.write(i.rt(), value);
         }
@@ -669,8 +819,12 @@ impl Steps {
             0x2B | 0x39 => Size::Word,
             _ => Size::Double,
         };
-        let from_float = matches!(i.opcode(), 0x39 | 0x3D);
-        let value = if from_float { SAME } else { self.read(i.rt()) };
+        let fr = processor.has_wide_floats();
+        let value = match i.opcode() {
+            0x39 => Self::from_float(self.floats.read_half(i.rt(), fr)),
+            0x3D => Self::from_float(self.floats.read_double(i.rt(), fr)),
+            _ => self.read(i.rt()),
+        };
         self.store(processor, address, size, value);
     }
 
@@ -704,15 +858,15 @@ impl Steps {
             0x00 | 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x14 | 0x16 | 0x17 | 0x38 | 0x3A | 0x3B
             | 0x3C | 0x3E | 0x3F => {
                 let wide = function >= 0x14;
+                let step = self.read(b);
                 let by = if matches!(function, 0x04 | 0x06 | 0x07 | 0x14 | 0x16 | 0x17) {
                     if self.read(a) != SAME {
-                        return self.fail();
+                        return self.write(d, Value::Unknown);
                     }
                     rs as u32 & if wide { 63 } else { 31 }
                 } else {
                     i.sa() | if wide { (function & 4) << 3 } else { 0 }
                 };
-                let step = self.read(b);
                 match function & 3 {
                     0 => {
                         let result = if wide { rt << by } else { alu::sll(rt, by) };
@@ -748,9 +902,12 @@ impl Steps {
                 }
                 SAME
             }
-            0x21 => self.sum(alu::word(rs.wrapping_add(rt)), a, b, false, false),
-            0x23 => self.sum(alu::word(rs.wrapping_sub(rt)), a, b, true, false),
-            0x2D | 0x2F => self.sum(0, a, b, function == 0x2F, true),
+            0x21 | 0x23 | 0x2D | 0x2F => {
+                let (x, y) = (self.read(a), self.read(b));
+                let minus = matches!(function, 0x23 | 0x2F);
+                let result = if minus { rs.wrapping_sub(rt) } else { rs.wrapping_add(rt) };
+                self.sum(alu::word(result), x, y, minus, function >= 0x2D)
+            }
             0x24 => {
                 let (x, y) = (self.read(a), self.read(b));
                 self.and((rs, x), (rt, y))
@@ -774,14 +931,100 @@ impl Steps {
 
     fn multiply_or_divide(&mut self, function: u32, (rs, a): (u64, usize), (rt, b): (u64, usize)) {
         let (x, y) = (self.read(a), self.read(b));
-        let (hi, lo) = match (x, y) {
+        let (mut hi, mut lo) = match (x, y) {
             (SAME, SAME) => (SAME, SAME),
-            (Value::Step(step), SAME) if function & 2 == 0 => self.multiply(function, rs, step, rt),
-            (SAME, Value::Step(step)) if function & 2 == 0 => self.multiply(function, rt, step, rs),
+            _ if function & 2 != 0 => (Value::Unknown, Value::Unknown),
+            (Value::Step(step), SAME) => self.multiply(function, rs, step, rt),
+            (SAME, Value::Step(step)) => self.multiply(function, rt, step, rs),
             _ => (Value::Unknown, Value::Unknown),
         };
+        for (value, is_hi) in [(&mut hi, true), (&mut lo, false)] {
+            if *value == Value::Unknown {
+                *value = self.make(Operation::Multiplied(function, is_hi), (rs, x), (rt, y));
+            }
+        }
         self.write(HI, hi);
         self.write(LO, lo);
+    }
+
+    // CP1
+
+    /// The bits of a register for CP1. They are 64, or the lower 32.
+    fn for_float(&mut self, bits: u64, value: Value, wide: bool) -> Half {
+        match value {
+            SAME => Half::Same,
+            Value::Float(half) => half,
+            Value::Step(step) => {
+                let (bits, step) =
+                    if wide { (bits, step) } else { (alu::word(bits), alu::word(step)) };
+                self.floats.integer(bits as i64, step as i64, wide).unwrap_or(Half::Unknown)
+            }
+            _ => Half::Unknown,
+        }
+    }
+
+    const fn from_float(half: Half) -> Value {
+        match half {
+            Half::Same => SAME,
+            half => Value::Float(half),
+        }
+    }
+
+    fn float(&mut self, processor: &Vr4300, i: Instruction, rt: u64) {
+        let fr = processor.has_wide_floats();
+        match i.rs() {
+            // MFC1 and DMFC1. What a number's bits are as an integer is not followed any further
+            0 => {
+                let half = self.floats.read_half(i.rd(), fr);
+                self.write(i.rt(), if half == Half::Same { SAME } else { Value::Unknown });
+            }
+            1 => {
+                let both = self.floats.read_double(i.rd(), fr);
+                self.write(i.rt(), if both == Half::Same { SAME } else { Value::Unknown });
+            }
+            2 => {
+                self.floats.control();
+                self.write(i.rt(), SAME);
+            }
+            4 => {
+                let value = self.read(i.rt());
+                let half = self.for_float(rt, value, false);
+                self.floats.write_half(i.rd(), fr, half);
+            }
+            5 => {
+                let value = self.read(i.rt());
+                let half = self.for_float(rt, value, true);
+                self.floats.write_double(i.rd(), fr, half);
+            }
+            6 => {
+                self.floats.control();
+                let value = self.read(i.rt());
+                self.same(value);
+            }
+            8 => {
+                if !self.floats.has_condition() {
+                    self.fail();
+                }
+            }
+            format => {
+                let registers = [i.rd(), i.rt(), i.sa() as usize];
+                let what = (format as u32, i.function());
+                if self.floats.follow(&processor.cop1, fr, what, registers).is_none() {
+                    self.fail();
+                }
+            }
+        }
+    }
+}
+
+impl Registers {
+    /// A register, or HI or LO.
+    const fn at(&mut self, n: usize) -> &mut u64 {
+        match n {
+            HI => &mut self.hi,
+            LO => &mut self.lo,
+            n => &mut self.general[n & 31],
+        }
     }
 }
 
@@ -792,16 +1035,36 @@ impl Vr4300 {
         is_there.then_some((address >> 2 & 2047) as usize)
     }
 
+    /// Moves all of it on by some rounds. `left` is for how many rounds it was still certain before that.
+    pub(crate) fn move_all(&mut self, moves: &Moves, left: u64, rounds: u64) {
+        let first = moves.rounds - left + 1;
+        let now = |at: Place| match at {
+            WORDS.. => alu::word(self.data.words[usize::from(at - WORDS)].into()),
+            _ => value_in(&self.registers, at.into()),
+        };
+        let made =
+            if moves.made.is_empty() { Vec::new() } else { moves.made.after(first, rounds, now) };
+        if let Some(floats) = &moves.floats {
+            floats.leave(first + rounds - 1, &mut self.cop1.registers);
+        }
+        for &what in &moves.steps {
+            self.move_on(what, rounds);
+        }
+        for (to, value) in made {
+            if to >= WORDS {
+                self.data.words[usize::from(to - WORDS)] = value as u32;
+            } else {
+                *self.registers.at(to.into()) = value;
+            }
+        }
+    }
+
     /// Moves something on by some rounds.
-    pub(crate) fn move_on(&mut self, moving: Moving, rounds: u64) {
+    fn move_on(&mut self, moving: Moving, rounds: u64) {
         match moving {
             Moving::Register(n, step) => {
                 let by = step.wrapping_mul(rounds);
-                let value = match usize::from(n) {
-                    HI => &mut self.registers.hi,
-                    LO => &mut self.registers.lo,
-                    n => &mut self.registers.general[n & 31],
-                };
+                let value = self.registers.at(n.into());
                 *value = value.wrapping_add(by);
             }
             Moving::Word(at, step) => {
