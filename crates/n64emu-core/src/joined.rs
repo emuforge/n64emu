@@ -1328,6 +1328,12 @@ impl<P: Parts> n64_rsp::Bus for Rcp<P> {
     /// During a lead, the first of these registers' steady times from its start.
     fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
         match &self.ahead {
+            // It asks for the time of its last read, which can be before the lead and before a change
+            Some(ahead)
+                if at < ahead.from && self.devices.dpc.changed_after(at, ahead.from, registers) =>
+            {
+                at + 1
+            }
             Some(ahead) => (0..8)
                 .filter(|register| registers >> register & 1 != 0)
                 .map(|register| ahead.steady[register])

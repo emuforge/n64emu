@@ -498,3 +498,25 @@ fn a_lead_that_reads_the_rdp_s_registers_ahead_does_the_same_as_one_that_stops_b
     // In the programs whose RSP waits for the RDP, leads go on over the reads
     assert!(longer >= 2, "{longer}");
 }
+
+#[test]
+fn how_long_a_dpc_register_stays_the_same_is_not_answered_from_a_later_state() {
+    use crate::{parts::RspBus, time::of_rcp};
+    let mut console = console(&rsp_rounds());
+    let rcp = &mut console.bus.rcp;
+    let from = rcp.devices.now / crate::time::RCP;
+    let dmem = [0; 4096];
+    rcp.write_dpc(from, 0, 0x1000, &dmem);
+    rcp.write_dpc(from, 1, 0x3000, &dmem);
+    // The RSP reads DPC_CURRENT, which is register 2
+    let at = from + 1;
+    let before = RspBus::read_dpc(rcp, at, 2);
+    let promised = RspBus::dpc_steady_until(rcp, at, 1 << 2);
+    // And asks only after it has changed
+    rcp.devices.now = of_rcp(at + 5000);
+    rcp.run_rdp();
+    assert_ne!(rcp.devices.dpc.read(at + 5000, 2), before);
+    assert!(RspBus::dpc_steady_until(rcp, at, 1 << 2) <= promised);
+    rcp.ahead = Some(rcp.ahead());
+    assert!(n64_rsp::Bus::dpc_steady_until(rcp, at, 1 << 2) <= promised);
+}
