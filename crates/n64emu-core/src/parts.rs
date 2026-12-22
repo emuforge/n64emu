@@ -99,20 +99,24 @@ pub(crate) trait Processor<P: Parts>: Kept {
     fn run(&mut self, bus: &mut Bus<P>);
     /// It stops until the console is turned off.
     fn freeze(&mut self);
-    /// While it waits in a loop, the time, in its cycles, before which it does nothing else as long as its interrupt pins stay as they
-    /// are ([`n64_vr4300::Vr4300::waits_until`]). `None` when it does not wait.
+    /// While it waits in a loop, the time, in its cycles, before which it does nothing else as long as what it sees stays as it is
+    /// ([`n64_vr4300::Vr4300::waits_until`]). `None` when it does not wait.
     fn waits_until(&self) -> Option<u64> {
         None
     }
-    /// Whether it has seen these interrupt pins: [`Processor::waits_until`] holds only while the bus's pins are those that it saw last.
-    fn sees_pins(&self, pins: u8) -> bool {
-        let _ = pins;
+    /// **What a wait sees from outside, as the bus has it now:** the interrupt pins, or [`Bus::raised`] for a loop that turns interrupts off and on by itself.
+    fn seen(&self, bus: &Bus<P>) -> u32 {
+        bus.interrupts().into()
+    }
+    /// Whether this is what it saw last: [`Processor::waits_until`] holds only while the bus has the same.
+    fn saw(&self, seen: u32) -> bool {
+        let _ = seen;
         true
     }
-    /// Runs up to `stop`, which is not after [`Bus::stop_at`], with these interrupt pins in place of the bus's. It is only called while it
-    /// waits, before `stop` and [`Processor::waits_until`], so that it uses nothing of the bus.
-    fn run_held(&mut self, bus: &mut Bus<P>, pins: u8, stop: u64) {
-        let _ = (pins, stop);
+    /// Runs up to `stop`, which is not after [`Bus::stop_at`], with this from [`Processor::seen`] in place of what the bus has. It is only called while it
+    /// waits, before `stop` and [`Processor::waits_until`], so that it uses nothing of the bus but MI_INTERRUPT and MI_MASK.
+    fn run_held(&mut self, bus: &mut Bus<P>, seen: u32, stop: u64) {
+        let _ = (seen, stop);
         self.run(bus);
     }
     /// Whether a state that was read can be from this time, in its own cycles.

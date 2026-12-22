@@ -13,7 +13,8 @@ against exact execution:
 | Optimization | Crate / Module | Why output stays identical |
 |---|---|---|
 | RDP dirty-page bitmaps | `n64-rdp` | Replaces sorted page lists with bitmaps; tracks the same RDRAM pages without changing RDP commands or pixels |
-| VR4300 wait-loop skipping | `n64-vr4300/src/wait.rs` | At backward branches, compares full CPU/CP0/CP1/pipeline/TLB state and side-effect counter; skips whole iterations only when no bus/timer/interrupt change can occur, and always executes the final iteration normally (`--exact-waits` disables) |
+| VR4300 wait-loop skipping | `n64-vr4300/src/wait.rs` | At backward branches, compares full CPU/CP0/CP1/pipeline/TLB state and side-effect counter; skips whole iterations only when no bus/timer/interrupt change can occur, and always executes the final iteration normally (`--exact-waits` disables). Loops that mask interrupts at the MI are covered |
+| VR4300 loops that count or wait for a time | `n64-vr4300/src/steps.rs` | Follows one iteration with the per-iteration step of each value, which bounds for how many iterations every branch, mask and address stays the same; skips only inside that bound ([Architecture](architecture.md#speed)) |
 | Parked CPU across RSP stops | `n64emu-core` (`Machine::parked`) | While the VR4300 is in a wait loop, skips waking it for RSP/RCP events that cannot affect its interrupt pins, NMI, or freeze line |
 | RSP lookahead (`Bus::lead`) | `n64emu-core`, `n64-rsp` | Lets the RSP run ahead to its next bus/RDP interaction (and across steady DPC status reads), rewinding cleanly from a saved mark if the VR4300 touches RSP state earlier (`--no-lead` / `--each-rsp-step` disable) |
 | Halted RSP skip | `n64emu-core` | Skips calling `rsp.run_to` while the RSP is halted and has no pending DMA or autonomous events |

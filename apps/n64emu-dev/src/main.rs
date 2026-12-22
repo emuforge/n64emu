@@ -1120,9 +1120,13 @@ fn main() -> ExitCode {
         cycles_run,
         rounds_passed,
         cycles_passed,
+        followed,
+        moving,
+        cycles_moving,
+        cycles_with_bus,
     } = console.wait_counts();
     println!(
-        "waits branches_back {branches_back} compared {compared} rounds_run {rounds_run} cycles_run {cycles_run} rounds_passed {rounds_passed} cycles_passed {cycles_passed}"
+        "waits branches_back {branches_back} compared {compared} rounds_run {rounds_run} cycles_run {cycles_run} rounds_passed {rounds_passed} cycles_passed {cycles_passed} followed {followed} moving {moving} cycles_moving {cycles_moving} cycles_with_bus {cycles_with_bus}"
     );
     let rdp = console.rdp_counts();
     println!(

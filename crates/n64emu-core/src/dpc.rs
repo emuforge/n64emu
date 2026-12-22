@@ -137,6 +137,29 @@ impl PartialEq for Known {
 
 impl Eq for Known {}
 
+/// When the registers last could have changed. **It is no state:** after one is loaded it is not known, which is as if it were always just now.
+#[derive(Clone, Copy, Debug)]
+struct Changed {
+    /// DPC_START, DPC_END and DPC_CURRENT: at a write or a fetch.
+    addresses: u64,
+    /// DPC_STATUS: at a write or any step.
+    status: u64,
+}
+
+impl Default for Changed {
+    fn default() -> Self {
+        Self { addresses: NEVER, status: NEVER }
+    }
+}
+
+impl PartialEq for Changed {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Changed {}
+
 /// What [`Dpc::run_to`] needs of the console.
 pub(crate) trait Fetch {
     /// How many words a command has that starts with this one.
@@ -317,6 +340,7 @@ pub(crate) struct Dpc {
     /// When [`Dpc::run_to`] next has something to do. It follows from the rest.
     next: u64,
     timeline: Known,
+    changed: Changed,
 }
 
 impl Default for Dpc {
@@ -347,6 +371,7 @@ impl Default for Dpc {
             dmem: vec![0; DMEM].into_boxed_slice().try_into().unwrap(),
             next: NEVER,
             timeline: Known::default(),
+            changed: Changed::default(),
         }
     }
 }
@@ -379,8 +404,10 @@ impl Stateful for Dpc {
             dmem,
             next: _,
             timeline,
+            changed,
         } = self;
         *timeline = Known::default();
+        *changed = Changed::default();
         start.state(io);
         end.state(io);
         start_pending.state(io);
@@ -598,6 +625,7 @@ impl Dpc {
     pub(crate) fn run_to<F: Fetch>(&mut self, time: u64, bus: &mut F) {
         while self.next <= time {
             let Some((at, step)) = self.step::<F>() else { break };
+            self.changed.status = at;
             match step {
                 Step::Synced => {
                     self.syncing = false;
@@ -641,6 +669,7 @@ impl Dpc {
     }
 
     fn fetch<F: Fetch>(&mut self, at: u64, bus: &mut F) {
+        self.changed.addresses = at;
         let left = ((self.stop - self.current) / 8) as usize;
         let mut words = [0; COMMAND_BATCH];
         let words = &mut words[..left.min(COMMAND_BATCH)];
@@ -734,6 +763,7 @@ impl Dpc {
         dmem: &[u8; 4096],
     ) {
         let next = now + 1;
+        self.changed = Changed { addresses: now, status: now };
         match register & 7 {
             0 => {
                 self.start = value & 0xFF_FFF8;
@@ -841,6 +871,17 @@ impl Dpc {
         each(6, if self.pipe_since.is_some() { now + 1 } else { step });
         each(7, if self.loads.until > now { now + 1 } else { step });
         until
+    }
+
+    /// **Whether one of these registers could have read otherwise at `at` than it does now,** or in between. `at` is not after `now`. It can be true too often,
+    /// and is never wrongly false. At the same cycle, the RSP reads before anything else happens.
+    pub(crate) fn changed_after(&self, at: u64, now: u64, registers: u8) -> bool {
+        let ended = |end: u64| (at..=now).contains(&end);
+        at != now
+            && (registers & 0b0111 != 0 && self.changed.addresses >= at
+                || registers & 0b1000 != 0
+                    && (self.changed.status >= at || ended(self.done) || ended(self.loads.until))
+                || registers & 0b1111_0000 != 0)
     }
 
     /// Reads all 8 DPC registers and computes each register's `steady_until` time in a single pass,
