@@ -744,18 +744,21 @@ impl<'a> Gen<'_, 'a> {
                 let value = self.own_register(rd & 7);
                 self.set(rt, value);
             }
-            Op::Mtc0 => {
-                // Only 0, 1, 5, 6 and 7 come here; 5 and 6 do nothing.
-                if matches!(rd & 15, 0 | 1) {
+            // Only 0, 1, 5, 6 and 7 come here.
+            Op::Mtc0 => match rd & 15 {
+                register @ (0 | 1) => {
                     let t = self.get(rt);
-                    self.dma_address(rd & 15, t);
-                } else if rd & 15 == 7 {
-                    let register = self.u64(u64::from(rd & 15));
+                    self.dma_address(register, t);
+                }
+                7 => {
+                    let register = self.u64(7);
                     let t = self.get(rt);
                     let value = self.b().ins().uextend(I64, t);
                     self.e.call(calls::WRITE, register, value, None);
                 }
-            }
+                // It does nothing.
+                register => self.count_access(Rsp::offsets().writes, register),
+            },
             op => {
                 if !self.vector(op, word) && !self.transfer(op, word) && !self.lane_move(op, word) {
                     self.interpret(word);

@@ -398,6 +398,7 @@ impl<F: FrontEnd> Jit<F> {
             // The unit that stopped
             let id = last.get();
             self.counts.entries += followed;
+            self.counts.followed += followed;
             self.counts.stops[Stop::Leave as usize] += followed;
             F::place(state, exit.next);
             F::spend(state, exit.cycles);

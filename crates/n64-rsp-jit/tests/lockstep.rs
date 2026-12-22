@@ -169,7 +169,7 @@ fn every_node_of_compiled_code_leaves_the_state_as_the_interpreter_does() {
 #[test]
 fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces() {
     let mut random = Random::new(12);
-    let mut compiled = 0;
+    let (mut compiled, mut followed) = (0, 0);
     for round in 0..120 {
         let (mut plain, mut console) = start(&mut random, [0, 5, 40][round % 3]);
         let (mut fast, mut other) = (plain.clone(), console.clone());
@@ -222,6 +222,8 @@ fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces(
                     .collect::<Vec<_>>()
             );
             assert_eq!(console, other, "round {round} at {at}");
+            // Reads can differ: the rounds of a loop that waits are counted only when they are run.
+            assert_eq!(plain.accesses().writes, fast.accesses().writes, "round {round} at {at}");
             assert_eq!(plain.next_event(), fast.next_event());
             if random.below(3) == 0 {
                 let (kind, value) = (random.next(), random.next());
@@ -230,8 +232,10 @@ fn runs_with_the_recompiler_give_the_interpreters_state_and_calls_in_any_pieces(
             }
         }
         compiled += reported(&fast, "compiled_cycles");
+        followed += reported(&fast, "followed");
     }
     assert!(compiled > 50_000, "only {compiled} cycles ran in compiled code");
+    assert!(followed > 1_000, "only {followed} units were followed by another at once");
 }
 
 /// A program of mostly loads and stores of the vector unit, with any base register, offset and element, between moves of a lane, a few

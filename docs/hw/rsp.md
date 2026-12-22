@@ -117,7 +117,11 @@ that uses the rest of the console, and is the reference. It is our own; what eac
 - **Nodes:** the steps from a place up to a branch and its delay slot, timed and paired when compiling by the interpreter's own rules
   (`n64_rsp::recompile::plan_step`). A node runs only whole: if a step of it would start at or after the limit, the interpreter runs those steps. The scalar
   registers are Cranelift values within a node and are written back at its end; the vector unit is `i16x8` SIMD for its common calculations, and the
-  interpreter's own functions for the others. A jump to an address in a register goes on through a table of the unit's nodes.
+  interpreter's own functions for the others. A jump to an address in a register goes on through a table of the unit's nodes. DMEM is at a fixed
+  place while a unit runs, and an access at any address that does not pass its end is one load or store. SP_STATUS, SP_DMA_FULL and SP_DMA_BUSY are
+  read, and the DMA's two addresses written, in place.
+- **A unit that leaves for a key of another unit is followed by that one at once** (`FrontEnd::EXIT_IS_KEY`), without going back to the dispatcher's
+  loop: 99% of the leaves in Super Mario 64, Banjo-Kazooie and Star Wars: Rogue Squadron (USA). In lockstep each node comes back.
 - **It never calls the console.** It leaves before each step that would (MFC0 from and MTC0 to the RDP's registers, MTC0 that can start a DMA, set the
   interrupt or halt, and BREAK), and `n64-rsp` runs that step with the console, so `run_to`, `run_to_call`, `run_to_signal`, `mark` and `rewind` keep
   the interpreter's protocol. After a branch back it does the interpreter's check for loops that wait; after a round that read the RDP's registers it leaves
@@ -173,8 +177,20 @@ MTC2 of whole lanes; a key that is a place inside a node no longer gets a piece 
 16 contents of IMEM. In Super Mario 64 (USA), 1200 frames of `n64emu-dev --gpu Arc --pictures` (Ryzen 9 5950X), 228 units are compiled in play
 against 1,762, and the whole run takes 103.6G instructions against 151.5G at build `079fc30` (about 8.9 s against
 12.2 s), with the same hashes of memory, sound, state and picture in every frame, and in 900 frames each of F-Zero X, The Legend of Zelda: Ocarina
-of Time and GoldenEye 007 (USA). **What limits it now is the dispatcher:** units still leave about 17.5 million times in those frames, mostly at
-targets of JR that are not in the unit and at branches into another piece.
+of Time and GoldenEye 007 (USA). Units leave about 17 million times in those frames, mostly at targets of JR that are not in the unit and at
+branches into another piece.
+
+**What the RSP takes, 600 frames from power-on** (`n64emu-dev --gpu Arc --frames 600`, instructions in user mode, sampled by function with `perf`, the mean of
+three runs, 2026-12-22; runs differ by up to 0.23G in the RSP's side and 0.04G in the whole program). The RSP's side is compiled code, Cranelift and the functions of `n64-rsp`, `n64-rsp-jit` and `n64-jit`. The hashes of all 600
+frames are the same in both builds, in these and in eight more games:
+
+| | release 0.1.2 (`8d2f74b`): RSP's side, whole program | with units that follow each other, and shorter nodes |
+|---|---|---|
+| Super Mario 64 (USA) | 7.86G of 30.14G | 6.24G of 28.45G |
+| Star Wars: Rogue Squadron (USA) | 6.75G of 30.78G | 5.02G of 29.13G |
+
+**Compiling is the largest part that is left on a first run:** 1.4G of the 6.24G in Super Mario 64. Star Wars: Rogue Squadron goes on
+meeting new places in its microcode: 173 units after 600 frames, 908 after 1,200 and about 1,400 after 4,800, 1.2 s of compiling in all.
 
 ## High-level emulation (`n64-rsp-hle`)
 

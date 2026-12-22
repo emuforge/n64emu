@@ -55,13 +55,13 @@ fn write(call: &mut Call<'_, Front, ()>, register: u64, value: u64) -> u64 {
 
 fn load_across(call: &mut Call<'_, Front, ()>, address: u64, bytes: u64) -> u64 {
     (0..bytes.min(8)).fold(0, |value, n| {
-        value | u64::from(call.state.dmem[(address + n & 0xfff) as usize]) << (8 * n)
+        value | u64::from(call.state.dmem[((address + n) & 0xfff) as usize]) << (8 * n)
     })
 }
 
 fn store_across(call: &mut Call<'_, Front, ()>, place: u64, value: u64) -> u64 {
     for n in 0..(place >> 32).min(8) {
-        call.state.dmem[(place + n & 0xfff) as usize] = (value >> (8 * n)) as u8;
+        call.state.dmem[((place + n) & 0xfff) as usize] = (value >> (8 * n)) as u8;
     }
     0
 }

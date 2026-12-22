@@ -955,8 +955,9 @@ impl RspJit {
         );
         let _ = writeln!(
             text,
-            "rsp_jit entered {} compiled_cycles {} interpreted_in_runs {} interpreted_outside {} stops limit {} leave {} contact {} fallback {} not_compiled_steps {} limit_steps {} fallbacks {} stopped_in_slot {}",
+            "rsp_jit entered {} followed {} compiled_cycles {} interpreted_in_runs {} interpreted_outside {} stops limit {} leave {} contact {} fallback {} not_compiled_steps {} limit_steps {} fallbacks {} stopped_in_slot {}",
             counts.entries,
+            counts.followed,
             counts.compiled_cycles,
             counts.interpreted_cycles,
             calls.cycles.saturating_sub(counts.compiled_cycles + counts.interpreted_cycles),
@@ -1085,5 +1086,40 @@ impl Recompiler for RspJit {
             }
         }
         Some(hot.to_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_family_fits_an_imem_that_has_the_words_that_were_read() {
+        let imem: Memory = core::array::from_fn(|n| ((n * 7) >> 3) as u8);
+        // The first and last word of a line and of IMEM, and some between
+        let words = [0, 15, 16, 63, 64, 500, 1023];
+        let mut read = [0; 16];
+        for n in words {
+            read[n / 64] |= 1 << (n % 64);
+        }
+        let mut family = Family {
+            imem: Box::new(imem),
+            source: source_of(&imem),
+            read: [0; 16],
+            mask: mask_of(&[0; 16]),
+            read_words: 0,
+            asked: HashSet::new(),
+            compiled: HashSet::new(),
+            inside: HashMap::new(),
+        };
+        assert!(!family.fits(&imem), "nothing was read yet");
+        family.reads(&read);
+        assert!(family.fits(&imem));
+        for byte in 0..imem.len() {
+            let mut other = imem;
+            other[byte] ^= 0x10;
+            assert_eq!(family.fits(&other), !words.contains(&(byte / 4)), "byte {byte}");
+            assert_eq!(family.fits(&other), same(&imem, &other, &read), "byte {byte}");
+        }
     }
 }
