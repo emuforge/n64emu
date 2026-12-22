@@ -382,8 +382,9 @@ struct Inner {
     memory: vk::PhysicalDeviceMemoryProperties,
     /// Whether the device exposes unified (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) memory.
     unified: bool,
-    /// Where a range of a storage buffer can start.
+    /// Where a range of a storage buffer can start, and how many bytes one binding can have.
     alignment: u64,
+    most_bound: usize,
     cache: vk::PipelineCache,
     /// Shared shader modules and layouts kept alive for the device's lifetime so drivers (especially MoltenVK)
     /// retain per-module compilation artifacts across specialization variants.
@@ -549,6 +550,7 @@ impl Gpu {
             memory,
             unified,
             alignment,
+            most_bound: limits.max_storage_buffer_range as usize,
             cache,
             shaders: Mutex::default(),
             owned,
@@ -590,6 +592,11 @@ impl Gpu {
     /// Whether shaders can calculate with 8-bit and 16-bit numbers.
     pub(crate) fn small_types(&self) -> bool {
         self.0.parts.small_types
+    }
+
+    /// How many bytes of a storage buffer one binding can have. Vulkan promises 128 MB.
+    pub(crate) fn most_bound(&self) -> usize {
+        self.0.most_bound
     }
 
     /// Where a range of a storage buffer can start.

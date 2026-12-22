@@ -311,7 +311,7 @@ struct State {
     /// The list for a front end.
     used: Vec<Shader>,
     used_set: HashSet<Shader>,
-    threads: usize,
+    threads: Vec<std::thread::JoinHandle<()>>,
     stop: bool,
 }
 
@@ -401,7 +401,8 @@ impl Shared {
     }
 }
 
-/// Shaders, compiled by whoever needs them first or by threads ahead of time. Dropping it lets the threads end after what they compile now.
+/// Shaders, compiled by whoever needs them first or by threads ahead of time. Dropping it waits for what the threads compile now: they have the
+/// device, and a front end can close its own right after.
 pub(crate) struct Compiler {
     gpu: Gpu,
     size: u32,
@@ -411,8 +412,16 @@ pub(crate) struct Compiler {
 
 impl Drop for Compiler {
     fn drop(&mut self) {
-        self.shared.lock().stop = true;
+        let threads = {
+            let mut state = self.shared.lock();
+            state.stop = true;
+            std::mem::take(&mut state.threads)
+        };
         self.shared.changed.notify_all();
+        for thread in threads {
+            // A thread that panicked has let go of the device too.
+            let _ = thread.join();
+        }
     }
 }
 
@@ -432,16 +441,14 @@ impl Compiler {
 
     fn spawn_workers(&self, state: &mut State) {
         let wanted = state.queued_len().min(self.most_threads);
-        while state.threads < wanted {
+        while state.threads.len() < wanted {
             let (shared, gpu, size) = (self.shared.clone(), self.gpu.clone(), self.size);
             let started = std::thread::Builder::new()
                 .name("n64-rdp shaders".into())
                 .spawn(move || work(&shared, &gpu, size));
-            if started.is_err() {
-                // Without a thread, each shader is compiled when it is needed, as before.
-                break;
-            }
-            state.threads += 1;
+            // Without a thread, each shader is compiled when it is needed, as before.
+            let Ok(thread) = started else { break };
+            state.threads.push(thread);
         }
     }
 

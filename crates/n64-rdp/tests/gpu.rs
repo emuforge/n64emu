@@ -1062,6 +1062,7 @@ fn a_front_end_s_own_device_draws_the_same_and_stays_the_front_end_s() {
         assert_eq!(memory.bytes()[0x2000..0x2004], [0x12, 0x34, 0x56, 0x78]);
         assert_eq!(memory.bytes()[0x2000 + 32 * 32 * 2 - 2..0x2000 + 32 * 32 * 2], [0x56, 0x78]);
     }
+    assert_eq!(std::sync::Arc::strong_count(&queue_lock), 1, "something still has the device");
     // SAFETY: nothing of the RDP is left, and the crate does not close a front end's device.
     unsafe {
         device.device_wait_idle().unwrap();
@@ -1214,7 +1215,47 @@ fn with_texture_writes(scene: &Scene) -> Scene {
     Scene { steps, ..scene.clone() }
 }
 
-/// Each scene's commands and writes many times over with a picture now and then, so that more is put together than one submission takes.
+/// What a full sync can hold back is what a picture waits longer, so it is only a little work, and nothing right after a wait.
+#[test]
+fn a_full_sync_holds_back_only_a_little_work_and_none_after_a_wait() {
+    let submits = |rdp: &Rdp| {
+        rdp.host_times().iter().find(|(name, ..)| *name == "submit").map(|(_, calls, _)| *calls)
+    };
+    // `times` fills of a whole image, and a full sync.
+    let fills = |width: u64, height: u64, times: usize| {
+        let mut list = List::default();
+        list.color_image(0, 2, width, 0x10_0000).scissor(0, 0, width * 4, height * 4, 0, 0);
+        list.modes(&Modes { cycle: 3, ..Modes::default() }).fill_color(0x1234_5678);
+        for _ in 0..times {
+            list.fill_rectangle(0, 0, (width - 1) * 4, (height - 1) * 4);
+        }
+        list.sync_full();
+        list.words
+    };
+    for (name, _, gpu) in gpus() {
+        for (scale, calm, list, given) in [
+            (1, true, fills(32, 32, 1), false),
+            (1, true, fills(320, 240, 1), false),
+            (1, true, fills(320, 240, 3), true),
+            (2, true, fills(320, 240, 1), true),
+            (1, false, fills(32, 32, 1), true),
+        ] {
+            let (mut rdp, mut memory) = Rdp::new(&gpu, 0x40_0000).unwrap();
+            rdp.set_render_scale(scale).unwrap();
+            if calm {
+                rdp.never_hurry();
+            }
+            rdp.commands(&fills(32, 32, 1), &mut memory).unwrap();
+            rdp.finish(&mut memory).unwrap();
+            rdp.time_waits(true);
+            let before = submits(&rdp);
+            rdp.commands(&list, &mut memory).unwrap();
+            assert_eq!(submits(&rdp) != before, given, "{name}: scale {scale}, calm {calm}");
+        }
+    }
+}
+
+/// Each scene's commands and writes many times over, with a picture now and then.
 #[test]
 fn commands_put_together_for_the_gpu_give_the_same_as_commands_given_at_each_full_sync() {
     let sums = |gpu: &Gpu, scene: &Scene, pictures: bool, together: bool| {

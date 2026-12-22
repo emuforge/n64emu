@@ -461,6 +461,8 @@ pub(crate) struct Batch {
     alone: bool,
     /// Something can write depth.
     depth_written: bool,
+    /// How many fewer than [`STATIC_STATES`] it takes.
+    pub(crate) reserved_states: usize,
     /// What the last primitive got from the registers, while they have not changed. It is only a shortcut.
     known: Option<Known>,
 }
@@ -549,6 +551,12 @@ impl Batch {
         self.target.width != 0 && self.height != 0 && !self.span_jobs.is_empty()
     }
 
+    /// About how many pixels the GPU works on for it: those of its lines once, and those of each primitive's squares.
+    pub(crate) fn pixels(&self) -> usize {
+        let lines = self.height.saturating_sub(self.top.unwrap_or(self.height)) as usize;
+        self.target.width as usize * lines + self.squares * TILE * TILE
+    }
+
     /// Whether something in it can write depth.
     pub(crate) fn writes_depth(&self) -> bool {
         self.depth_written
@@ -556,7 +564,7 @@ impl Batch {
 
     /// Whether nothing more fits.
     pub(crate) fn full(&self) -> bool {
-        self.statics.list.len() >= STATIC_STATES
+        self.statics.list.len() + self.reserved_states >= STATIC_STATES
             || self.blends.list.len() >= BLEND_STATES
             || self.tiles.list.len() + 8 > TILE_INFOS
             || self.primitives() >= PRIMITIVES
@@ -1587,6 +1595,29 @@ mod tests {
                 assert_eq!(batch.loads.len(), batch.loaded());
             }
             assert!(ran > 100, "this hardly ran any batch: {ran}");
+        }
+    }
+
+    #[test]
+    fn a_batch_with_reserved_states_is_full_before_it_has_them() {
+        for reserved in [0, 32, 63] {
+            let mut r = Registers::default();
+            let mut batch = Batch { reserved_states: reserved, ..Batch::default() };
+            let mut overlaps = Overlaps::default();
+            let mut give = |word: u64, batch: &mut Batch| {
+                take(&[word], &mut r, batch, &mut overlaps, 0x40_0000)
+            };
+            give(0x3F << 56 | 2 << 51 | 63 << 32 | 0x10_0000, &mut batch);
+            give(0x2D << 56 | 256 << 12 | 256, &mut batch);
+            // More combiners than states, as some are the same to the shader.
+            for state in 0..STATIC_STATES as u64 * 8 {
+                give(0x2F << 56, &mut batch);
+                give(0x3C << 56 | state, &mut batch);
+                if give(0x36 << 56 | 60 << 44 | 60 << 32, &mut batch) == Taken::RunFirst {
+                    break;
+                }
+            }
+            assert_eq!(batch.statics().len(), STATIC_STATES - reserved);
         }
     }
 
