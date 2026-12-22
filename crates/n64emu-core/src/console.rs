@@ -756,7 +756,7 @@ impl Console {
         let fm = self.machine.processor.fastmem.as_ref()?;
         let c = fm.counts();
         let mut out = format!(
-            "cpu_hle runs {} entries {} compiled_insns {} interp_steps {} blocks_compiled {} page_invals {} limit_hits {} mem_slow {} compile_ms {:.1} code_bytes {}\n",
+            "cpu_hle runs {} entries {} compiled_insns {} interp_steps {} blocks_compiled {} page_invals {} limit_hits {} mem_slow {} tlb_changes {} compile_ms {:.1} code_bytes {}\n",
             c.runs,
             c.entries,
             c.compiled_instructions,
@@ -765,6 +765,7 @@ impl Console {
             c.page_invalidations,
             c.limit_hits,
             c.mem_slow_calls,
+            c.tlb_changes,
             c.compile_nanos as f64 / 1e6,
             c.code_bytes,
         );

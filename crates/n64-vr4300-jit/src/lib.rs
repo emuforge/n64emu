@@ -55,6 +55,8 @@ pub struct FastCounts {
     pub limit_hits: u64,
     /// Slow memory helper calls (MMIO, ROM, TLB, partial loads/stores).
     pub mem_slow_calls: u64,
+    /// How often the TLB or the address space changed.
+    pub tlb_changes: u64,
     /// Host nanoseconds spent compiling blocks.
     pub compile_nanos: u64,
     /// Bytes of hot machine code allocated.

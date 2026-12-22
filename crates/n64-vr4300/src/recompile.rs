@@ -6,8 +6,8 @@ use std::mem::offset_of;
 use crate::cache;
 use crate::cop0::status;
 use crate::cop1::Cop1;
-use crate::processor::{Cause, Exception, Fault, Halt, Pipe, Registers, Stage, Vr4300};
-use crate::space::{KSEG0, SEGMENT};
+use crate::processor::{Cause, Exception, Fault, Halt, PAGES, Pipe, Registers, Stage, Vr4300};
+use crate::space::{KSEG0, Mode, SEGMENT, Segment};
 use crate::{Bus, NO_ANSWER, Size};
 
 pub use crate::instruction::Instruction;
@@ -123,7 +123,33 @@ impl Vr4300 {
             && matches!(self.pipe.fault, Fault::None)
             && !self.scratch.careful
             && !self.scratch.reversed
+            && matches!(self.scratch.space.mode, Mode::Kernel)
+            && self.cop0.watch_lo & 3 == 0
             && (self.cop0.status & status::ERL) == 0
+    }
+
+    /// A number that changes when a translation of the TLB may not be used any more: with an entry of the TLB, the address space and the
+    /// size of addresses.
+    #[inline(always)]
+    #[must_use]
+    pub const fn hle_translations(&self) -> u32 {
+        self.scratch.pages_epoch
+    }
+
+    /// The physical address of a load or a store that was just made at `address`.
+    #[must_use]
+    pub fn hle_reached(&self, address: u64, is_write: bool) -> Option<u32> {
+        match self.scratch.space.segment(address) {
+            Segment::Direct(physical, _) => Some(physical),
+            Segment::Mapped => {
+                let known = self.needs_cache.pages[(address >> 12) as usize & (PAGES - 1)];
+                (known.epoch == self.scratch.pages_epoch
+                    && known.page == address >> 12
+                    && (known.dirty() || !is_write))
+                    .then_some(known.physical() | address as u32 & 0xFFF)
+            }
+            Segment::Error => None,
+        }
     }
 
     /// Mode bits for fast HLE compiled blocks (`MODE_WIDE_ADDR`, `MODE_FR`; `CU1` is checked dynamically per FP block
