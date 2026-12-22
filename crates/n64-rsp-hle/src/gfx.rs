@@ -310,7 +310,7 @@ impl GfxState {
         self.tex_tile = 0;
         self.tex_level = 0;
         self.tex_scale = [0xFFFF; 2];
-        self.num_lights = 0;
+        self.num_lights = usize::from(opts.alpha_table);
         self.lights = [Light::default(); 10];
         self.alpha_table = opts.alpha_table.then(|| Box::new([0; 256]));
         self.point_lights = opts.conker.then(|| Box::new(PointLights::new(opts.normal_table)));
@@ -1455,6 +1455,10 @@ impl GfxState {
                         let end = ((w0 & 0xFF) >> 1) as usize;
                         let v0 = end.saturating_sub(n);
                         let addr = self.seg_addr(w1);
+                        // With lighting and no lights the RSP never comes to the end of the list.
+                        if self.geometry_mode & F3D_LIGHTING != 0 && self.num_lights == 0 {
+                            return self.give_up();
+                        }
                         self.cmd_vtx(v0, n, addr, bus);
                     }
                     0x02 => {
@@ -1572,7 +1576,10 @@ impl GfxState {
                                 {
                                     return self.give_up();
                                 }
-                                self.num_lights = ((w1 / 24) as usize).min(8);
+                                // F3DFLX.Rej has one light, whatever the number says.
+                                if self.alpha_table.is_none() {
+                                    self.num_lights = ((w1 / 24) as usize).min(8);
+                                }
                                 self.lights_dirty = true;
                             }
                             0x04 => {
@@ -2300,6 +2307,9 @@ mod tests {
     fn normals(arith: Arith, mode: u32, normals: &[[i8; 3]]) -> Vec<Vertex> {
         let mut l = List::flat(arith != Arith::Gbi1);
         l.geometry_mode(F3D_LIGHTING | mode);
+        if l.gbi2 {
+            l.move_word(2, 0, 24); // without a light the RSP does not end such a list
+        }
         let v: Vec<RawVertex> = normals
             .iter()
             .map(|n| ([0; 3], [0; 2], [n[0] as u8, n[1] as u8, n[2] as u8, 255]))
@@ -2471,6 +2481,34 @@ mod tests {
         assert_eq!(sent(UcodeKind::GfxS2dex(s2dex::Rev::V1_03)), [pair, 0xE700_0000 << 32, last]);
         let first = 0xEF08_0CFF_0000_0002;
         assert_eq!(sent(UcodeKind::GfxF3dex), [first, pair, 0xE700_0000 << 32, last]);
+    }
+
+    #[test]
+    fn f3dex2_leaves_lighting_without_lights_to_the_exact_rsp_and_f3dflx_has_one_light() {
+        let run_with_lights = |kind, count: u32| {
+            let mut l = List::flat(true);
+            l.geometry_mode(F3D_SHADE | F3D_LIGHTING);
+            for slot in [2, 3] {
+                let light = l.put(&[90, 80, 70, 0, 90, 80, 70, 0, 0, 0, 127, 0, 0, 0, 0, 0]);
+                l.command((0xDC08_000A | ((slot * 3) << 8)) << 32 | light);
+            }
+            l.move_word(2, 0, count * 24);
+            let corner = |x, y| ([x, y, 0], [0, 0], [0, 0, 127, 255]);
+            l.vertices(&[corner(0, 0), corner(0, 40), corner(40, 0)]);
+            l.triangle([0, 1, 2]);
+            let task = l.task();
+            let mut st = GfxState::default();
+            let whole = run(&mut st, kind, &task, &mut l.bus, &mut HleCounts::default());
+            whole.then(|| (st.vtx[0].rgba[0], l.bus.rdp_cmds.len()))
+        };
+        for rev in [Gbi2Rev::V203, Gbi2Rev::V205, Gbi2Rev::V208] {
+            assert_eq!(run_with_lights(UcodeKind::GfxF3dex2(rev), 0), None, "{rev:?}");
+            assert_eq!(run_with_lights(UcodeKind::GfxF3dex2(rev), 1), Some((178, 1)), "{rev:?}");
+        }
+        let f3dflx = UcodeKind::GfxF3dflx2Rej(Gbi2Rev::V203);
+        for count in 0..3 {
+            assert_eq!(run_with_lights(f3dflx, count), Some((179, 1)), "{count}");
+        }
     }
 
     #[test]
