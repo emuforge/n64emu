@@ -796,6 +796,26 @@ mod tests {
         assert_eq!(got, [1000, -1000, 2000, -2000]);
     }
 
+    /// Puts three commands before the list at `0x2000`: two identity matrices, and a viewport of 320
+    /// by 240. Gives the address of the first.
+    fn set_scene(bus: &mut TestBus, gbi2: bool) -> u32 {
+        for diagonal in [0, 10, 20, 30] {
+            bus.ram[0x601 + diagonal] = 1;
+        }
+        for (i, half) in [640i16, 480, 511, 0, 640, 480, 511, 0].into_iter().enumerate() {
+            bus.ram[0x700 + i * 2..][..2].copy_from_slice(&half.to_be_bytes());
+        }
+        let commands: [u64; 3] = if gbi2 {
+            [0xDA38_0003_0000_0600, 0xDA38_0007_0000_0600, 0xDC08_0008_0000_0700]
+        } else {
+            [0x0102_0040_0000_0600, 0x0103_0040_0000_0600, 0x0380_0010_0000_0700]
+        };
+        for (i, command) in commands.into_iter().enumerate() {
+            bus.write_u64(0x1FE8 + i * 8, command);
+        }
+        0x1FE8
+    }
+
     #[test]
     fn fast3d_emits_shaded_triangle_and_full_sync() {
         let mut bus = TestBus::new(0x10000);
@@ -825,7 +845,7 @@ mod tests {
         }
         let task = OsTask {
             task_type: 1,
-            data_ptr: 0x2000,
+            data_ptr: set_scene(&mut bus, false),
             data_size: (dl.len() * 8) as u32,
             ..OsTask::default()
         };
@@ -920,7 +940,7 @@ mod tests {
         }
         let task = OsTask {
             task_type: 1,
-            data_ptr: 0x2000,
+            data_ptr: set_scene(&mut bus, false),
             data_size: (dl.len() * 8) as u32,
             ..OsTask::default()
         };
@@ -1125,7 +1145,8 @@ mod tests {
         for (i, &c) in dl.iter().enumerate() {
             bus.write_u64(0x2000 + i * 8, c);
         }
-        let task = OsTask { task_type: 1, data_ptr: 0x2000, ..OsTask::default() };
+        let data_ptr = set_scene(&mut bus, true);
+        let task = OsTask { task_type: 1, data_ptr, ..OsTask::default() };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
         assert!(gfx::run(
@@ -1168,7 +1189,8 @@ mod tests {
         bus.write_u64(0x2000, 0x0100_3006_0000_1000); // G_VTX n=3
         bus.write_u64(0x2008, 0x0500_0204_0000_0000); // G_TRI1
         bus.write_u64(0x2010, 0xDF00_0000_0000_0000); // G_ENDDL
-        let task = OsTask { task_type: 1, data_ptr: 0x2000, ..OsTask::default() };
+        let data_ptr = set_scene(&mut bus, true);
+        let task = OsTask { task_type: 1, data_ptr, ..OsTask::default() };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
         assert!(gfx::run(
