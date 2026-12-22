@@ -204,16 +204,35 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   custom or specialized variants (`S2DEX`, `L3DEX`, `ZSort`, `F3DEXBG`, `F3DAM`) and unrecognized microcodes return `TaskOutcome::Fallback`
   and run bit-exactly on LLE `n64-rsp` / `n64-rsp-jit` without changing game behavior.
 - **Graphics HLE (`Fast3D`, `F3DWRUS`, `F3DEX`, `F3DEX2`):** executes display lists natively in Rust (matrix stacks, `G_MV_MATRIX` /
-  `G_MW_FORCEMTX`, `G_MODIFYVTX` `RGBA`/`ST`/`XYSCREEN`/`ZSCREEN`, directional lighting, spherical and linear `G_TEXTURE_GEN`, frustum
-  clipping with optional `.NoN` / `.Rej` near-plane bypass, 1/4-pixel quantized RDP edge setup, perspective-correct `S/T/W` and `Z` plane
-  gradients) and buffers RDP commands atomically per task before emitting authentic 64-bit commands directly to `n64-rdp`, preserving full
-  RDP accuracy and upscaling. Light and `LookAt` directions are transformed into model space via the upper-left 3x3 of `MV` and normalized
-  (matching real RSP behavior under non-uniformly scaled modelview matrices, without re-normalizing signed-byte vertex normals),
-  `G_TEXTURE_GEN` / `G_TEXTURE_GEN_LINEAR` (`0.5 + asin(dot) / pi`) map `[0, 1]` to `tex_scale * 1024` texels (`32768 / 32`), and GBI 0/1
-  tasks initialize the static DMEM defaults (`G_MV_LOOKATY = (1, 0, 0)`, `G_MV_LOOKATX = (0, 1, 0)`, `G_MV_L0 = (255, 0, 0)`) relied on by
-  titles that omit `gSPLookAt` (such as Mario Kart 64's spinning Nintendo logo). Tasks encountering `G_LOAD_UCODE` (`0xDD` / `0xAF`),
+  `G_MW_FORCEMTX`, `G_MODIFYVTX` `RGBA`/`ST`/`XYSCREEN`/`ZSCREEN`, directional lighting, spherical and linear `G_TEXTURE_GEN`, fog, frustum
+  clipping with optional `.NoN` / `.Rej` near-plane bypass, and triangle setup) and buffers RDP commands atomically per task before emitting
+  authentic 64-bit commands directly to `n64-rdp`, preserving full RDP accuracy and upscaling. Tasks encountering `G_LOAD_UCODE` (`0xDD` / `0xAF`),
   `G_SPRITE2D_BASE` (`0x09`), `G_SPECIAL_1` (`0xD5`), or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
   buffered commands and fall back cleanly to LLE `n64-rsp`.
+- **Graphics arithmetic (`gfx_setup.rs`):** vertices and triangles are computed in the fixed point of the RSP, with its reciprocal and
+  reciprocal square root tables. The formulas were found by running synthetic display lists on the LLE RSP with the microcode of a game as a
+  closed box, and fitting the RDP commands that came out ([how to compare](../development.md#verifying-hle-against-lle)). Most triangles have
+  the same bits as LLE gives. What depends on the version in the banner:
+
+  | | Fast3D, F3DEX | F3DEX2 2.03 and 2.04 | 2.05 and 2.06 | 2.07 | 2.08 |
+  |---|---|---|---|---|---|
+  | limit of an edge's slope, in pixels per line | 461 | 461 | 461 | 461 (assumed) | 257 |
+  | bits of the reciprocal in a slope | 21 | 19 | 19 | 21 | 21 |
+  | order of the clip planes | near, far, top, right, bottom, left | bottom, top, left, right, then depth | as 2.04 | as 2.04 | as 2.04 |
+  | corner that the pieces of a clipped triangle share | first | first | last | last | last |
+  | alpha of a clipped corner with fog | from its own depth | blend | blend | blend | blend |
+
+  - The second triangle of `G_TRI2` and `G_QUAD` is drawn first, in F3DEX and F3DEX2.
+  - `0xB5` draws a quadrangle only in F3DEX 0.9x (and, as a guess, in `F3DWRUS`). It is cut along the diagonal that spans fewer lines.
+  - F3DEX2 multiplies the ambient light, and the alpha of a lit vertex, by `0x7FFF / 0x8000`: 255 becomes 254.
+  - Linear texture generation is a cubic, `x * a + x^3 * b`: `a` is 0.340 and `b` 0.182 in Fast3D and F3DEX, 0.269 and 0.231 in F3DEX2.
+  - Without `gSPLookAt`, Fast3D and F3DEX take `s` from the normal's `y` and `t` from its `x` (Mario Kart 64's spinning Nintendo logo needs this),
+    and F3DEX2 gives the middle of the texture. In Fast3D and F3DEX the red and green of the vertical look-at vector weigh it in `s` and `t`.
+  - GoldenEye's Fast3D has no near plane.
+
+  Known differences from LLE: the place of a corner made by clipping is up to 2 / 65536 of the edge off, a lit colour can be one level off, linear
+  texture coordinates one unit, and Fast3D scales the texture gradients of some slivers down. F3DEX2 up to 2.06 with a near plane loses a corner when
+  an edge that it clips spans less than 1.0 in clip space; this is not imitated.
 - **Audio HLE (`AudioAbi1` & `AudioAbi2`):** executes classic `aspMain` ABI 1 (VADPCM decode with 32-byte history prefix, 64-phase 4-tap
   Kaiser-windowed sinc polyphase resampling, exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) and
   `n_aspMain` N-Audio ABI 2 (fixed 184-sample frames, packed `n_aResample` `(flags<<30)|(pitch<<14)|(in_dmem<<2)|out_sel` where bit 0
