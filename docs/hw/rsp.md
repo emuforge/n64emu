@@ -212,6 +212,8 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   - `F3DLP.Rej` holds 80 vertices (Quake II uses more than 64).
   - GoldenEye's Fast3D gives the RDP the words of `0xB4` with those of the `0xB2` or `0xB3` after it as they are. The game draws its sky so.
   - Perfect Dark's Fast3D is GoldenEye's with vertices of 12 bytes: place, the offset of the colour or normal in a table, and texture coordinates. `0x07` loads the table, of up to 64 entries.
+  - A corner on a clip plane counts as outside, so what only touches the edge of the screen from outside is not drawn. The `.Rej` microcodes draw it.
+  - A task starts with the other modes `0xEF080CFF00000000`. A whole `0xEF` command changes what later partial changes build on only in F3DEX2.
   - F3DEX2 multiplies the ambient light, and the alpha of a lit vertex, by `0x7FFF / 0x8000`: 255 becomes 254.
   - Linear texture generation is a cubic, `x * a + x^3 * b`: `a` is 0.340 and `b` 0.182 in Fast3D and F3DEX, 0.269 and 0.231 in F3DEX2. F3DEX2 up
     to 2.04 takes the first part as if `x` were 1, so its coordinates lie between 17,618 and 32,767. It also gives no light at all to a normal that
@@ -234,6 +236,20 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   | F3DLP.Rej 1.23 | textures have no perspective (`w` is `0x7FFF`), attributes have no change per line, and one over the area is taken straight from the RSP's table |
   | F3DFLX.Rej 2.03F (F-Zero X) | `G_DMA_IO` loads a table of 256 bytes to `0x8B0` in DMEM. Texture generation leaves `s` and `t` alone and takes the alpha of the corner from the table, at 128 plus the cosine between the normal and the vector at byte 8 of the vertical look-at slot (three halves of 16 bits, 256 is a length of 1, longer ones are shortened). Lights have finer directions |
   | F3DEXBG.NoN 2.08 and a second microcode with the banner of F3DEX.NoN 2.08, known by the hash of its code (both Conker's Bad Fur Day) | `0x10` to `0x1F` draw four triangles, with twelve numbers of 5 bits. Lights have positions, below |
+
+  **Rare's microcodes for Diddy Kong Racing and Jet Force Gemini (`diddy.rs`; Mickey's Speedway USA has the second)** are Fast3D with other
+  matrices, vertices and triangles, and no lights:
+
+  | | |
+  |---|---|
+  | `0x01` | loads one of four matrices from model to clip space and chooses it: its number is in bits 22 and 23, in Jet Force Gemini in bits 16 and 17. There, bit 23 multiplies it with the first |
+  | `0xBC`, index `0x0A` | chooses a matrix by its number times 64 |
+  | `0x04` | vertices of 10 bytes: place and colour. The count less one is in bits 19 to 23, and bit 16 adds them after those before. In Jet Force Gemini the count is whole, and the first place is in bits 9 to 15 |
+  | `0xBC`, index 2 | with 1, vertices stand around vertex 0 in clip space, for sprites |
+  | `0x05` | up to 16 triangles of 16 bytes: a flag (`0x40` shows the back too), three vertices, and `s` and `t` of each corner. Bit 16 is for textures |
+  | `0x07` | a display list of as many commands as bits 16 to 23 say |
+  | `0xBF` | Jet Force Gemini: what the addresses of matrices and vertices count from |
+  | `0x02` | Jet Force Gemini: reads 80 bytes. No value in them changed a triangle, so it is left out |
 
   **Conker's lights (`point_light.rs`)** take 48 bytes: the colour, a direction, a power at byte 12, and at byte 40 a position with four
   coordinates. The last light has a direction only, and there has to be an odd number: with an even one the microcode hangs. A corner's place among

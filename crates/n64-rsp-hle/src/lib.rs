@@ -9,7 +9,8 @@
 
 pub mod audio;
 pub mod compare;
-pub mod gfx;
+mod diddy;
+mod gfx;
 mod gfx_setup;
 mod point_light;
 pub mod probe;
@@ -173,6 +174,10 @@ pub enum UcodeKind {
     GfxF3dGoldenEye,
     /// Graphics Fast3D of Perfect Dark: GoldenEye's with short vertices and a table of colours.
     GfxF3dPerfectDark,
+    /// Graphics of Diddy Kong Racing: Fast3D with its own matrices, vertices and triangles.
+    GfxF3dDiddy,
+    /// Graphics of Jet Force Gemini and Mickey's Speedway USA, made from Diddy Kong Racing's.
+    GfxF3dJet,
     /// Graphics Wave Race 64 `F3DWRUS` (Fast3D variant with 32-vertex cache, stride-5 indices, and `G_QUAD`).
     GfxF3dWrus,
     /// Graphics F3DEX (GBI 1: Star Fox 64, Banjo-Kazooie, DKR, Mario Kart 64 variants).
@@ -618,6 +623,10 @@ fn classify_ucode(
                 UcodeKind::GfxF3dWrus
             } else if code_hash == 0x4819_bf4b {
                 UcodeKind::GfxF3dGoldenEye
+            } else if code_hash == 0x8dd6_373b {
+                UcodeKind::GfxF3dDiddy
+            } else if code_hash == 0xebae_ab63 {
+                UcodeKind::GfxF3dJet
             } else if code_hash == 0xe114_c257 {
                 UcodeKind::GfxF3dPerfectDark
             } else if code_hash == 0x6e5d_65f0 {

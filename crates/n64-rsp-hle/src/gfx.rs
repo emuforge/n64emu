@@ -4,6 +4,7 @@
 //! lighting, fog, texture coordinate generation, 6-plane frustum clipping, and triangle setup
 //! natively in Rust, then emits standard 64-bit RDP commands directly to `RealRdp`.
 
+use crate::diddy::{self, Diddy};
 use crate::gfx_setup::{
     Arith, Gbi2Rev, Mtx, TriStyle, Vertex, Viewport, cosine, crossing, dir_to_model, fine_cosine,
     texgen_linear, triangle, vector_to_model,
@@ -38,6 +39,10 @@ const CONKER_LIGHT_NORMALS: u32 = 0x0040_0000;
 /// Vertices that a list can hold: F3DLP.Rej has the most.
 const VERTICES: usize = 80;
 
+/// The other modes that a task starts with: perspective, a filter, and the bits of the dither and
+/// those below.
+const OTHER_MODE_H: u32 = 0x0008_0CFF;
+
 /// Where F3DFLX has its table of alphas in DMEM: F-Zero X loads it there.
 const ALPHA_TABLE_AT: usize = 0x8B0;
 
@@ -57,6 +62,10 @@ struct DlOpts {
     normal_table: bool,
     /// Perfect Dark's Fast3D: a vertex has 12 bytes, and its colour stands in a table.
     colour_table: bool,
+    /// Diddy Kong Racing's microcode, which has `diddy.rs`.
+    diddy: bool,
+    /// Jet Force Gemini's, which is made from it.
+    jet: bool,
 }
 
 /// GBI microcode variant.
@@ -102,6 +111,7 @@ pub struct GfxState {
     point_lights: Option<Box<PointLights>>,
     /// Perfect Dark's colours or normals, which `0x07` loads.
     colour_table: Option<Box<[u8; 256]>>,
+    diddy: Option<Box<Diddy>>,
     alpha_vector: [i16; 3],
     alpha_vector_model: [i32; 3],
     lookat_y_model: [i32; 3],
@@ -177,6 +187,8 @@ impl Variant {
             UcodeKind::GfxF3dPerfectDark => {
                 gbi1(Gbi::F3dGoldenEye, DlOpts { colour_table: true, ..non })
             }
+            UcodeKind::GfxF3dDiddy => gbi1(Gbi::Fast3D, DlOpts { diddy: true, ..plain }),
+            UcodeKind::GfxF3dJet => gbi1(Gbi::Fast3D, DlOpts { diddy: true, jet: true, ..plain }),
             UcodeKind::GfxF3dWrus => gbi1(Gbi::F3dWrus, plain),
             UcodeKind::GfxF3dexEarly => gbi1(Gbi::F3dex, DlOpts { early: true, ..plain }),
             UcodeKind::GfxF3dex => gbi1(Gbi::F3dex, plain),
@@ -230,13 +242,14 @@ impl Default for GfxState {
             alpha_table: None,
             point_lights: None,
             colour_table: None,
+            diddy: None,
             alpha_vector: [0; 3],
             alpha_vector_model: [0; 3],
             lookat_y_model: [0, 127, 0],
             lights_dirty: true,
             num_lights: 0,
             geometry_mode: 0,
-            other_mode_h: 0x0008_0C00, // G_TP_PERSP | G_TC_FILT
+            other_mode_h: OTHER_MODE_H,
             other_mode_l: 0,
             tex_on: false,
             tex_tile: 0,
@@ -270,7 +283,7 @@ impl GfxState {
         self.mvp = Mtx::IDENTITY;
         self.mvp_dirty = false;
         self.force_mtx_raw = [0; 64];
-        self.other_mode_h = 0x0008_0C00; // G_TP_PERSP | G_TC_FILT (never YUV G_TC_CONV!)
+        self.other_mode_h = OTHER_MODE_H;
         self.other_mode_l = 0;
         self.persp_norm = 0xFFFF;
         self.reset_ucode_data(gbi, opts);
@@ -297,6 +310,7 @@ impl GfxState {
         self.alpha_table = opts.alpha_table.then(|| Box::new([0; 256]));
         self.point_lights = opts.conker.then(|| Box::new(PointLights::new(opts.normal_table)));
         self.colour_table = opts.colour_table.then(|| Box::new([0; 256]));
+        self.diddy = opts.diddy.then(|| Box::new(Diddy::new(opts.jet)));
         self.alpha_vector = [0; 3];
         // Fast3D / F3DEX (GBI 0/1) static DMEM defaults place `(1, 0, 0)` in `G_MV_LOOKATY` (0x82),
         // `(0, 1, 0)` in `G_MV_LOOKATX` (0x84), and `(255, 0, 0)` in `G_MV_L0` (ambient when
@@ -616,12 +630,74 @@ impl GfxState {
         }
     }
 
-    fn draw_tri(&mut self, [i0, i1, i2]: [usize; 3], flat_vtx: usize, gbi: Gbi, opts: DlOpts) {
-        if i0 >= self.vtx.len() || i1 >= self.vtx.len() || i2 >= self.vtx.len() {
-            return;
+    /// Runs a command that only Diddy Kong Racing's microcode has. Returns `false` for the others.
+    fn diddy_command<B: HleBus>(&mut self, op: u8, w0: u32, w1: u32, bus: &mut B) -> bool {
+        let addr = self.seg_addr(w1);
+        let Some(diddy) = self.diddy.as_deref_mut() else { return false };
+        match (op, w0 & 0xFF) {
+            (0x01, _) => {
+                let mut raw = [0; 64];
+                bus.rdram_read(addr + diddy.matrix_base(), &mut raw);
+                diddy.load(w0, Mtx::from_bytes(&raw));
+            }
+            (0xBC, 0x02) => diddy.around_first = w1 & 1 != 0,
+            (0xBC, 0x0A) => diddy.choose(w1),
+            (0xBF, _) if diddy.jet() => diddy.set_bases(w0, w1),
+            (0x04, _) => {
+                let (first, count) = diddy.vertices(w0);
+                let count = count.min(VERTICES.saturating_sub(first));
+                let mut matrix = *diddy.matrix();
+                if diddy.around_first {
+                    let anchor = self.vtx[0].clip;
+                    for (to, from) in matrix.0[3].iter_mut().zip(anchor) {
+                        *to = to.saturating_add(from);
+                    }
+                }
+                let mut raw = [0; VERTICES * diddy::VERTEX_BYTES];
+                let addr = addr + diddy.vertex_base();
+                bus.rdram_read(addr, &mut raw[..count * diddy::VERTEX_BYTES]);
+                let raw = raw.as_chunks::<{ diddy::VERTEX_BYTES }>().0;
+                for (slot, raw) in self.vtx[first..first + count].iter_mut().zip(raw) {
+                    let at = |o: usize| i16::from_be_bytes([raw[o], raw[o + 1]]);
+                    let clip = matrix.transform([at(0), at(2), at(4)]);
+                    let mut v = Vertex { clip, ..Vertex::default() };
+                    v.project(&self.viewport, self.persp_norm, self.arith);
+                    v.rgba = [raw[6], raw[7], raw[8], raw[9]];
+                    if self.geometry_mode & F3D_FOG != 0 {
+                        v.rgba[3] = v.fog(self.persp_norm, self.fog_mul, self.fog_off);
+                    }
+                    *slot = v;
+                }
+            }
+            (0x05, _) => {
+                self.tex_on = w0 >> 16 & 1 != 0;
+                let mode = self.geometry_mode & !(F3D_CULL_FRONT | F3D_CULL_BACK);
+                for i in 0..(w0 >> 20 & 15) + 1 {
+                    let mut raw = [0; diddy::TRIANGLE_BYTES];
+                    bus.rdram_read(addr + i * diddy::TRIANGLE_BYTES as u32, &mut raw);
+                    let at = |o: usize| i16::from_be_bytes([raw[o], raw[o + 1]]);
+                    let corners = [0, 1, 2].map(|c| {
+                        let v = self.vtx[usize::from(raw[1 + c]) % VERTICES];
+                        Vertex { st: [at(4 + 4 * c), at(6 + 4 * c)], ..v }
+                    });
+                    // The other side of a triangle shows when its flag says so.
+                    self.geometry_mode = mode | if raw[0] & 0x40 == 0 { F3D_CULL_BACK } else { 0 };
+                    self.draw_corners(corners, 0, Gbi::Fast3D, DlOpts::default());
+                }
+                self.geometry_mode = mode;
+            }
+            _ => return false,
         }
-        let (v0, v1, v2) = (self.vtx[i0], self.vtx[i1], self.vtx[i2]);
+        true
+    }
 
+    fn draw_tri(&mut self, corners: [usize; 3], flat_vtx: usize, gbi: Gbi, opts: DlOpts) {
+        if corners.iter().all(|&i| i < self.vtx.len()) {
+            self.draw_corners(corners.map(|i| self.vtx[i]), flat_vtx, gbi, opts);
+        }
+    }
+
+    fn draw_corners(&mut self, [v0, v1, v2]: [Vertex; 3], flat_vtx: usize, gbi: Gbi, opts: DlOpts) {
         let gm = self.geometry_mode;
         let smooth = match gbi {
             Gbi::F3dex2 => (gm & F3DEX2_SHADING_SMOOTH) != 0,
@@ -672,12 +748,13 @@ impl GfxState {
             return;
         }
 
+        // A corner that lies on a plane counts as outside.
         let all = |f: &dyn Fn([i64; 4]) -> bool| clip.into_iter().all(f);
         if all(&|[.., w]| w <= 0)
-            || all(&|[x, .., w]| x < -w)
-            || all(&|[x, .., w]| x > w)
-            || all(&|[_, y, _, w]| y < -w)
-            || all(&|[_, y, _, w]| y > w)
+            || all(&|[x, .., w]| x <= -w)
+            || all(&|[x, .., w]| x >= w)
+            || all(&|[_, y, _, w]| y <= -w)
+            || all(&|[_, y, _, w]| y >= w)
             || all(&|[_, _, z, w]| z > w)
             || (!opts.no_near_clip && all(&|[_, _, z, w]| z < -w))
         {
@@ -687,7 +764,6 @@ impl GfxState {
         // In GBI 1 `F3DLX` / `F3DLP`, clearing `G_CLIPPING` (0x0080_0000) disables frustum clipping.
         // In `F3DEX2`, clipping is always enabled (`G_CLIPPING` is 0 in `gbi.h`).
         let clipping_enabled = !opts.no_subpixel || (gm & F3D_CLIPPING) != 0;
-        // A corner that lies on a plane counts as outside.
         let crosses = |[x, y, z, w]: [i64; 4]| {
             w <= 0
                 || (clipping_enabled
@@ -847,8 +923,11 @@ impl GfxState {
             }
             0xEF => {
                 // G_RDPSETOTHERMODE
-                self.other_mode_h = w0 & 0x00FF_FFFF;
-                self.other_mode_l = w1;
+                // In GBI 0 and 1 the commands that set a part do not build on it.
+                if self.arith != Arith::Gbi1 {
+                    self.other_mode_h = w0 & 0x00FF_FFFF;
+                    self.other_mode_l = w1;
+                }
                 let word = (u64::from(w0) << 32) | u64::from(w1);
                 self.push_rdp(&[word]);
                 true
@@ -946,7 +1025,7 @@ impl GfxState {
         self.arith = variant.arith;
         (self.fog_mul, self.fog_off) = (0, 0);
         if variant.gbi != Gbi::F3dex2 {
-            (self.other_mode_h, self.other_mode_l) = (0x0008_0C00, 0);
+            (self.other_mode_h, self.other_mode_l) = (OTHER_MODE_H, 0);
         }
         self.vtx = [Vertex::default(); VERTICES];
         self.s2dex = variant.s2dex.map(|rev| {
@@ -990,7 +1069,9 @@ impl GfxState {
         self.scissor = None;
 
         let mut pc = task.data_ptr & 0x00FF_FFFF;
-        let mut stack = [0u32; 32];
+        let mut stack = [(0u32, None); 32];
+        // Commands that are left of a list with a length.
+        let mut left: Option<u32> = None;
         let mut sp = 0usize;
         let mut steps = 0u32;
         let mut task_unk_ops = 0u64;
@@ -998,6 +1079,17 @@ impl GfxState {
 
         let mut sprite: Option<Sprite2d> = None;
         while steps < 250_000 {
+            if let Some(n) = &mut left {
+                if *n == 0 {
+                    if sp == 0 {
+                        break;
+                    }
+                    sp -= 1;
+                    (pc, left) = stack[sp];
+                    continue;
+                }
+                *n -= 1;
+            }
             let cur_pc = pc;
             steps += 1;
             let raw = bus.read_u64(pc);
@@ -1080,8 +1172,21 @@ impl GfxState {
                 continue;
             }
 
+            if opts.diddy && self.diddy_command(op, w0, w1, bus) {
+                continue;
+            }
+
             match gbi {
                 Gbi::Fast3D | Gbi::F3dGoldenEye | Gbi::F3dWrus | Gbi::F3dex => match op {
+                    0x07 if opts.diddy => {
+                        if sp >= stack.len() {
+                            return self.give_up();
+                        }
+                        stack[sp] = (pc, left);
+                        sp += 1;
+                        pc = self.seg_addr(w1);
+                        left = Some(w0 >> 16 & 0xFF);
+                    }
                     0x00 | 0xC0 => {} // G_SPNOOP / G_NOOP
                     0x09 => {
                         // G_SPRITE2D_BASE, which only Fast3D 2.0H is known to have.
@@ -1156,7 +1261,7 @@ impl GfxState {
                             if sp >= stack.len() {
                                 break;
                             }
-                            stack[sp] = pc;
+                            stack[sp] = (pc, left.take());
                             sp += 1;
                         }
                         pc = self.seg_addr(w1);
@@ -1220,7 +1325,7 @@ impl GfxState {
                             break;
                         }
                         sp -= 1;
-                        pc = stack[sp];
+                        (pc, left) = stack[sp];
                     }
                     0xB9 => {
                         // G_SETOTHERMODE_L: real N64 RSP clears `mask` then ORs full `w1`.
@@ -1307,7 +1412,7 @@ impl GfxState {
                                 break;
                             }
                             sp -= 1;
-                            pc = stack[sp];
+                            (pc, left) = stack[sp];
                         }
                     }
                     0xBF => {
@@ -1363,7 +1468,7 @@ impl GfxState {
                                 break;
                             }
                             sp -= 1;
-                            pc = stack[sp];
+                            (pc, left) = stack[sp];
                         }
                     }
                     0x04 => {
@@ -1562,7 +1667,7 @@ impl GfxState {
                             if sp >= stack.len() {
                                 break;
                             }
-                            stack[sp] = pc;
+                            stack[sp] = (pc, left.take());
                             sp += 1;
                         }
                         pc = target;
@@ -1573,7 +1678,7 @@ impl GfxState {
                             break;
                         }
                         sp -= 1;
-                        pc = stack[sp];
+                        (pc, left) = stack[sp];
                     }
                     0xE1 => self.rdp_half_1 = w1,
                     0xE2 => {
@@ -2230,6 +2335,119 @@ mod tests {
         assert_eq!(l.bus.rdp_cmds.len(), 1);
     }
 
+    /// A vertex of Diddy Kong Racing.
+    fn short_vertex(x: i16, y: i16, z: i16) -> Vec<u8> {
+        [&[x, y, z].map(i16::to_be_bytes).concat()[..], &[1, 2, 3, 4]].concat()
+    }
+
+    /// A triangle of Diddy Kong Racing, with texture coordinates of its own.
+    fn own_triangle(flags: u8, corners: [u8; 3]) -> Vec<u8> {
+        let st = [0i16, 0, 32, 0, 0, 32].map(i16::to_be_bytes).concat();
+        [&[flags][..], &corners, &st].concat()
+    }
+
+    #[test]
+    fn a_triangle_of_diddy_kong_racing_shows_its_back_when_its_flag_says_so() {
+        for (corners, flags, drawn) in
+            [([0, 1, 2], 0, 1), ([0, 2, 1], 0, 0), ([0, 1, 2], 0x40, 1), ([0, 2, 1], 0x40, 1)]
+        {
+            let mut l = List::flat(false);
+            let v = [(0, 0), (40, 0), (0, 40)].map(|(x, y)| short_vertex(x, y, 0)).concat();
+            let at = l.put(&v);
+            l.command((0x0400_0000 | 2 << 19) << 32 | at);
+            let at = l.put(&own_triangle(flags, corners));
+            l.command(0x0501_0010 << 32 | at);
+            let cmds = l.run_as(UcodeKind::GfxF3dDiddy);
+            assert_eq!(heights(&cmds).len(), drawn, "{corners:?} {flags:x}");
+        }
+    }
+
+    #[test]
+    fn a_sprite_of_diddy_kong_racing_stands_around_its_first_vertex() {
+        let mut l = List::flat(false);
+        let at = l.put(&short_vertex(20, 10, 0));
+        l.command(0x0400_0000 << 32 | at);
+        l.move_word(2, 0, 1);
+        let at = l.put(&[short_vertex(0, 0, 0), short_vertex(40, 0, 0)].concat());
+        l.command((0x0401_0000 | 1 << 19) << 32 | at);
+        let task = l.task();
+        let mut st = GfxState::default();
+        let kind = UcodeKind::GfxF3dDiddy;
+        assert!(run(&mut st, kind, &task, &mut l.bus, &mut HleCounts::default()));
+        // The sum has a `w` of 2, which halves the distance from the middle of the screen.
+        assert_eq!(st.vtx[1].clip, st.vtx[0].clip.map(|c| c + if c == ONE { ONE } else { 0 }));
+        assert_eq!(st.vtx[2].clip[0] - st.vtx[1].clip[0], 40 * 409);
+    }
+
+    #[test]
+    fn a_display_list_of_diddy_kong_racing_ends_after_its_number_of_commands() {
+        let mut l = List::flat(false);
+        let full_sync = 0xE900_0000_0000_0000u64;
+        let at = l.put(&[full_sync, full_sync, full_sync].map(u64::to_be_bytes).concat());
+        l.command((0x0700_0000 | 2 << 16 | 16) << 32 | at);
+        l.command(0xE700_0000 << 32);
+        let ops: Vec<u64> = l.run_as(UcodeKind::GfxF3dDiddy).iter().map(|c| c[0] >> 56).collect();
+        assert_eq!(ops, [0xE9, 0xE9, 0xE7]);
+    }
+
+    #[test]
+    fn jet_force_gemini_counts_addresses_from_bases_and_joins_matrices_with_the_first() {
+        let mut l = List::new(false);
+        l.viewport();
+        let scale = |x: i32, w: i32| {
+            let m = [[x, 0, 0, 0], [0, ONE, 0, 0], [0, 0, ONE, 0], [0, 0, 0, w]];
+            let halves = [16, 0].map(|shift| m.map(|r| r.map(|v| (v >> shift) as i16)));
+            halves.as_flattened().as_flattened().iter().flat_map(|v| v.to_be_bytes()).collect()
+        };
+        let (first, second): (Vec<u8>, Vec<u8>) = (scale(2 * ONE, 160 * ONE), scale(3 * ONE, ONE));
+        let base = l.put(&first);
+        l.put(&second);
+        let v = l.put(&short_vertex(5, 0, 0));
+        l.command(0x0100_0040 << 32 | base);
+        l.command((0xBF00_0000 | base) << 32 | v);
+        l.command(0x0181_0040 << 32 | 64);
+        l.command((0x0400_0000 | 1 << 19 | 7 << 9 | 8) << 32);
+        let task = l.task();
+        let mut st = GfxState::default();
+        let kind = UcodeKind::GfxF3dJet;
+        assert!(run(&mut st, kind, &task, &mut l.bus, &mut HleCounts::default()));
+        assert_eq!(st.vtx[7].clip, [30 * ONE, 0, 0, 160 * ONE]);
+        assert_eq!(st.vtx[8].clip, [0; 4]);
+    }
+
+    #[test]
+    fn a_triangle_that_only_touches_an_edge_from_outside_is_dropped_unless_rej() {
+        let touching = [
+            [[-10, 0, 0], [-10, 5, 0], [-15, 0, 0]],
+            [[10, 0, 0], [10, 5, 0], [15, 0, 0]],
+            [[0, -10, 0], [5, -10, 0], [0, -15, 0]],
+            [[0, 10, 0], [5, 10, 0], [0, 15, 0]],
+        ];
+        for pos in touching {
+            for gbi in [Gbi::Fast3D, Gbi::F3dex, Gbi::F3dex2] {
+                let drawn = draw(gbi, DlOpts::default(), F3D_SHADE, Some(2), pos);
+                assert_eq!(drawn, 0, "{gbi:?} {pos:?}");
+            }
+            assert_eq!(draw(Gbi::F3dex2, REJ, F3D_SHADE, Some(2), pos), 1, "{pos:?}");
+        }
+        let into = [[-10, 0, 0], [-9, 5, 0], [-15, 0, 0]];
+        assert_eq!(draw(Gbi::F3dex, DlOpts::default(), F3D_SHADE, Some(2), into), 1);
+    }
+
+    #[test]
+    fn only_gbi_2_changes_parts_of_other_modes_that_were_sent_whole() {
+        for (gbi2, part, expected) in [
+            (false, 0xB900_0002u64, 0xEF08_0CFF_0000_0001u64),
+            (true, 0xE200_1E01, 0xEF12_3456_89AB_CDE1),
+        ] {
+            let mut l = List::new(gbi2);
+            l.command(0xEF12_3456_89AB_CDE0);
+            l.command(part << 32 | 1);
+            let cmds = l.run(if gbi2 { Arith::Gbi2(Gbi2Rev::V208) } else { Arith::Gbi1 });
+            assert_eq!(cmds, [[0xEF12_3456_89AB_CDE0], [expected]]);
+        }
+    }
+
     #[test]
     fn gbi_1_rounds_the_sum_of_the_lights_by_half_of_a_65536th() {
         let mut l = List::flat(false);
@@ -2458,6 +2676,8 @@ mod tests {
         conker: false,
         normal_table: false,
         colour_table: false,
+        diddy: false,
+        jet: false,
     };
 
     #[test]
