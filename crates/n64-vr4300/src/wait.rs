@@ -34,7 +34,7 @@ use crate::buffer::Buffer;
 use crate::cop0::Cop0;
 use crate::cop1::Cop1;
 use crate::processor::{Fault, Pipe, Registers, Vr4300};
-use crate::steps::{Line, Moving, Steps};
+use crate::steps::{Line, Moves, Steps, Wild};
 use crate::tlb::Tlb;
 
 /// How many instructions a round may have at most. Longer ones are no wait that this looks for.
@@ -117,7 +117,6 @@ impl Rest {
     fn is(&self, processor: &Vr4300) -> bool {
         self.cop0 == processor.cop0
             && self.pipe == pipe_without_times(&processor.pipe)
-            && self.cop1 == processor.cop1
             && self.buffer == Buffer { free_at: 0, ..processor.buffer.clone() }
             && self.tlb == processor.tlb
             && self.linked == processor.registers.linked
@@ -207,7 +206,7 @@ pub struct Watch {
     /// The round that is followed.
     pub(crate) steps: Option<Box<Steps>>,
     /// What moves in each round, and for how many rounds from the last branch back it is certain that they go the same way.
-    moving: Vec<Moving>,
+    moving: Moves,
     is_moving: bool,
     left: u64,
     /// Which of [`Kept`]'s times move with the rounds.
@@ -238,7 +237,7 @@ impl Watch {
             reads_count: false,
             uses_bus: false,
             steps: None,
-            moving: Vec::new(),
+            moving: Moves::default(),
             is_moving: false,
             left: 0,
             times: [false; 5],
@@ -352,17 +351,12 @@ impl Vr4300 {
     /// Follows the current instruction, while a round is followed for what moves in it.
     #[inline(never)]
     pub(crate) fn follow(&mut self) {
-        if let Some(mut steps) = self.scratch.watch.steps.take() {
-            if self.scratch.watch.effects == self.scratch.effects {
-                steps.follow(self);
-            } else {
-                steps.fail();
-            }
-            if steps.has_failed() {
-                self.scratch.watch.refuse();
-            } else {
-                self.scratch.watch.steps = Some(steps);
-            }
+        if self.scratch.watch.effects != self.scratch.effects {
+            self.scratch.watch.refuse();
+        } else if let Some(mut steps) = self.scratch.watch.steps.take() {
+            // Also a round that is not covered is run to its end, to see which values do not move by a step
+            steps.follow(self);
+            self.scratch.watch.steps = Some(steps);
         }
     }
 
@@ -378,9 +372,7 @@ impl Vr4300 {
         watch.logs = false;
         watch.steps = None;
         if stage != Stage::Seen {
-            if stage == Stage::Compares {
-                watch.log();
-            }
+            watch.log();
             let rest = Rest::of(self);
             match &mut self.scratch.watch.rest {
                 Some(kept) => **kept = rest,
@@ -389,7 +381,7 @@ impl Vr4300 {
         }
     }
 
-    /// Whether all but the registers and the data cache is as at the start of the round. It also gives which times moved with it.
+    /// Whether all but the registers, CP1 and the data cache is as at the start of the round. It also gives which times moved with it.
     fn came_back(&self, round: (u64, u64)) -> Option<[bool; 5]> {
         let watch = &self.scratch.watch;
         let rest = watch.rest.as_ref()?;
@@ -479,26 +471,34 @@ impl Vr4300 {
             Stage::Follows => {
                 let times = self.came_back(round).filter(|_| same_round);
                 let steps = self.scratch.watch.steps.take();
-                let found = times.zip(steps).and_then(|(times, steps)| {
-                    steps.finish(self).filter(|&(_, left)| left > 1).map(|found| (times, found))
-                });
-                let Some((times, (moving, left))) = found else {
+                let watch = &self.scratch.watch;
+                let (Some(times), Some(steps), Some(rest)) = (times, steps, &watch.rest) else {
                     self.scratch.watch.refuse();
+                    return;
+                };
+                let Some(moving) = steps.finish(self, &rest.cop1) else {
+                    match steps.wild(self, &watch.lines) {
+                        Some(wild) => self.follow_next(wild),
+                        None => self.scratch.watch.refuse(),
+                    }
                     return;
                 };
                 let watch = &mut self.scratch.watch;
                 watch.counts.moving += 1;
-                (watch.moving, watch.left, watch.is_moving) = (moving, left + 1, true);
+                (watch.left, watch.is_moving) = (moving.rounds.saturating_add(1), true);
+                watch.moving = moving;
                 self.found(times);
             }
         }
     }
 
-    /// The round came back to the same place, with all but the registers and the data cache as before. If these are too, it is a wait. If not, the next
+    /// The round came back to the same place, with all but the registers, CP1 and the data cache as before. If these are too, it is a wait. If not, the next
     /// one is followed.
     fn compared(&mut self, times: [bool; 5]) {
         let watch = &self.scratch.watch;
-        if !watch.reads_count && watch.registers == self.registers && self.dcache_unchanged() {
+        let Some(rest) = &watch.rest else { return };
+        let is_same = watch.registers == self.registers && rest.cop1 == self.cop1;
+        if !watch.reads_count && is_same && self.dcache_unchanged() {
             self.scratch.watch.is_moving = false;
             self.found(times);
             return;
@@ -507,7 +507,15 @@ impl Vr4300 {
             self.scratch.watch.refuse();
             return;
         }
-        let steps = Steps::new(self, &watch.registers, &watch.lines, watch.round.0);
+        self.follow_next(Wild::default());
+    }
+
+    /// The next round is followed. The last one is compared with it for the steps.
+    fn follow_next(&mut self, wild: Wild) {
+        let watch = &self.scratch.watch;
+        let Some(rest) = &watch.rest else { return };
+        let before = (&watch.registers, &rest.cop1);
+        let steps = Steps::new(self, before, &watch.lines, watch.round.0, wild);
         self.anchor(Stage::Follows);
         self.scratch.watch.counts.followed += 1;
         self.scratch.watch.steps = Some(Box::new(steps));
@@ -571,9 +579,8 @@ impl Vr4300 {
             }
             if watch.is_moving && rounds != 0 {
                 let moving = std::mem::take(&mut watch.moving);
-                for &what in &moving {
-                    self.move_on(what, rounds);
-                }
+                let left = watch.left + rounds;
+                self.move_all(&moving, left, rounds);
                 self.scratch.watch.moving = moving;
             }
         }
