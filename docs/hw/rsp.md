@@ -346,8 +346,9 @@ RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, an
   - A row of a scaled background is as long as the whole texels of the image's width, down to whole 8-byte words. That held at each of 748 widths. With
     less than one word the microcode loads something else or stops, and the task goes to the exact RSP.
   - Rectangles are the same in 97% (175 of 180), and those moved by the matrix in 91% (163 of 180). The rest is a quarter of a pixel off.
-  - Turned sprites are two triangles. The first has the highest corner and its neighbours. The corners are at most a quarter of a pixel off in
-    1.06 and 2.06. Of the pixels that sprites cover, 0.1% (1.06, 2.06) and 0.6% (1.03) differ, along their edges.
+  - Turned sprites are two triangles. The first has the highest corner and its neighbours. Their words are the exact RSP's in 579 of 600 random
+    triangles in each of 1.06, 1.07, 2.06, 2.07 and 2.08; the rest have an edge less than one line high. In 1.03 332 of 600 are the same. It divides
+    in a simpler way, and where some corners lie is not known. Of the pixels that sprites cover, 0.09% (2.06), 0.06% (1.06) and 0.6% (1.03) differ.
   - Left to the exact RSP: the command that chooses another list (`0xB0`, `0x04`), turned sprites smaller than what the mode takes off them,
     and in 1.03 those with mode bit `0x02`, which moves edges in a way that is not known.
   When the RDP copies or fills (cycle type 2 or 3), a sprite's rectangle ends 4 quarter pixels earlier on both axes and its S step

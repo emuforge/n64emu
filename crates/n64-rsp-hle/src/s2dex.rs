@@ -7,11 +7,13 @@
 //! fitted to such recordings with random values. No code of a microcode was read.
 //!
 //! Known differences from the exact RSP. From scales that are not a power of two, an edge can
-//! be a quarter of a pixel off, the lower corners of a turned sprite in 1.03 too, and a strip of a scaled background can load a row more or less.
+//! be a quarter of a pixel off, some corners of a turned sprite in 1.03 more, and a strip of a
+//! scaled background can load a row more or less.
 //! 2.05 and 2.08 also send their scissor again before a texture rectangle, the whole screen of
 //! 320 by 240 when the list set none.
 
 use crate::HleBus;
+use crate::gfx_setup::{SpriteCorner, sprite_triangle};
 
 /// How a command was taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,8 +323,9 @@ impl S2dex {
             return Step::Unsupported;
         }
         // Texture coordinates where the object starts, in 1/32 texels.
+        let last = if draw == Draw::Sprite { 0 } else { 1 };
         let start: [i32; 2] = std::array::from_fn(|i| {
-            shrink + if flip[i] { shown[i] - 1 } else { 0 } - if filter { 16 } else { 0 }
+            shrink + if flip[i] { shown[i] - last } else { 0 } - if filter { 16 } else { 0 }
         });
         // Without the filter, objects are put on whole pixels.
         let round = |v: i32| if filter { v } else { (v + 1) & !3 };
@@ -357,13 +360,12 @@ impl S2dex {
                 let turned = |a: i32, b: i32| ((i64::from(a) * x + i64::from(b) * y) >> 16) as i32;
                 let st = |i: usize, end: bool| {
                     let way = if flip[i] { -1 } else { 1 };
-                    f64::from(start[i] + if end { way * shown[i] } else { 0 })
+                    start[i] + if end { way * shown[i] } else { 0 }
                 };
-                Corner {
+                SpriteCorner {
                     x: turned(m[0], m[1]).saturating_add(offset[0]),
                     y: turned(m[2], m[3]).saturating_add(offset[1]),
-                    s: st(0, right),
-                    t: st(1, bottom),
+                    st: [st(0, right), st(1, bottom)],
                 }
             };
             let c = [
@@ -372,7 +374,7 @@ impl S2dex {
                 corner(false, true),
                 corner(true, true),
             ];
-            let outside = |f: fn(&Corner) -> i32, low: i32, high: i32| {
+            let outside = |f: fn(&SpriteCorner) -> i32, low: i32, high: i32| {
                 c.iter().all(|c| f(c) < low) || c.iter().all(|c| f(c) >= high)
             };
             if outside(|c| c.x, self.scissor[0], self.scissor[2])
@@ -390,8 +392,8 @@ impl S2dex {
             // it is the one that comes first in the texture.
             let top = usize::from(m[2] < 0) | (usize::from(m[3] < 0) << 1);
             let c = |i: usize| c[top ^ i];
-            for t in [[c(0), c(1), c(2)], [c(1), c(2), c(3)]] {
-                if let Some(words) = triangle(tile, t) {
+            for (t, first) in [([c(0), c(1), c(2)], true), ([c(1), c(2), c(3)], false)] {
+                if let Some(words) = sprite_triangle(tile as u8, t, old, first) {
                     env.push(&words);
                 }
             }
@@ -810,77 +812,6 @@ pub(crate) fn rectangle(
     ]
 }
 
-/// A corner of a sprite, in quarter pixels and 1/32 texels.
-#[derive(Clone, Copy, Debug)]
-struct Corner {
-    x: i32,
-    y: i32,
-    s: f64,
-    t: f64,
-}
-
-/// A textured triangle without shade or depth. `None` when it has no height or no width.
-fn triangle(tile: u64, mut v: [Corner; 3]) -> Option<[u64; 12]> {
-    v.sort_by_key(|c| c.y);
-    let [high, middle, low] = v;
-    let d = |a: Corner, b: Corner| {
-        (f64::from(b.x - a.x) / 4.0, f64::from(b.y - a.y) / 4.0, b.s - a.s, b.t - a.t)
-    };
-    let ((hx, hy, hs, ht), (mx, my, ms, mt)) = (d(high, low), d(high, middle));
-    let area = hx * my - hy * mx;
-    if area == 0.0 {
-        return None;
-    }
-    let slope = |a: Corner, b: Corner| {
-        if a.y == b.y { 0.0 } else { f64::from(b.x - a.x) / f64::from(b.y - a.y) }
-    };
-    let fixed = |f: f64| (f * 65536.0).floor() as i64;
-    // Edges from the highest corner start at the line that it is in.
-    let above = f64::from(high.y & 3) / 4.0;
-    let edge = |x: f64, slope: f64| {
-        (fixed(x) as u64 & 0xFFFF_FFFF) << 32 | fixed(slope) as u64 & 0xFFFF_FFFF
-    };
-    let major = slope(high, low);
-    let left_major = area < 0.0;
-
-    let gradient = |h: f64, m: f64| {
-        let dx = (h * my - m * hy) / area;
-        let dy = (hx * m - mx * h) / area;
-        (dx, dy, dy + dx * major)
-    };
-    let (s, t) = (gradient(hs, ms), gradient(ht, mt));
-    let start = |at: f64, g: (f64, f64, f64)| at - g.2 * above;
-    let pair = |a: f64, b: f64| {
-        let (a, b) = (fixed(a) as u64, fixed(b) as u64);
-        let half = |v: u64| v & 0xFFFF;
-        (half(a >> 16) << 48 | half(b >> 16) << 32, half(a) << 48 | half(b) << 32)
-    };
-    let (at, at_frac) = pair(start(high.s, s), start(high.t, t));
-    let (dx, dx_frac) = pair(s.0, t.0);
-    let (de, de_frac) = pair(s.2, t.2);
-    let (dy, dy_frac) = pair(s.1, t.1);
-    let y = |v: i32, shift: u32| (v as u64 & 0x3FFF) << shift;
-    Some([
-        0x0A << 56
-            | u64::from(left_major) << 55
-            | tile << 48
-            | y(low.y, 32)
-            | y(middle.y, 16)
-            | y(high.y, 0),
-        edge(f64::from(middle.x) / 4.0, slope(middle, low)),
-        edge(f64::from(high.x) / 4.0 - major * above, major),
-        edge(f64::from(high.x) / 4.0 - slope(high, middle) * above, slope(high, middle)),
-        at | 0x7FFF << 16,
-        dx,
-        at_frac,
-        dx_frac,
-        de,
-        dy,
-        de_frac,
-        dy_frac,
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     //! The expected RDP commands are what the exact RSP made of the same inputs, which are our own
@@ -1078,6 +1009,87 @@ mod tests {
         };
         assert_eq!(step(12), Step::Unsupported);
         assert_eq!(step(16), Step::Done);
+    }
+
+    #[test]
+    fn turned_sprites_have_the_exact_words_of_1_03_and_2_06() {
+        // Both from the exact RSP. The fourth of the attributes is not used, and left out.
+        let object = [
+            0xFFCE, 0x0400, 0x0700, 0x0000, 0xFFB4, 0x0400, 0x0140, 0x0000, 0x0004, 0x0000, 0x0002,
+            0x0000,
+        ];
+        let matrix = [
+            0x0000, 0x7FBE, 0x0000, 0xA4BF, 0xFFFE, 0x7A9F, 0x0000, 0x360C, 0x02ED, 0x0180, 0x0400,
+            0x0400,
+        ];
+        let words = |rev, mode, matrix_command, draw| {
+            let commands = [(mode, 8), (matrix_command, MATRIX as u32), (draw, OBJECT as u32)];
+            let mut got = run(rev, &[(OBJECT, &object), (MATRIX, &matrix)], &commands, &[0x0A]);
+            got.iter_mut().flat_map(|c| &mut c[4..]).for_each(|w| *w &= !0xFFFF);
+            got
+        };
+        let later = [
+            [
+                0x0A80_01BE_0072_0069,
+                0x00CA_8000_FFFF_9596,
+                0x00C4_1506_FFFF_ABEA,
+                0x00C3_471C_0002_E390,
+                0x06F5_FFF0_7FFF_0000,
+                0x0006_002C_0000_0000,
+                0x4199_000B_0000_0000,
+                0x88E8_36C0_0000_0000,
+                0xFFEA_FFFF_0000_0000,
+                0xFFED_000E_0000_0000,
+                0xF99C_FFD4_0000_0000,
+                0x1F18_8598_0000_0000,
+            ],
+            [
+                0x0A00_01C7_01BE_0072,
+                0x00A8_0000_0002_E390,
+                0x00CA_AA0C_FFFF_ABEA,
+                0x00CA_B536_FFFF_9596,
+                0x06FA_0130_7FFF_0000,
+                0x0006_002C_0000_0000,
+                0x832E_0019_0000_0000,
+                0x88E8_36B8_0000_0000,
+                0xFFEA_FFFF_0000_0000,
+                0xFFED_000E_0000_0000,
+                0xF9A4_FFCE_0000_0000,
+                0x1F20_8590_0000_0000,
+            ],
+        ];
+        assert_eq!(words(Rev::V2, 0x0B00_0000, 0xDC17_0000, 0x0200_0017), later);
+        let old = [
+            [
+                0x0A80_01BE_0072_0069,
+                0x00CA_8000_FFFF_9596,
+                0x00C4_1505_FFFF_ABEA,
+                0x00C3_471D_0002_E38C,
+                0x06F5_FFF0_0001_0000,
+                0x0006_002C_0000_0000,
+                0x4195_000A_0000_0000,
+                0x88E8_36B8_0000_0000,
+                0xFFEA_FFFF_0000_0000,
+                0xFFED_000E_0000_0000,
+                0xF9AC_FFD6_0000_0000,
+                0x1F28_8598_0000_0000,
+            ],
+            [
+                0x0A00_01C7_01BE_0072,
+                0x00A8_0000_0002_E38C,
+                0x00CA_AA0B_FFFF_ABEA,
+                0x00CA_B535_FFFF_9596,
+                0x06FA_0130_0001_0000,
+                0x0006_002C_0000_0000,
+                0x832A_0015_0000_0000,
+                0x88E8_36B8_0000_0000,
+                0xFFEA_FFFF_0000_0000,
+                0xFFED_000E_0000_0000,
+                0xF9AC_FFD6_0000_0000,
+                0x1F28_8598_0000_0000,
+            ],
+        ];
+        assert_eq!(words(Rev::V1_03, 0xB100_0000, 0x0517_0000, 0x0400_0017), old);
     }
 
     #[test]

@@ -663,6 +663,89 @@ pub(crate) fn triangle(
     len
 }
 
+/// A corner of a sprite: its place in quarters of a pixel and in the texture, in 1/32 texels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpriteCorner {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) st: [i32; 2],
+}
+
+/// Slope of a sprite's edge in 16.16. S2DEX refines the reciprocal of the height once, and counts a
+/// flat edge as half a line high. 1.03 does neither.
+fn sprite_slope(dx: i32, dy: i32, old: bool) -> i32 {
+    let r = i64::from(rcp(dy));
+    let dx = i64::from(dx);
+    if old {
+        return if dy == 0 { 0 } else { sat32((dx * r) >> 16 << 1) };
+    }
+    let refined = sat_upper((2 * r * ((2 << 16) - ((i64::from(dy) * 2 * r) >> 16))) >> 16);
+    sat32((dx * refined) >> 16)
+}
+
+/// The RDP command of half a turned sprite, or `None` if it has no area. `old` is S2DEX 1.03,
+/// and `first` the half with the highest corner.
+pub(crate) fn sprite_triangle(
+    tile: u8,
+    mut v: [SpriteCorner; 3],
+    old: bool,
+    first: bool,
+) -> Option<[u64; 12]> {
+    v.sort_by_key(|c| c.y);
+    let [v0, v1, v2] = v;
+    let (dxm, dym, dxh, dyh) = (v1.x - v0.x, v1.y - v0.y, v2.x - v0.x, v2.y - v0.y);
+    let area = dxm * dyh - dxh * dym;
+    if area == 0 {
+        return None;
+    }
+    let slope_h = sprite_slope(dxh, dyh, old);
+    let slope_m = sprite_slope(dxm, dym, old);
+    let slope_l = sprite_slope(v2.x - v1.x, v2.y - v1.y, old);
+    let frac = v0.y & 3;
+    let start = |slope: i32| {
+        let back = if old {
+            (-i64::from(frac) * i64::from(slope)) >> 2
+        } else {
+            -i64::from(frac) * i64::from(slope >> 2)
+        };
+        (v0.x << 14).wrapping_add(back as i32)
+    };
+    // The reciprocal of the area is not refined, and gradients are cut to steps of 8.
+    // 1.03 reckons the first of the two with the signs turned round, which only the rounding shows.
+    let turned = old && first;
+    let inv = i64::from(rcp(if turned { area >> 1 } else { -area >> 1 }));
+    let texture = |k: usize| {
+        let (d1, d2) = (v1.st[k] - v0.st[k], v2.st[k] - v0.st[k]);
+        let gradient = |a: i32, b: i32, c: i32, d: i32| {
+            let cross = i64::from(a) * i64::from(b) - i64::from(c) * i64::from(d);
+            let cross = if turned { cross } else { -cross };
+            sat32((cross * inv) >> 17 << 3)
+        };
+        let dx = gradient(d1, dyh, d2, dym);
+        // 1.03 cuts this one the other way.
+        let dy = if old { -gradient(d1, dxh, d2, dxm) } else { gradient(d2, dxm, d1, dxh) };
+        let de = sat32(i64::from(dy) + ((i64::from(dx) * i64::from(slope_h)) >> 16));
+        let back = ((-i64::from(frac) * i64::from(de)) >> 2) as i32;
+        [(v0.st[k] << 16).wrapping_add(back), dx, de, dy]
+    };
+    let y14 = |y: i32| u64::from(y as u32 & 0x3FFF);
+    let mut out = [0; 12];
+    out[0] = 0x0A << 56
+        | u64::from(area > 0) << 55
+        | u64::from(tile) << 48
+        | y14(v2.y) << 32
+        | y14(v1.y) << 16
+        | y14(v0.y);
+    out[1] = pair(v1.x << 14, slope_l);
+    out[2] = pair(start(slope_h), slope_h);
+    // The minor edge starts one unit further unless the major one goes to the left.
+    let further = i32::from(!old && slope_h >= 0);
+    out[3] = pair(start(slope_m) + further, slope_m);
+    let w = if old { 1 << 16 } else { 0x7FFF << 16 };
+    pack(&mut out[4..], [texture(0), texture(1), [w, 0, 0, 0], [0; 4]]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
