@@ -204,7 +204,10 @@ for each unit. 1,200 frames from power-on without a hot list, three runs of each
 | Conker's Bad Fur Day (USA) | 231 to 337 ms | 21 to 29 ms, 1.2 ms at most for one unit |
 | The slowest frame | 101 to 158 ms | 33 to 44 ms |
 
-It takes 1.2% more instructions in all in both, as the interpreter runs more. The table before this one was measured without it.
+Star Wars: Rogue Squadron (USA), 1,300 frames, six runs of each in turn: the slowest frame is 60 to 66 ms when the game waits, always one of the
+same few, and 22 to 36 ms with the thread.
+
+It takes 1.2% more instructions in all in the first two, as the interpreter runs more. The table before this one was measured without it.
 
 ## High-level emulation (`n64-rsp-hle`)
 
