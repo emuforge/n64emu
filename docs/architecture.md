@@ -110,9 +110,10 @@ A reset leaves the RCP as it is (n64brew, PIF-NUS). The processor starts the boo
 ### The trials
 
 A trial passes when the game ends its boot. It gives up early only when it is certain that the processor can never go on: nothing is active
-that the loop could see, no interrupt can be taken, and the processor goes around a loop twice in exactly the same way, with its program and
-data out of the cache, so that each word that it reads is seen. Otherwise, it waits for the 5 seconds that the PIF gives a game. Nothing in
-it knows how any boot code works. **Which candidate passes first is the order of `n64-pif`.**
+that the loop could see, no interrupt can be taken, and a copy of the processor comes back to a state in which it was before, with all of its
+registers, its TLB and both caches the same, when it has written nothing to the memory, read no register of a device, and used nothing of the time (Count, Random and
+Cause). What decides what it does next is the same then, so it does the same for ever, also when exceptions are part of it. Otherwise, it waits
+for the 5 seconds that the PIF gives a game. Nothing in it knows how any boot code works. **Which candidate passes first is the order of `n64-pif`.**
 
 ## States and saves
 

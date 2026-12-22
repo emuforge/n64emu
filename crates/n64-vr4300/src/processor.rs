@@ -499,6 +499,41 @@ impl Vr4300 {
         self.go_to(address, 0);
     }
 
+    /// The word of the current instruction, or nothing while it has not been fetched, as after an exception.
+    #[must_use]
+    pub const fn word(&self) -> Option<u32> {
+        if matches!(self.pipe.stage, Stage::Refill) { None } else { Some(self.pipe.word) }
+    }
+
+    /// **Whether a program goes on from here as it does from `other`,** but for how long things take, and as long as it sees nothing of the
+    /// time: Count, Random and the interrupts. All that instructions use is compared, with both caches. It says no while something is
+    /// under way: an access, a write that waits, a fault, or an NMI.
+    #[must_use]
+    pub fn goes_on_like(&self, other: &Self) -> bool {
+        let is_settled = |one: &Self| {
+            !one.pipe.is_waiting
+                && one.pipe.stage != Stage::Data
+                && one.pipe.fault == Fault::None
+                && one.buffer.count == 0
+                && !one.cop0.is_waiting()
+                && !one.is_stopped
+                && !one.has_nmi
+        };
+        let pipe = |one: &Self| {
+            let Pipe { pc, next, word, next_word, delayed, stage, .. } = one.pipe;
+            (pc, next, word, next_word, delayed, stage)
+        };
+        pipe(self) == pipe(other)
+            && self.registers == other.registers
+            && is_settled(self)
+            && is_settled(other)
+            && self.cop0 == other.cop0
+            && self.cop1 == other.cop1
+            && self.tlb == other.tlb
+            && self.data == other.data
+            && self.code == other.code
+    }
+
     /// A general register. Numbers are taken modulo 32.
     #[inline]
     #[must_use]

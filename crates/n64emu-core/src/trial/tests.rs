@@ -1,7 +1,7 @@
 use super::*;
 use crate::programs::{
-    BREAK, ERET, K0, NOP, T0, T1, T2, T3, ZERO, addiu, addu, beq, bne, end_boot, file, lui, lw,
-    mfc0, mtc0, ori, rom, set, store,
+    BREAK, ERET, K0, K1, NOP, T0, T1, T2, T3, ZERO, addiu, addu, beq, bne, end_boot, file, jr, lui,
+    lw, mfc0, mtc0, ori, rom, set, store, sw,
 };
 
 const CIC: Cic = Cic::C6102;
@@ -110,7 +110,7 @@ fn handler(clear: &[u32]) -> Vec<u32> {
     let mut body = [
         &set(K0, MEMORY + 0x2000)[..],
         &[lw(T2, 0, K0), addiu(T2, T2, 1)],
-        &[crate::programs::sw(T2, 0, K0)],
+        &[sw(T2, 0, K0)],
         clear,
         &[addiu(T3, ZERO, 4), bne(T2, T3, 6), NOP],
     ]
@@ -192,7 +192,7 @@ fn a_loop_that_the_rsp_ends_is_never_taken_for_one_that_cannot_end() {
         bne(T0, ZERO, -2),
         NOP,
         addiu(T1, ZERO, 1),
-        crate::programs::sw(T1, 0xF00, ZERO),
+        sw(T1, 0xF00, ZERO),
         BREAK,
         NOP,
     ];
@@ -232,19 +232,101 @@ fn a_loop_that_ends_by_itself_is_never_taken_for_one_that_cannot_end() {
     let mut stores = set(T0, DMEM + 0xF00).to_vec();
     stores.extend(set(T3, 900_000));
     stores.extend([lw(T1, 0, T0), addiu(T1, T1, 1)]);
-    stores.extend([crate::programs::sw(T1, 0, T0), bne(T1, T3, -4), NOP]);
+    stores.extend([sw(T1, 0, T0), bne(T1, T3, -4), NOP]);
     let (result, frames) = end(&then(&[&stores]));
     assert!(result == Trial::Passed && frames > 3, "{result:?} {frames}");
 }
 
+/// Puts words in the memory, as a program that runs from the cache.
+fn put(address: u32, words: &[u32]) -> Vec<u32> {
+    words.iter().zip(0u32..).flat_map(|(&w, n)| store(MEMORY + address + n * 4, w)).collect()
+}
+
+/// A program that goes on in the cache with these instructions.
+fn cached(words: &[u32]) -> Vec<u32> {
+    [&put(0x1000, words)[..], &set(T0, 0x8000_1000), &[jr(T0), NOP]].concat()
+}
+
 #[test]
-fn a_loop_whose_program_is_in_the_cache_or_after_something_was_drawn_runs_until_the_time_is_up() {
-    // It really never ends, but this cannot be seen with certainty
-    let jump = [&set(T0, 0x8000_1000)[..], &[T0 << 21 | 8, NOP]].concat();
-    let program = [&store(MEMORY + 0x1000, FOREVER[0])[..], &jump].concat();
-    let mut cached = console(&program);
-    assert_eq!(finish(&mut cached, 10 * FRAME), Trial::TimeIsUp);
-    // A rectangle
+fn a_loop_in_the_cache_that_never_ends_is_found_at_once() {
+    let word = [&set(T0, 0x8000_2000)[..], &[lw(T1, 0, T0), beq(T1, ZERO, -2), NOP]].concat();
+    // It stores the same again in the cache, and divides, which takes 37 cycles
+    let divide = T0 << 21 | T0 << 16 | 0x1A;
+    let same = [&set(T0, 0x8000_2000)[..], &[sw(T0, 0, T0), divide, beq(ZERO, ZERO, -3), NOP]];
+    for program in [cached(&FOREVER), cached(&word), cached(&same.concat())] {
+        let (result, frames) = end(&program);
+        assert!(result == Trial::NeverGoesOn && frames <= 2, "{result:?} {frames}");
+    }
+}
+
+#[test]
+fn exceptions_that_never_end_are_found_at_once() {
+    // The vector's own instruction raises the next one: a load that the TLB does not have, and SYSCALL
+    const SYSCALL: u32 = 0xC;
+    for raises in [lw(T1, 0x44, ZERO), SYSCALL] {
+        let vectors = [put(0, &[raises, NOP]), put(0x180, &[raises, NOP])].concat();
+        let (result, frames) = end(&then(&[&vectors, &[raises]]));
+        assert!(result == Trial::NeverGoesOn && frames <= 2, "{raises:x} {result:?} {frames}");
+    }
+    // A handler that returns to what raised it
+    let program = [&put(0x180, &[ERET, NOP])[..], &[SYSCALL]].concat();
+    assert_eq!(end(&then(&[&program])).0, Trial::NeverGoesOn);
+}
+
+#[test]
+fn exceptions_that_end_are_never_taken_for_ones_that_never_do() {
+    // The handler counts them, and ends the boot at the last one
+    const LAST: u32 = 800_000;
+    const SYSCALL: u32 = 0xC;
+    let ends = end_boot();
+    let over = ends.len() as i32 + 1;
+    let counts = [&[addiu(K0, K0, 1)][..], &set(K1, LAST), &[bne(K0, K1, over), NOP]].concat();
+    let handler = [&counts[..], &ends, &[ERET, NOP]].concat();
+    let begin = [put(0x180, &handler), vec![addiu(K0, ZERO, 0), SYSCALL]].concat();
+    let (result, frames) = end(&then(&[&begin, &FOREVER]));
+    assert!(result == Trial::Passed && frames > 10, "{result:?} {frames}");
+}
+
+#[test]
+fn a_loop_in_the_cache_that_sees_the_time_is_never_taken_for_one_that_cannot_end() {
+    let and = |rd: u32, rs: u32, rt: u32| rs << 21 | rt << 16 | rd << 11 | 0x24;
+    // A bit of Count that comes after 0.36 seconds, and the timer's bit in Cause at half a second, with interrupts off
+    let count = [&set(T2, 1 << 24)[..], &[mtc0(ZERO, 9), mfc0(T1, 9), and(T3, T1, T2)]].concat();
+    let cause = [
+        &set(T1, 23_000_000)[..],
+        &[mtc0(T1, 11), mtc0(ZERO, 9), ori(T2, ZERO, 0x8000), mfc0(T1, 13), and(T3, T1, T2)],
+    ]
+    .concat();
+    for wait in [count, cause] {
+        let waits = [&wait[..], &[beq(T3, ZERO, -3), NOP], &end_boot()].concat();
+        let (result, frames) = end(&cached(&waits));
+        assert!(result == Trial::Passed && frames > 10, "{result:?} {frames}");
+    }
+}
+
+#[test]
+fn a_division_that_goes_on_is_never_taken_for_a_loop() {
+    // Nearly all of the time is in divisions, which look the same while they go on. It counts down
+    let divide = T0 << 21 | T0 << 16 | 0x1A;
+    let count = [&set(T2, 500_000)[..], &[divide, addiu(T2, T2, -1), bne(T2, ZERO, -3), NOP]];
+    let (result, frames) = end(&cached(&[&count.concat()[..], &end_boot()].concat()));
+    assert!(result == Trial::Passed && frames > 10, "{result:?} {frames}");
+}
+
+#[test]
+fn a_loop_in_the_cache_that_counts_in_the_cache_ends() {
+    let mut stores = set(T0, 0x8000_2000).to_vec();
+    stores.extend(set(T3, 3_000_000));
+    stores.extend([lw(T1, 0, T0), addiu(T1, T1, 1)]);
+    stores.extend([sw(T1, 0, T0), bne(T1, T3, -4), NOP]);
+    stores.extend(end_boot());
+    let (result, frames) = end(&cached(&stores));
+    assert!(result == Trial::Passed && frames > 10, "{result:?} {frames}");
+}
+
+#[test]
+fn a_loop_after_something_was_drawn_runs_until_the_time_is_up() {
+    // It really never ends, but this cannot be seen with certainty. A rectangle
     let draw = [
         store(MEMORY + 0x3000, 0x36 << 24),
         store(0xA410_0000, 0x3000),
