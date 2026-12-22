@@ -55,6 +55,8 @@ struct DlOpts {
     conker: bool,
     /// The one of the two that has normals.
     normal_table: bool,
+    /// Perfect Dark's Fast3D: a vertex has 12 bytes, and its colour stands in a table.
+    colour_table: bool,
 }
 
 /// GBI microcode variant.
@@ -98,6 +100,8 @@ pub struct GfxState {
     alpha_table: Option<Box<[u8; 256]>>,
     /// The lights of Conker's microcodes.
     point_lights: Option<Box<PointLights>>,
+    /// Perfect Dark's colours or normals, which `0x07` loads.
+    colour_table: Option<Box<[u8; 256]>>,
     alpha_vector: [i16; 3],
     alpha_vector_model: [i32; 3],
     lookat_y_model: [i32; 3],
@@ -170,6 +174,9 @@ impl Variant {
         Some(match kind {
             UcodeKind::GfxFast3D => gbi1(Gbi::Fast3D, plain),
             UcodeKind::GfxF3dGoldenEye => gbi1(Gbi::F3dGoldenEye, non),
+            UcodeKind::GfxF3dPerfectDark => {
+                gbi1(Gbi::F3dGoldenEye, DlOpts { colour_table: true, ..non })
+            }
             UcodeKind::GfxF3dWrus => gbi1(Gbi::F3dWrus, plain),
             UcodeKind::GfxF3dexEarly => gbi1(Gbi::F3dex, DlOpts { early: true, ..plain }),
             UcodeKind::GfxF3dex => gbi1(Gbi::F3dex, plain),
@@ -222,6 +229,7 @@ impl Default for GfxState {
             lookat_y_rg: [0, 128],
             alpha_table: None,
             point_lights: None,
+            colour_table: None,
             alpha_vector: [0; 3],
             alpha_vector_model: [0; 3],
             lookat_y_model: [0, 127, 0],
@@ -288,6 +296,7 @@ impl GfxState {
         self.lights = [Light::default(); 10];
         self.alpha_table = opts.alpha_table.then(|| Box::new([0; 256]));
         self.point_lights = opts.conker.then(|| Box::new(PointLights::new(opts.normal_table)));
+        self.colour_table = opts.colour_table.then(|| Box::new([0; 256]));
         self.alpha_vector = [0; 3];
         // Fast3D / F3DEX (GBI 0/1) static DMEM defaults place `(1, 0, 0)` in `G_MV_LOOKATY` (0x82),
         // `(0, 1, 0)` in `G_MV_LOOKATX` (0x84), and `(255, 0, 0)` in `G_MV_L0` (ambient when
@@ -499,7 +508,19 @@ impl GfxState {
 
         let bytes_len = n * 16;
         let mut stack_raw = [0u8; VERTICES * 16];
-        let raw: &[u8] = if let Some(mem) = bus.rdram_slice()
+        let raw: &[u8] = if let Some(table) = self.colour_table.as_deref() {
+            let mut short = [0u8; VERTICES * 12];
+            bus.rdram_read(addr, &mut short[..n * 12]);
+            for (to, from) in
+                stack_raw.as_chunks_mut::<16>().0.iter_mut().zip(short.as_chunks::<12>().0)
+            {
+                to[..8].copy_from_slice(&from[..8]);
+                to[8..12].copy_from_slice(&from[8..]);
+                let colour = usize::from(from[7] & 0xFC);
+                to[12..].copy_from_slice(&table[colour..colour + 4]);
+            }
+            &stack_raw[..bytes_len]
+        } else if let Some(mem) = bus.rdram_slice()
             && let Some(slice) = mem.get(addr as usize..addr as usize + bytes_len)
         {
             slice
@@ -531,7 +552,7 @@ impl GfxState {
                 };
                 // F3DEX2 takes its ambient light and alpha times 0x7FFF / 0x8000.
                 let ambient = |c: u8| match arith {
-                    Arith::Gbi1 => i64::from(c) << 23,
+                    Arith::Gbi1 => (i64::from(c) << 23) + 0x8000,
                     Arith::Gbi2(_) => (i64::from(c) << 8) * 0x7FFF + 0x8000,
                 };
                 if let Some(lights) = point_lights {
@@ -1120,6 +1141,13 @@ impl GfxState {
                         };
                         let addr = self.seg_addr(w1);
                         self.cmd_vtx(v0, n, addr, bus);
+                    }
+                    0x07 if opts.colour_table => {
+                        let addr = self.seg_addr(w1);
+                        if let Some(table) = self.colour_table.as_deref_mut() {
+                            let len = (w0 as usize & 0xFFFF).min(table.len());
+                            bus.rdram_read(addr, &mut table[..len]);
+                        }
                     }
                     0x06 => {
                         // G_DL
@@ -2171,6 +2199,53 @@ mod tests {
     }
 
     #[test]
+    fn perfect_dark_takes_the_colours_of_its_short_vertices_from_a_table() {
+        let mut l = List::flat(false);
+        let colours = l.put(&[[1u8, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]].concat());
+        let corners = [[0i16, 0, 0, 0x108], [0, 40, 0, 0x100], [40, 0, 0, 0x104]];
+        let bytes: Vec<u8> = corners
+            .iter()
+            .flat_map(|[x, y, z, colour]| [*x, *y, *z, *colour, 64, 96])
+            .flat_map(i16::to_be_bytes)
+            .collect();
+        let at = l.put(&bytes);
+        l.command((0x0700_0000 | 8 << 16 | 12) << 32 | colours);
+        l.command((0x0400_0000 | 2 << 20 | 36) << 32 | at);
+        l.command(0xB100_0002 << 32 | 0x10);
+        let task = l.task();
+        let mut st = GfxState::default();
+        assert!(run(
+            &mut st,
+            UcodeKind::GfxF3dPerfectDark,
+            &task,
+            &mut l.bus,
+            &mut HleCounts::default()
+        ));
+        let v = &st.vtx[..3];
+        assert_eq!(
+            [v[0].rgba, v[1].rgba, v[2].rgba],
+            [[9, 10, 11, 12], [1, 2, 3, 4], [5, 6, 7, 8]]
+        );
+        assert_eq!([v[0].x, v[1].y, v[2].x], [640, 320, 799]);
+        assert_eq!(l.bus.rdp_cmds.len(), 1);
+    }
+
+    #[test]
+    fn gbi_1_rounds_the_sum_of_the_lights_by_half_of_a_65536th() {
+        let mut l = List::flat(false);
+        l.geometry_mode(F3D_LIGHTING);
+        let mut light = [0u8; 32]; // the light, and after it the ambient one
+        light[..3].copy_from_slice(&[129; 3]);
+        light[10] = 127;
+        let at = l.put(&light);
+        l.command(0x0386_0010 << 32 | at);
+        l.command(0x0388_0010 << 32 | (at + 16));
+        l.move_word(2, 0, 0x8000_0040);
+        l.vertices(&[([0; 3], [0; 2], [0, 0, 64, 255])]);
+        assert_eq!(l.state(Arith::Gbi1).vtx[0].rgba[0], 64); // of 63.996
+    }
+
+    #[test]
     fn without_look_at_vectors_gbi_1_takes_s_from_y_and_t_from_x() {
         let v = normals(Arith::Gbi1, F3D_TEXTURE_GEN, &[[0, 0, 120], [0, -119, 0], [120, 0, 0]]);
         // The ambient light is red until a game sets one.
@@ -2382,6 +2457,7 @@ mod tests {
         alpha_table: false,
         conker: false,
         normal_table: false,
+        colour_table: false,
     };
 
     #[test]

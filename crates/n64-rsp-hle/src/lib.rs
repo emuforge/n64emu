@@ -171,6 +171,8 @@ pub enum UcodeKind {
     GfxFast3D,
     /// Graphics Rare Fast3D variant with `G_TRI4` on opcode `0xB1` (GoldenEye 007).
     GfxF3dGoldenEye,
+    /// Graphics Fast3D of Perfect Dark: GoldenEye's with short vertices and a table of colours.
+    GfxF3dPerfectDark,
     /// Graphics Wave Race 64 `F3DWRUS` (Fast3D variant with 32-vertex cache, stride-5 indices, and `G_QUAD`).
     GfxF3dWrus,
     /// Graphics F3DEX (GBI 1: Star Fox 64, Banjo-Kazooie, DKR, Mario Kart 64 variants).
@@ -616,6 +618,8 @@ fn classify_ucode(
                 UcodeKind::GfxF3dWrus
             } else if code_hash == 0x4819_bf4b {
                 UcodeKind::GfxF3dGoldenEye
+            } else if code_hash == 0xe114_c257 {
+                UcodeKind::GfxF3dPerfectDark
             } else if code_hash == 0x6e5d_65f0 {
                 // Star Wars: Shadows of the Empire custom Fast3D variant; fall back cleanly to LLE.
                 UcodeKind::Unknown
