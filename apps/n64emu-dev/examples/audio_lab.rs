@@ -285,13 +285,13 @@ impl Made {
 /// `made`: commands of our own with data of our own, each on DMEM and RDRAM full of random numbers.
 fn made(lab: &Lab, runs: usize, verbose: bool) {
     use UcodeKind::{
-        AudioAbi1, AudioAbi1Linear, AudioAbi2, AudioAbi2Surround, AudioEad, AudioEadEarly,
-        AudioEadMiddle,
+        AudioAbi1, AudioAbi1Linear, AudioAbi2, AudioAbi2Surround, AudioEad, AudioEad1080,
+        AudioEadEarly, AudioEadMiddle,
     };
     let mut m = Made(0x9E37_79B9_7F4A_7C15);
     let mut totals: BTreeMap<u8, Tally> = BTreeMap::new();
     let n_audio = matches!(lab.kind, AudioAbi2 | AudioAbi2Surround);
-    let ead = matches!(lab.kind, AudioEad | AudioEadMiddle | AudioEadEarly);
+    let ead = matches!(lab.kind, AudioEad | AudioEad1080 | AudioEadMiddle | AudioEadEarly);
     let ops: &[u64] = match lab.kind {
         AudioAbi1 | AudioAbi1Linear => &[1, 2, 3, 4, 5, 6, 0xA, 0xC, 0xD, 0xE],
         AudioAbi2 | AudioAbi2Surround => &[1, 2, 3, 4, 5, 6, 0xA, 0xC, 0xD, 0xE],
