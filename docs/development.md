@@ -44,6 +44,26 @@ else the CPU's device. The core reads no environment variable. These are for who
   `VK_KHR_external_semaphore_fd` there and `GL_EXT_memory_object_fd` and `GL_EXT_semaphore_fd` in OpenGL ([the RDP](hw/rdp.md)). llvmpipe
   cannot share, and macOS's window draws with Metal, so there and under Xvfb the picture is read back once.
 
+### Vulkan's validation layers
+
+They need the package `vulkan-validationlayers` (Debian's name). These lines go in a file `vk_layer_settings.txt`; without the last one, a missing barrier between
+shaders is not reported:
+
+```
+khronos_validation.validate_sync = true
+khronos_validation.syncval_submit_time_validation = true
+khronos_validation.syncval_shader_accesses_heuristic = true
+```
+
+```
+export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+export VK_LAYER_SETTINGS_PATH=/path/to/vk_layer_settings.txt
+MESA_SHADER_CACHE_DIR=$PWD/target/shader-cache cargo test --release -p n64-rdp -- --nocapture
+n64emu-dev --gpu NAME --frames 90 --scale 4 --scaled-pictures GAME
+```
+
+Look for `VUID-` and `SYNC-` in the output, as the tests pass even when there are messages.
+
 ## The app
 
 ```
