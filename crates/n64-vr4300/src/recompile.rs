@@ -236,6 +236,7 @@ impl Vr4300 {
         now: u64,
         rdram: &[u8],
     ) -> bool {
+        self.scratch.watch.leave_interpreter();
         self.now = now;
         self.pipe.pc = pc;
         self.pipe.next = pc.wrapping_add(4);

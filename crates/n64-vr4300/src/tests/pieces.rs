@@ -616,6 +616,31 @@ fn a_loop_that_compares_times_in_floating_point_is_passed_as_each_step_would() {
 }
 
 #[test]
+fn compiled_code_that_takes_over_in_any_round_of_a_loop_can_go_on() {
+    // It counts, so that a round of it is followed
+    let rig = Rig::new(&[addiu(8, 8, 1), beq(0, 0, -2), NOP]);
+    let mut followed = 0;
+    for steps in 0..60 {
+        let Rig { mut cpu, mut bus } = rig.clone();
+        for _ in 0..steps {
+            // Once it is known as a wait, it is passed up to this time
+            let _ = cpu.hle_step_interp(&mut bus, 10_000);
+        }
+        followed += u32::from(cpu.scratch.watch.steps.is_some());
+        let (pc, now, memory) = (cpu.pc(), cpu.now(), bus.memory.clone());
+        assert!(cpu.hle_attend(&mut bus, 100_000, pc, now, &memory));
+        assert!(cpu.limit() > cpu.now(), "{steps}: no compiled instruction can run");
+        // And the interpreter finds the loop again, as a wait that it is
+        let mut exact = Rig { cpu: cpu.clone(), bus: bus.clone() };
+        exact.cpu.pass_waits(false);
+        exact.cpu.run(&mut exact.bus, 100_000);
+        cpu.run(&mut bus, 100_000);
+        assert_eq!((cpu.now(), cpu.get(8)), (exact.cpu.now(), exact.cpu.get(8)), "{steps}");
+    }
+    assert!(followed > 0);
+}
+
+#[test]
 fn waits_that_are_passed_leave_everything_as_each_step_would() {
     let mut random = Random(0x5EED_0FA1_1009);
     let (mut passed, mut run) = (0, 0);
