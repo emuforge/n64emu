@@ -207,7 +207,10 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   | alpha of a clipped corner with fog | from its own depth | blend | blend | blend | blend |
 
   - The second triangle of `G_TRI2` and `G_QUAD` is drawn first, in F3DEX and F3DEX2.
-  - `0xB5` draws a quadrangle only in F3DEX 0.9x (and, as a guess, in `F3DWRUS`). It is cut along the diagonal that spans fewer lines.
+  - `0xB5` draws a quadrangle only in F3DEX 0.9x and `F3DWRUS`. It is cut along the diagonal that spans fewer lines; of equal ones `F3DWRUS` takes the one from the first corner, and F3DEX the other.
+  - `F3DWRUS` and the GBI 1 `.Rej` microcodes ignore `G_CULL_FRONT`.
+  - `F3DLP.Rej` holds 80 vertices (Quake II uses more than 64).
+  - GoldenEye's Fast3D gives the RDP the words of `0xB4` with those of the `0xB2` or `0xB3` after it as they are. The game draws its sky so.
   - F3DEX2 multiplies the ambient light, and the alpha of a lit vertex, by `0x7FFF / 0x8000`: 255 becomes 254.
   - Linear texture generation is a cubic, `x * a + x^3 * b`: `a` is 0.340 and `b` 0.182 in Fast3D and F3DEX, 0.269 and 0.231 in F3DEX2. F3DEX2 up
     to 2.04 takes the first part as if `x` were 1, so its coordinates lie between 17,618 and 32,767. It also gives no light at all to a normal that

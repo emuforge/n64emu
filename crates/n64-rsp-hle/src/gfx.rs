@@ -35,6 +35,9 @@ const F3DEX2_SHADING_SMOOTH: u32 = 0x0020_0000;
 /// Conker's microcode with normals: lights with positions count the normal too.
 const CONKER_LIGHT_NORMALS: u32 = 0x0040_0000;
 
+/// Vertices that a list can hold: F3DLP.Rej has the most.
+const VERTICES: usize = 80;
+
 /// Where F3DFLX has its table of alphas in DMEM: F-Zero X loads it there.
 const ALPHA_TABLE_AT: usize = 0x8B0;
 
@@ -82,7 +85,7 @@ pub struct GfxState {
     mvp_dirty: bool,
     /// Staging buffer for GBI 0/1 `gSPForceMatrix` (`G_MV_MATRIX_1..4` = 0x9E/0x98/0x9A/0x9C).
     force_mtx_raw: [u8; 64],
-    vtx: [Vertex; 64],
+    vtx: [Vertex; VERTICES],
     viewport: Viewport,
     lights: [Light; 10], // 0..num_lights = directional, lights[num_lights] = ambient
     lookat_x: [i8; 3],
@@ -123,6 +126,8 @@ pub struct GfxState {
     /// (`G_LOAD_UCODE`, `G_SPRITE2D_BASE`, `G_SPECIAL_1`) can cleanly fall back to LLE without
     /// leaving partial RDP commands in the pipeline.
     pending_words: Vec<u64>,
+    /// The start of an RDP command that the list spells out.
+    raw_words: Vec<u64>,
     pending_lens: Vec<u8>,
     pending_full_sync: bool,
     /// The state of S2DEX, while the task's microcode is that one.
@@ -207,7 +212,7 @@ impl Default for GfxState {
             mvp: Mtx::IDENTITY,
             mvp_dirty: false,
             force_mtx_raw: [0; 64],
-            vtx: [Vertex::default(); 64],
+            vtx: [Vertex::default(); VERTICES],
             viewport: Viewport::default(),
             lights: [Light::default(); 10],
             lookat_x: [127, 0, 0],
@@ -238,6 +243,7 @@ impl Default for GfxState {
             rdp_half_2: 0,
             texture_rectangle: [0; 2],
             pending_words: Vec::with_capacity(4096),
+            raw_words: Vec::new(),
             pending_lens: Vec::with_capacity(1024),
             pending_full_sync: false,
             s2dex: None,
@@ -264,6 +270,7 @@ impl GfxState {
         self.rdp_half_2 = 0;
         self.texture_rectangle = [0; 2];
         self.pending_words.clear();
+        self.raw_words.clear();
         self.pending_lens.clear();
         self.pending_full_sync = false;
     }
@@ -315,6 +322,25 @@ impl GfxState {
     fn push_rdp(&mut self, words: &[u64]) {
         self.pending_words.extend_from_slice(words);
         self.pending_lens.push(words.len() as u8);
+    }
+
+    /// Adds a word of an RDP command that a list spells out, and gives the command out when it is
+    /// complete.
+    fn push_raw(&mut self, word: u64) {
+        self.raw_words.push(word);
+        let len = match (self.raw_words[0] >> 56) as u8 & 0x3F {
+            op @ 0x08..=0x0F => {
+                4 + usize::from(op >> 2 & 1) * 8
+                    + usize::from(op >> 1 & 1) * 8
+                    + usize::from(op & 1) * 2
+            }
+            0x24 | 0x25 => 2,
+            _ => 1,
+        };
+        if self.raw_words.len() == len {
+            let words = std::mem::take(&mut self.raw_words);
+            self.push_rdp(&words);
+        }
     }
 
     fn flush_rdp<B: HleBus>(&mut self, bus: &mut B, rdp_cmds: &mut u64) {
@@ -472,7 +498,7 @@ impl GfxState {
         }
 
         let bytes_len = n * 16;
-        let mut stack_raw = [0u8; 64 * 16];
+        let mut stack_raw = [0u8; VERTICES * 16];
         let raw: &[u8] = if let Some(mem) = bus.rdram_slice()
             && let Some(slice) = mem.get(addr as usize..addr as usize + bytes_len)
         {
@@ -590,8 +616,8 @@ impl GfxState {
                 ((gm & F3D_CULL_FRONT) != 0, (gm & F3D_CULL_BACK) != 0)
             }
         };
-        if opts.reject_mode && gbi != Gbi::F3dex2 {
-            // GBI 1 `.Rej` microcodes (`F3DLX.Rej`, `F3DLP.Rej`) ignore `G_CULL_FRONT`.
+        if gbi == Gbi::F3dWrus || opts.reject_mode && gbi != Gbi::F3dex2 {
+            // F3DWRUS and the GBI 1 `.Rej` microcodes ignore `G_CULL_FRONT`.
             cull_front = false;
         }
 
@@ -706,20 +732,26 @@ impl GfxState {
                 Arith::Gbi2(Gbi2Rev::V203) => [0, n - k, n - k + 1],
                 Arith::Gbi2(_) => [k - 2, k - 1, n - 1],
             };
-            if !beside(t) {
+            if arith == Arith::Gbi1 || !beside(t) {
                 self.emit_tri(t.map(|i| &v[i]), &style, f3dex);
             }
         }
     }
 
-    /// Draws a quadrangle, cut along the diagonal that spans fewer lines.
+    /// Draws a quadrangle, cut along the diagonal that spans fewer lines. The order of the corners
+    /// decides which is the first of two at one height.
     fn draw_quad(&mut self, [a, b, c, d]: [usize; 4], gbi: Gbi, opts: DlOpts) {
         if [a, b, c, d].iter().any(|&i| i >= self.vtx.len()) {
             return;
         }
         let span = |i: usize, j: usize| (self.vtx[i].y - self.vtx[j].y).abs();
-        let tris =
-            if span(a, c) <= span(b, d) { [[a, b, c], [a, c, d]] } else { [[b, c, d], [b, d, a]] };
+        let (ac, bd) = (span(a, c), span(b, d));
+        let tris = match gbi {
+            Gbi::F3dWrus if ac <= bd => [[c, d, a], [a, b, c]],
+            Gbi::F3dWrus => [[b, c, d], [d, a, b]],
+            _ if ac < bd => [[a, b, c], [a, c, d]],
+            _ => [[b, c, d], [b, d, a]],
+        };
         for tri in tris {
             self.draw_tri(tri, 0, gbi, opts);
         }
@@ -895,7 +927,7 @@ impl GfxState {
         if variant.gbi != Gbi::F3dex2 {
             (self.other_mode_h, self.other_mode_l) = (0x0008_0C00, 0);
         }
-        self.vtx = [Vertex::default(); 64];
+        self.vtx = [Vertex::default(); VERTICES];
         self.s2dex = variant.s2dex.map(|rev| {
             let mut s2dex = S2dex::new(rev);
             if let Some((w0, w1)) = self.scissor {
@@ -1122,6 +1154,11 @@ impl GfxState {
                                 }
                             }
                         }
+                    }
+                    0xB2 | 0xB3 if gbi == Gbi::F3dGoldenEye => {
+                        // Each half after `G_RDPHALF_1` gives the RDP a word, by which GoldenEye
+                        // draws its sky with triangles of its own.
+                        self.push_raw(u64::from(self.rdp_half_1) << 32 | u64::from(w1));
                     }
                     0xB2 => {
                         // G_MODIFYVTX (F3DEX)
@@ -2051,6 +2088,43 @@ mod tests {
     }
 
     #[test]
+    fn a_quadrangle_of_equal_diagonals_is_cut_between_b_and_d_or_in_wave_race_a_and_c() {
+        let bytes: Vec<u8> = [[0i16, 0], [0, 10], [40, 40], [40, 50]]
+            .iter()
+            .flat_map(|[x, y]| [*x, *y, 0, 0, 0, 0, -1, -1])
+            .flat_map(i16::to_be_bytes)
+            .collect();
+        let quad = |kind: UcodeKind, vertices: u64, corners: u64| {
+            let mut l = List::flat(false);
+            let at = l.put(&bytes);
+            l.command((0x0400_0000 | vertices | 63) << 32 | at);
+            l.command(0xB500_0000 << 32 | corners);
+            heights(&l.run_as(kind))
+        };
+        let early = quad(UcodeKind::GfxF3dexEarly, 4 << 10, 0x0002_0406);
+        assert_eq!(early, [[280, 320, 440], [280, 440, 480]]);
+        let wave_race = quad(UcodeKind::GfxF3dWrus, 4 << 9, 0x0005_0A0F);
+        assert_eq!(wave_race, [[280, 320, 480], [320, 440, 480]]);
+    }
+
+    #[test]
+    fn wave_race_culls_no_fronts() {
+        let drawn = |cull: u32, order: u64| {
+            let mut l = List::flat(false);
+            let corners = [[0i16, 0], [0, 40], [40, 0]].map(|[x, y]| [x, y, 0, 0, 0, 0, -1, -1]);
+            let at =
+                l.put(&corners.concat().iter().flat_map(|h| h.to_be_bytes()).collect::<Vec<_>>());
+            l.command((0x0400_0000 | 3 << 9 | 47) << 32 | at);
+            l.geometry_mode(cull);
+            l.command(0xBF00_0000 << 32 | order);
+            l.run_as(UcodeKind::GfxF3dWrus).len()
+        };
+        let orders = [0x0000_050A, 0x0000_0A05];
+        assert_eq!(orders.map(|o| drawn(F3D_CULL_FRONT, o)), [1, 1]);
+        assert_eq!(orders.map(|o| drawn(F3D_CULL_BACK, o)).iter().sum::<usize>(), 1);
+    }
+
+    #[test]
     fn the_perspective_scale_changes_no_position_but_the_size_of_w() {
         for arith in FAMILIES {
             let st = [0xFFFFu16, 0x4000].map(|scale| {
@@ -2371,6 +2445,36 @@ mod tests {
             assert_eq!(cmd[12] & 0xFFFF_0000, 0x7FFF_0000);
             assert_eq!((cmd[12] >> 48, cmd[14] >> 48), (31, 0));
         }
+    }
+
+    #[test]
+    fn f3dlp_has_80_vertices() {
+        let mut l = List::flat(false);
+        let mut bytes = [0; 48];
+        (bytes[19], bytes[32 + 1]) = (40, 40); // the second is up by 40, and the third to the right
+        let at = l.put(&bytes);
+        l.command((0x0400_0000 | 154 << 16 | 3 << 10 | 47) << 32 | at);
+        l.triangle([77, 78, 79]);
+        assert_eq!(l.run_as(UcodeKind::GfxF3dexRej).len(), 1);
+    }
+
+    #[test]
+    fn goldeneye_spells_a_command_out_in_halves() {
+        let mut l = List::flat(false);
+        for (command, half) in [
+            (0xB4u64, 0xC800_0010u64), // a triangle of four words
+            (0xB2, 1),
+            (0xB4, 2),
+            (0xB2, 3),
+            (0xB4, 4),
+            (0xB2, 5),
+            (0xB4, 6),
+            (0xB3, 7),
+        ] {
+            l.command(command << 56 | half);
+        }
+        let words = [0xC800_0010 << 32 | 1, 2 << 32 | 3, 4 << 32 | 5, 6 << 32 | 7];
+        assert_eq!(l.run_as(UcodeKind::GfxF3dGoldenEye), [words]);
     }
 
     #[test]
