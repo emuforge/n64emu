@@ -470,8 +470,14 @@ impl S2dex {
         let (line, full_rows) = (raw.u16(0x1C), raw.u16(0x1E) >> 2);
         let (full_lrs, full_lrt) = (raw.u16(0x20) as u64, raw.u16(0x22) as u64);
         let width = raw.u16(0x24);
-        // The bytes of a full load. They need not fit the rows' length.
-        let full_bytes = raw.u16(0x26);
+        let block = bg.load == 0x33;
+        // The bytes of a full load. They need not fit the rows' length. For a load by tile, 2.0x
+        // takes them from the field that has the size of a load by block.
+        let full_bytes = if gbi2 && !block {
+            (raw.u16(0x26) << 16).wrapping_add(raw.u16(0x20))
+        } else {
+            raw.u16(0x26)
+        };
         let (scissor, frame) = (self.scissor, bg.frame);
         let x0 = frame[0].max(scissor[0]);
         let x1 = (frame[0] + frame[2]).min(scissor[2]);
@@ -483,7 +489,6 @@ impl S2dex {
         if full_rows == 0 || bg.size[1] < 4 {
             return Step::Unsupported;
         }
-        let block = bg.load == 0x33;
         // A mirrored image also skips what the scissor cuts off at its other side.
         let skipped = x0 - frame[0] + if bg.flip { frame[0] + frame[2] - x1 } else { 0 };
         let u = (bg.at[0] & !31) + skipped * 8;
@@ -504,7 +509,7 @@ impl S2dex {
             env.push(&[PIPE_SYNC]);
             env.push(&rectangle(0, [x0, y, x1 - 1, end - 1], [s, 0], [0x1000, 0x400]));
         };
-        let bytes_of = |rows: i32| full_bytes - (full_rows - rows) * stride;
+        let bytes_of = |rows: i32| full_bytes.wrapping_sub((full_rows - rows) * stride);
         let load = |env: &mut Env<B>, address: i32, lines: i32| {
             let full = lines >= full_rows * 4;
             env.push(&[LOAD_SYNC]);
@@ -541,7 +546,7 @@ impl S2dex {
                 rect(env, y, y + lines);
                 y += lines;
                 row += full_rows;
-                address += full_bytes;
+                address = address.wrapping_add(full_bytes);
                 continue;
             }
             if left > 0 {
@@ -1030,6 +1035,29 @@ mod tests {
                 vec![0x3300_0000_0723_F080],
             ]
         );
+    }
+
+    #[test]
+    fn a_background_loaded_by_tile_takes_its_step_from_another_field_in_gbi_2() {
+        // Five rows of 320 bytes at once. The two sizes, at 0x20 and 0x26, are made different.
+        let background = [
+            0, 2560, 0, 2560, 0, 60, 0, 60, 0x20, 0, 0xFFF4, 0x0200, 0, 0, 43, 20, 0x640, 19, 80,
+            0x500,
+        ];
+        let images = |rev, load: u16| {
+            let mut background = background;
+            background[10] = load;
+            let draw = if rev == Rev::V2 { 0x0A } else { 0x02 } << 24;
+            let commands = [(0xED00_0000, 0xA0_0780), (draw, OBJECT as u32)];
+            let sent = run(rev, &[(OBJECT, &background)], &commands, &[0x3D]);
+            sent.iter().map(|c| c[0] & 0xFF_FFFF).collect::<Vec<_>>()
+        };
+        for rev in [Rev::V1_03, Rev::V1_06, Rev::V2] {
+            assert_eq!(images(rev, 0x33), [0x20_0000, 0x20_0500, 0x20_0A00], "{rev:?}");
+        }
+        assert_eq!(images(Rev::V1_03, 0xFFF4), [0x20_0000, 0x20_0500, 0x20_0A00]);
+        assert_eq!(images(Rev::V1_06, 0xFFF4), [0x20_0000, 0x20_0500, 0x20_0A00]);
+        assert_eq!(images(Rev::V2, 0xFFF4), [0x20_0000, 0x20_0640, 0x20_0C80]);
     }
 
     #[test]
