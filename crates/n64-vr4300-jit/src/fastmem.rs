@@ -379,13 +379,8 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
             }
         }
     }
-    if !jit.lockstep && status == 0 {
+    if !jit.lockstep && status < 2 {
         jit.sync_dma_dirty(bus);
-    }
-    if status == 1 {
-        if !jit.lockstep {
-            jit.sync_dma_dirty(bus);
-        }
     }
     // Any access can bring a device up to now, and its interrupt with that. It comes before the next block: a game that reads that the RSP
     // has ended may not start it again before that.
