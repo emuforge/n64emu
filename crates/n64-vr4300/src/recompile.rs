@@ -128,6 +128,12 @@ impl Vr4300 {
             && (self.cop0.status & status::ERL) == 0
     }
 
+    /// Whether loops that wait are passed ([`Vr4300::pass_waits`]).
+    #[must_use]
+    pub const fn hle_passes_waits(&self) -> bool {
+        self.scratch.watch.passes
+    }
+
     /// A number that changes when a translation of the TLB may not be used any more: with an entry of the TLB, the address space and the
     /// size of addresses.
     #[inline(always)]

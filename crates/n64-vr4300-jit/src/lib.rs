@@ -49,6 +49,8 @@ pub struct FastCounts {
     pub page_invalidations: u64,
     /// Guest VR4300 instructions executed inside compiled code.
     pub compiled_instructions: u64,
+    /// Guest instructions of loops that wait, which were passed and not executed.
+    pub passed_instructions: u64,
     /// Guest VR4300 instructions stepped via interpreter fallback.
     pub interp_steps: u64,
     /// In-JIT cycle-limit sync hits.

@@ -15,10 +15,10 @@ use n64_vr4300::recompile::{
 };
 use n64_vr4300::{Bus, Vr4300};
 
-use crate::plan::{is_likely_branch, is_unconditional, static_target};
+use crate::plan::{is_likely_branch, is_load, is_unconditional, is_wait, static_target};
 use crate::x64::{Asm, Cc, DualCodeHeap, Label, Reg, patch_rel32};
 
-/// Emulated VR4300 cycles charged per guest instruction in fast HLE mode (matches real hardware ~2 CPI average
+/// **A power of two.** Emulated VR4300 cycles charged per guest instruction in fast HLE mode (matches real hardware ~2 CPI average
 /// including cache misses, preventing audio/timer runaway and halving busy-wait iterations).
 const CYCLES_PER_INSN: i32 = 2;
 
@@ -107,6 +107,8 @@ pub struct FastCounts {
     pub page_invalidations: u64,
     /// Guest VR4300 instructions executed inside compiled code.
     pub compiled_instructions: u64,
+    /// Guest instructions of loops that wait, which were passed and not executed.
+    pub passed_instructions: u64,
     /// Guest VR4300 instructions stepped via interpreter fallback.
     pub interp_steps: u64,
     /// In-JIT cycle-limit sync hits.
@@ -174,6 +176,10 @@ struct FastCtx {
     write_map: *const u32,
     /// [`CodeMap::pages`] of the active mode.
     code_map: *const *const CodePage,
+    /// Not 0 when a device was read since a loop that waits set it to 0.
+    device_reads: u64,
+    /// [`FastCounts::passed_instructions`].
+    passed: u64,
 }
 
 const CTX_LIMIT: i32 = 0;
@@ -189,6 +195,8 @@ const CTX_CODE: i32 = 88 + 256;
 const CTX_READ_MAP: i32 = 88 + 512;
 const CTX_WRITE_MAP: i32 = 88 + 520;
 const CTX_CODE_MAP: i32 = 88 + 528;
+const CTX_DEVICE_READS: i32 = 88 + 536;
+const CTX_PASSED: i32 = 88 + 544;
 
 const _: () = {
     assert!(std::mem::offset_of!(FastCtx, limit) == CTX_LIMIT as usize);
@@ -204,6 +212,8 @@ const _: () = {
     assert!(std::mem::offset_of!(FastCtx, read_map) == CTX_READ_MAP as usize);
     assert!(std::mem::offset_of!(FastCtx, write_map) == CTX_WRITE_MAP as usize);
     assert!(std::mem::offset_of!(FastCtx, code_map) == CTX_CODE_MAP as usize);
+    assert!(std::mem::offset_of!(FastCtx, device_reads) == CTX_DEVICE_READS as usize);
+    assert!(std::mem::offset_of!(FastCtx, passed) == CTX_PASSED as usize);
 };
 
 type FastTrampolineFn = unsafe extern "C" fn(entry: *const u8, cpu: *mut Vr4300, ctx: *mut FastCtx);
@@ -315,11 +325,13 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
         &mut jit.ctx.dirty_pages,
         bus_log,
     );
-    if status == 0
-        && let Some(phys) = cpu.hle_reached(addr, is_write)
-        && phys < jit.rdram_size
-    {
-        jit.data_map.fill(addr, phys, is_write);
+    match cpu.hle_reached(addr, is_write) {
+        Some(phys) if phys < jit.rdram_size => {
+            if status == 0 {
+                jit.data_map.fill(addr, phys, is_write);
+            }
+        }
+        _ => jit.ctx.device_reads += 1,
     }
     if !jit.lockstep && status == 0 {
         jit.sync_dma_dirty(bus);
@@ -652,6 +664,8 @@ pub struct FastmemJit {
     /// the last `Index_Invalidate_I` (`osInvalICache` >=16 KiB overlay flush).
     written_code_pages: [u64; 32],
     counts: FastCounts,
+    /// Whether loops that wait are passed ([`Vr4300::pass_waits`]).
+    passes_waits: bool,
     /// When true, exits after every single basic block and compares all registers & memory against LLE interpreter.
     lockstep: bool,
     /// First lockstep divergence observed, if any.
@@ -853,6 +867,8 @@ impl FastmemJit {
             read_map: data_map.read.ptr,
             write_map: data_map.write.ptr,
             code_map: default_mode.code_map.pages.ptr,
+            device_reads: 0,
+            passed: 0,
         });
 
         Ok(Self {
@@ -871,6 +887,7 @@ impl FastmemJit {
             dcache_flushed: false,
             written_code_pages: [0; 32],
             counts: FastCounts::default(),
+            passes_waits: true,
             lockstep: false,
             lockstep_error: None,
             lockstep_checked_blocks: 0,
@@ -934,7 +951,13 @@ impl FastmemJit {
     /// Snapshot of diagnostic counters.
     #[must_use]
     pub fn counts(&self) -> FastCounts {
-        FastCounts { code_bytes: self.heap.hot_used() as u64, ..self.counts }
+        let passed = self.ctx.passed;
+        FastCounts {
+            code_bytes: self.heap.hot_used() as u64,
+            compiled_instructions: self.counts.compiled_instructions - passed,
+            passed_instructions: passed,
+            ..self.counts
+        }
     }
 
     /// Invalidates ONLY compiled blocks in 4 KiB RDRAM `page` whose words in RDRAM actually changed!
@@ -1064,6 +1087,10 @@ impl FastmemJit {
             cpu.flush_and_clear_dcache(bus);
             self.dcache_flushed = true;
             self.lockstep_shadow_dirty = true;
+        }
+        if self.passes_waits != cpu.hle_passes_waits() {
+            self.passes_waits = !self.passes_waits;
+            self.clear_all_blocks();
         }
 
         if self.lockstep {
@@ -1447,6 +1474,14 @@ impl FastmemJit {
             words: &words,
             ends_with_branch,
             lockstep: self.lockstep,
+            waits: self.passes_waits
+                && !self.lockstep
+                && ends_with_branch
+                && static_target(
+                    words[words.len() - 2],
+                    start_pc.wrapping_add(words.len() as u64 * 4 - 8),
+                ) == Some(start_pc)
+                && is_wait(&words),
             cu1_checked: false,
             rax_holds_gpr: None,
             stubs: Vec::new(),
@@ -1695,6 +1730,8 @@ struct FastCompiler<'a> {
     words: &'a [u32],
     ends_with_branch: bool,
     lockstep: bool,
+    /// Whether the block is a loop that waits ([`is_wait`]).
+    waits: bool,
     cu1_checked: bool,
     rax_holds_gpr: Option<usize>,
     stubs: Vec<FastStub>,
@@ -1872,6 +1909,9 @@ impl FastCompiler<'_> {
         self.stubs.push(FastStub::Limit { label: l_limit, pc: self.start_pc });
         self.a.cmp64_rr(NOW, LIMIT);
         self.a.jcc(Cc::AE, l_limit);
+        if self.waits && self.words.iter().any(|&word| is_load(word)) {
+            self.a.mov64_mi32(CTX, CTX_DEVICE_READS, 0);
+        }
 
         // 2. Emit main body instructions!
         let main_end = if self.ends_with_branch { n - 2 } else { n };
@@ -1893,6 +1933,41 @@ impl FastCompiler<'_> {
 
         // 4. Emit cold stubs into the separate cold arena!
         self.emit_stubs();
+    }
+
+    /// **At the end of a round of a loop that waits,** passes the rounds that start before the limit: nothing changes what they load before that,
+    /// as only this processor and the bus's events write to RDRAM, and an access to a device is not one that is passed. What is left is as
+    /// if each round had been run.
+    fn emit_pass_rounds(&mut self, cycles: i32, instructions: i32) {
+        let l_chain = self.a.label();
+        if self.words.iter().any(|&word| is_load(word)) {
+            self.a.mov64_rm(Reg::Rax, CTX, CTX_DEVICE_READS);
+            self.a.test64_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::NE, l_chain);
+        }
+        self.a.mov64_rr(Reg::Rax, LIMIT);
+        self.a.sub64_rr(Reg::Rax, NOW);
+        self.a.jcc(Cc::BE, l_chain);
+        self.a.add64_ri(Reg::Rax, cycles - 1);
+        self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        self.a.mov32_ri(Reg::Rcx, cycles as u32);
+        self.a.div64_r(Reg::Rcx);
+        self.a.mov32_ri(Reg::Rcx, instructions as u32);
+        self.a.mul64_r(Reg::Rcx);
+        self.a.add64_mr(CPU, self.l.instructions as i32, Reg::Rax);
+        self.a.add64_mr(CTX, CTX_PASSED, Reg::Rax);
+        // A block takes the same number of cycles for each instruction
+        self.a.shl64_imm(Reg::Rax, CYCLES_PER_INSN.trailing_zeros() as u8);
+        self.a.add64_rr(NOW, Reg::Rax);
+        self.a.bind(l_chain);
+    }
+
+    /// The chain to the target of the branch that ends the block.
+    fn emit_taken_chain(&mut self, pc: u64, phys: u32, cycles: i32, instructions: i32) {
+        if self.waits {
+            self.emit_pass_rounds(cycles, instructions);
+        }
+        self.emit_static_chain(pc, phys);
     }
 
     /// Emits a single 5-byte patchable `jmp rel32` to static KSEG0/KSEG1 RDRAM target.
@@ -3287,7 +3362,7 @@ impl FastCompiler<'_> {
                 }
                 self.a.add64_ri(NOW, total_cycles);
                 self.a.add64_mi(CPU, self.l.instructions as i32, total_insns);
-                self.emit_static_chain(st, st_phys);
+                self.emit_taken_chain(st, st_phys, total_cycles, total_insns);
             } else if !likely && self.words[s_idx] != 0 {
                 // Non-likely conditional branch with non-NOP delay slot: evaluate condition into STK_TARGET_PC,
                 // run delay slot ONCE, then branch to static `st` or `fall_pc`!
@@ -3316,7 +3391,7 @@ impl FastCompiler<'_> {
                 self.a.jcc(Cc::E, l_taken);
                 self.emit_static_chain(fall_pc, fall_phys);
                 self.a.bind(l_taken);
-                self.emit_static_chain(st, st_phys);
+                self.emit_taken_chain(st, st_phys, total_cycles, total_insns);
             } else {
                 // Conditional branch (either likely OR NOP delay slot): tightest possible branch!
                 let cc_taken = self.emit_branch_cond(b_word);
@@ -3342,7 +3417,7 @@ impl FastCompiler<'_> {
                 }
                 self.a.add64_ri(NOW, total_cycles);
                 self.a.add64_mi(CPU, self.l.instructions as i32, total_insns);
-                self.emit_static_chain(st, st_phys);
+                self.emit_taken_chain(st, st_phys, total_cycles, total_insns);
 
                 // Not taken (delay slot is either nullified for likely or NOP!)
                 self.a.bind(l_not_taken);
@@ -3833,5 +3908,60 @@ mod tests {
         let mut cpu = processor();
         FastmemJit::new().expect("jit").run(&mut cpu, &mut bus, 100_000);
         assert!(cpu.now() < bus.stop + 64, "{} after {}", cpu.now(), bus.stop);
+    }
+
+    #[test]
+    fn passing_a_loop_that_waits_leaves_what_running_each_round_does() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x0D, 0, 5, 7),      // ori $5, $0, 7
+            immediate(0x23, 4, 8, 0x100),  // lw $8, 0x100($4)
+            immediate(0x0C, 8, 8, 1),      // andi $8, $8, 1
+            immediate(0x04, 8, 0, 0xFFFD), // beq $8, $0, the load
+            0,
+            immediate(0x09, 5, 5, 1), // addiu $5, $5, 1
+            0x1000_FFFF,              // beq $0, $0, .
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        let run = |bus: &mut RamBus, passes: bool| {
+            let mut cpu = processor();
+            cpu.set_register(4, KSEG0_BASE);
+            cpu.pass_waits(passes);
+            let mut jit = FastmemJit::new().expect("jit");
+            let mut places = Vec::new();
+            for (until, flag) in [(1001, 0), (1002, 0), (50_001, 1), (90_003, 1)] {
+                bus.write_word(0x100, flag);
+                jit.run(&mut cpu, bus, until);
+                places.push((cpu.now(), cpu.instructions(), cpu.pc()));
+            }
+            (places, cpu.register(5), cpu.register(8), jit.counts().passed_instructions)
+        };
+        let (each, passed) = (run(&mut bus, false), run(&mut bus, true));
+        assert_eq!((&each.0, each.1, each.2), (&passed.0, passed.1, passed.2));
+        assert_eq!((each.1, each.2), (8, 1));
+        assert_eq!(each.3, 0);
+        assert!(passed.3 > 40_000);
+    }
+
+    #[test]
+    fn a_loop_that_reads_a_device_is_not_passed() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x23, 4, 8, 0),      // lw $8, 0($4)
+            immediate(0x04, 8, 0, 0xFFFE), // beq $8, $0, the load
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        let mut cpu = processor();
+        cpu.set_register(4, 0xFFFF_FFFF_A400_0000);
+        let mut jit = FastmemJit::new().expect("jit");
+        jit.run(&mut cpu, &mut bus, 10_000);
+        assert!(jit.counts().mem_slow_calls > 0);
+        assert_eq!(jit.counts().passed_instructions, 0);
     }
 }

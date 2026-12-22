@@ -721,6 +721,12 @@ impl Asm {
         self.emit_u32(imm);
     }
 
+    pub fn add64_mr(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.rex(true, src.hi(), false, base.hi(), false);
+        self.emit(0x01);
+        self.modrm_mem(src as u8, base, disp);
+    }
+
     pub fn cmp64_mr(&mut self, base: Reg, disp: i32, src: Reg) {
         self.rex(true, src.hi(), false, base.hi(), false);
         self.emit(0x39);
@@ -1054,6 +1060,13 @@ impl Asm {
         self.rex(true, false, false, src.hi(), false);
         self.emit(0xF7);
         self.modrm_rr(4, src);
+    }
+
+    /// Unsigned 64-bit division: `rax = rdx:rax / src`, and `rdx` is the rest (`div r64`).
+    pub fn div64_r(&mut self, src: Reg) {
+        self.rex(true, false, false, src.hi(), false);
+        self.emit(0xF7);
+        self.modrm_rr(6, src);
     }
 
     pub fn shl64_cl(&mut self, dst: Reg) {
