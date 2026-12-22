@@ -8,7 +8,11 @@ use crate::gfx_setup::{
     Arith, Gbi2Rev, Mtx, TriStyle, Vertex, Viewport, cosine, crossing, dir_to_model, fine_cosine,
     texgen_linear, triangle, vector_to_model,
 };
-use crate::{HleBus, HleCounts, OsTask, UcodeKind};
+use crate::s2dex::{self, S2dex, Step};
+use crate::sprite2d::Sprite2d;
+use crate::{
+    HleBus, HleCounts, OsTask, UcodeKind, identify_loaded_ucode, loaded_ucode_fingerprint,
+};
 
 // Common geometry mode bits (Fast3D / F3DEX).
 const F3D_ZBUFFER: u32 = 0x0000_0001;
@@ -105,12 +109,29 @@ pub struct GfxState {
     arith: Arith,
     rdp_half_1: u32,
     rdp_half_2: u32,
+    /// The texture rectangle that `G_RDPHALF_2` draws (GBI 2).
+    texture_rectangle: [u32; 2],
     /// Buffered RDP command words for the active task so an unsupported mid-list opcode
     /// (`G_LOAD_UCODE`, `G_SPRITE2D_BASE`, `G_SPECIAL_1`) can cleanly fall back to LLE without
     /// leaving partial RDP commands in the pipeline.
     pending_words: Vec<u64>,
     pending_lens: Vec<u8>,
     pending_full_sync: bool,
+    /// The state of S2DEX, while the task's microcode is that one.
+    s2dex: Option<S2dex>,
+    /// The scissor as the RDP command has it, for a microcode that is loaded after it was set.
+    scissor: Option<(u32, u32)>,
+    /// The microcodes that display lists loaded, by the addresses of their code and data.
+    loaded: Vec<LoadedUcode>,
+}
+
+/// A microcode that `G_LOAD_UCODE` named, and a fingerprint that says if it is still the same.
+#[derive(Clone, Copy, Debug)]
+struct LoadedUcode {
+    code: u32,
+    data: u32,
+    fingerprint: u64,
+    kind: UcodeKind,
 }
 
 /// How a graphics microcode reads a display list and computes.
@@ -119,6 +140,9 @@ struct Variant {
     gbi: Gbi,
     arith: Arith,
     opts: DlOpts,
+    s2dex: Option<s2dex::Rev>,
+    /// L3DEX, which draws lines, also for the sides of a triangle.
+    lines: bool,
 }
 
 impl Variant {
@@ -127,8 +151,9 @@ impl Variant {
         let non = DlOpts { no_near_clip: true, ..plain };
         let lines = DlOpts { no_subpixel: true, ..plain };
         let rej = DlOpts { reject_mode: true, ..non };
-        let gbi1 = |gbi, opts| Self { gbi, arith: Arith::Gbi1, opts };
-        let gbi2 = |rev, opts| Self { gbi: Gbi::F3dex2, arith: Arith::Gbi2(rev), opts };
+        let new = |gbi, arith, opts| Self { gbi, arith, opts, s2dex: None, lines: false };
+        let gbi1 = |gbi, opts| new(gbi, Arith::Gbi1, opts);
+        let gbi2 = |rev, opts| new(Gbi::F3dex2, Arith::Gbi2(rev), opts);
         Some(match kind {
             UcodeKind::GfxFast3D => gbi1(Gbi::Fast3D, plain),
             UcodeKind::GfxF3dGoldenEye => gbi1(Gbi::F3dGoldenEye, non),
@@ -147,6 +172,15 @@ impl Variant {
                 gbi2(rev, DlOpts { no_subpixel: true, alpha_table: true, ..rej })
             }
             UcodeKind::GfxF3dexBgNoN => gbi2(Gbi2Rev::V208, DlOpts { four_triangles: true, ..non }),
+            UcodeKind::GfxL3dex => Self { lines: true, ..gbi1(Gbi::F3dex, plain) },
+            UcodeKind::GfxL3dex2 => Self { lines: true, ..gbi2(Gbi2Rev::V208, plain) },
+            UcodeKind::GfxS2dex(rev) => {
+                let base = match rev {
+                    s2dex::Rev::V2 => gbi2(Gbi2Rev::V208, plain),
+                    _ => gbi1(Gbi::F3dex, plain),
+                };
+                Self { s2dex: Some(rev), ..base }
+            }
             _ => return None,
         })
     }
@@ -190,9 +224,13 @@ impl Default for GfxState {
             arith: Arith::Gbi1,
             rdp_half_1: 0,
             rdp_half_2: 0,
+            texture_rectangle: [0; 2],
             pending_words: Vec::with_capacity(4096),
             pending_lens: Vec::with_capacity(1024),
             pending_full_sync: false,
+            s2dex: None,
+            scissor: None,
+            loaded: Vec::new(),
         }
     }
 }
@@ -206,11 +244,22 @@ impl GfxState {
         self.mvp = Mtx::IDENTITY;
         self.mvp_dirty = false;
         self.force_mtx_raw = [0; 64];
+        self.other_mode_h = 0x0008_0C00; // G_TP_PERSP | G_TC_FILT (never YUV G_TC_CONV!)
+        self.other_mode_l = 0;
+        self.reset_ucode_data(gbi, opts);
+        self.rdp_half_1 = 0;
+        self.rdp_half_2 = 0;
+        self.texture_rectangle = [0; 2];
+        self.pending_words.clear();
+        self.pending_lens.clear();
+        self.pending_full_sync = false;
+    }
+
+    /// The state that a microcode brings with its data, at the start of a task and at `G_LOAD_UCODE`.
+    fn reset_ucode_data(&mut self, gbi: Gbi, opts: DlOpts) {
         // `G_CLIPPING` (0x0080_0000) defaults to ON in GBI 1 `F3DLX` / `F3DLP`.
         // In `F3DEX2`, `G_CLIPPING` is 0 in `gbi.h` and clipping is always enabled.
         self.geometry_mode = if opts.no_subpixel { F3D_CLIPPING } else { 0 };
-        self.other_mode_h = 0x0008_0C00; // G_TP_PERSP | G_TC_FILT (never YUV G_TC_CONV!)
-        self.other_mode_l = 0;
         self.tex_on = false;
         self.tex_tile = 0;
         self.tex_level = 0;
@@ -239,11 +288,6 @@ impl GfxState {
             }
         }
         self.lights_dirty = true;
-        self.rdp_half_1 = 0;
-        self.rdp_half_2 = 0;
-        self.pending_words.clear();
-        self.pending_lens.clear();
-        self.pending_full_sync = false;
     }
 
     /// Drops what the task drew so far, so that the exact RSP can run it. Always `false`.
@@ -662,22 +706,19 @@ impl GfxState {
         op: u8,
         w0: u32,
         w1: u32,
-        gbi: Gbi,
         pc: &mut u32,
         bus: &mut B,
     ) -> bool {
         match op {
             0xE4 | 0xE5 => {
                 // G_TEXRECT / G_TEXRECTFLIP:
-                // - F3DEX2 uses `0xE1` (`G_RDPHALF_1`) and `0xF1` (`G_RDPHALF_2`), or raw `0x00`.
                 // - GBI 0/1 uses `0xB4` (`G_RDPHALF_1`) and `0xB3` (`G_RDPHALF_2`), while Fast3D
                 //   and early F3DEX (e.g. Mario Kart 64 `F3DEX 0.95`) also use `0xB200_0000`
                 //   (`G_RDPHALF_CONT`, distinct from `G_MODIFYVTX` whose `w0[23:16]` field is non-zero).
-                // - Both F3DEX2 and F3DEX/F3DLX 1.2x allow `G_RDPHALF_1` to be pre-loaded earlier,
+                // - F3DEX/F3DLX 1.2x allow `G_RDPHALF_1` to be pre-loaded earlier,
                 //   leaving only `G_RDPHALF_2` after `0xE4`/`0xE5` (e.g. All-Star Baseball 99).
                 let is_rdphalf_cont = |word: u64| -> bool { (word >> 32) == 0xB200_0000 };
-                let (h1_op, h2_op) =
-                    if gbi == Gbi::F3dex2 { (0xE1u8, 0xF1u8) } else { (0xB4u8, 0xB3u8) };
+                let (h1_op, h2_op) = (0xB4u8, 0xB3u8);
                 let next0 = bus.read_u64(*pc);
                 let op0 = (next0 >> 56) as u8;
                 if op0 == h1_op {
@@ -685,14 +726,13 @@ impl GfxState {
                     *pc = pc.wrapping_add(8);
                     let next1 = bus.read_u64(*pc);
                     let op1 = (next1 >> 56) as u8;
-                    if op1 == h2_op || op1 == 0x00 || (gbi != Gbi::F3dex2 && is_rdphalf_cont(next1))
-                    {
+                    if op1 == h2_op || op1 == 0x00 || is_rdphalf_cont(next1) {
                         self.rdp_half_2 = next1 as u32;
                         *pc = pc.wrapping_add(8);
                     }
                 } else if op0 == h2_op {
                     let next1 = bus.read_u64(pc.wrapping_add(8));
-                    if gbi != Gbi::F3dex2 && is_rdphalf_cont(next1) {
+                    if is_rdphalf_cont(next1) {
                         self.rdp_half_1 = next0 as u32;
                         self.rdp_half_2 = next1 as u32;
                         *pc = pc.wrapping_add(16);
@@ -700,7 +740,7 @@ impl GfxState {
                         self.rdp_half_2 = next0 as u32;
                         *pc = pc.wrapping_add(8);
                     }
-                } else if op0 == 0x00 || (gbi != Gbi::F3dex2 && is_rdphalf_cont(next0)) {
+                } else if op0 == 0x00 || is_rdphalf_cont(next0) {
                     self.rdp_half_1 = next0 as u32;
                     let next1 = bus.read_u64(pc.wrapping_add(8));
                     self.rdp_half_2 = next1 as u32;
@@ -762,11 +802,14 @@ impl GfxState {
         if start > end || end >= self.vtx.len() {
             return false;
         }
+        // A point on a plane counts as outside (watched on F3DEX 1.23 and 2.08).
         let mut all_out = 0x3Fu8;
         for v in &self.vtx[start..=end] {
             let mut out = 0u8;
             let [x, y, z, w] = v.clip.map(i64::from);
-            let sides = [x < -w, x > w, y < -w, y > w, z > w, !no_near_clip && z < -w];
+            // Without near clipping it is the plane of the eye.
+            let near = if no_near_clip { w <= 0 } else { z <= -w };
+            let sides = [x <= -w, x >= w, y <= -w, y >= w, z >= w, near];
             for (bit, outside) in sides.into_iter().enumerate() {
                 out |= u8::from(outside) << bit;
             }
@@ -778,19 +821,68 @@ impl GfxState {
         all_out != 0
     }
 
+    /// Recognizes the microcode that `G_LOAD_UCODE` names.
+    fn loaded_kind<B: HleBus>(
+        &mut self,
+        code: u32,
+        data: u32,
+        data_size: u32,
+        bus: &mut B,
+    ) -> UcodeKind {
+        let (code, data) = (code & 0x1FFF_FFFF, data & 0x1FFF_FFFF);
+        let fingerprint = loaded_ucode_fingerprint(code, data, bus);
+        let known = self.loaded.iter().position(|l| (l.code, l.data) == (code, data));
+        if let Some(l) = known.map(|i| self.loaded[i])
+            && l.fingerprint == fingerprint
+        {
+            return l.kind;
+        }
+        let kind = identify_loaded_ucode(code, data, data_size + 1, bus);
+        let entry = LoadedUcode { code, data, fingerprint, kind };
+        match known {
+            Some(i) => self.loaded[i] = entry,
+            None => {
+                self.loaded.truncate(15);
+                self.loaded.push(entry);
+            }
+        }
+        kind
+    }
+
+    /// Goes on with another microcode.
+    ///
+    /// Segments, matrices, the viewport, other modes and the scissor stay. Geometry mode, texture
+    /// state, lights, fog and vertices do not, and GBI 1 also takes other modes back to their start
+    /// (watched with F3DZEX and S2DEX of GBI 2, and with F3DLX 1.21 and F3DEX 1.23).
+    fn load_ucode(&mut self, variant: Variant) {
+        self.reset_ucode_data(variant.gbi, variant.opts);
+        self.arith = variant.arith;
+        (self.fog_mul, self.fog_off) = (0, 0);
+        if variant.gbi != Gbi::F3dex2 {
+            (self.other_mode_h, self.other_mode_l) = (0x0008_0C00, 0);
+        }
+        self.vtx = [Vertex::default(); 64];
+        self.s2dex = variant.s2dex.map(|rev| {
+            let mut s2dex = S2dex::new(rev);
+            if let Some((w0, w1)) = self.scissor {
+                s2dex.set_scissor(w0, w1);
+            }
+            s2dex
+        });
+    }
+
     fn run_dl<B: HleBus>(
         &mut self,
         task: &OsTask,
-        gbi: Gbi,
-        opts: DlOpts,
+        variant: Variant,
         bus: &mut B,
         counts: &mut HleCounts,
     ) -> bool {
         let ok = if let Some(mem) = bus.rdram_slice() {
             let mut slice_bus = SliceReadBus(mem);
-            self.run_dl_walk(task, gbi, opts, &mut slice_bus, counts)
+            self.run_dl_walk(task, variant, &mut slice_bus, counts)
         } else {
-            self.run_dl_walk(task, gbi, opts, bus, counts)
+            self.run_dl_walk(task, variant, bus, counts)
         };
         if ok {
             self.flush_rdp(bus, &mut counts.rdp_cmds);
@@ -801,12 +893,14 @@ impl GfxState {
     fn run_dl_walk<B: HleBus>(
         &mut self,
         task: &OsTask,
-        gbi: Gbi,
-        opts: DlOpts,
+        Variant { mut gbi, arith, mut opts, s2dex, mut lines }: Variant,
         bus: &mut B,
         counts: &mut HleCounts,
     ) -> bool {
+        self.arith = arith;
         self.reset_task(gbi, opts);
+        self.s2dex = s2dex.map(S2dex::new);
+        self.scissor = None;
 
         let mut pc = task.data_ptr & 0x00FF_FFFF;
         let mut stack = [0u32; 32];
@@ -815,6 +909,7 @@ impl GfxState {
         let mut task_unk_ops = 0u64;
         let mut task_last_unk = 0u8;
 
+        let mut sprite: Option<Sprite2d> = None;
         while steps < 250_000 {
             let cur_pc = pc;
             steps += 1;
@@ -824,26 +919,86 @@ impl GfxState {
             let w1 = raw as u32;
             let op = (w0 >> 24) as u8;
 
-            // In F3DEX2, `0xF1` is `G_RDPHALF_2` (not an RDP command).
+            // GBI 2 keeps a texture rectangle, and `G_RDPHALF_2` draws it, each time that it comes
+            // (watched on F3DEX 2.08).
+            if gbi == Gbi::F3dex2 && matches!(op, 0xE4 | 0xE5) {
+                self.texture_rectangle = [w0, w1];
+                continue;
+            }
             if gbi == Gbi::F3dex2 && op == 0xF1 {
                 self.rdp_half_2 = w1;
+                if self.texture_rectangle[0] == 0 {
+                    continue;
+                }
+                let [w0, w1] = self.texture_rectangle.map(u64::from);
+                let half = u64::from(self.rdp_half_1);
+                self.push_rdp(&[w0 << 32 | w1, half << 32 | u64::from(self.rdp_half_2)]);
+                continue;
+            }
+
+            let gbi2 = gbi == Gbi::F3dex2;
+            if op == 0xED {
+                self.scissor = Some((w0, w1));
+            }
+            if let Some(s2dex) = &mut self.s2dex {
+                let mut env = s2dex::Env {
+                    segments: &self.segments,
+                    bus: &mut *bus,
+                    words: &mut self.pending_words,
+                    lens: &mut self.pending_lens,
+                };
+                match s2dex.exec(w0, w1, &mut env) {
+                    Step::Done => continue,
+                    Step::Shared => {}
+                    Step::Unsupported => return self.give_up(),
+                }
+            }
+            let draws =
+                if gbi2 { (0x05..=0x08).contains(&op) } else { matches!(op, 0xB1 | 0xB5 | 0xBF) };
+            if lines && draws {
+                return self.give_up();
+            }
+            // From the first sprite on, two numbers of Fast3D mean the commands for sprites.
+            if gbi == Gbi::Fast3D && (op == 0x09 || sprite.is_some() && matches!(op, 0xBD | 0xBE)) {
+                let mut env = s2dex::Env {
+                    segments: &self.segments,
+                    bus: &mut *bus,
+                    words: &mut self.pending_words,
+                    lens: &mut self.pending_lens,
+                };
+                match (&mut sprite, op) {
+                    (Some(s), 0xBE) => s.scale_flip(w0, w1),
+                    (Some(s), 0xBD) => {
+                        let low = self.other_mode_l;
+                        if s.draw(w1, &mut self.other_mode_h, low, &mut env) == Step::Unsupported {
+                            return self.give_up();
+                        }
+                    }
+                    _ => sprite = Some(Sprite2d::new(w1, &mut env)),
+                }
+                continue;
+            }
+            if op == if gbi2 { 0xDD } else { 0xAF } {
+                // G_LOAD_UCODE: the RDPHALF_1 before it has the address of the data.
+                let kind = self.loaded_kind(w1, self.rdp_half_1, w0 & 0xFFFF, bus);
+                let Some(variant) = Variant::of(kind) else { return self.give_up() };
+                (gbi, opts, lines) = (variant.gbi, variant.opts, variant.lines);
+                self.load_ucode(variant);
+                sprite = None;
                 continue;
             }
 
             // Common RDP commands (`0xE4..=0xFF`) are shared across Fast3D, F3DEX, and F3DEX2!
-            if op >= 0xE4 && self.handle_rdp_common(op, w0, w1, gbi, &mut pc, bus) {
+            if op >= 0xE4 && self.handle_rdp_common(op, w0, w1, &mut pc, bus) {
                 continue;
             }
 
             match gbi {
                 Gbi::Fast3D | Gbi::F3dGoldenEye | Gbi::F3dWrus | Gbi::F3dex => match op {
                     0x00 | 0xC0 => {} // G_SPNOOP / G_NOOP
-                    0x09 | 0xAF => {
-                        // G_SPRITE2D_BASE (0x09) / G_LOAD_UCODE (0xAF): fall back cleanly to LLE RSP.
-                        self.pending_words.clear();
-                        self.pending_lens.clear();
-                        self.pending_full_sync = false;
-                        return false;
+                    0x09 => {
+                        // G_SPRITE2D_BASE, which only Fast3D 2.0H is known to have.
+                        return self.give_up();
                     }
                     0x01 => {
                         // G_MTX
@@ -1440,10 +1595,7 @@ pub fn run<B: HleBus>(
     bus: &mut B,
     counts: &mut HleCounts,
 ) -> bool {
-    Variant::of(kind).is_some_and(|variant| {
-        state.arith = variant.arith;
-        state.run_dl(task, variant.gbi, variant.opts, bus, counts)
-    })
+    Variant::of(kind).is_some_and(|variant| state.run_dl(task, variant, bus, counts))
 }
 
 #[cfg(test)]
@@ -1465,6 +1617,9 @@ mod tests {
         fn write_bytes(&mut self, addr: u32, src: &[u8]) {
             let a = addr as usize;
             self.rdram[a..a + src.len()].copy_from_slice(src);
+        }
+        fn write_u64(&mut self, addr: u32, word: u64) {
+            self.write_bytes(addr, &word.to_be_bytes());
         }
     }
 
@@ -1594,11 +1749,22 @@ mod tests {
 
         /// Runs the list with the arithmetic of `arith`, and returns the RDP commands.
         fn run_with(mut self, arith: Arith, opts: DlOpts) -> Vec<Vec<u64>> {
-            let task = self.task();
-            let mut st = GfxState { arith, ..GfxState::default() };
-            let gbi = if self.gbi2 { Gbi::F3dex2 } else { Gbi::F3dex };
-            assert!(st.run_dl(&task, gbi, opts, &mut self.bus, &mut HleCounts::default()));
+            self.draw(arith, opts);
             self.bus.rdp_cmds
+        }
+
+        /// The state that the list leaves.
+        fn state(mut self, arith: Arith) -> GfxState {
+            self.draw(arith, DlOpts::default())
+        }
+
+        fn draw(&mut self, arith: Arith, opts: DlOpts) -> GfxState {
+            let task = self.task();
+            let gbi = if self.gbi2 { Gbi::F3dex2 } else { Gbi::F3dex };
+            let variant = Variant { gbi, arith, opts, s2dex: None, lines: false };
+            let mut st = GfxState::default();
+            assert!(st.run_dl(&task, variant, &mut self.bus, &mut HleCounts::default()));
+            st
         }
 
         /// Runs the list as the microcode `kind`.
@@ -1832,10 +1998,7 @@ mod tests {
                 let mut l = List::flat(arith != Arith::Gbi1);
                 l.move_word(0x0E, 0, u32::from(scale));
                 l.vertices(&[([40, 30, 0], [0, 0], [255; 4])]);
-                let task = l.task();
-                let gbi = if l.gbi2 { Gbi::F3dex2 } else { Gbi::F3dex };
-                let mut st = GfxState { arith, ..GfxState::default() };
-                st.run_dl(&task, gbi, DlOpts::default(), &mut l.bus, &mut HleCounts::default());
+                let st = l.state(arith);
                 st.vtx[0]
             });
             assert!((st[0].x - st[1].x).abs() <= 1 && (st[0].y - st[1].y).abs() <= 1);
@@ -1870,10 +2033,7 @@ mod tests {
             .map(|n| ([0; 3], [0; 2], [n[0] as u8, n[1] as u8, n[2] as u8, 255]))
             .collect();
         l.vertices(&v);
-        let task = l.task();
-        let mut st = GfxState { arith, ..GfxState::default() };
-        let gbi = if l.gbi2 { Gbi::F3dex2 } else { Gbi::F3dex };
-        st.run_dl(&task, gbi, DlOpts::default(), &mut l.bus, &mut HleCounts::default());
+        let st = l.state(arith);
         st.vtx[..normals.len()].to_vec()
     }
 
@@ -1925,10 +2085,7 @@ mod tests {
             l.command(0xDC08_060A << 32 | light);
             l.command(0xDC08_090A << 32 | ambient);
             l.vertices(&[([0; 3], [0; 2], [normal[0] as u8, normal[1] as u8, normal[2] as u8, 0])]);
-            let task = l.task();
-            let mut st = GfxState { arith: Arith::Gbi2(rev), ..GfxState::default() };
-            let mut counts = HleCounts::default();
-            st.run_dl(&task, Gbi::F3dex2, DlOpts::default(), &mut l.bus, &mut counts);
+            let st = l.state(Arith::Gbi2(rev));
             st.vtx[0].rgba[0]
         };
         assert_eq!(red(Gbi2Rev::V203, [100; 3]), 0);
@@ -2031,10 +2188,7 @@ mod tests {
                 ([0, 0, -500], [0, 0], [255; 4]),
                 ([0, 0, -20000], [0, 0], [255; 4]),
             ]);
-            let task = l.task();
-            let mut st = GfxState { arith, ..GfxState::default() };
-            let gbi = if l.gbi2 { Gbi::F3dex2 } else { Gbi::F3dex };
-            st.run_dl(&task, gbi, DlOpts::default(), &mut l.bus, &mut HleCounts::default());
+            let st = l.state(arith);
             let fog: Vec<u8> = st.vtx[..4].iter().map(|v| v.rgba[3]).collect();
             assert_eq!(fog[..3], [0, 0, 0], "{arith:?}");
             assert!(fog[3] >= 250, "{arith:?}: {fog:?}");
@@ -2281,6 +2435,137 @@ mod tests {
         );
         assert_eq!(out[0], [0xE450_0008_0000_0000, 0x0000_0000_0400_0400]);
         assert_eq!(out[1], [0xFA00_0000_CAFE_BABE]);
+    }
+
+    #[test]
+    fn a_volume_on_a_plane_is_culled_and_non_leaves_the_near_plane_out() {
+        // The identity matrix leaves w at 1. Positions, and whether the list is culled.
+        for (at, kind, culled) in [
+            ([1i16, 0, 0], UcodeKind::GfxF3dex2(Gbi2Rev::V208), true),
+            ([0, -1, 0], UcodeKind::GfxF3dex2(Gbi2Rev::V208), true),
+            ([0, 0, 0], UcodeKind::GfxF3dex2(Gbi2Rev::V208), false),
+            ([0, 0, -2], UcodeKind::GfxF3dex2(Gbi2Rev::V208), true),
+            ([0, 0, -2], UcodeKind::GfxF3dex2NoN(Gbi2Rev::V208), false),
+            ([0, 0, 1], UcodeKind::GfxF3dex2NoN(Gbi2Rev::V208), true),
+        ] {
+            let mut bus = MockBus::new();
+            for (i, half) in at.iter().enumerate() {
+                for vertex in [0x2000, 0x2010] {
+                    bus.write_bytes(vertex + i as u32 * 2, &half.to_be_bytes());
+                }
+            }
+            bus.write_u64(0x1000, 0x0100_2004_0000_2000);
+            bus.write_u64(0x1008, 0x0300_0000_0000_0002);
+            bus.write_u64(0x1010, 0xFA00_0000_DEAD_BEEF);
+            bus.write_u64(0x1018, 0xDF00_0000_0000_0000);
+            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+            assert!(run(&mut st, kind, &task, &mut bus, &mut counts));
+            assert_eq!(bus.rdp_cmds.is_empty(), culled, "{at:?} {kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_volume_behind_the_eye_is_culled_without_near_clipping() {
+        let behind = |w: i32| {
+            let mut st = GfxState::default();
+            // Corners to the left and to the right, so that no side has them all.
+            for (vertex, x) in st.vtx.iter_mut().zip([-83, 83]) {
+                vertex.clip = [x, 0, -84, w];
+            }
+            st.cull_dl(0, 1, true)
+        };
+        assert!(behind(-64));
+        assert!(!behind(64));
+    }
+
+    #[test]
+    fn gbi_2_draws_a_texture_rectangle_with_each_second_half_and_not_without() {
+        let mut bus = MockBus::new();
+        for (i, word) in [
+            0xE41E_81E8_000E_80E8u64,
+            0xFA00_0000_1122_3344, // nothing is drawn yet
+            0xF100_0000_0100_0200,
+            0xF100_0000_0500_0600,
+            0xE41E_81E8_000E_80E8, // never drawn
+            0xDF00_0000_0000_0000,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bus.write_u64(0x1000 + i as u32 * 8, word);
+        }
+        let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+        let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+        assert!(run(&mut st, UcodeKind::GfxF3dex2(Gbi2Rev::V208), &task, &mut bus, &mut counts));
+        assert_eq!(
+            bus.rdp_cmds,
+            [
+                vec![0xFA00_0000_1122_3344],
+                vec![0xE41E_81E8_000E_80E8, 0x0100_0200],
+                vec![0xE41E_81E8_000E_80E8, 0x0500_0600],
+            ]
+        );
+    }
+
+    /// Draws a triangle after `G_LOAD_UCODE` to a microcode with this banner, with S2DEX between.
+    fn after_load(banner: &str) -> (bool, MockBus) {
+        let mut bus = MockBus::new();
+        bus.write_bytes(0x4000, banner.as_bytes());
+        bus.write_bytes(0x5000, b"RSP Gfx ucode S2DEX       fifo 2.08  ");
+        // An object of S2DEX: 16 by 16 texels.
+        for (i, half) in [40u16, 1024, 512, 0, 40, 1024, 512, 0, 4, 0, 2, 0].iter().enumerate() {
+            bus.write_bytes(0x3000 + i as u32 * 2, &half.to_be_bytes());
+        }
+        let list: [u64; 9] = [
+            0xED00_0000_0050_03C0, // the scissor stays for S2DEX
+            0xE300_0A01_0010_0000, // other modes stay
+            0xD900_0000_0000_0005, // the geometry mode does not
+            0xE100_0000_0000_5000,
+            0xDD00_07FF_0000_6000,
+            0x0100_0017_0000_3000,
+            0xE100_0000_0000_4000,
+            0xDD00_07FF_0000_7000,
+            0xDF00_0000_0000_0000,
+        ];
+        for (i, word) in list.into_iter().enumerate() {
+            bus.write_u64(0x1000 + i as u32 * 8, word);
+        }
+        let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+        let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+        let handled =
+            run(&mut st, UcodeKind::GfxF3dex2(Gbi2Rev::V208), &task, &mut bus, &mut counts);
+        if handled {
+            assert_eq!(st.geometry_mode, 0);
+            assert_eq!(st.other_mode_h & 0x0030_0000, 0x0010_0000);
+        }
+        (handled, bus)
+    }
+
+    #[test]
+    fn a_list_goes_on_with_the_microcodes_that_it_loads() {
+        let (handled, bus) = after_load("RSP Gfx ucode F3DEX       fifo 2.08  ");
+        assert!(handled);
+        assert!(bus.rdp_cmds.iter().any(|c| c[0] >> 56 & 63 == 0x24), "S2DEX's rectangle");
+    }
+
+    #[test]
+    fn a_list_that_loads_an_unknown_microcode_is_left_to_the_exact_rsp_as_a_whole() {
+        let (handled, bus) = after_load("RSP Gfx ucode F3DAM       fifo 2.05  ");
+        assert!(!handled);
+        assert!(bus.rdp_cmds.is_empty());
+    }
+
+    #[test]
+    fn a_list_for_lines_is_taken_unless_it_draws() {
+        for (command, handled) in [(0xFA00_0000_1234_5678, true), (0x0800_0200_0000_0000, false)] {
+            let mut bus = MockBus::new();
+            bus.write_u64(0x1000, command);
+            bus.write_u64(0x1008, 0xDF00_0000_0000_0000);
+            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+            assert_eq!(run(&mut st, UcodeKind::GfxL3dex2, &task, &mut bus, &mut counts), handled);
+        }
     }
 
     #[test]

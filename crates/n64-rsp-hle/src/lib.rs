@@ -11,9 +11,12 @@ pub mod audio;
 pub mod compare;
 pub mod gfx;
 mod gfx_setup;
+pub mod probe;
+mod s2dex;
+mod sprite2d;
 
 pub use gfx_setup::Gbi2Rev;
-
+pub use s2dex::Rev as S2dexRev;
 use std::collections::HashMap;
 
 /// `OSTask` header parsed from `DMEM[0xFC0..0x1000]` (64 bytes, big-endian).
@@ -193,6 +196,12 @@ pub enum UcodeKind {
     GfxF3dflx2Rej(Gbi2Rev),
     /// Graphics F3DEXBG.NoN 2.08 (Conker's Bad Fur Day): F3DEX.NoN with a command for four triangles.
     GfxF3dexBgNoN,
+    /// Graphics S2DEX (backgrounds and sprites; 1.0x with GBI 1, 2.0x with GBI 2).
+    GfxS2dex(S2dexRev),
+    /// Graphics L3DEX 1.x (F3DEX for lines). A list that draws is left to the LLE RSP.
+    GfxL3dex,
+    /// Graphics L3DEX 2.0x (GBI 2).
+    GfxL3dex2,
     /// Unrecognized microcode (fall back to LLE RSP).
     Unknown,
 }
@@ -248,7 +257,7 @@ pub struct RspHle {
     /// Persistent graphics HLE state.
     pub gfx: gfx::GfxState,
     /// Cached microcode classification keyed by `(task_type, ucode_addr, code_hash)`.
-    cache: HashMap<(u32, u32, u32), UcodeKind>,
+    cache: HashMap<(u32, u32, u32, u32), UcodeKind>,
     /// 1-entry fast caches for steady-state Gfx (`[0]`) and Audio (`[1]`) tasks.
     fast_slots: [FastUcodeSlot; 2],
     /// Unique microcodes observed during this session (capped at 32 entries).
@@ -297,6 +306,12 @@ impl RspHle {
             return (TaskOutcome::Fallback, UcodeKind::Unknown);
         }
 
+        // A graphics task that goes on after a yield has the exact RSP's memory as its data.
+        if task.task_type == 1 && task.flags & 1 != 0 {
+            self.counts.fallback_tasks += 1;
+            return (TaskOutcome::Fallback, UcodeKind::Unknown);
+        }
+
         let kind = self.identify(task, bus);
         let handled = match kind {
             UcodeKind::AudioAbi1 => audio::run_abi1(&mut self.audio, task, bus),
@@ -304,8 +319,7 @@ impl RspHle {
             UcodeKind::AudioAbi2 => audio::run_abi2(&mut self.audio, task, bus),
             UcodeKind::AudioEadEarly => audio::run_ead(&mut self.audio, task, bus, true),
             UcodeKind::AudioEad => audio::run_ead(&mut self.audio, task, bus, false),
-            UcodeKind::Unknown => false,
-            _ => gfx::run(&mut self.gfx, kind, task, bus, &mut self.counts),
+            kind => gfx::run(&mut self.gfx, kind, task, bus, &mut self.counts),
         };
 
         if handled {
@@ -340,6 +354,15 @@ impl RspHle {
             ));
         }
         out
+    }
+
+    /// **For developers:** a task's banner and the hash of its code, as [`SeenUcode`] has them.
+    pub fn signature<B: HleBus>(task: &OsTask, bus: &mut B) -> (String, u32) {
+        let mut code = vec![0u8; (task.ucode_size as usize).clamp(64, 4096)];
+        bus.rdram_read(task.ucode & 0x1FFF_FFFF, &mut code);
+        let mut data = vec![0u8; (task.ucode_data_size as usize).clamp(64, 2048)];
+        bus.rdram_read(task.ucode_data & 0x1FFF_FFFF, &mut data);
+        (extract_banner(&data), fnv1a_32(&code))
     }
 
     fn identify<B: HleBus>(&mut self, task: &OsTask, bus: &mut B) -> UcodeKind {
@@ -407,7 +430,7 @@ impl RspHle {
         code_hash_2k: u32,
         bus: &mut B,
     ) -> UcodeKind {
-        let key = (task.task_type, code_addr, code_hash);
+        let key = (task.task_type, code_addr, code_hash, data_addr);
         if let Some(&cached) = self.cache.get(&key) {
             return cached;
         }
@@ -437,6 +460,33 @@ impl RspHle {
             });
         }
         kind
+    }
+}
+
+/// Recognizes a graphics microcode by its code and data in RDRAM.
+fn identify_loaded_ucode<B: HleBus>(
+    code: u32,
+    data: u32,
+    data_size: u32,
+    bus: &mut B,
+) -> UcodeKind {
+    let mut code_buf = [0u8; 4096];
+    bus.rdram_read(code, &mut code_buf);
+    let mut data_buf = [0u8; 2048];
+    let data_len = (data_size as usize).clamp(64, 2048);
+    bus.rdram_read(data, &mut data_buf[..data_len]);
+    let data = &data_buf[..data_len];
+    let (code_hash, code_hash_2k) = fnv1a_32_pair(&code_buf);
+    classify_ucode(1, &extract_banner(data), fnv1a_32(data), code_hash, code_hash_2k)
+}
+
+/// The fingerprint of the microcode at two addresses, or 0 when RDRAM cannot be read in place.
+fn loaded_ucode_fingerprint<B: HleBus>(code: u32, data: u32, bus: &mut B) -> u64 {
+    let Some(mem) = bus.rdram_slice() else { return 0 };
+    let (code, data) = (code as usize, data as usize);
+    match (mem.get(code..code + 4096), mem.get(data..data + 8)) {
+        (Some(code), Some(data)) => quick_ucode_sig(code, data),
+        _ => 0,
     }
 }
 
@@ -508,11 +558,11 @@ fn classify_ucode(
 ) -> UcodeKind {
     match task_type {
         1 => {
-            if banner.contains("S2DEX")
-                || banner.contains("L3DEX")
-                || banner.contains("ZSort")
-                || banner.contains("F3DAM")
-            {
+            if banner.contains("S2DEX") {
+                UcodeKind::GfxS2dex(S2dexRev::of(banner))
+            } else if banner.contains("L3DEX") {
+                if banner.contains(" 2.") { UcodeKind::GfxL3dex2 } else { UcodeKind::GfxL3dex }
+            } else if banner.contains("ZSort") || banner.contains("F3DAM") {
                 UcodeKind::Unknown
             } else if banner.contains("F3DEXBG.NoN fifo 2.08") {
                 UcodeKind::GfxF3dexBgNoN
@@ -829,6 +879,26 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_task_leaves_the_microcode_known() {
+        let mut bus = TestBus::new(0x10000);
+        bus.ram[0x2000..0x2025].copy_from_slice(b"RSP Gfx ucode F3DEX       fifo 2.08  ");
+        bus.ram[0x5000] = 0xDF; // the end of the display list
+        let task = OsTask {
+            task_type: 1,
+            ucode: 0x1000,
+            ucode_size: 0x1000,
+            ucode_data: 0x2000,
+            ucode_data_size: 0x800,
+            data_ptr: 0x5000,
+            ..OsTask::default()
+        };
+        let resumed = OsTask { flags: 1, ucode_data: 0x4000, ..task };
+        let mut hle = RspHle::default();
+        assert_eq!(hle.try_execute(&resumed, &mut bus), TaskOutcome::Fallback);
+        assert_eq!(hle.try_execute(&task, &mut bus), TaskOutcome::Handled);
+    }
+
+    #[test]
     fn classify_ucode_routes_f3dex_2_0x_banners_to_f3dex2_and_keeps_custom_unknown() {
         assert_eq!(
             classify_ucode(
@@ -922,7 +992,7 @@ mod tests {
                 0,
                 0
             ),
-            UcodeKind::Unknown
+            UcodeKind::GfxS2dex(S2dexRev::V2)
         );
         assert_eq!(
             classify_ucode(
@@ -932,7 +1002,7 @@ mod tests {
                 0,
                 0
             ),
-            UcodeKind::Unknown
+            UcodeKind::GfxL3dex2
         );
     }
 

@@ -185,13 +185,13 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   64-byte `OSTask` header from `DMEM[0xFC0..0x1000]` and classifies the microcode by its `ucode_data` banner, full 4 KiB code hash, and
   2 KiB code prefix hash (which ignores trailing linker padding past the end of `aspMain` / `n_aspMain`). Standard F3DEX2 microcodes carry
   `"F3DEX"` banners with `"2.0x"` versions (`fifo 2.` / `xbus 2.`) and route to `GfxF3dex2`, or to a kind of their own for `.NoN`, `.Rej`,
-  `F3DFLX` and `F3DEXBG`. Other microcodes (`S2DEX`, `L3DEX`, `ZSort`, `F3DAM`, and those not recognized) return `TaskOutcome::Fallback`
+  `F3DFLX` and `F3DEXBG`. `S2DEX` goes to `GfxS2dex`. Other microcodes (`ZSort`, `F3DAM`, and those not recognized) return `TaskOutcome::Fallback`
   and run bit-exactly on LLE `n64-rsp` / `n64-rsp-jit` without changing game behavior.
 - **Graphics HLE (`Fast3D`, `F3DWRUS`, `F3DEX`, `F3DEX2`):** executes display lists natively in Rust (matrix stacks, `G_MV_MATRIX` /
   `G_MW_FORCEMTX`, `G_MODIFYVTX` `RGBA`/`ST`/`XYSCREEN`/`ZSCREEN`, directional lighting, spherical and linear `G_TEXTURE_GEN`, fog, frustum
   clipping with optional `.NoN` / `.Rej` near-plane bypass, and triangle setup) and buffers RDP commands atomically per task before emitting
-  authentic 64-bit commands directly to `n64-rdp`, preserving full RDP accuracy and upscaling. Tasks encountering `G_LOAD_UCODE` (`0xDD` / `0xAF`),
-  `G_SPRITE2D_BASE` (`0x09`), `G_SPECIAL_1` (`0xD5`), or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
+  authentic 64-bit commands directly to `n64-rdp`, preserving full RDP accuracy and upscaling. Tasks encountering a `G_LOAD_UCODE` of an unknown microcode,
+  `G_SPRITE2D_BASE` (`0x09`) outside Fast3D, `G_SPECIAL_1` (`0xD5`), or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
   buffered commands and fall back cleanly to LLE `n64-rsp`.
 - **Graphics arithmetic (`gfx_setup.rs`):** vertices and triangles are computed in the fixed point of the RSP, with its reciprocal and
   reciprocal square root tables. The formulas were found by running synthetic display lists on the LLE RSP with the microcode of a game as a
@@ -234,6 +234,20 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   Known differences from LLE: the place of a corner made by clipping is up to 2 / 65536 of the edge off, and in Fast3D and F3DEX up to 60 / 65536 when
   the edge ends more than about 170 clip units outside; linear texture coordinates can be one unit off. F3DEX2 up to 2.06 with a near plane loses a
   corner when an edge that it clips spans less than 1.0 in clip space; this is not imitated.
+- **Switching microcodes (`G_LOAD_UCODE`, `0xDD` / `0xAF`):** the display list goes on with the microcode at the given address when it is one
+  that the HLE knows. Watched with our own display lists on F3DZEX and S2DEX 2.08: segments, matrices and their stack, the viewport, the
+  perspective scale, other modes and the scissor stay; geometry mode, texture state, lights, fog and vertices do not. GBI 1 also takes other
+  modes back to their start, seen with F3DLX 1.21 and F3DEX 1.23. That the rest is the same in GBI 1 is a guess.
+- **S2DEX (`s2dex.rs`):** backgrounds in copy mode and scaled backgrounds, rectangles, rectangles moved by the matrix, sprites, texture loads
+  with their status, and the render mode. Command numbers and structures were guesses from general knowledge, and each was confirmed by
+  what the exact RSP makes of display lists of ours (`n64emu-dev --gfx-probe`); the arithmetic was fitted to such recordings. Compared on
+  1.03, 1.06 and 2.06: copied backgrounds are the same in every random case, rectangles in 98 to 99%, those moved by the matrix in about 93% (1.06, 2.06), and scaled
+  backgrounds in 97%, where the rest is a quarter of a pixel or a row of a load off. A sprite's corners are the same in 95%, with its texture
+  mostly less than a quarter of a texel off. `G_SELECT_DL` is not done and leaves the task to the exact RSP.
+- **Sprites of Fast3D 2.0H (`sprite2d.rs`, `G_SPRITE2D_BASE`):** learnt and confirmed in the same way. Unscaled sprites on whole lines are the
+  same as the exact RSP's in every random case, other than bits that the RDP does not use. Scaled ones, and ones that start inside a line, are left to
+  the exact RSP.
+- **L3DEX:** lists that only set state are handled as F3DEX. One that draws a line or a triangle is left to the exact RSP.
 - **Audio HLE (`AudioAbi1` & `AudioAbi2`):** executes classic `aspMain` ABI 1 (VADPCM decode with 32-byte history prefix, 64-phase 4-tap
   Kaiser-windowed sinc polyphase resampling, exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) and
   `n_aspMain` N-Audio ABI 2 (fixed 184-sample frames, packed `n_aResample` `(flags<<30)|(pitch<<14)|(in_dmem<<2)|out_sel` where bit 0
