@@ -98,8 +98,10 @@ const BG_WRAP: u64 = 0x0007_C1F0;
 pub enum Rev {
     /// Before 1.06. Seen: 1.03.
     V1_03,
-    /// 1.06 and 1.07.
+    /// 1.06.
     V1_06,
+    /// 1.07. Copies backgrounds as 2.0x does.
+    V1_07,
     /// 2.04 to 2.08.
     #[default]
     V2,
@@ -112,8 +114,10 @@ impl Rev {
             Self::V2
         } else if (b'0'..=b'5').any(|n| banner.contains(&format!(" 1.0{}", char::from(n)))) {
             Self::V1_03
-        } else {
+        } else if banner.contains(" 1.06") {
             Self::V1_06
+        } else {
+            Self::V1_07
         }
     }
 }
@@ -464,7 +468,7 @@ impl S2dex {
 
     /// A background as it is: the image in the RDP's copy mode, as many rows at a time as fit into TMEM.
     fn background_copy<B: HleBus>(&mut self, a: u32, env: &mut Env<B>) -> Step {
-        let gbi2 = self.rev == Rev::V2;
+        let later = matches!(self.rev, Rev::V1_07 | Rev::V2);
         let bg: Background = Background::read(a, env);
         let raw = &bg.raw;
         let (line, full_rows) = (raw.u16(0x1C), raw.u16(0x1E) >> 2);
@@ -472,9 +476,9 @@ impl S2dex {
         let width = raw.u16(0x24);
         let block = bg.load == 0x33;
         // The bytes of a full load, and the step to the next one. They need not fit the rows'
-        // length. GBI 2 takes the step from another place when it loads tiles.
+        // length. 1.07 and 2.0x take the step from another place when they load tiles.
         let full_bytes =
-            if gbi2 && !block { raw.u16(0x26) << 16 | raw.u16(0x20) } else { raw.u16(0x26) };
+            if later && !block { raw.u16(0x26) << 16 | raw.u16(0x20) } else { raw.u16(0x26) };
         let (scissor, frame) = (self.scissor, bg.frame);
         let x0 = frame[0].max(scissor[0]);
         let x1 = (frame[0] + frame[2]).min(scissor[2]);
@@ -524,7 +528,7 @@ impl S2dex {
                 };
                 0x33 << 56 | 7 << 24 | ((size & 0xFF_FFFF) + (full_lrt & 0xFFF))
             } else {
-                let lrs = ((((inside + x1 - x0) << bg.siz) >> 2 & !3) - i32::from(gbi2)) as u64;
+                let lrs = ((((inside + x1 - x0) << bg.siz) >> 2 & !3) - i32::from(later)) as u64;
                 let lrt = if full { full_lrt } else { (lines - 1) as u64 };
                 0x34 << 56 | 7 << 24 | (lrs & 0xFFF) << 12 | lrt & 0xFFF
             }]);
@@ -564,11 +568,11 @@ impl S2dex {
                 };
                 env.push(&[LOAD_SYNC]);
                 env.push(&[set_image(width * 2, address)]);
-                // 1.0x takes tile 7 as it is.
-                if gbi2 {
+                // 1.03 and 1.06 take tile 7 as it is.
+                if later {
                     env.push(&[set_tile(6, 0, 2, 0, 0, 0, 0)]);
                 }
-                env.push(&[if gbi2 { part(6, first, -1) } else { part(7, first, 0xFF_FFFF) }]);
+                env.push(&[if later { part(6, first, -1) } else { part(7, first, 0xFF_FFFF) }]);
                 env.push(&[LOAD_SYNC]);
                 env.push(&[set_image(width * 2, bg.image)]);
                 // The microcode adds the address to the word, even one that is too large for it.
@@ -1039,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copied_background_loaded_as_tiles_steps_by_another_word_in_gbi_2() {
+    fn a_copied_background_loaded_as_tiles_steps_by_another_word_from_1_07_on() {
         let images = |rev, command| {
             let object = [
                 0, 400, 80, 240, 0, 800, 80, 156, 0x10, 0, 0xFFF4, 2, 0, 0, 16, 80, 0xA00, 79, 32,
@@ -1054,6 +1058,7 @@ mod tests {
         };
         let image = |a: u64| vec![0x3D10_003F_0000_0000 | a];
         assert_eq!(images(Rev::V2, 0x0A00_0027), [image(0x10_0000), image(0x510_0A00)]);
+        assert_eq!(images(Rev::V1_07, 0x0200_0027), [image(0x10_0000), image(0x510_0A00)]);
         assert_eq!(images(Rev::V1_06, 0x0200_0027), [image(0x10_0000), image(0x10_0500)]);
     }
 

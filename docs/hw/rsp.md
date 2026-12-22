@@ -337,8 +337,9 @@ RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, an
   1.03, 1.06 and 2.06 with random cases that the fit had not seen:
   - Copied backgrounds are the same in 298 of 300 cases, also when the words of the structure do not fit each other: the microcode takes the
     length of a row, and the bytes of a load, as they are given, and does not look at the image's width.
-    The bytes of a load are at `0x26` of the structure. 2.06 and 2.08 take them from `0x20`, with `0x26` as the bits above, when the image is loaded as tiles: the step was right in 270 of
-    270 cases with random words (90 for each version). Rows that are not whole 8-byte words go to the exact RSP when the first one shown is odd.
+    The bytes of a load are at `0x26` of the structure. 1.07 and 2.0x take them from `0x20`, with `0x26` as the bits above, when the image is
+    loaded as tiles: 540 of 540 cases with random words are the same (90 each for 1.03, 1.06, 1.07, 2.06, 2.07 and 2.08). Rows that are not whole 8-byte words go
+    to the exact RSP when the first one shown is odd.
   - A row of a scaled background is as long as the whole texels of the image's width, down to whole 8-byte words. That held at each of 748 widths. With
     less than one word the microcode loads something else or stops, and the task goes to the exact RSP.
   - Rectangles are the same in 97% (175 of 180), and those moved by the matrix in 91% (163 of 180). The rest is a quarter of a pixel off.
