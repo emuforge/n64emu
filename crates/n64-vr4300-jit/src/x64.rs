@@ -664,6 +664,9 @@ impl Asm {
     pub fn add32_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.alu32_rm(0x03, dst, base, disp);
     }
+    pub fn or32_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.alu32_rm(0x0B, dst, base, disp);
+    }
     pub fn sub32_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.alu32_rm(0x2B, dst, base, disp);
     }

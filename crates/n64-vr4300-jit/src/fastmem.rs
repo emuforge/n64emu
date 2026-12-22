@@ -140,6 +140,7 @@ struct FastHelpers {
     mult_div: unsafe extern "C" fn(*mut Vr4300, u32),
     smc_inval: unsafe extern "C" fn(*mut c_void, u32),
     icache_inval: unsafe extern "C" fn(*mut c_void, *mut Vr4300, u64, u32),
+    system: unsafe extern "C" fn(*mut c_void, *mut Vr4300, u32) -> u64,
     limit_trampoline: *const u8,
     mem_slow_trampoline: *const u8,
     exit_trampoline: *const u8,
@@ -151,9 +152,10 @@ const HLP_FLOAT_OP: i32 = 16;
 const HLP_MULT_DIV: i32 = 24;
 const HLP_SMC_INVAL: i32 = 32;
 const HLP_ICACHE_INVAL: i32 = 40;
-const HLP_LIMIT_TRAMP: i32 = 48;
-const HLP_MEM_TRAMP: i32 = 56;
-const HLP_EXIT_TRAMP: i32 = 64;
+const HLP_SYSTEM: i32 = 48;
+const HLP_LIMIT_TRAMP: i32 = 56;
+const HLP_MEM_TRAMP: i32 = 64;
+const HLP_EXIT_TRAMP: i32 = 72;
 
 /// Shared runtime context pointed to by `CTX` (`r10`) and `[rsp + STK_CTX]` during native execution.
 #[repr(C)]
@@ -258,6 +260,23 @@ unsafe extern "C" fn helper_icache_inval(
     }
 }
 
+/// The instruction of CP0 that ends a block ([`FastOp::System`]). It returns where ERET goes.
+unsafe extern "C" fn helper_system(jit_ptr: *mut c_void, cpu: *mut Vr4300, word: u32) -> u64 {
+    // SAFETY: valid pointers to live `FastmemJit` and `Vr4300`.
+    let (jit, cpu) = unsafe { (&mut *jit_ptr.cast::<FastmemJit>(), &mut *cpu) };
+    let target = cpu.hle_system(word);
+    jit.follow_tlb(cpu);
+    // The next block sees the limit first. So an interrupt is taken there, and a mode that it is not for leaves the compiled code.
+    if u64::from(cpu.hle_mode()) == jit.ctx.expected_mode {
+        jit.ctx.limit = cpu.limit();
+    } else {
+        jit.ctx.limit = 0;
+    }
+    target
+}
+
+/// The processor has come to the limit at `pc`. It returns 0 at the stop of the run, 1 if the compiled code goes on, and 2 if it is no more for
+/// the state that the processor is in.
 unsafe extern "C" fn helper_hle_limit<B: Bus>(
     jit_ptr: *mut c_void,
     cpu: *mut Vr4300,
@@ -283,7 +302,7 @@ unsafe extern "C" fn helper_hle_limit<B: Bus>(
         return 0;
     }
     if !cpu.hle_can_enter() || u64::from(cpu.hle_mode()) != jit.ctx.expected_mode {
-        return 0;
+        return 2;
     }
     jit.follow_tlb(cpu);
     jit.ctx.limit = cpu.limit();
@@ -341,16 +360,15 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
             jit.sync_dma_dirty(bus);
         }
         // Refresh limit from bus & timer; if interrupts changed or limit <= now, force immediate re-sync.
-        let stop = bus.stop_at().min(jit.ctx.until);
-        if bus.interrupts() != 0 {
-            jit.ctx.limit = cpu.now();
-        } else {
-            jit.ctx.limit = stop.min(cpu.limit());
+        let pins = bus.interrupts();
+        cpu.hle_see_pins(pins);
+        if pins != 0 {
+            cpu.hle_lower_limit(0);
         }
-    } else {
-        // A read can bring the RSP up to now, and its next stop can be earlier than the last one.
-        jit.ctx.limit = jit.ctx.limit.min(bus.stop_at());
     }
+    // Also a read can bring the next stop nearer, as it brings the RSP up to now.
+    cpu.hle_lower_limit(bus.stop_at().min(jit.ctx.until));
+    jit.ctx.limit = cpu.limit();
     jit.ctx.rdp_write_mask = bus.fastmem_rdp_write_mask();
     status
 }
@@ -808,10 +826,17 @@ impl FastmemJit {
         asm.ret();
 
         asm.bind(l_stop);
+        let l_reenter = asm.label();
         asm.mov64_rm(Reg::Rdx, CTX, CTX_EXIT);
+        asm.test32_ri(Reg::Rax, 2);
+        asm.jcc(Cc::NE, l_reenter);
         asm.mov32_mi(Reg::Rdx, 0, EXIT_LIMIT);
         asm.mov64_rm(Reg::Rsi, CPU, l.pipe_pc as i32);
         asm.mov64_mr(Reg::Rdx, 8, Reg::Rsi);
+        asm.ret();
+        asm.bind(l_reenter);
+        asm.mov32_mi(Reg::Rdx, 0, EXIT_REENTER);
+        asm.mov64_mi32(Reg::Rdx, 8, 0);
         asm.ret();
         let limit_trampoline = heap.push_trampoline(asm.finish()).ok_or(Error::Full)?;
 
@@ -1088,6 +1113,8 @@ impl FastmemJit {
             self.dcache_flushed = true;
             self.lockstep_shadow_dirty = true;
         }
+        // The pins and the stop can be others since the last run.
+        cpu.hle_lower_limit(0);
         if self.passes_waits != cpu.hle_passes_waits() {
             self.passes_waits = !self.passes_waits;
             self.clear_all_blocks();
@@ -1114,6 +1141,7 @@ impl FastmemJit {
             mult_div: helper_mult_div,
             smc_inval: helper_smc_inval,
             icache_inval: helper_icache_inval,
+            system: helper_system,
             limit_trampoline: self.limit_trampoline,
             mem_slow_trampoline: self.mem_slow_trampoline,
             exit_trampoline: self.exit_trampoline,
@@ -1414,6 +1442,7 @@ impl FastmemJit {
         let start_page = start_phys >> 12;
         let mut words = Vec::with_capacity(MAX_FAST_INSNS);
         let mut ends_with_branch = false;
+        let mut ends_with_system = false;
 
         for k in 0..MAX_FAST_INSNS {
             let p = start_phys.wrapping_add((k as u32) * 4);
@@ -1421,8 +1450,21 @@ impl FastmemJit {
                 break;
             }
             let word = read_be32(p)?;
-            let kind = classify_fast(word);
+            let kind = match classify_fast(word) {
+                // What changes the TLB or the address space can take away the page that the block is in.
+                FastOp::System if page.is_some() && !is_status(word) => FastOp::Interp,
+                // The interpreter counts cycles in another way.
+                FastOp::ReadSystem if self.lockstep && Instruction(word).rd() == COUNT => {
+                    FastOp::Interp
+                }
+                kind => kind,
+            };
             match kind {
+                FastOp::System => {
+                    words.push(word);
+                    ends_with_system = true;
+                    break;
+                }
                 FastOp::Interp => {
                     if k == 0 {
                         return None;
@@ -1440,7 +1482,10 @@ impl FastmemJit {
                         break;
                     }
                     let delay_word = read_be32(dp)?;
-                    if matches!(classify_fast(delay_word), FastOp::Interp | FastOp::Branch) {
+                    if matches!(
+                        classify_fast(delay_word),
+                        FastOp::Interp | FastOp::Branch | FastOp::System | FastOp::ReadSystem
+                    ) {
                         if k == 0 {
                             return None;
                         }
@@ -1473,6 +1518,7 @@ impl FastmemJit {
             page: page.map(|page| (page, start_phys & !0xFFF)),
             words: &words,
             ends_with_branch,
+            ends_with_system,
             lockstep: self.lockstep,
             waits: self.passes_waits
                 && !self.lockstep
@@ -1598,7 +1644,23 @@ enum FastOp {
     MultDiv,
     CacheOp,
     Branch,
+    /// MFC0 of a register that [`FastCompiler::emit_read_system`] knows.
+    ReadSystem,
+    /// MTC0, ERET and the instructions of the TLB, which [`Vr4300::hle_system`] does. It ends a block.
+    System,
     Interp,
+}
+
+/// Registers of CP0 (NEC's manual, table 1-2).
+const COUNT: usize = 9;
+const STATUS: usize = 12;
+const CAUSE: usize = 13;
+const EPC: usize = 14;
+
+/// Whether an instruction that is [`FastOp::System`] is MTC0 to a register that has nothing to do with the TLB, or ERET.
+const fn is_status(word: u32) -> bool {
+    let i = Instruction(word);
+    if i.rs() == 4 { matches!(i.rd(), COUNT | 11..=14) } else { i.function() == 0x18 }
 }
 
 #[inline]
@@ -1637,6 +1699,12 @@ const fn classify_fast(word: u32) -> FastOp {
         },
         0x02..=0x07 | 0x14..=0x17 => FastOp::Branch,
         0x08..=0x0F | 0x18 | 0x19 => FastOp::Alu,
+        0x10 => match i.rs() {
+            0 if matches!(i.rd(), COUNT | STATUS | CAUSE | EPC) => FastOp::ReadSystem,
+            4 => FastOp::System,
+            16.. if matches!(i.function(), 0x01 | 0x02 | 0x06 | 0x08 | 0x18) => FastOp::System,
+            _ => FastOp::Interp,
+        },
         0x11 => match i.rs() {
             0 | 1 | 2 | 4 | 5 => FastOp::Alu,
             8 => FastOp::Branch,
@@ -1729,6 +1797,7 @@ struct FastCompiler<'a> {
     page: Option<(u32, u32)>,
     words: &'a [u32],
     ends_with_branch: bool,
+    ends_with_system: bool,
     lockstep: bool,
     /// Whether the block is a loop that waits ([`is_wait`]).
     waits: bool,
@@ -1914,25 +1983,92 @@ impl FastCompiler<'_> {
         }
 
         // 2. Emit main body instructions!
-        let main_end = if self.ends_with_branch { n - 2 } else { n };
+        let main_end = if self.ends_with_branch {
+            n - 2
+        } else if self.ends_with_system {
+            n - 1
+        } else {
+            n
+        };
         for k in 0..main_end {
             self.emit_insn(k, false);
         }
 
         // 3. Emit block terminator + advance NOW & instructions ONCE!
-        if !self.ends_with_branch {
+        if self.ends_with_system {
+            self.a.add64_ri(NOW, total_cycles);
+            self.a.add64_mi(CPU, self.l.instructions as i32, n as i32);
+            self.emit_system(self.words[n - 1], self.start_pc.wrapping_add((n as u64) * 4));
+        } else if !self.ends_with_branch {
             self.a.add64_ri(NOW, total_cycles);
             self.a.add64_mi(CPU, self.l.instructions as i32, n as i32);
             let fall_pc = self.start_pc.wrapping_add((n as u64) * 4);
-            let off = fall_pc.wrapping_sub(KSEG0_BASE) & !0x2000_0000;
-            let fall_phys = if off < u64::from(self.rdram_size) { off as u32 } else { u32::MAX };
-            self.emit_static_chain(fall_pc, fall_phys);
+            self.emit_static_chain(fall_pc, self.direct_physical(fall_pc));
         } else {
             self.emit_branch_and_delay_slot(total_cycles, n as i32);
         }
 
         // 4. Emit cold stubs into the separate cold arena!
         self.emit_stubs();
+    }
+
+    /// The physical address of code in kseg0 or kseg1, or `u32::MAX`.
+    fn direct_physical(&self, pc: u64) -> u32 {
+        let offset = pc.wrapping_sub(KSEG0_BASE) & !0x2000_0000;
+        if offset < u64::from(self.rdram_size) { offset as u32 } else { u32::MAX }
+    }
+
+    /// The instruction of CP0 that ends the block, after the time of the whole block, and where the program goes on.
+    fn emit_system(&mut self, word: u32, next_pc: u64) {
+        let i = Instruction(word);
+        if i.rs() == 4
+            && let Some(preg) = pinned_reg(i.rt())
+        {
+            self.a.mov64_mr(CPU, self.gpr_off(i.rt()), preg);
+        }
+        self.a.mov64_mr(CPU, self.l.now as i32, NOW);
+        self.a.mov64_rm(Reg::Rdi, CTX, CTX_JIT_PTR);
+        self.a.mov64_rr(Reg::Rsi, CPU);
+        self.a.mov32_ri(Reg::Rdx, word);
+        self.a.mov64_rm(Reg::Rax, CTX, CTX_HELPERS);
+        self.a.call_rm64(Reg::Rax, HLP_SYSTEM);
+        self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
+        self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+        self.rax_holds_gpr = None;
+        if i.rs() == 16 && i.function() == 0x18 {
+            self.a.mov64_rr(Reg::Rdi, Reg::Rax);
+            self.emit_dynamic_chain(Reg::Rdi);
+        } else {
+            self.emit_static_chain(next_pc, self.direct_physical(next_pc));
+        }
+    }
+
+    /// MFC0 of Count, Status, Cause and EPC.
+    fn emit_read_system(&mut self, k: usize, word: u32) {
+        let i = Instruction(word);
+        if i.rt() == 0 {
+            return;
+        }
+        let dst = pinned_reg(i.rt()).unwrap_or(Reg::Rax);
+        self.rax_holds_gpr = None;
+        match i.rd() {
+            COUNT => {
+                self.a.lea64(dst, NOW, k as i32 * CYCLES_PER_INSN);
+                self.a.shr64_imm(dst, 1);
+                self.a.add32_rm(dst, CPU, self.l.cop0_count_base as i32);
+                self.a.movsxd(dst, dst);
+            }
+            CAUSE => {
+                self.a.mov32_rm(dst, CPU, self.l.cop0_cause as i32);
+                self.a.or32_rm(dst, CPU, self.l.cop0_pins as i32);
+                self.a.movsxd(dst, dst);
+            }
+            STATUS => self.a.movsxd_rm(dst, CPU, self.l.cop0_status as i32),
+            // The low half of its 64 bits
+            EPC => self.a.movsxd_rm(dst, CPU, self.l.cop0_epc as i32),
+            _ => unreachable!(),
+        }
+        self.store_gpr(i.rt(), dst);
     }
 
     /// **At the end of a round of a loop that waits,** passes the rounds that start before the limit: nothing changes what they load before that,
@@ -2113,7 +2249,8 @@ impl FastCompiler<'_> {
                     self.rax_holds_gpr = None;
                 }
             }
-            FastOp::Branch | FastOp::Interp => unreachable!(),
+            FastOp::ReadSystem => self.emit_read_system(k, word),
+            FastOp::Branch | FastOp::System | FastOp::Interp => unreachable!(),
         }
     }
 
@@ -3708,11 +3845,14 @@ mod tests {
     struct RamBus {
         ram: Vec<u8>,
         stop: u64,
+        pins: u8,
+        /// When a device was last written to.
+        written_at: u64,
     }
 
     impl RamBus {
         fn new(size: usize) -> Self {
-            Self { ram: vec![0; size], stop: u64::MAX }
+            Self { ram: vec![0; size], stop: u64::MAX, pins: 0, written_at: 0 }
         }
         fn write_word(&mut self, phys: usize, word: u32) {
             self.ram[phys..phys + 4].copy_from_slice(&word.to_be_bytes());
@@ -3740,8 +3880,18 @@ mod tests {
             };
             (v, 0)
         }
-        fn write(&mut self, _at: u64, address: u32, size: Size, value: u64) -> u32 {
+        fn write(&mut self, at: u64, address: u32, size: Size, value: u64) -> u32 {
             let p = address as usize;
+            if p >= self.ram.len() {
+                // A device that takes its interrupt back, and that has its next event 100 cycles after a write to its first register
+                self.written_at = at;
+                if p & 4 == 0 {
+                    self.stop = at + 100;
+                } else {
+                    self.pins = 0;
+                }
+                return 0;
+            }
             match size {
                 Size::Byte => self.ram[p] = value as u8,
                 Size::Half => self.ram[p..p + 2].copy_from_slice(&(value as u16).to_be_bytes()),
@@ -3777,7 +3927,7 @@ mod tests {
             self.stop
         }
         fn interrupts(&self) -> u8 {
-            0
+            self.pins
         }
         fn fastmem_rdram(&mut self) -> Option<(*mut u8, u32)> {
             Some((self.ram.as_mut_ptr(), self.ram.len() as u32))
@@ -3963,5 +4113,51 @@ mod tests {
         jit.run(&mut cpu, &mut bus, 10_000);
         assert!(jit.counts().mem_slow_calls > 0);
         assert_eq!(jit.counts().passed_instructions, 0);
+    }
+
+    #[test]
+    fn an_interrupt_that_comes_between_two_runs_is_taken_at_once_and_compiled_code_handles_it() {
+        let mut bus = RamBus::new(0x10000);
+        let main = [
+            immediate(0x0F, 0, 4, 0xA400), // lui $4, 0xA400
+            immediate(0x0F, 0, 9, 0x2400), // lui $9, 0x2400
+            immediate(0x0D, 9, 9, 0x0401), // ori $9, $9, 0x0401
+            0x4089_6000,                   // mtc0 $9, Status
+            immediate(0x2B, 4, 0, 0),      // sw $0, 0($4)
+            0x1000_FFFF,                   // beq $0, $0, .
+            0,
+        ];
+        let handler = [
+            immediate(0x09, 5, 5, 1), // addiu $5, $5, 1
+            0x4006_6800,              // mfc0 $6, Cause
+            0x4007_7000,              // mfc0 $7, EPC
+            immediate(0x2B, 4, 0, 4), // sw $0, 4($4)
+            0x4008_6800,              // mfc0 $8, Cause
+            0x400A_6000,              // mfc0 $10, Status
+            0x4200_0018,              // eret
+        ];
+        for (at, words) in [(0, &main[..]), (0x180, &handler[..])] {
+            for (i, &word) in words.iter().enumerate() {
+                bus.write_word(at + i * 4, word);
+            }
+        }
+        let mut cpu = processor();
+        let mut jit = FastmemJit::new().expect("jit");
+        // The write brings the first stop nearer than it was when the block began
+        bus.stop = 5000;
+        jit.run(&mut cpu, &mut bus, u64::MAX);
+        let first = cpu.now();
+        assert!(first < 200, "it stopped at {first}");
+        (bus.pins, bus.stop) = (1, 5000);
+        jit.run(&mut cpu, &mut bus, u64::MAX);
+        assert_eq!(cpu.register(5), 1);
+        assert_eq!(cpu.register(6) & 0xFF7C, 0x400);
+        assert_eq!(cpu.register(7), KSEG0_BASE + 5 * 4);
+        assert_eq!(cpu.register(8) & 0xFF7C, 0);
+        assert_eq!(cpu.register(10) & 3, 3);
+        assert_eq!(cpu.system(12) & 3, 1);
+        assert_eq!(cpu.pc(), KSEG0_BASE + 5 * 4);
+        assert!(bus.written_at < first + 50, "{} after {first}", bus.written_at);
+        assert_eq!(jit.counts().interp_steps, 0);
     }
 }
