@@ -238,10 +238,29 @@ commit `bae7f7d`. What it was, and what was learned:
   (accumulating CPU-written code pages in `written_code_pages` so `CACHE 0x00` `Index_Invalidate_I` loops from `osInvalICache` on >=16 KiB
   decompressed overlays hash-verify and invalidate only overwritten code pages without flushing the rest of the JIT cache), checks a
   64-bit `rdp_write_mask` (1 bit per 128 KiB) inline on fastmem loads and stores so CPU framebuffer/Z-buffer reads or writes flush pending GPU
-  renders once on demand without stalling normal memory traffic, delegates MMIO, ROM, TLB misses, partial loads/stores (`LWL`/`LWR`/`SWL`/`SWR`),
-  `CACHE Index_Load_Tag`, and CP0/system instructions to `n64-vr4300`, guards inline SSE2 floating-point ops with a runtime `FCR31.RM != 0` fallback
+  renders once on demand without stalling normal memory traffic (in such a region, each 4 KiB page that the RDP does not write to is asked for
+  once, until the RDP's writes change), delegates MMIO, ROM, TLB misses, partial loads/stores (`LWL`/`LWR`/`SWL`/`SWR`) and
+  `CACHE Index_Load_Tag` to `n64-vr4300`, guards inline SSE2 floating-point ops with a runtime `FCR31.RM != 0` fallback
   to exact `n64-vr4300` rounding, and charges a fixed 2 cycles per guest instruction with coarse RCP synchronization. It trades away cycle-exact
   cache-tag and pipeline stall timing in exchange for low host CPU overhead; games that depend on exact CPU timing or D-cache coherency can switch
   `CPU mode` back to `Accurate` at any time.
+- **Mapped addresses:** compiled code finds the RDRAM behind a mapped address in two tables, for loads and for stores, with one entry for each
+  virtual page of 4 KiB, and mapped code in a third one. The processor's own translation fills them, so an access that raises an exception always
+  goes there. All three are emptied when an entry of the TLB is written, or when the ASID or the size of addresses changes. The compiled code of a
+  page stays, under its virtual and its physical page, and is found again when they meet again. Blocks are linked directly within a page only, as
+  a page that runs is mapped. A block that begins at the end of a page and has its delay slot in the next one is left to the interpreter.
+- **System instructions:** MFC0 of Count, Status, Cause and EPC is calculated in place. MTC0, ERET and the TLB's instructions end a block and call
+  `Vr4300::hle_system`; in mapped code, those that can take the block's page away are left to the interpreter, as are SYSCALL, BREAK, CTC1, LL and SC.
+- **Loops that wait are passed** up to the next event, unless `--exact-waits` is given. Such a loop is one block that branches to its own start, only
+  loads and calculates, and reads no register that the round before wrote (`plan::is_wait`). Its loads are of RDRAM, of the PI's status or of the
+  MI's interrupts while the RSP is idle. A loop that counts, stores or calls something is run.
+- **When it stops:** compiled code runs up to the processor's own limit, which is the next event, the timer or the end of the run. Each access to a
+  device can bring the next event nearer, also a read. So the limit is looked at again after each one.
+- **What is not exact:** JR to an address that is not a multiple of 4 goes to the instruction that has it. The sticky flags of FCR31 are not set by
+  the inline floating point.
+- **Another host:** `x64.rs` writes the machine code and `FastCompiler` in `fastmem.rs` chooses it; the tables, the links, the helpers and
+  `Vr4300::hle_*` do not depend on the host. AArch64 needs its own versions of the first two, the trampolines for its calling convention, a flush of
+  the instruction cache after each block and each link that is written, and on macOS memory that is either written or run (`MAP_JIT`). Conversions of
+  floats to integers and NaN results are different there and need their own guards. Nothing of it exists.
 - **Lockstep verification:** `n64emu-dev --cpu-hle-lockstep` verifies every compiled block against the LLE VR4300 interpreter on GPRs, HI/LO,
   FPRs, `FCR31.C`, PC, CP0 exception state, MMIO bus events, and dirty 4 KiB RDRAM pages ([verifying HLE](../development.md#verifying-hle-against-lle)).
