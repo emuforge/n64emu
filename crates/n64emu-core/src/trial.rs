@@ -24,8 +24,8 @@ use crate::{
 /// The console of a trial.
 pub(crate) type Scratch = Machine<Real<NoRdp>>;
 
-/// How many instructions a loop can have that [`never_goes_on`] looks at. It is far more than a loop that waits needs.
-const LONGEST: usize = 1000;
+/// For how many steps [`never_goes_on`] follows the processor. A loop of up to a third of that is found, and also one that is that far away.
+const STEPS: u32 = 4096;
 /// CP0's Status register.
 const STATUS: usize = 12;
 /// Its bits: IE, EXL, ERL, and all of IM.
@@ -89,11 +89,12 @@ fn finish(console: &mut Scratch, limit: u64) -> Trial {
 /// - no device does anything that the loop could see: there is no DMA of the PI, SI or RSP, no program of the RSP and no command of
 ///   the RDP, and the RDP has drawn nothing, as that is not in the memory here;
 /// - the processor can take no interrupt, also not its timer's;
-/// - and a copy of it goes around a loop twice in exactly the same way ([`loops`]).
+/// - and a copy of it comes back to exactly the same state ([`loops`]).
 ///
 /// The VI still has its lines and its interrupt, sound can end, and the PIF's limit of 5 seconds can come. None of this helps the
-/// loop: it reads only the memory and the RSP's memories, takes no interrupt, and the PIF only stops the processor. **If any of this is not certain, it says no.** That also
-/// holds for each loop whose program is in the processor's cache, or that reads a register of a device. It only looks, and changes nothing.
+/// loop: it reads only the memory and the RSP's memories, takes no interrupt, and the PIF only stops the processor. **If any of this is not
+/// certain, it says no.** That also holds for each loop that writes to the memory, that reads a register of a device, or that uses something
+/// of the time. It only looks, and changes nothing.
 pub(crate) fn never_goes_on(console: &mut Scratch) -> bool {
     if console.processor.processor.is_stopped() {
         // A read that nothing answers. Only a reset helps, and nobody presses it here
@@ -109,9 +110,7 @@ pub(crate) fn never_goes_on(console: &mut Scratch) -> bool {
         && Rsp::<Real<NoRdp>>::halted(&console.bus.rsp)
         && !rcp.memory.rdp.drew()
         && rcp.devices.mi.plain();
-    let status = console.processor.processor.system(STATUS);
-    let quiet = status & IE == 0 || status & EXL_ERL != 0 || status & IM == 0;
-    if !idle || !quiet {
+    if !idle || !is_quiet(&console.processor.processor) {
         return false;
     }
     // The loop reads what the memories have now. Reading the RSP's changes nothing while it is halted
@@ -126,7 +125,13 @@ pub(crate) fn never_goes_on(console: &mut Scratch) -> bool {
     let processor = (*console.processor.processor).clone();
     let straight = console.bus.rcp.devices.bank.chips.straight();
     let ram = if straight { console.memory() } else { &[] };
-    loops(processor, Still { rsp: memories, ram, words: Vec::new(), sure: true })
+    loops(processor, Still { rsp: memories, ram, sure: true })
+}
+
+/// The processor takes no interrupt, whatever its pins and its timer do.
+fn is_quiet(processor: &Vr4300) -> bool {
+    let status = processor.system(STATUS);
+    status & IE == 0 || status & EXL_ERL != 0 || status & IM == 0
 }
 
 /// Memories that nothing changes. Any other use of the bus is noted.
@@ -135,8 +140,6 @@ struct Still<'a> {
     rsp: Box<[u8; 0x2000]>,
     /// The main memory, or nothing while its chips are not in their places.
     ram: &'a [u8],
-    /// Each word that was read. Among them are all instructions, as their program is not in the cache.
-    words: Vec<(u32, u32)>,
     /// Only the memories were read.
     sure: bool,
 }
@@ -173,9 +176,6 @@ impl Bus for Still<'_> {
             }
         };
         let value = self.bytes(address, length).iter().fold(0, |all, &b| all << 8 | u64::from(b));
-        if size == Size::Word {
-            self.words.push((address, value as u32));
-        }
         if self.sure { (value, ACCESS) } else { (0, NO_ANSWER) }
     }
     fn write(&mut self, _: u64, _: u32, _: Size, _: u64) -> u32 {
@@ -186,10 +186,14 @@ impl Bus for Still<'_> {
         self.sure = false;
         ACCESS
     }
-    fn read_line(&mut self, _: u64, _: u32, _: &mut [u32]) -> u32 {
-        // What it would replace in the cache can be a line that is written back
-        self.sure = false;
-        NO_ANSWER
+    fn read_line(&mut self, _: u64, address: u32, line: &mut [u32]) -> u32 {
+        // Only the memory fills a line. A dirty one that it replaces is written back, and that is noted
+        self.sure &= address < 0x0400_0000;
+        let bytes = self.bytes(address, 4 * line.len());
+        for (word, bytes) in line.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        if self.sure { ACCESS } else { NO_ANSWER }
     }
     fn write_line(&mut self, _: u64, _: u32, _: &[u32; 4]) -> u32 {
         self.sure = false;
@@ -203,72 +207,43 @@ impl Bus for Still<'_> {
     }
 }
 
-/// **An instruction that only uses general registers, HI and LO, the program counter, and what it reads from memory.** It is
-/// given as the processor read it. The rest can depend on time (as Count and Random do), or change what is not looked at here.
-/// The numbers are those of NEC's manual (chapter 16).
-fn is_simple(word: u32) -> bool {
-    match word >> 26 {
-        // Not SYSCALL, BREAK, SYNC or the traps
-        0 => matches!(
-            word & 0x3F,
-            0 | 2 | 3 | 4 | 6..=9 | 0x10..=0x14 | 0x16..=0x2D | 0x2F | 0x38 | 0x3A..=0x3C
-                | 0x3E | 0x3F
-        ),
-        // Branches, and not the traps
-        1 => matches!(word >> 16 & 0x1F, 0..=3 | 0x10..=0x13),
-        // Jumps, branches, sums, and loads but for LL, LLD and those of the coprocessors
-        2..=0xF | 0x14..=0x1B | 0x20..=0x27 | 0x37 => true,
-        _ => false,
-    }
+/// **Whether an instruction gives something that depends on the time:** MFC0 and DMFC0 of Random, Count and Cause (which has the interrupts), and
+/// TLBWR, which writes where Random says. The numbers are those of NEC's manual (chapters 5, 6 and 16). MTC0 and DMTC0 to Count, Compare and
+/// Wired keep the time in the state, so it is not the same again. How long an instruction takes changes nothing else.
+const fn uses_time(word: u32) -> bool {
+    let (rs, rd) = (word >> 21 & 31, word >> 11 & 31);
+    word >> 26 == 0x10
+        && (matches!((rs, rd), (0 | 1, 1 | 9 | 13)) || rs >= 0x10 && word & 0x3F == 6)
 }
 
-/// Where a loop is, and the registers that it uses.
-type Place = (u64, [u64; 32], (u64, u64));
-
-fn place(processor: &Vr4300) -> Place {
-    (processor.pc(), std::array::from_fn(|n| processor.register(n)), processor.hi_lo())
-}
-
-/// The processor's program is in a part of the addresses that is never cached, so that the bus shows all of it.
-fn is_uncached(processor: &Vr4300) -> bool {
-    (0xFFFF_FFFF_A000_0000..0xFFFF_FFFF_C000_0000).contains(&processor.pc())
-}
-
-/// Goes around once, until the processor is at the same place in the same way. It gives what was read. It is `None` when that does not
-/// happen, or when anything is not certain.
-fn once_around(processor: &mut Vr4300, bus: &mut Still<'_>) -> Option<Vec<(u32, u32)>> {
-    let start = place(processor);
-    bus.words.clear();
-    let mut seen = 0;
-    for _ in 0..LONGEST {
-        let instructions = processor.instructions();
-        processor.run(bus, processor.now() + 1);
-        let done = processor.instructions() - instructions;
-        // One instruction at a time, and an exception is not one
-        let simple = bus.words[seen..].iter().all(|&(_, word)| is_simple(word));
-        seen = bus.words.len();
-        if !bus.sure || !simple || done > 1 || !is_uncached(processor) {
-            return None;
-        }
-        // An instruction that still waits for the bus can look the same before and after
-        if done == 1 && place(processor) == start {
-            return Some(std::mem::take(&mut bus.words));
-        }
-    }
-    None
-}
-
-/// Whether the processor is in a loop that it can never leave. **It has to go around twice from the same place in the same way:**
-/// the first time, it can come from somewhere else, such as into the slot after a branch. After that, all that decides what happens next is
-/// the same: each instruction that it read, each value, and each register that such instructions use.
+/// **Whether the processor comes back to a state in which it was before,** with memories that nothing changes. All that decides what happens
+/// next is the same then ([`Vr4300::goes_on_like`]), so it does the same for ever. Exceptions are part of such a loop, as they
+/// are of the state. The state that is compared with moves on after 1, 2, 4 steps and so on, so that the way into the loop does not matter.
 fn loops(mut processor: Vr4300, mut bus: Still<'_>) -> bool {
-    if !is_uncached(&processor) {
-        return false;
+    let mut before = processor.clone();
+    let mut moves_at = 1;
+    // An instruction that needs more cycles looks the same before and after them. After an exception, it has to be fetched again
+    let mut raised = false;
+    for step in 1..=STEPS {
+        // One instruction at most: a run ends after a cycle, and the first fetch after an exception takes one
+        if processor.word().is_some_and(uses_time) {
+            return false;
+        }
+        processor.run(&mut bus, processor.now() + 1);
+        if !bus.sure || !is_quiet(&processor) {
+            return false;
+        }
+        raised |= processor.word().is_none();
+        let moved = raised || processor.instructions() != before.instructions();
+        if moved && processor.goes_on_like(&before) {
+            return true;
+        }
+        if step == moves_at {
+            before.clone_from(&processor);
+            (raised, moves_at) = (false, moves_at * 2);
+        }
     }
-    let mut around = || once_around(&mut processor, &mut bus);
-    let Some(_) = around() else { return false };
-    let (first, second) = (around(), around());
-    first.is_some() && first == second
+    false
 }
 
 #[cfg(test)]

@@ -176,6 +176,8 @@ pub(crate) struct Rcp<P: Parts> {
 /// lead before them. The processor's other uses of RDRAM can only delay the RDP's fetches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ahead {
+    /// The cycle of the lead's start.
+    pub(crate) from: u64,
     /// Each register's value.
     pub(crate) values: [u32; 8],
     /// Each register's first cycle at which it could read otherwise.
@@ -571,7 +573,7 @@ impl<P: Parts> Rcp<P> {
         self.run_rdp();
         let cycle = self.cycle();
         let (values, steady) = self.devices.dpc.ahead(cycle);
-        Ahead { values, steady }
+        Ahead { from: cycle, values, steady }
     }
 
     /// The AI comes up to now, after what the RDP did until then.
@@ -1046,6 +1048,12 @@ impl<P: Parts> Rcp<P> {
             calls.rsp_call(call, at);
         }
         let now = &mut self.devices.now;
+        // Only a question about its last read can come late ([`RspBus::dpc_steady_until`]): all else would be answered from a later state
+        debug_assert!(
+            at >= *now / RCP || call == RspCall::DpcSteadyUntil,
+            "{call:?} of the RSP at {at}, and it is {} already",
+            *now / RCP
+        );
         *now = of_rcp(at).max(*now);
     }
 }
@@ -1120,7 +1128,10 @@ impl<P: Parts> RspBus for Rcp<P> {
     fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
         self.rsp_calls(at, RspCall::DpcSteadyUntil);
         self.run_rdp();
-        let until = self.devices.dpc.steady_until(self.cycle(), registers);
+        // The RSP can ask after a cut for the time of its last read, and a register can have changed since then
+        let (now, dpc) = (self.cycle(), &self.devices.dpc);
+        let changed = dpc.changed_after(at, now, registers);
+        let until = if changed { at + 1 } else { dpc.steady_until(now, registers) };
         self.traced(at, "steady", u64::from(registers), until);
         until
     }

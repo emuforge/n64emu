@@ -20,11 +20,11 @@ use std::fmt::Write as _;
 
 use n64_jit::{
     CallFn, CallStats, Check, Counts, Emit, Error, FrontEnd, HotList, Jit, OnHost, REGIONS,
-    RawRegion, RunEnd, Settings, Source, Stop,
+    RawRegion, RunEnd, Settings, Slots, Source, Stop,
 };
 use n64_rsp::recompile::Recompiler;
 use n64_rsp::transfer::Memory;
-use n64_rsp::{Bus, Rsp};
+use n64_rsp::{Bus, Calls, Rsp};
 
 use crate::{build, calls, key, plan};
 
@@ -54,8 +54,9 @@ pub struct Front {
     active: Vec<usize>,
     /// Dedicated family owning the currently selected per-family directory, if any.
     dir_family: Option<usize>,
-    /// Set when `find_source` needs a different family than `dir_family`, requesting a switch to the scratch directory.
-    need_scratch: bool,
+    /// The key whose code is not the code that `dir_family` has there, set by `find_source`: the run stops before it, and goes on in the
+    /// directory of a family that fits ([`Front::family_for`]).
+    misfit: Option<u64>,
     /// Reusable lazily decoded instruction table for [`Rsp::code_epoch`].
     decoded: plan::Decoded,
     decoded_epoch: Option<u64>,
@@ -74,6 +75,8 @@ struct Family {
     source: Source,
     /// The words that its units were made from, one bit for each. Never all zeros.
     read: [u64; 16],
+    /// The same as a mask for the bits of IMEM, for [`Family::fits`].
+    mask: Box<[u32; 1024]>,
     /// Number of tracked words in `read`.
     read_words: u32,
     /// **The keys that were asked about:** a key is compiled when it is asked about the second time (the dispatcher asks again after
@@ -85,6 +88,43 @@ struct Family {
     /// **Places inside the nodes of its units,** after their first step: a run that starts there (as the run before it ended there) is
     /// left to the interpreter up to the next node, unless asked repeatedly (hot `JR`/`JALR` target), so cold interior keys never bloat units.
     inside: HashMap<u64, u8>,
+    /// **The families that runs went on in, as this one did not have their code** ([`Front::family_for`]): where one of them fits, it is
+    /// chosen before this one. The last one is first.
+    better: Vec<usize>,
+}
+
+impl Family {
+    /// Whether its units are for this IMEM: it has all words that they were made from.
+    fn fits(&self, imem: &Memory) -> bool {
+        const LINE: usize = 16;
+        let lines = self.mask.as_chunks::<LINE>().0.iter();
+        let words = self.imem.as_chunks::<{ 4 * LINE }>().0.iter();
+        self.read_words > 0
+            && lines.zip(words.zip(imem.as_chunks::<{ 4 * LINE }>().0)).all(|(mask, (a, b))| {
+                let (a, b) = (a.as_chunks::<4>().0, b.as_chunks::<4>().0);
+                (0..LINE).fold(0, |other, n| {
+                    other | (u32::from_ne_bytes(a[n]) ^ u32::from_ne_bytes(b[n])) & mask[n]
+                }) == 0
+            })
+    }
+
+    /// Notes that more words were read for its units.
+    fn reads(&mut self, read: &[u64; 16]) {
+        for (all, new) in self.read.iter_mut().zip(read) {
+            *all |= new;
+        }
+        self.read_words = word_count(&self.read);
+        self.mask = mask_of(&self.read);
+    }
+}
+
+/// All bits of each word that `read` has.
+fn mask_of(read: &[u64; 16]) -> Box<[u32; 1024]> {
+    let mut mask = Box::new([0; 1024]);
+    for (n, word) in mask.iter_mut().enumerate() {
+        *word = if read[n / 64] >> (n % 64) & 1 != 0 { u32::MAX } else { 0 };
+    }
+    mask
 }
 
 /// Deterministic 64-bit hash over 512 big-endian 64-bit chunks of IMEM.
@@ -168,7 +208,7 @@ impl Front {
             epoch_hash: None,
             active: Vec::new(),
             dir_family: None,
-            need_scratch: false,
+            misfit: None,
             decoded: plan::Decoded::default(),
             decoded_epoch: None,
             last_plan: None,
@@ -184,10 +224,12 @@ impl Front {
             imem: Box::new(*imem),
             source: source_of(imem),
             read,
+            mask: mask_of(&read),
             read_words,
             asked: HashSet::new(),
             compiled: HashSet::new(),
             inside: HashMap::new(),
+            better: Vec::new(),
         });
         self.by_hash.entry(hash).or_default().push(idx);
         idx
@@ -241,18 +283,26 @@ impl Front {
         let kept = if !self.active.is_empty() {
             self.active.iter().all(|&idx| {
                 let family = &self.families[idx];
-                family.read_words > 0 && same(&family.imem, &rsp.imem, &family.read)
+                family.fits(&rsp.imem)
             })
         } else if let Some((_, cur)) = self.current {
             let family = &self.families[cur];
-            family.read_words > 0 && same(&family.imem, &rsp.imem, &family.read)
+            family.fits(&rsp.imem)
         } else {
             false
         };
+        if kept && let Some(idx) = self.dir_family.and_then(|idx| self.better_than(idx, &rsp.imem))
+        {
+            self.current = Some((epoch, idx));
+            self.active.clear();
+            self.active.push(idx);
+            self.dir_family = Some(idx);
+            return Some(Some(idx));
+        }
         if kept {
             if let Some((_, cur)) = self.current {
                 let family = &self.families[cur];
-                if family.read_words > 0 && same(&family.imem, &rsp.imem, &family.read) {
+                if family.fits(&rsp.imem) {
                     self.current = Some((epoch, cur));
                 } else {
                     self.current = None;
@@ -266,6 +316,7 @@ impl Front {
         if !self.lockstep {
             let hash = self.imem_hash(&rsp.imem, epoch);
             if let Some(idx) = self.find_existing_family(&rsp.imem, hash) {
+                let idx = self.better_than(idx, &rsp.imem).unwrap_or(idx);
                 self.current = Some((epoch, idx));
                 self.active.push(idx);
                 self.dir_family = Some(idx);
@@ -273,6 +324,44 @@ impl Front {
             }
         }
         Some(None)
+    }
+
+    /// A family that is chosen before this one for this IMEM ([`Family::better`]).
+    fn better_than(&self, idx: usize, imem: &Memory) -> Option<usize> {
+        self.families[idx].better.iter().copied().find(|&better| self.families[better].fits(imem))
+    }
+
+    /// **The family to go on with at a key whose code is not what the present one has:** one that has it, or a new one. All words of it are
+    /// IMEM's, so its directory is good for this IMEM.
+    fn family_for(&mut self, rsp: &Rsp, key: u64) -> Option<usize> {
+        let epoch = rsp.code_epoch();
+        self.prepare_decoded(epoch);
+        let read = plan::read_from_decoded(&rsp.imem, &mut self.decoded, key)?;
+        let from = self.dir_family;
+        let mut before = vec![];
+        before.extend(from);
+        let mut found = self.find_compatible_family(&rsp.imem, &read, key);
+        // Two families that send runs to each other have each a part of what IMEM has now, so it gets a family of its own.
+        if let (Some(from), Some(to)) = (from, found)
+            && self.families[to].better.contains(&from)
+        {
+            before.push(to);
+            found = None;
+        }
+        let idx = found.unwrap_or_else(|| {
+            let hash = self.imem_hash(&rsp.imem, epoch);
+            self.found(&rsp.imem, hash, read)
+        });
+        for from in before {
+            let better = &mut self.families[from].better;
+            better.retain(|&b| b != idx);
+            better.insert(0, idx);
+        }
+        self.current = Some((epoch, idx));
+        self.active.clear();
+        self.active.push(idx);
+        self.dir_family = Some(idx);
+        Some(idx)
     }
 
     /// A family for each unit of a hot list, with its keys as asked already, so that they are compiled when they come.
@@ -293,10 +382,12 @@ impl Front {
                 imem,
                 source: source.clone(),
                 read,
+                mask: mask_of(&read),
                 read_words,
                 asked: keys.iter().copied().collect(),
                 compiled: keys.iter().copied().collect(),
                 inside: HashMap::new(),
+                better: Vec::new(),
             });
             self.by_hash.entry(hash).or_default().push(idx);
         }
@@ -319,7 +410,7 @@ impl Front {
             if best.is_some_and(|(_, words)| family.read_words <= words) {
                 continue;
             }
-            if same(&family.imem, imem, &family.read) {
+            if family.fits(imem) {
                 best = Some((idx, family.read_words));
             }
         }
@@ -339,7 +430,7 @@ impl Front {
             {
                 continue;
             }
-            if same(&family.imem, imem, &family.read) && same(&family.imem, imem, read) {
+            if family.fits(imem) && same(&family.imem, imem, read) {
                 best = Some((idx, knows, family.read_words));
             }
         }
@@ -390,10 +481,9 @@ impl Front {
         let chosen = match family {
             Some(idx) if same(&self.families[idx].imem, &state.imem, &read) => idx,
             _ => {
-                // Never insert another family's unit into a dedicated per-family directory: bail out to scratch first.
+                // A family's directory has only its own units.
                 if self.dir_family.is_some() {
-                    self.need_scratch = true;
-                    self.dir_family = None;
+                    self.misfit = Some(key);
                     return None;
                 }
                 if let Some(idx) = self.find_compatible_family(&state.imem, &read, key) {
@@ -423,10 +513,7 @@ impl Front {
             }
         };
         let fam = &mut self.families[chosen];
-        for (all, new) in fam.read.iter_mut().zip(read) {
-            *all |= new;
-        }
-        fam.read_words = word_count(&fam.read);
+        fam.reads(&read);
         let first = fam.asked.insert(key);
         if !first || self.lockstep {
             fam.compiled.insert(key);
@@ -611,6 +698,8 @@ impl FrontEnd for Front {
     type State = Rsp;
     const REGIONS: usize = 1;
     const CALL_COUNT: usize = calls::COUNT;
+    /// DMEM is a box of 4 KB that stays where it is.
+    const FIXED: Option<&'static [u32]> = Some(&[4096]);
     const NAME: [u8; 4] = *b"RSP ";
     /// Exits give keys that [`key::encode`] made, and [`FrontEnd::place`] puts the RSP where [`key::of`] gives them again.
     const EXIT_IS_KEY: bool = true;
@@ -716,7 +805,7 @@ impl OnHost<()> for Front {
     }
 
     fn finish_limit(&mut self, state: &mut Rsp, (): &mut (), limit: u64) -> Option<bool> {
-        if self.need_scratch || state.dpc_read_pending() {
+        if self.misfit.is_some() || state.dpc_read_pending() {
             return None;
         }
         let mut refuse = Refuse::default();
@@ -727,7 +816,7 @@ impl OnHost<()> for Front {
     /// One step, if it calls no console: this front end has none (its host is `()`), so the interpreter's steps that call it are
     /// run by `n64-rsp` itself, after the run ([`OnHost::after_step`] ends it).
     fn interpret(&mut self, state: &mut Rsp, (): &mut ()) {
-        if self.need_scratch {
+        if self.misfit.is_some() {
             self.stuck = true;
             return;
         }
@@ -819,9 +908,6 @@ pub struct Options {
 /// More counters than `n64-jit`'s [`Counts`] has, for the RSP.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct More {
-    /// The calls of `n64-rsp`'s `run_to` (and the others) in which a program ran, with the RSP's cycles in each: how the console calls the
-    /// RSP.
-    pub calls: CallStats,
     /// Calls of [`Recompiler::run`] from `n64-rsp`.
     pub asked: u64,
     /// Those that ran nothing: the next step was the interpreter's.
@@ -830,11 +916,15 @@ pub struct More {
     pub stopped_in_slot: u64,
     /// Times that IMEM may have changed while a program ran, so that the directory was forgotten.
     pub code_changes: u64,
+    /// Times that a key's code was not what the family that was chosen has there, so that the run went on in another one.
+    pub misfits: u64,
 }
 
 /// **The RSP's recompiler,** which `n64-rsp` runs between the steps that call the console ([`Rsp::set_recompiler`]).
 pub struct RspJit {
     jit: Jit<Front>,
+    /// What units call.
+    slots: Slots<Front, ()>,
     epoch: Option<u64>,
     more: More,
     /// Why it stopped: a difference that lockstep found, or a fault. Then it runs nothing more.
@@ -863,12 +953,15 @@ impl RspJit {
             settings.heap_bytes = 4 << 30;
         }
         let front = Front::new(options.check == Check::Lockstep);
-        Ok(Self {
-            jit: Jit::new(front, settings, options.check)?,
-            epoch: None,
-            more: More::default(),
-            failed: None,
-        })
+        let mut jit = Jit::new(front, settings, options.check)?;
+        jit.set_compile_in_background(true);
+        Ok(Self { jit, slots: Slots::new(), epoch: None, more: More::default(), failed: None })
+    }
+
+    /// Whether another thread compiles while the interpreter goes on ([`Jit::set_compile_in_background`]), which is the default. Without it,
+    /// which units run is the same on every host, for tests of that.
+    pub fn set_compile_in_background(&mut self, on: bool) {
+        self.jit.set_compile_in_background(on);
     }
 
     /// What it did, in `n64-jit`'s counters.
@@ -890,10 +983,10 @@ impl RspJit {
     }
 
     /// The text of [`Recompiler::report`].
-    fn text(&self) -> String {
+    fn text(&self, calls: &Calls) -> String {
         let counts = self.counts();
         let more = self.more;
-        let mut text = String::new();
+        let mut text = calls.report();
         let histogram = |stats: &CallStats| {
             stats
                 .by_length
@@ -908,14 +1001,6 @@ impl RspJit {
         };
         let _ = writeln!(
             text,
-            "rsp_jit calls {} cycles {} per_call {:.1} by_length [{}]",
-            more.calls.calls,
-            more.calls.cycles,
-            more.calls.mean(),
-            histogram(&more.calls)
-        );
-        let _ = writeln!(
-            text,
             "rsp_jit asked {} declined {} runs {} run_cycles {} per_run {:.1} by_length [{}]",
             more.asked,
             more.declined,
@@ -926,11 +1011,12 @@ impl RspJit {
         );
         let _ = writeln!(
             text,
-            "rsp_jit entered {} compiled_cycles {} interpreted_in_runs {} interpreted_outside {} stops limit {} leave {} contact {} fallback {} not_compiled_steps {} limit_steps {} fallbacks {} stopped_in_slot {}",
+            "rsp_jit entered {} followed {} compiled_cycles {} interpreted_in_runs {} interpreted_outside {} stops limit {} leave {} contact {} fallback {} not_compiled_steps {} limit_steps {} fallbacks {} stopped_in_slot {}",
             counts.entries,
+            counts.followed,
             counts.compiled_cycles,
             counts.interpreted_cycles,
-            more.calls.cycles.saturating_sub(counts.compiled_cycles + counts.interpreted_cycles),
+            calls.cycles.saturating_sub(counts.compiled_cycles + counts.interpreted_cycles),
             counts.stops[Stop::Limit as usize],
             counts.stops[Stop::Leave as usize],
             counts.stops[Stop::Contact as usize],
@@ -942,13 +1028,16 @@ impl RspJit {
         );
         let _ = writeln!(
             text,
-            "rsp_jit units_compiled_in_play {} at_start {} pieces {} found_again {} code_changes {} compile_ms {:.1} code_bytes {} compared {}",
+            "rsp_jit units_compiled_in_play {} at_start {} pieces {} found_again {} code_changes {} misfits {} compile_ms {:.1} held_ms {:.1} longest_held_ms {:.1} code_bytes {} compared {}",
             counts.compiled_in_play,
             counts.compiled_at_start,
             counts.pieces,
             counts.found_again,
             more.code_changes,
+            more.misfits,
             counts.compile_nanos as f64 / 1e6,
+            counts.held_nanos as f64 / 1e6,
+            counts.longest_held_nanos as f64 / 1e6,
             counts.code_bytes,
             counts.compared,
         );
@@ -999,14 +1088,15 @@ impl Recompiler for RspJit {
         }
         let start = rsp.clock;
         loop {
-            let end = self.jit.run(rsp, &mut (), limit);
-            if self.jit.front.need_scratch {
-                self.jit.front.need_scratch = false;
-                self.jit.front.active.clear();
-                self.jit.front.current = None;
-                self.jit.select_directory(0);
-                self.jit.forget();
-                continue;
+            let end = self.jit.run_with(&self.slots, rsp, &mut (), limit);
+            if let Some(key) = self.jit.front.misfit.take() {
+                // It is not left to the interpreter in the family that it does not fit, which may be chosen again after the next change.
+                self.jit.forget_key(key);
+                self.more.misfits += 1;
+                if let Some(idx) = self.jit.front.family_for(rsp, key) {
+                    self.jit.select_directory(idx + 1);
+                    continue;
+                }
             }
             match end {
                 RunEnd::Limit | RunEnd::Contact => {}
@@ -1024,12 +1114,8 @@ impl Recompiler for RspJit {
         ran
     }
 
-    fn called(&mut self, cycles: u64) {
-        self.more.calls.add(cycles);
-    }
-
-    fn report(&self) -> String {
-        self.text()
+    fn report(&self, calls: &Calls) -> String {
+        self.text(calls)
     }
 
     /// Its microcodes (families) from the list, and then `n64-jit` compiles each unit's keys ([`Jit::prepare`]).
@@ -1060,5 +1146,41 @@ impl Recompiler for RspJit {
             }
         }
         Some(hot.to_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_family_fits_an_imem_that_has_the_words_that_were_read() {
+        let imem: Memory = core::array::from_fn(|n| ((n * 7) >> 3) as u8);
+        // The first and last word of a line and of IMEM, and some between
+        let words = [0, 15, 16, 63, 64, 500, 1023];
+        let mut read = [0; 16];
+        for n in words {
+            read[n / 64] |= 1 << (n % 64);
+        }
+        let mut family = Family {
+            imem: Box::new(imem),
+            source: source_of(&imem),
+            read: [0; 16],
+            mask: mask_of(&[0; 16]),
+            read_words: 0,
+            asked: HashSet::new(),
+            compiled: HashSet::new(),
+            inside: HashMap::new(),
+            better: Vec::new(),
+        };
+        assert!(!family.fits(&imem), "nothing was read yet");
+        family.reads(&read);
+        assert!(family.fits(&imem));
+        for byte in 0..imem.len() {
+            let mut other = imem;
+            other[byte] ^= 0x10;
+            assert_eq!(family.fits(&other), !words.contains(&(byte / 4)), "byte {byte}");
+            assert_eq!(family.fits(&other), same(&imem, &other, &read), "byte {byte}");
+        }
     }
 }

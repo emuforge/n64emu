@@ -16,7 +16,7 @@ time and draws nothing (`NoRdp`), so that they need no GPU.
 | `crates/n64-vr4300-jit` | optional fast HLE x86-64 dynarec for the processor (direct RDRAM, inline SSE2 FPU, 4 KB dirty page tracking), used when `CPU mode` is `Fast (HLE)` on x86-64 Unix hosts | `n64-vr4300` and a contiguous RDRAM pointer on the bus |
 | `crates/n64-rsp` | the RSP with its memories, registers and DMA. **Its inside is a port** | RDRAM, the RDP's registers and its interrupt |
 | `crates/n64-rsp-jit` | the RSP's recompiler: one unit of machine code for each microcode. It is written by the RSP's port, from `n64-rsp`'s rules | `n64-jit`, and `n64-rsp` for every step that uses the rest of the console |
-| `crates/n64-rsp-hle` | optional clean-room RSP high-level emulation (`#![forbid(unsafe_code)]`) for Audio ABI 1 and Fast3D/F3DEX/F3DEX2/S2DEX graphics microcodes, used when `RSP mode` is `Fast (HLE)` | RDRAM read/write and a sink for 64-bit RDP commands |
+| `crates/n64-rsp-hle` | optional clean-room RSP high-level emulation (`#![forbid(unsafe_code)]`) for audio (ABI 1, N-Audio, EAD) and Fast3D/F3DEX/F3DEX2/S2DEX graphics microcodes, used when `RSP mode` is `Fast (HLE)` | RDRAM read/write and a sink for 64-bit RDP commands |
 | `crates/n64-jit` | the Cranelift recompiler framework used by `n64-rsp-jit`: the code heap, the dispatcher, the code cache, the list of hot code, and calls back into Rust | a front end, which says what to compile and how its exits are found |
 | `crates/n64-rdp` | the RDP and the VI's filters, on Vulkan. **Its inside is a port** | commands, RDRAM and the VI's registers |
 | `crates/n64-cart` | cartridges: file formats, and ROM, SRAM and FlashRAM on the parallel bus | the game's file |
@@ -110,9 +110,10 @@ A reset leaves the RCP as it is (n64brew, PIF-NUS). The processor starts the boo
 ### The trials
 
 A trial passes when the game ends its boot. It gives up early only when it is certain that the processor can never go on: nothing is active
-that the loop could see, no interrupt can be taken, and the processor goes around a loop twice in exactly the same way, with its program and
-data out of the cache, so that each word that it reads is seen. Otherwise, it waits for the 5 seconds that the PIF gives a game. Nothing in
-it knows how any boot code works. **Which candidate passes first is the order of `n64-pif`.**
+that the loop could see, no interrupt can be taken, and a copy of the processor comes back to a state in which it was before, with all of its
+registers, its TLB and both caches the same, when it has written nothing to the memory, read no register of a device, and used nothing of the time (Count, Random and
+Cause). What decides what it does next is the same then, so it does the same for ever, also when exceptions are part of it. Otherwise, it waits
+for the 5 seconds that the PIF gives a game. Nothing in it knows how any boot code works. **Which candidate passes first is the order of `n64-pif`.**
 
 ## States and saves
 
@@ -133,13 +134,18 @@ the first 600 frames are in loops that do the same again and again, mostly an id
 
 | What is done | Why the output is the same |
 |---|---|
-| **A loop of the processor that waits is passed** (`crates/n64-vr4300/src/wait.rs`). At a branch back, the processor is compared with what it was at the same branch the last time around. If it is the same, the whole rounds that end before the run's limit are added at once | Registers, CP0, CP1, the pipeline, the write buffer and the TLB are compared. A number counts all that this would not show: every use of the bus, CACHE, the TLB's instructions, exceptions and ERET, reads of Count and Random, and changes of the interrupt pins, the timer's interrupt and what MTC0 wrote. The caches only change by the processor itself. So the next round does the same, and Count and Random, which are made from the time and the number of instructions, come out as after each step. The last round before the limit is always run as usual |
-| **While the processor waits, it is not run for the RSP's stops** (`Machine::parked`). The RSP stops the processor wherever it could raise its interrupt or write to the RDP's registers, which is every 8 to 12 cycles while it runs. Then only the RSP comes up to its time | Nothing that the waiting processor sees can change but its interrupt pins. When they change, or anything else happens, the processor first catches up to that time with the pins as they were, as it would have (how a run is cut makes no difference), and then goes on as usual. It is never run past its own timer or a write that waits |
+| **A loop of the processor that waits is passed** (`crates/n64-vr4300/src/wait.rs`). At a branch back, the processor is compared with what it was at the same branch the last time around. If it is the same, the whole rounds that end before the run's limit are added at once | Registers, CP0, CP1, the pipeline, the write buffer and the TLB are compared, and the lines of the data cache that the round wrote to. A number counts all that this would not show: uses of the bus, CACHE, the TLB's instructions, interrupts, reads of Random, writes of Count, Compare and Wired, and changes of the interrupt pins and the timer's interrupt. The caches only change by the processor itself. So the next round does the same, and Count and Random, which are made from the time and the number of instructions, come out as after each step. The last round before the limit is always run as usual |
+| **It may turn interrupts off and on** at the MI, as a loop that goes through the game's operating system does (`Bus::repeats`) | Accesses to MI_INTERRUPT and MI_MASK always take the same time and only the processor changes the mask, which is compared too. A change of the interrupts from outside ends the wait. The wait for the bus's clock depends on the time modulo 3, so only rounds, or several of them together, that have a multiple of 3 cycles are passed |
+| **Values in it may move by a fixed step**, as when it counts its rounds or waits for a time that it reads from Count (`crates/n64-vr4300/src/steps.rs`) | One round is followed with the step of each value beside it. Sums, moves and shifts give the step of their results. Each comparison, mask and carry gives for how many rounds it comes out the same, and the least of these is the bound. A value whose step is not known may decide nothing, or the loop is not passed. If each value that the round took over from the one before has moved by its step, then the next one goes the same way, by induction, up to the bound. One round is run after those that are passed and inside the bound, so values that each round makes anew are right too. Count's step is half of the round's cycles, which have to be even |
+| **Some may be random numbers**, or anything else that a round only calculates (`crates/n64-vr4300/src/steps/made.rs`) | They may decide nothing, as above. The round's calculations that lead to them are kept, and to pass a round is to do only these, with the interpreter's own arithmetic. How long an integer instruction takes does not depend on its operands |
+| **Times may be compared in floating point** (`crates/n64-vr4300/src/steps/floats.rs`) | A number that is made from a value with a step, with operands that stay the same, is monotone from round to round, also when it is rounded. So if a comparison comes out the same in a round and in a later one, it does in all between them, and the last such round is found by halving, with the interpreter's arithmetic. How long an operation takes depends on whether its operands are normal numbers or powers of two, so numbers have to be normal and keep their sign, and for a multiplication their exponent. The inexact flag has to be set before, and its trap off |
+| **While the processor waits, it is not run for the RSP's stops** (`Machine::parked`). The RSP stops the processor wherever it could raise its interrupt or write to the RDP's registers, which is every 8 to 12 cycles while it runs. Then only the RSP comes up to its time | Nothing that the waiting processor sees can change but its interrupt pins, or the MI's interrupts if it uses its mask. When they change, or anything else happens, the processor first catches up to that time with the pins as they were, as it would have (how a run is cut makes no difference), and then goes on as usual. It is never run past its own timer or a write that waits |
 
 **Checked:** the hashes of the memory, the sound, the state and the picture are the same in each of 600 frames as before, in Super Mario 64
 (USA), Star Fox 64 (USA) and GoldenEye 007 (USA), on the Arc A750 and on llvmpipe, and so is the developer program's result for a sample of
-40 games. Random programs that wait in many ways (idle, on a word in the cache, on Count, on Random, on a word without the cache, with a store, and
-loops that count) end in the same state, also cut at random times and with states saved and loaded. A test runs the console with a processor
+40 games. Random programs that wait in many ways (idle, on a word in the cache, on Count, on Random, on a word without the cache, with a store, with the mask of
+interrupts and exceptions, with values that move and are shifted, masked, multiplied and compared, that draw random numbers, and that compare times in floating point) end in the same state as when each step is run, also cut at
+random times and with states saved and loaded. A test runs the console with a processor
 that waits and with one that is run at each stop, and both give the same. `n64emu-dev --exact-waits` runs each step.
 
 **Times,** of `n64emu-dev --frames 600 --gpu Arc` on one computer (the owner's, with an Arc A750), against the build before (main at
@@ -147,7 +153,8 @@ that waits and with one that is run at each stop, and both give the same. `n64em
 6.4 s (-54%). In the app, Super Mario 64's first 900 frames took 14.1 s of the CPU in place of 16.2 s: its frames 600 to 900 are mostly the
 RSP's work, which waits do not change.
 
-**What the developer program counts for this:** `waits` (branches back, rounds that were found to be waits, run and passed), `stops` with how
+**What the developer program counts for this:** `waits` (branches back, rounds that were found to be waits, run and passed, rounds that were followed for
+what moves in them, and the cycles that were passed in such loops and in loops that use the bus), `stops` with how
 many came while the processor waited and how many of these did not run it at all, `rdp` (calls of `commands` and their words, `finish` by who
 needed it, writes, and the RSP's reads of the command interface's registers), and with `--rsp-spins` an estimate of the RSP's cycles in loops.
 In Super Mario 64's first 900 frames, about 9% of the RSP's cycles go around a loop with the same scalar registers, nearly all while its DMA
@@ -160,7 +167,7 @@ and [how it was made](how-it-was-made.md#speed) the times):
 |---|---|
 | **The RSP leads the running processor** up to just before its next call of the bus (`Bus::lead`, n64-rsp's `run_to_call`), and is taken back (`rewind`) when the processor needs something of it earlier | nothing outside the RSP can see what it did before its next call of the bus. When an access of the processor comes before the lead's end, the RSP goes back to the state from before the lead (`mark`), and runs up to the access as usual |
 | **Its lead goes on across reads of the RDP's registers** whose values are known ahead (`Dpc::steady_until`, `Bus::may_call_ahead`) | they read the same until that time, unless the processor writes them, which takes the lead back |
-| **A waiting processor stays parked across every event that it cannot see** (`Machine::parked`) | as above: only its interrupt pins, the PIF's NMI and its freeze can change what it does |
+| **A waiting processor stays parked across every event that it cannot see** (`Machine::parked`) | as above: only its interrupt pins (or the MI's interrupts if it uses the mask), the PIF's NMI and its freeze can change what it does |
 | **The RSP is not run while it is halted** and nothing of it happens by itself | its `run_to` gives the same result in any pieces, and the next run that is needed comes before anything could see it |
 | **The RSP's recompiler** (`n64-rsp-jit`) runs its program as machine code, and leaves before each step that uses the rest of the console, which the interpreter runs | each block does what the interpreter's steps do, and a test compares them from the same state (`n64emu-dev --rsp-jit-lockstep` does it in games). The scheduler calls the RSP exactly as often as without it |
 | **The picture is taken one frame late** (`Console::previous_picture`), so the console does not wait for the GPU | it is the same picture, given one frame later. It changes nothing in the console |

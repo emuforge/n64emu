@@ -117,7 +117,11 @@ that uses the rest of the console, and is the reference. It is our own; what eac
 - **Nodes:** the steps from a place up to a branch and its delay slot, timed and paired when compiling by the interpreter's own rules
   (`n64_rsp::recompile::plan_step`). A node runs only whole: if a step of it would start at or after the limit, the interpreter runs those steps. The scalar
   registers are Cranelift values within a node and are written back at its end; the vector unit is `i16x8` SIMD for its common calculations, and the
-  interpreter's own functions for the others. A jump to an address in a register goes on through a table of the unit's nodes.
+  interpreter's own functions for the others. A jump to an address in a register goes on through a table of the unit's nodes. DMEM is at a fixed
+  place while a unit runs, and an access at any address that does not pass its end is one load or store. SP_STATUS, SP_DMA_FULL and SP_DMA_BUSY are
+  read, and the DMA's two addresses written, in place.
+- **A unit that leaves for a key of another unit is followed by that one at once** (`FrontEnd::EXIT_IS_KEY`), without going back to the dispatcher's
+  loop: 99% of the leaves in Super Mario 64, Banjo-Kazooie and Star Wars: Rogue Squadron (USA). In lockstep each node comes back.
 - **It never calls the console.** It leaves before each step that would (MFC0 from and MTC0 to the RDP's registers, MTC0 that can start a DMA, set the
   interrupt or halt, and BREAK), and `n64-rsp` runs that step with the console, so `run_to`, `run_to_call`, `run_to_signal`, `mark` and `rewind` keep
   the interpreter's protocol. After a branch back it does the interpreter's check for loops that wait; after a round that read the RDP's registers it leaves
@@ -173,8 +177,43 @@ MTC2 of whole lanes; a key that is a place inside a node no longer gets a piece 
 16 contents of IMEM. In Super Mario 64 (USA), 1200 frames of `n64emu-dev --gpu Arc --pictures` (Ryzen 9 5950X), 228 units are compiled in play
 against 1,762, and the whole run takes 103.6G instructions against 151.5G at build `079fc30` (about 8.9 s against
 12.2 s), with the same hashes of memory, sound, state and picture in every frame, and in 900 frames each of F-Zero X, The Legend of Zelda: Ocarina
-of Time and GoldenEye 007 (USA). **What limits it now is the dispatcher:** units still leave about 17.5 million times in those frames, mostly at
-targets of JR that are not in the unit and at branches into another piece.
+of Time and GoldenEye 007 (USA). Units leave about 17 million times in those frames, mostly at targets of JR that are not in the unit and at
+branches into another piece.
+
+**What the RSP takes, 600 frames from power-on** (`n64emu-dev --gpu Arc --frames 600`, instructions in user mode, sampled by function with `perf`, the mean of
+three runs, 2026-12-22; runs differ by up to 0.23G in the RSP's side and 0.04G in the whole program). The RSP's side is compiled code, Cranelift and the functions of `n64-rsp`, `n64-rsp-jit` and `n64-jit`. The hashes of all 600
+frames are the same in both builds, in these and in eight more games:
+
+| | release 0.1.2 (`8d2f74b`): RSP's side, whole program | with units that follow each other, and shorter nodes |
+|---|---|---|
+| Super Mario 64 (USA) | 7.86G of 30.14G | 6.24G of 28.45G |
+| Star Wars: Rogue Squadron (USA) | 6.75G of 30.78G | 5.02G of 29.13G |
+
+**On a first run, compiling is the largest part after compiled code itself:** 1.4G and 2.1G of the 6.24G in Super Mario 64.
+
+**Code loaded in two places can need a microcode of its own.** A program that loads its parts separately has IMEM in many combinations. One microcode
+can know the part in the first place and have old code in the second, and another the reverse. Where a key's code is not what the chosen
+microcode has there, the run goes on in the directory of one that fits, and that one is chosen first from then on; when two send runs to each
+other, IMEM as it is now becomes a new one (`Front::family_for`, counted as `misfits`). Star Wars: Rogue Squadron (USA) (Rev 1), 900 frames in play from
+a savestate, instructions of the whole program, two runs each: 142.8G and 140.1G when such keys were left to the interpreter, and 127.4G and 127.3G
+now, with about 440 units compiled in place of 1,400. From power-on, 4,800 frames of the first revision compile 481 units in place of 1,316.
+
+**Another thread makes the machine code during play** (`Jit::set_compile_in_background`, `n64-jit`'s `worker.rs`). The emulation thread makes a unit's IR,
+and copies its code to the heap between runs when it is there; until then the interpreter runs its keys, and no other key of that microcode is
+asked about. So what comes out is the same, and only when a unit is entered depends on the host. Lockstep and the hot list at the start wait
+for each unit. 1,200 frames from power-on without a hot list, three runs of each in turn on a Ryzen 9 5950X with other work on it (2026-12-22):
+
+| | the game waits for each unit | another thread compiles |
+|---|---|---|
+| The game's time in compiling, Super Mario 64 (USA) | 185 to 211 ms | 22 to 28 ms, 1.1 ms at most for one unit |
+| The slowest frame | 45 to 55 ms | 28 to 38 ms |
+| Conker's Bad Fur Day (USA) | 231 to 337 ms | 21 to 29 ms, 1.2 ms at most for one unit |
+| The slowest frame | 101 to 158 ms | 33 to 44 ms |
+
+Star Wars: Rogue Squadron (USA), 1,300 frames, six runs of each in turn: the slowest frame is 60 to 66 ms when the game waits, always one of the
+same few, and 22 to 36 ms with the thread.
+
+It takes 1.2% more instructions in all in the first two, as the interpreter runs more. The table before this one was measured without it.
 
 ## High-level emulation (`n64-rsp-hle`)
 
@@ -274,12 +313,20 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   same as the exact RSP's in every random case, other than bits that the RDP does not use. Scaled ones, and ones that start inside a line, are left to
   the exact RSP.
 - **L3DEX:** lists that only set state are handled as F3DEX. One that draws a line or a triangle is left to the exact RSP.
-- **Audio HLE (`AudioAbi1` & `AudioAbi2`):** executes classic `aspMain` ABI 1 (VADPCM decode with 32-byte history prefix, 64-phase 4-tap
-  Kaiser-windowed sinc polyphase resampling, exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) and
-  `n_aspMain` N-Audio ABI 2 (fixed 184-sample frames, packed `n_aResample` `(flags<<30)|(pitch<<14)|(in_dmem<<2)|out_sel` where bit 0
-  routes reverb taps to `0x0170`, linear signed 16.16 envelope ramping with fractional persistence, and Q15 order-1 `n_aPoleFilter`)
-  directly against RDRAM, covering 249 of 267 audio-active USA titles (~93%) verified against LLE PCM output. Proprietary DSPs (Factor 5
-  MusyX) and custom EAD audio microcodes fall back cleanly to LLE.
+- **Audio HLE:** runs a task's command list with the RSP's own integer arithmetic, so that it writes the samples that LLE writes. The
+  arithmetic is learnt with `audio_lab` ([development](../development.md#the-audio-lab)), which gives commands to the game's microcode on an
+  RSP of its own and compares what comes out. Three families are known, each in more than one form:
+  - `aspMain` (`AudioAbi1`): the envelopes' rate multiplies the volume. In `AudioAbi1Linear` (Blast Corps, Diddy Kong Racing, GoldenEye 007) it
+    is added. GoldenEye's first 2 KiB of code are those of the multiplying form, and it is told apart by what follows them.
+  - `n_aspMain` (`AudioAbi2`), 184 samples at a time. In `AudioAbi2Surround`, which Rare had from Donkey Kong 64 on, bit 0 of the dry gain
+    turns the left side over, and bit 0 of the wet gain the right one.
+  - Nintendo EAD's: Mario Kart 64's (`AudioEadEarly`), Star Fox 64's (`AudioEadMiddle`), 1080 Snowboarding's (`AudioEad1080`) and the later
+    ones' (`AudioEad`).
+
+  The resampler's filter (64 rows of 4) is read from the microcode's data in RDRAM, where it is found by its shape: the last rows are the first
+  ones backwards. A microcode without one falls back to LLE, as do unknown ones. What a command does with counts and addresses that games do not
+  send (a count of 0, buffers of the mixers off a multiple of 16) is not reproduced. After the start of a voice, the resampler's state has
+  unused words that differ from the RSP's, which leaves its scratch there.
 - **Timing and `DPC_FREEZE` pacing:** handled tasks complete natively and schedule `SP_INTR` and `DP_INTR` independently so `osSpTaskStartGo`
   and OS schedulers observe authentic completion ordering. Audio tasks complete in `2,000` RCP cycles. Graphics tasks mirror real
   `F3DEX`/`F3DEX2` FIFO microcode: they clear `DPC_XBUS` (leaving `DPC_FREEZE` untouched), and if the processor had set `DPC_FREEZE` (as

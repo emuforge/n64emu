@@ -361,7 +361,7 @@ fn it_goes_on_from_a_state_at_any_time() {
 #[test]
 fn no_register_reads_otherwise_before_the_time_that_it_is_steady_until() {
     let mut numbers = Numbers(13);
-    let (mut promised, mut longest) = (0u64, 0u64);
+    let (mut promised, mut longest, mut unchanged) = (0u64, 0u64, 0u64);
     for round in 0..60 {
         let (mut memory, Writes(writes)) = random(&mut numbers);
         let end = writes.last().unwrap().0 + 3000;
@@ -369,6 +369,8 @@ fn no_register_reads_otherwise_before_the_time_that_it_is_steady_until() {
         let mut next_write = writes.iter().peekable();
         // For each register: what it read, and until when that is promised
         let mut promises = [(0, 0); 8];
+        // For each register: what it read, and since when it has read so without `changed_after`
+        let mut same = [(0, 0); 8];
         for at in 0..end {
             dpc.run_to(at, &mut memory);
             for (register, &(value, until)) in (0..8).zip(&promises) {
@@ -392,6 +394,18 @@ fn no_register_reads_otherwise_before_the_time_that_it_is_steady_until() {
                     }
                 }
             }
+            for (register, same) in (0..8).zip(&mut same) {
+                let value = dpc.read(at, register);
+                if value != same.0 {
+                    *same = (value, at);
+                }
+                // It says so for every time before that
+                if same.1 > 0 {
+                    let past = same.1 - 1;
+                    assert!(dpc.changed_after(past, at, 1 << register), "{round} {at} {register}");
+                }
+                unchanged += u64::from(at > 0 && !dpc.changed_after(at - 1, at, 1 << register));
+            }
             // A mask is the earliest of its registers, and `ahead` matches `read` + `steady_until` for all 8.
             if at % 251 == 0 {
                 let mask = numbers.next() as u8;
@@ -412,6 +426,7 @@ fn no_register_reads_otherwise_before_the_time_that_it_is_steady_until() {
     }
     // It has to say more than "the next cycle"
     assert!(longest > 1000 && promised > 1_000_000, "{longest} {promised}");
+    assert!(unchanged > 100_000, "{unchanged}");
 }
 
 /// When the next full sync is really done, if it is before `horizon`, with nothing else written.

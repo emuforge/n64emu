@@ -143,17 +143,6 @@ impl Target {
                 .any(|c| wrapped(&depth, size).any(|d| c.start < d.end && d.start < c.end))
     }
 
-    /// Counts one primitive that can touch lines up to `height`, at any X. So it can count too many, and never too few. Drawing in fill
-    /// and copy mode counts too, as the shader reads depth there.
-    fn count(&self, height: u32, size: u32, overlaps: &mut Overlaps) {
-        if height == 0 || self.width == 0 {
-        } else if self.color == self.depth {
-            overlaps.same_address += 1;
-        } else if self.overlaps(height, size) {
-            overlaps.different_address += 1;
-        }
-    }
-
     /// Whether color and depth start at the same address, and a pixel of color is not 2 bytes as one of depth is. Then the depth of a pixel is
     /// in the color of other pixels, which the same pass writes. The base's result depends on the order in which the GPU runs. Here it reads
     /// memory as it was before the batch, which is what the base gives where it does not depend on that order.
@@ -415,6 +404,9 @@ impl Edges {
     }
 }
 
+/// Which number of a primitive's part of [`Batch::derived`] has the delta of depth.
+const DERIVED_DZ: usize = 11;
+
 /// Things that many primitives share, each kept once.
 #[derive(Clone, Debug)]
 struct Shared<const N: usize> {
@@ -469,6 +461,22 @@ pub(crate) struct Batch {
     alone: bool,
     /// Something can write depth.
     depth_written: bool,
+    /// How many fewer than [`STATIC_STATES`] it takes.
+    pub(crate) reserved_states: usize,
+    /// What the last primitive got from the registers, while they have not changed. It is only a shortcut.
+    known: Option<Known>,
+}
+
+/// What a primitive gets from the registers that are not about its place: the same for each primitive until one of them changes.
+#[derive(Clone, Copy, Debug)]
+struct Known {
+    /// The tile and levels of the primitive that it was worked out for.
+    tile: u32,
+    /// Its part of [`Batch::derived`], without the delta of depth.
+    derived: [u32; 14],
+    /// The places of its states, as the first number in [`Batch::indices`] has them, and of its tiles.
+    states: u32,
+    tiles: [u32; 2],
 }
 
 /// `range`, which can go past the end, as one or two ranges inside of `size` (a power of two).
@@ -481,6 +489,38 @@ pub(crate) fn wrapped(range: &Range<u32>, size: u32) -> impl Iterator<Item = Ran
 }
 
 impl Batch {
+    /// An empty batch with the room of this one.
+    pub(crate) fn emptied(self) -> Batch {
+        fn empty<T>(mut list: Vec<T>) -> Vec<T> {
+            list.clear();
+            list
+        }
+        fn none<const N: usize>(shared: Shared<N>) -> Shared<N> {
+            Shared { list: empty(shared.list), last: 0 }
+        }
+        Batch {
+            triangles: empty(self.triangles),
+            attributes: empty(self.attributes),
+            derived: empty(self.derived),
+            scissors: empty(self.scissors),
+            statics: none(self.statics),
+            blends: none(self.blends),
+            tiles: none(self.tiles),
+            indices: empty(self.indices),
+            span_offsets: empty(self.span_offsets),
+            span_jobs: empty(self.span_jobs),
+            uploads: empty(self.uploads),
+            loads: empty(self.loads),
+            ..Batch::default()
+        }
+    }
+
+    /// Forgets what the last primitive got from the registers. It has to be called when one of them changes, but for the images' addresses
+    /// (0x3D to 0x3F) and the primitive's depth (0x2E), which are read for each primitive.
+    fn registers_changed(&mut self) {
+        self.known = None;
+    }
+
     pub(crate) fn primitives(&self) -> usize {
         self.triangles.len() / 8
     }
@@ -511,6 +551,12 @@ impl Batch {
         self.target.width != 0 && self.height != 0 && !self.span_jobs.is_empty()
     }
 
+    /// About how many pixels the GPU works on for it: those of its lines once, and those of each primitive's squares.
+    pub(crate) fn pixels(&self) -> usize {
+        let lines = self.height.saturating_sub(self.top.unwrap_or(self.height)) as usize;
+        self.target.width as usize * lines + self.squares * TILE * TILE
+    }
+
     /// Whether something in it can write depth.
     pub(crate) fn writes_depth(&self) -> bool {
         self.depth_written
@@ -518,7 +564,7 @@ impl Batch {
 
     /// Whether nothing more fits.
     pub(crate) fn full(&self) -> bool {
-        self.statics.list.len() >= STATIC_STATES
+        self.statics.list.len() + self.reserved_states >= STATIC_STATES
             || self.blends.list.len() >= BLEND_STATES
             || self.tiles.list.len() + 8 > TILE_INFOS
             || self.primitives() >= PRIMITIVES
@@ -533,14 +579,12 @@ impl Batch {
         if self.primitives() == 0 {
             return false;
         }
-        let mut written = vec![self.target.color_bytes(self.height)];
-        if self.depth_written {
-            written.push(self.target.depth_bytes(self.height));
-        }
-        written
-            .iter()
-            .flat_map(|w| wrapped(w, size))
-            .any(|w| wrapped(range, size).any(|r| r.start < w.end && w.start < r.end))
+        let meets = |written: Range<u32>| {
+            wrapped(&written, size)
+                .any(|w| wrapped(range, size).any(|r| r.start < w.end && w.start < r.end))
+        };
+        meets(self.target.color_bytes(self.height))
+            || self.depth_written && meets(self.target.depth_bytes(self.height))
     }
 
     /// Adds a primitive, or changes nothing and gives `false` if the batch has to run first.
@@ -552,15 +596,18 @@ impl Batch {
         size: u32,
     ) -> bool {
         let modes = r.get(0x2F);
-        let m = |bit: u32, flag: u32| if modes >> bit & 1 != 0 { flag } else { 0 };
         let scissor = r.scissor();
         let scissor_word = r.get(0x2D);
         let cycle = bits(modes, 52, 2);
-        let dither = bits(modes, 36, 4);
         let last_line = (edges.yl - 1).min(scissor[3] as i32 - 1) >> 2;
         let last_height = (last_line + 1).max(0) as u32;
         // One whose images overlap is alone, as each primitive has to see what the one before it wrote.
-        let alone = self.target.overlaps(self.height.max(last_height), size);
+        // Nothing new can overlap on lines that the primitives before it have too.
+        let alone = if self.primitives() != 0 && last_height <= self.height {
+            self.alone
+        } else {
+            self.target.overlaps(self.height.max(last_height), size)
+        };
         if self.primitives() != 0 && (alone || self.alone) {
             return false;
         }
@@ -633,14 +680,43 @@ impl Batch {
             }
         }
 
+        let known = match self.known {
+            Some(known) if known.tile == edges.tile => known,
+            _ => {
+                let known = self.know(r, edges.tile);
+                *self.known.insert(known)
+            }
+        };
+        let mut derived = known.derived;
+        derived[DERIVED_DZ] |= dz & 0xFFFF | dz_small << 16;
+        self.derived.extend(derived);
+        self.scissors.extend(scissor);
+        let first = known.states | (self.loaded() as u32) << 16;
+        self.indices.extend([first, 0, known.tiles[0], known.tiles[1]]);
+        self.depth_written |= modes >> 5 & 1 != 0;
+        r.primitives = r.primitives.wrapping_add(1);
+        true
+    }
+
+    /// Works out what a primitive with this tile gets from the registers, and adds the states and tiles that it uses.
+    fn know(&mut self, r: &Registers, tile: u32) -> Known {
+        let modes = r.get(0x2F);
+        let m = |bit: u32, flag: u32| if modes >> bit & 1 != 0 { flag } else { 0 };
+        let scissor_word = r.get(0x2D);
+        let cycle = bits(modes, 52, 2);
+        let dither = bits(modes, 36, 4);
         let inputs = combiner(r.get(0x3C));
+        let mut derived = [0; 14];
         for cycle in 0..2 {
-            self.derived.extend(constants(r, inputs[cycle * 2], inputs[cycle * 2 + 1]));
+            derived[cycle * 4..][..4].copy_from_slice(&constants(
+                r,
+                inputs[cycle * 2],
+                inputs[cycle * 2 + 1],
+            ));
         }
-        let primitive = r.get(0x3A);
         let color = |command: usize| bits(r.get(command), 0, 32).swap_bytes();
-        self.derived.extend([color(0x38), color(0x39), bits(r.get(0x37), 0, 32)]);
-        self.derived.push(dz & 0xFFFF | dz_small << 16 | bits(primitive, 40, 5) << 24);
+        derived[8..11].copy_from_slice(&[color(0x38), color(0x39), bits(r.get(0x37), 0, 32)]);
+        derived[DERIVED_DZ] = bits(r.get(0x3A), 40, 5) << 24;
         // Before the first Set Convert, they are 0.
         let convert = r.get(0x2C);
         let factor = |first| {
@@ -650,8 +726,8 @@ impl Batch {
                 (2 * signed(bits(convert, first, 9), 9) + 1) as u32 & 0xFFFF
             }
         };
-        self.derived.extend([factor(45) | factor(36) << 16, factor(27) | factor(18) << 16]);
-        self.scissors.extend(scissor);
+        derived[12] = factor(45) | factor(36) << 16;
+        derived[13] = factor(27) | factor(18) << 16;
 
         let mut flags = m(51, S_PERSPECTIVE)
             | m(50, S_DETAIL)
@@ -672,7 +748,7 @@ impl Batch {
             | [0, S_TWO_CYCLES, S_COPY, S_FILL][cycle as usize]
             | if bits(scissor_word, 25, 1) != 0 { S_FIELD } else { 0 }
             | if bits(scissor_word, 24, 1) != 0 { S_KEEP_ODD } else { 0 };
-        let format = self.texture_state(r, edges.tile, &inputs, &mut flags);
+        let format = self.texture_state(r, tile, &inputs, &mut flags);
         noise_state(&inputs, dither, &mut flags);
         let state = static_state(flags, dither, format, &inputs);
 
@@ -684,7 +760,6 @@ impl Batch {
                 bits(modes, first - 12, 2),
             ])
         };
-        let depth_update = modes >> 5 & 1 != 0;
         let blend = [
             blends(30),
             blends(28),
@@ -699,14 +774,23 @@ impl Batch {
                 | if dither >> 2 == 3 || modes == 0 { 0 } else { 1 << 8 },
             bits(modes, 8, 2) | bits(modes, 10, 2) << 8,
         ];
-        let first =
-            self.statics.add(state) | self.blends.add(blend) << 8 | (self.loaded() as u32) << 16;
-        let tiles: [u32; 8] = std::array::from_fn(|tile| self.tiles.add(r.tile(tile)));
-        let [a, b, c, d, e, f, g, h] = tiles;
-        self.indices.extend([first, 0, word([a, b, c, d]), word([e, f, g, h])]);
-        self.depth_written |= depth_update;
-        r.primitives = r.primitives.wrapping_add(1);
-        true
+        let states = self.statics.add(state) | self.blends.add(blend) << 8;
+        let [a, b, c, d, e, f, g, h]: [u32; 8] =
+            std::array::from_fn(|tile| self.tiles.add(r.tile(tile)));
+        Known { tile, derived, states, tiles: [word([a, b, c, d]), word([e, f, g, h])] }
+    }
+
+    /// Counts the last primitive, which can touch lines up to its last one, at any X. So it can count too many, and never too few. Drawing in
+    /// fill and copy mode counts too, as the shader reads depth there.
+    fn count(&self, size: u32, overlaps: &mut Overlaps) {
+        let (target, height) = (&self.target, self.last_height);
+        if height == 0 || target.width == 0 {
+        } else if target.color == target.depth {
+            overlaps.same_address += 1;
+        } else if self.alone && target.overlaps(height, size) {
+            // When nothing overlaps on all lines of the batch, nothing does on fewer.
+            overlaps.different_address += 1;
+        }
     }
 
     /// Whether its one primitive draws where color and depth overlap at different addresses.
@@ -1004,24 +1088,41 @@ pub(crate) fn take(
         0x29 => return Taken::SyncFull,
         0x30 | 0x33 | 0x34 => {
             let load = Load::new(first, r.get(0x3D), command);
-            let Some(uploads) = load.uploads(r) else { return Taken::Yes };
-            let over = uploads.iter().any(|(_, reads)| batch.draws_over(reads, size));
-            if over || !batch.is_empty() && batch.loaded() + uploads.len() >= TMEM_INSTANCES {
-                return Taken::RunFirst;
-            }
-            r.sizes[load.tile] = 0x32 << 56 | first & 0x00FF_FFFF_FFFF_FFFF;
-            for (upload, reads) in uploads {
+            // They are added first, and taken away again when the batch has to run before them.
+            let (empty, before) = (batch.is_empty(), batch.loaded());
+            if !load.uploads(r, &mut |(upload, reads)| {
                 batch.uploads.extend(upload);
                 batch.loads.push(reads);
+            }) {
+                return Taken::Yes;
+            }
+            let over = batch.loads[before..].iter().any(|reads| batch.draws_over(reads, size));
+            if over || !empty && batch.loaded() >= TMEM_INSTANCES {
+                batch.uploads.truncate(before * 16);
+                batch.loads.truncate(before);
+                return Taken::RunFirst;
+            }
+            let tile_size = 0x32 << 56 | first & 0x00FF_FFFF_FFFF_FFFF;
+            if std::mem::replace(&mut r.sizes[load.tile], tile_size) != tile_size {
+                batch.registers_changed();
             }
         }
-        0x32 => r.sizes[bits(first, 24, 3) as usize] = first,
-        0x35 => r.tiles[bits(first, 24, 3) as usize] = first,
-        0x2A..=0x2F | 0x37..=0x3F => r.last[command - 0x2A] = first,
+        0x32 | 0x35 => {
+            let list = if command == 0x32 { &mut r.sizes } else { &mut r.tiles };
+            if std::mem::replace(&mut list[bits(first, 24, 3) as usize], first) != first {
+                batch.registers_changed();
+            }
+        }
+        0x2A..=0x2F | 0x37..=0x3F => {
+            let changed = std::mem::replace(&mut r.last[command - 0x2A], first) != first;
+            if changed && !matches!(command, 0x2E | 0x3D..=0x3F) {
+                batch.registers_changed();
+            }
+        }
         _ => {}
     }
     if draws {
-        batch.target.count(batch.last_height, size, overlaps);
+        batch.count(size, overlaps);
     }
     Taken::Yes
 }
@@ -1071,16 +1172,17 @@ impl Load {
         }
     }
 
-    /// The parts that it is done in: one, or more when it would go around TMEM more than once, or none if the base does not support it.
-    /// If it does nothing at all, and does not set the tile's size either, that is `None`.
-    fn uploads(&self, r: &Registers) -> Option<Vec<Upload>> {
+    /// Gives `add` the parts that it is done in: one, or more when it would go around TMEM more than once, or none if the base does not
+    /// support it. If it does nothing at all, and does not set the tile's size either, this is `false`.
+    fn uploads(&self, r: &Registers, add: &mut dyn FnMut(Upload)) -> bool {
         if !self.is_something() {
-            return None;
+            return false;
         }
         let info = r.tile(self.tile);
         let (format, tile_size, stride) = (info[6] & 0xFF, info[6] >> 8 & 0xFF, info[5]);
         if self.command != 0x34 {
-            return Some(self.part(r, 0).into_iter().collect());
+            self.part(r, 0).into_iter().for_each(add);
+            return true;
         }
         let texels = (self.sh >> 2).wrapping_sub(self.sl >> 2).wrapping_add(1) & 0xFFF;
         let mut words = ((texels << tile_size) + 15) >> 4;
@@ -1093,19 +1195,21 @@ impl Load {
         let most = if format == 1 { 0x800 } else { 0x1000 };
         let lines = (self.th >> 2) - (self.tl >> 2) + 1;
         if line * lines <= most {
-            return Some(self.part(r, 0).into_iter().collect());
+            self.part(r, 0).into_iter().for_each(add);
+            return true;
         }
         // An even number of lines at a time, as each second one has its words swapped.
         let step = (most / line) & !1;
         if step == 0 {
-            return None;
+            return false;
         }
         let parts = (0..lines).step_by(step as usize).filter_map(|done| {
             let tl = self.tl + (done << 2);
             let th = tl + ((lines - done).min(step) - 1) * 4;
             Load { tl, th, ..*self }.part(r, done * stride)
         });
-        Some(parts.collect())
+        parts.for_each(add);
+        true
     }
 
     fn part(&self, r: &Registers, offset: u32) -> Option<Upload> {
@@ -1492,6 +1596,86 @@ mod tests {
             }
             assert!(ran > 100, "this hardly ran any batch: {ran}");
         }
+    }
+
+    #[test]
+    fn a_batch_with_reserved_states_is_full_before_it_has_them() {
+        for reserved in [0, 32, 63] {
+            let mut r = Registers::default();
+            let mut batch = Batch { reserved_states: reserved, ..Batch::default() };
+            let mut overlaps = Overlaps::default();
+            let mut give = |word: u64, batch: &mut Batch| {
+                take(&[word], &mut r, batch, &mut overlaps, 0x40_0000)
+            };
+            give(0x3F << 56 | 2 << 51 | 63 << 32 | 0x10_0000, &mut batch);
+            give(0x2D << 56 | 256 << 12 | 256, &mut batch);
+            // More combiners than states, as some are the same to the shader.
+            for state in 0..STATIC_STATES as u64 * 8 {
+                give(0x2F << 56, &mut batch);
+                give(0x3C << 56 | state, &mut batch);
+                if give(0x36 << 56 | 60 << 44 | 60 << 32, &mut batch) == Taken::RunFirst {
+                    break;
+                }
+            }
+            assert_eq!(batch.statics().len(), STATIC_STATES - reserved);
+        }
+    }
+
+    #[test]
+    fn what_a_primitive_takes_over_from_the_last_one_is_what_the_registers_say() {
+        let size = 0x40_0000;
+        let mut r = Random(11);
+        let new = || (Registers::default(), Batch::default(), Overlaps::default());
+        // The second one works everything out for each command, in a batch without the room of an earlier one.
+        let (mut quick, mut slow) = (new(), new());
+        let (mut taken_over, mut ran) = (0, 0);
+        for _ in 0..200_000 {
+            let mut words = [0; 22].map(|_| r.next());
+            let draws = r.below(2) == 0;
+            let command = if draws {
+                [0x08, 0x0A, 0x0F, 0x24, 0x25, 0x36][r.below(6) as usize]
+            } else {
+                [0x30, 0x33, 0x34, 0x32, 0x35, 0x3D, 0x3E][r.below(14).min(6) as usize]
+            };
+            let command =
+                if !draws && r.below(4) == 0 { 0x2A + r.below(22) as u64 } else { command };
+            words[0] = words[0] & 0x00FF_FFFF_FFFF_FFFF | command << 56;
+            if !draws && r.below(2) == 0 {
+                // A game often sets what is there already.
+                words[0] = match command {
+                    0x32 => quick.0.sizes[r.below(8) as usize],
+                    0x35 => quick.0.tiles[r.below(8) as usize],
+                    0x2A..=0x3F => quick.0.last[command as usize - 0x2A],
+                    _ => words[0],
+                };
+            }
+            // Few tiles and levels, so that the next primitive often has the same.
+            if matches!(command, 0x08..=0x0F) {
+                words[0] &= !(0x3E << 48);
+            }
+            let words = &words[..crate::length(words[0])];
+            slow.1.known = None;
+            taken_over += u32::from(draws && quick.1.known.is_some());
+            let took = take(words, &mut quick.0, &mut quick.1, &mut quick.2, size);
+            assert_eq!(took, take(words, &mut slow.0, &mut slow.1, &mut slow.2, size));
+            if took == Taken::RunFirst {
+                quick.1 = std::mem::take(&mut quick.1).emptied();
+                slow.1 = Batch::default();
+                let took = take(words, &mut quick.0, &mut quick.1, &mut quick.2, size);
+                assert_eq!(took, take(words, &mut slow.0, &mut slow.1, &mut slow.2, size));
+                ran += 1;
+            }
+            let shown = |(registers, batch, overlaps): &(Registers, Batch, Overlaps)| {
+                format!("{registers:?} {overlaps:?} {:?}", Batch { known: None, ..batch.clone() })
+            };
+            if r.below(50) == 0 || took == Taken::RunFirst {
+                assert_eq!(shown(&quick), shown(&slow), "{words:x?}");
+            }
+        }
+        assert!(
+            taken_over > 5_000 && ran > 100,
+            "this hardly tested anything: {taken_over}, {ran}"
+        );
     }
 
     /// The bytes of RDRAM that one pixel has in an image, as the shaders find them.

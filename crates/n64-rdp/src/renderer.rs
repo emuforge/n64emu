@@ -93,9 +93,14 @@ const PAGE_BYTES: usize = PAGE as usize;
 const PAGE_PAIRS: usize = PAGE_BYTES / 2;
 /// How many bytes the parts of one batch can have together, with what they are rounded up by.
 const DATA: usize = 0x8_0000;
-/// After so many batches, or so many primitives, the GPU gets them. Nothing here depends on time.
+/// After so many batches, or so many primitives, the GPU gets them.
 const MOST_BATCHES: usize = 8;
 const MOST_PRIMITIVES: usize = 256;
+/// A full sync gives the GPU nothing while there are at most this many pixels to work on, as each submission costs the host as much as recording a
+/// batch or more. **It bounds what a picture waits longer:** more than this is given to the GPU as early as without the rule.
+const MOST_PIXELS_HELD: usize = 160_000;
+/// For so many full syncs after a wait for the GPU, it gets all work at once.
+const HURRY: u32 = 64;
 /// **For developers:** what the host does for the RDP, for [`Profile`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Work {
@@ -189,19 +194,60 @@ pub(crate) fn swap_words(from: &[u8], to: &mut [u8]) {
 }
 
 /// Numbers as bytes, as the GPU reads them.
-pub(crate) fn bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+pub(crate) fn bytes<const N: usize>(words: [u32; N]) -> [[u8; 4]; N] {
+    words.map(u32::to_le_bytes)
 }
 
-/// Things that are copied to the GPU together.
+/// The same into `to`, which has as much room.
+fn put_words(words: &[u32], to: &mut [u8]) {
+    for (word, to) in words.iter().zip(to.as_chunks_mut::<4>().0) {
+        *to = word.to_le_bytes();
+    }
+}
+
+/// What the console changed and the GPU gets next. The bytes are put together only in the buffer that they are copied from.
 #[derive(Default)]
 pub(crate) struct Upload {
-    bytes: Vec<u8>,
-    /// Where in `bytes`, whether it goes to the ninth bits or else to RDRAM, where in that buffer, and how many bytes.
+    /// The pages whose bytes are copied, and then those whose ninth bits are, in this order.
+    pages: Vec<usize>,
+    ninth: Vec<usize>,
+    /// Where in those, whether it goes to the ninth bits or else to RDRAM, where in that buffer, and how many bytes.
     copies: Vec<(usize, bool, usize, usize)>,
 }
 
 impl Upload {
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.ninth.clear();
+        self.copies.clear();
+    }
+
+    /// How many bytes it has: none when there is nothing to copy.
+    fn len(&self) -> usize {
+        if self.copies.is_empty() {
+            0
+        } else {
+            self.pages.len() * PAGE_BYTES + self.ninth.len() * PAGE_PAIRS
+        }
+    }
+
+    /// Puts its [`Upload::len`] bytes into `to`, in the GPU's order.
+    fn fill(&self, memory: &Rdram, to: &mut [u8]) {
+        if self.copies.is_empty() {
+            return;
+        }
+        let (words, pairs) = to.split_at_mut(self.pages.len() * PAGE_BYTES);
+        for (page, to) in self.pages.iter().zip(words.as_chunks_mut::<PAGE_BYTES>().0) {
+            swap_words(&memory.bytes[page * PAGE_BYTES..][..PAGE_BYTES], to);
+        }
+        for (page, to) in self.ninth.iter().zip(pairs.as_chunks_mut::<PAGE_PAIRS>().0) {
+            let packed = &memory.ninth[page * PAGE_BYTES / 8..][..PAGE_BYTES / 8];
+            for (byte, to) in packed.iter().zip(to.as_chunks_mut::<4>().0) {
+                *to = unpack_ninth(*byte);
+            }
+        }
+    }
+
     /// Adds a copy, to the last one when it goes on from there.
     fn add(&mut self, from: usize, hidden: bool, to: usize, length: usize) {
         if let Some(last) = self.copies.last_mut()
@@ -216,28 +262,32 @@ impl Upload {
     }
 }
 
-/// The parts of a page (as offsets in it) that are inside of `ranges`, or with `inside` false those outside of them. `ranges` are in order and
-/// apart, in bytes of RDRAM.
-pub(crate) fn parts_of_page(page: usize, ranges: &[Range<u32>], inside: bool) -> Vec<Range<usize>> {
+/// Gives `each` the parts of a page (as offsets in it) that are inside of `ranges`, or with `inside` false those outside of them. `ranges` are
+/// in order and apart, in bytes of RDRAM.
+fn parts_of_page(
+    page: usize,
+    ranges: &[Range<u32>],
+    inside: bool,
+    mut each: impl FnMut(Range<usize>),
+) {
     let (start, end) = (page * PAGE_BYTES, (page + 1) * PAGE_BYTES);
-    let mut out = Vec::new();
     let mut at = start;
-    for range in ranges {
+    let first = ranges.partition_point(|range| range.end as usize <= start);
+    for range in &ranges[first..] {
         let (first, last) = ((range.start as usize).max(start), (range.end as usize).min(end));
         if first >= last {
-            continue;
+            break;
         }
         if inside {
-            out.push(first - start..last - start);
+            each(first - start..last - start);
         } else if at < first {
-            out.push(at - start..first - start);
+            each(at - start..first - start);
         }
         at = last;
     }
     if !inside && at < end {
-        out.push(at - start..end - start);
+        each(at - start..end - start);
     }
-    out
 }
 
 /// Puts page numbers that follow each other together: first page, and how many.
@@ -253,6 +303,7 @@ fn runs(pages: &[usize]) -> Vec<(usize, usize)> {
 }
 
 /// The pages of ranges that can go past the end of RDRAM, each once and in order.
+#[cfg(test)]
 pub(crate) fn pages(ranges: &[Range<u32>], size: u32) -> Vec<usize> {
     let mut list: Vec<usize> = ranges
         .iter()
@@ -285,6 +336,9 @@ pub(crate) enum RasterizerMode {
     /// For tests: always wait for and dispatch the specialized pipeline.
     AlwaysSpecialized,
 }
+
+/// How many parts a batch has in its buffer.
+const LISTS: usize = 12;
 
 /// The parts of a batch in its buffer, and the TMEM that it draws with.
 struct Parts<'a> {
@@ -324,27 +378,57 @@ pub(crate) struct Upscaled {
 
 impl Upscaled {
     fn new(gpu: &Gpu, size: u32, log2: u32) -> Result<Upscaled, Error> {
-        let local = |bytes: usize| gpu.buffer(bytes, false);
         let (samples, scale) = (1usize << (2 * log2), 1usize << log2);
         let squares = (SIZE * scale / TILE) * (SIZE * scale / TILE);
         let instances = compile::scaled_instances(log2);
         let pixels = instances * TILE * TILE;
+        let [
+            rdram,
+            hidden,
+            reference,
+            reference_hidden,
+            spans,
+            bins,
+            bins_coarse,
+            offsets,
+            work,
+            counts,
+            color,
+            depth,
+            alpha,
+            coverage,
+        ] = gpu.buffers([
+            size as usize * samples,
+            size as usize / 2 * samples,
+            size as usize,
+            size as usize / 2,
+            (SPANS + GROUP) * scale * 64,
+            PRIMITIVES / 32 * squares * 4,
+            squares * 4,
+            PRIMITIVES / 32 * squares * 4,
+            STATIC_STATES * instances * 16,
+            (STATIC_STATES + 1) * 16,
+            pixels * 4,
+            pixels * 4,
+            pixels,
+            pixels,
+        ])?;
         Ok(Upscaled {
             log2,
-            rdram: local(size as usize * samples)?,
-            hidden: local(size as usize / 2 * samples)?,
-            reference: local(size as usize)?,
-            reference_hidden: local(size as usize / 2)?,
-            spans: local((SPANS + GROUP) * scale * 64)?,
-            bins: local(PRIMITIVES / 32 * squares * 4)?,
-            bins_coarse: local(squares * 4)?,
-            offsets: local(PRIMITIVES / 32 * squares * 4)?,
-            work: local(STATIC_STATES * instances * 16)?,
-            counts: local((STATIC_STATES + 1) * 16)?,
-            color: local(pixels * 4)?,
-            depth: local(pixels * 4)?,
-            alpha: local(pixels)?,
-            coverage: local(pixels)?,
+            rdram,
+            hidden,
+            reference,
+            reference_hidden,
+            spans,
+            bins,
+            bins_coarse,
+            offsets,
+            work,
+            counts,
+            color,
+            depth,
+            alpha,
+            coverage,
         })
     }
 
@@ -407,6 +491,17 @@ pub(crate) struct Renderer {
     recorder: Option<Recorder>,
     batches: usize,
     primitives: usize,
+    /// The pixels of the recorded batches, at their scale: [`Batch::pixels`].
+    pixels: usize,
+    /// The room of the last upload, and of the sets of pages that a batch draws to.
+    upload: Upload,
+    drawn: PageSet,
+    /// The full syncs that are left in which the GPU gets its work as soon as it is recorded, as this process waited for it not long ago.
+    /// Without them, a little work ([`MOST_PIXELS_HELD`]) is held until more comes, or a picture or a [`Renderer::finish`] needs it. **No result
+    /// depends on it.**
+    hurry: u32,
+    /// What a wait sets `hurry` to: [`HURRY`], or 0 in tests.
+    hurry_after_wait: u32,
     submitted: Vec<Submitted>,
     /// The objects of finished submissions, emptied, for the next recorders.
     spare: Vec<Spare>,
@@ -433,34 +528,68 @@ impl Renderer {
     }
 
     pub(crate) fn new(gpu: &Gpu, size: u32) -> Result<Renderer, Error> {
-        let local = |bytes: usize| gpu.buffer(bytes, false);
         let squares = (SIZE / TILE) * (SIZE / TILE);
         let pixels = TILE_INSTANCES * TILE * TILE;
         let compiler = Compiler::new(gpu, size);
         compiler.ahead_core(compile::always_core());
         compiler.ahead_speculative(compile::always_speculative());
+        let [
+            rdram,
+            hidden,
+            tmem,
+            tmem_after,
+            spans,
+            bins,
+            bins_coarse,
+            offsets,
+            work,
+            counts,
+            color,
+            depth,
+            alpha,
+            coverage,
+            divide,
+            data,
+        ] = gpu.buffers([
+            size as usize,
+            size as usize / 2,
+            TMEM,
+            LOADS * TMEM,
+            // One mode looks at the line after the last one, which can be one past the end.
+            (SPANS + GROUP) * 64,
+            PRIMITIVES / 32 * squares * 4,
+            squares * 4,
+            PRIMITIVES / 32 * squares * 4,
+            STATIC_STATES * TILE_INSTANCES * 16,
+            // The last one is the mark that a batch had no room.
+            (STATIC_STATES + 1) * 16,
+            pixels * 4,
+            pixels * 4,
+            pixels,
+            pixels,
+            DIVIDE.len(),
+            DATA,
+        ])?;
         let mut renderer = Renderer {
             gpu: gpu.clone(),
             size,
-            rdram: local(size as usize)?,
-            hidden: local(size as usize / 2)?,
+            rdram,
+            hidden,
             before: None,
-            tmem: local(TMEM)?,
-            tmem_after: local(LOADS * TMEM)?,
-            // One mode looks at the line after the last one, which can be one past the end.
-            spans: local((SPANS + GROUP) * 64)?,
-            bins: local(PRIMITIVES / 32 * squares * 4)?,
-            bins_coarse: local(squares * 4)?,
-            offsets: local(PRIMITIVES / 32 * squares * 4)?,
-            work: local(STATIC_STATES * TILE_INSTANCES * 16)?,
-            // The last one is the mark that a batch had no room.
-            counts: local((STATIC_STATES + 1) * 16)?,
-            color: local(pixels * 4)?,
-            depth: local(pixels * 4)?,
-            alpha: local(pixels)?,
-            coverage: local(pixels)?,
-            divide: local(DIVIDE.len())?,
-            data: local(DATA)?,
+            tmem,
+            tmem_after,
+            spans,
+            bins,
+            bins_coarse,
+            offsets,
+            work,
+            counts,
+            color,
+            depth,
+            alpha,
+            coverage,
+            divide,
+            data,
             host: Vec::new(),
             squares: TILE_INSTANCES as u32,
             compiler,
@@ -469,6 +598,11 @@ impl Renderer {
             recorder: None,
             batches: 0,
             primitives: 0,
+            pixels: 0,
+            upload: Upload::default(),
+            drawn: PageSet::new(size),
+            hurry: HURRY,
+            hurry_after_wait: HURRY,
             submitted: Vec::new(),
             spare: Vec::new(),
             waits: crate::Waits::default(),
@@ -509,6 +643,7 @@ impl Renderer {
             recorder.clear(buffer)?;
         }
         if let Some(up) = self.upscaled.clone() {
+            recorder.barrier();
             self.clear_scaled_counts(&mut recorder, &up)?;
             self.upscaled_dirty.fill_all(self.size);
         }
@@ -558,6 +693,12 @@ impl Renderer {
         Ok(())
     }
 
+    /// How many states a batch can have, so that the device can bind their lists of upscaled work.
+    pub(crate) fn most_states(&self) -> usize {
+        let Some(up) = &self.upscaled else { return STATIC_STATES };
+        (self.gpu.most_bound() / (compile::scaled_instances(up.log2) * 16)).min(STATIC_STATES)
+    }
+
     fn clear_scaled_counts(&mut self, recorder: &mut Recorder, up: &Upscaled) -> Result<(), Error> {
         let groups = Groups::Direct([(STATIC_STATES / GROUP) as u32, 1, 1]);
         let pipeline = self.pipeline(Shader::ClearCounts)?;
@@ -602,9 +743,9 @@ impl Renderer {
                 if end <= first {
                     continue;
                 }
-                let push = bytes(&[first, end - first]);
+                let push = bytes([first, end - first]);
                 let groups = Groups::Direct([(end - first).div_ceil(64), 1, 1]);
-                recorder.run(&pipeline, &[&set], &push, groups)?;
+                recorder.run(&pipeline, &[&set], push.as_flattened(), groups)?;
                 dispatched = true;
             }
         }
@@ -665,51 +806,49 @@ impl Renderer {
     /// Takes what the console changed on these pages. `ninth` are the pages whose ninth bits are needed. **`written` are the bytes that
     /// commands which the GPU has could write** (in order, apart, and whole 8 bytes): the GPU's copy is newer there, and the console's
     /// is not copied over it. The console never writes there before a `finish`, so all that it changed is outside of them.
+    ///
+    /// Its room comes from [`Renderer::upload`], where [`Renderer::keep_upload`] puts it back.
     pub(crate) fn changed(
         &mut self,
         memory: &mut Rdram,
-        needed: &[usize],
-        ninth: &[usize],
+        needed: &PageSet,
+        ninth: &PageSet,
         written: &[Range<u32>],
     ) -> Upload {
         self.profile.enter();
-        let result = self.changed_untimed(memory, needed, ninth, written);
+        let mut upload = std::mem::take(&mut self.upload);
+        upload.clear();
+        if self.copy_all {
+            let mut all = PageSet::new(self.size);
+            all.fill_all(self.size);
+            memory.changed.take_all(&all, &mut upload.pages);
+            memory.changed_ninth.take_all(&all, &mut upload.ninth);
+        } else {
+            memory.changed.take_all(needed, &mut upload.pages);
+            memory.changed_ninth.take_all(ninth, &mut upload.ninth);
+        }
+        for i in 0..upload.pages.len() {
+            let (page, from) = (upload.pages[i], i * PAGE_BYTES);
+            parts_of_page(page, written, false, |part| {
+                upload.add(from + part.start, false, page * PAGE_BYTES + part.start, part.len());
+            });
+        }
+        let pairs = upload.pages.len() * PAGE_BYTES;
+        for i in 0..upload.ninth.len() {
+            let (page, from) = (upload.ninth[i], pairs + i * PAGE_PAIRS);
+            // Two bytes of RDRAM have one byte here.
+            parts_of_page(page, written, false, |part| {
+                let (at, length) = (part.start / 2, part.len() / 2);
+                upload.add(from + at, true, page * PAGE_PAIRS + at, length);
+            });
+        }
         self.profile.exit(Work::Upload);
-        result
+        upload
     }
 
-    fn changed_untimed(
-        &self,
-        memory: &mut Rdram,
-        needed: &[usize],
-        ninth: &[usize],
-        written: &[Range<u32>],
-    ) -> Upload {
-        let all: Vec<usize> = (0..(self.size / PAGE) as usize).collect();
-        let (needed, ninth) = if self.copy_all { (&all[..], &all[..]) } else { (needed, ninth) };
-        let mut upload = Upload::default();
-        for page in needed.iter().copied().filter(|page| memory.changed.take(*page)) {
-            let start = upload.bytes.len();
-            upload.bytes.resize(start + PAGE_BYTES, 0);
-            swap_words(
-                &memory.bytes[page * PAGE_BYTES..][..PAGE_BYTES],
-                &mut upload.bytes[start..],
-            );
-            for part in parts_of_page(page, written, false) {
-                upload.add(start + part.start, false, page * PAGE_BYTES + part.start, part.len());
-            }
-        }
-        for page in ninth.iter().copied().filter(|page| memory.changed_ninth.take(*page)) {
-            let start = upload.bytes.len();
-            let packed = &memory.ninth[page * PAGE_BYTES / 8..][..PAGE_BYTES / 8];
-            upload.bytes.extend(packed.iter().flat_map(|byte| unpack_ninth(*byte)));
-            // Two bytes of RDRAM have one byte here.
-            for part in parts_of_page(page, written, false) {
-                let (from, length) = (part.start / 2, part.len() / 2);
-                upload.add(start + from, true, page * PAGE_PAIRS + from, length);
-            }
-        }
-        upload
+    /// Keeps the room of an upload that was copied, for the next one.
+    pub(crate) fn keep_upload(&mut self, upload: Upload) {
+        self.upload = upload;
     }
 
     /// Records `upload.copies` from `host` (starting at `base`) into `rdram`/`hidden` and marks touched pages dirty for upscaling.
@@ -739,40 +878,41 @@ impl Renderer {
     pub(crate) fn copy_up(
         &mut self,
         recorder: &mut Recorder,
-        upload: &Upload,
+        (upload, memory): (&Upload, &Rdram),
         data: &[u8],
         to: &Arc<Buffer>,
     ) -> Result<(), Error> {
         self.profile.enter();
-        let result = self.copy_up_untimed(recorder, upload, data, to);
+        let fill = |to: &mut [u8]| to.copy_from_slice(data);
+        let result = self.copy_up_untimed(recorder, (upload, memory), data.len(), fill, to);
         self.profile.exit(Work::Upload);
         result
     }
 
+    /// The same with `length` bytes of data, which `fill` puts there.
     fn copy_up_untimed(
         &mut self,
         recorder: &mut Recorder,
-        upload: &Upload,
-        data: &[u8],
+        (upload, memory): (&Upload, &Rdram),
+        length: usize,
+        fill: impl FnOnce(&mut [u8]),
         to: &Arc<Buffer>,
     ) -> Result<(), Error> {
-        let upload_len = if upload.copies.is_empty() { 0 } else { upload.bytes.len() };
-        let length = upload_len + data.len();
-        if length == 0 {
+        let upload_len = upload.len();
+        let all = upload_len + length;
+        if all == 0 {
             return Ok(());
         }
-        let host = self.host(length)?;
-        host.with(0..length, |bytes| {
+        let host = self.host(all)?;
+        host.with(0..all, |bytes| {
             let (first, second) = bytes.split_at_mut(upload_len);
-            if upload_len != 0 {
-                first.copy_from_slice(&upload.bytes);
-            }
-            second.copy_from_slice(data);
+            upload.fill(memory, first);
+            fill(second);
         })?;
         recorder.compute_to_transfer_barrier();
         self.record_upload_copies(recorder, &host, 0, upload)?;
-        if !data.is_empty() {
-            recorder.copy(&host, upload_len, to, 0, data.len())?;
+        if length != 0 {
+            recorder.copy(&host, upload_len, to, 0, length)?;
         }
         recorder.transfer_to_compute_barrier();
         Ok(())
@@ -782,13 +922,13 @@ impl Renderer {
     pub(crate) fn copy_upload(
         &mut self,
         recorder: &mut Recorder,
-        upload: &Upload,
+        (upload, memory): (&Upload, &Rdram),
     ) -> Result<(), Error> {
         if upload.copies.is_empty() {
             return Ok(());
         }
         self.profile.enter();
-        let result = self.copy_upload_untimed(recorder, upload);
+        let result = self.copy_upload_untimed(recorder, (upload, memory));
         self.profile.exit(Work::Upload);
         result
     }
@@ -796,10 +936,10 @@ impl Renderer {
     fn copy_upload_untimed(
         &mut self,
         recorder: &mut Recorder,
-        upload: &Upload,
+        (upload, memory): (&Upload, &Rdram),
     ) -> Result<(), Error> {
-        let host = self.host(upload.bytes.len())?;
-        host.with(0..upload.bytes.len(), |bytes| bytes.copy_from_slice(&upload.bytes))?;
+        let host = self.host(upload.len())?;
+        host.with(0..upload.len(), |bytes| upload.fill(memory, bytes))?;
         recorder.compute_to_transfer_barrier();
         self.record_upload_copies(recorder, &host, 0, upload)?;
         recorder.transfer_to_compute_barrier();
@@ -807,16 +947,17 @@ impl Renderer {
     }
 
     /// Uploads CPU RDRAM changes (`upload`) and prepares the batch data buffer. On unified memory
-    /// (without poison testing), writes `data` directly to a host-visible `DEVICE_LOCAL` storage
+    /// (without poison testing), writes the `length` bytes of `fill` directly to a host-visible `DEVICE_LOCAL` storage
     /// buffer so batches with no CPU RDRAM changes need zero GPU blits.
     fn prepare_batch(
         &mut self,
         recorder: &mut Recorder,
-        upload: &Upload,
-        data: &[u8],
+        (upload, memory): (&Upload, &Rdram),
+        length: usize,
+        fill: impl FnOnce(&mut [u8]),
     ) -> Result<Arc<Buffer>, Error> {
         self.profile.enter();
-        let result = self.prepare_batch_untimed(recorder, upload, data);
+        let result = self.prepare_batch_untimed(recorder, (upload, memory), length, fill);
         self.profile.exit(Work::Upload);
         result
     }
@@ -824,43 +965,41 @@ impl Renderer {
     fn prepare_batch_untimed(
         &mut self,
         recorder: &mut Recorder,
-        upload: &Upload,
-        data: &[u8],
+        (upload, memory): (&Upload, &Rdram),
+        length: usize,
+        fill: impl FnOnce(&mut [u8]),
     ) -> Result<Arc<Buffer>, Error> {
         if !self.gpu.unified() || self.poison.is_some() {
             let buffer = self.data.clone();
-            self.copy_up_untimed(recorder, upload, data, &buffer)?;
+            self.copy_up_untimed(recorder, (upload, memory), length, fill, &buffer)?;
             return Ok(buffer);
         }
-        let upload_len = if upload.copies.is_empty() { 0 } else { upload.bytes.len() };
-        let upload_offset = data.len().next_multiple_of(4);
-        let total = upload_offset + upload_len;
-        let host = self.host(total)?;
-        host.with(0..total, |dst| {
-            dst[..data.len()].copy_from_slice(data);
-            if upload_len != 0 {
-                dst[upload_offset..].copy_from_slice(&upload.bytes);
-            }
+        let host = self.host(length + upload.len())?;
+        host.with(0..length + upload.len(), |bytes| {
+            let (first, second) = bytes.split_at_mut(length);
+            fill(first);
+            upload.fill(memory, second);
         })?;
         if !upload.copies.is_empty() {
             recorder.compute_to_transfer_barrier();
-            self.record_upload_copies(recorder, &host, upload_offset, upload)?;
+            self.record_upload_copies(recorder, &host, length, upload)?;
             recorder.transfer_to_compute_barrier();
         }
         Ok(host)
     }
 
-    /// Records a batch. `first` is the number of its first primitive since reset. `written` are the bytes that the batches before it
-    /// could write, as [`Renderer::changed`] takes them.
+    /// Records a batch. `first` is the number of its first primitive since reset. `used` are the pages that it can read or write, and `written`
+    /// the bytes that the batches before it could write, as [`Renderer::changed`] takes them.
     pub(crate) fn run(
         &mut self,
         batch: &Batch,
         first: u32,
         memory: &mut Rdram,
+        used: &PageSet,
         written: &[Range<u32>],
     ) -> Result<(), Error> {
         self.profile.enter();
-        let result = self.run_untimed(batch, first, memory, written);
+        let result = self.run_untimed(batch, first, memory, used, written);
         self.profile.exit(Work::Record);
         result
     }
@@ -870,23 +1009,23 @@ impl Renderer {
         batch: &Batch,
         first: u32,
         memory: &mut Rdram,
+        used: &PageSet,
         written: &[Range<u32>],
     ) -> Result<(), Error> {
         if batch.is_empty() {
             return Ok(());
         }
         let draws = batch.draws();
-        let mut drawn = Vec::new();
-        if draws {
-            drawn = vec![
-                batch.target.color_bytes(batch.height),
-                batch.target.depth_bytes(batch.height),
-            ];
+        let image: &[Range<u32>] =
+            &[batch.target.color_bytes(batch.height), batch.target.depth_bytes(batch.height)];
+        let image = if draws { image } else { &[] };
+        self.drawn.clear();
+        for range in image {
+            self.drawn.add(range, self.size);
         }
-        let drawn_pages = pages(&drawn, self.size);
-        let image = drawn.clone();
-        drawn.extend(batch.loads.iter().cloned());
-        let upload = self.changed(memory, &pages(&drawn, self.size), &drawn_pages, written);
+        let drawn = std::mem::take(&mut self.drawn);
+        let upload = self.changed(memory, used, &drawn, written);
+        self.drawn = drawn;
 
         // All parts of the batch, one after the other. An empty one still gets some bytes, as each shader is given a range.
         let target = batch.target;
@@ -897,8 +1036,8 @@ impl Renderer {
             Format::Rgba8888 => (4, !1, 1),
         };
         let [statics, blends, tiles] = batch.shared();
-        let lists = [
-            &batch.triangles[..],
+        let lists: [&[u32]; LISTS] = [
+            &batch.triangles,
             &batch.attributes,
             &batch.derived,
             &batch.scissors,
@@ -911,15 +1050,23 @@ impl Renderer {
             &batch.uploads,
             &[dx_shift, dx_mask, fb_size, first],
         ];
-        let (mut data, mut places) = (Vec::new(), Vec::new());
-        for list in lists {
-            data.resize(data.len().next_multiple_of(self.gpu.alignment()), 0);
-            let start = data.len();
-            data.extend(bytes(list));
-            data.resize(data.len().max(start + 16), 0);
-            places.push(start..data.len());
-        }
-        if data.len() > DATA {
+        let mut length = 0usize;
+        let places: [Range<usize>; LISTS] = lists.map(|list| {
+            let start = length.next_multiple_of(self.gpu.alignment());
+            length = start + (list.len() * 4).max(16);
+            start..length
+        });
+        let fill = |to: &mut [u8]| {
+            let mut done = 0;
+            for (list, place) in lists.iter().zip(&places) {
+                let end = place.start + list.len() * 4;
+                to[done..place.start].fill(0);
+                put_words(list, &mut to[place.start..end]);
+                to[end..place.end].fill(0);
+                done = place.end;
+            }
+        };
+        if length > DATA {
             return Err(Error {
                 device_lost: false,
                 message: "a batch is larger than its buffer".into(),
@@ -942,12 +1089,13 @@ impl Renderer {
         let mut recorder = self.recorder()?;
         recorder.mark("between");
         self.fill_with_poison(&mut recorder)?;
-        let buffer = self.prepare_batch(&mut recorder, &upload, &data)?;
+        let buffer = self.prepare_batch(&mut recorder, (&upload, memory), length, fill)?;
+        self.keep_upload(upload);
         let up = if draws { self.upscaled.clone() } else { None };
         if let Some(up) = &up
             && passes == [0]
         {
-            self.sync_scaled(&mut recorder, up, &image, 0)?;
+            self.sync_scaled(&mut recorder, up, image, 0)?;
         }
         recorder.mark("upload");
         let part = |i: usize| Part(&buffer, places[i].clone());
@@ -987,7 +1135,7 @@ impl Renderer {
                 all(&self.counts),
                 all(&self.work),
             ];
-            let push = bytes(&[target.width, batch.height, batch.primitives() as u32]);
+            let push = bytes([target.width, batch.height, batch.primitives() as u32]);
             let tile = TILE as u32;
             // A group does 32 primitives for 8 squares across and 4 down.
             let groups = [
@@ -995,7 +1143,7 @@ impl Renderer {
                 target.width.div_ceil(tile * 8),
                 batch.height.div_ceil(tile * 4),
             ];
-            recorder.run(&binning, &[&sets], &push, Groups::Direct(groups))?;
+            recorder.run(&binning, &[&sets], push.as_flattened(), Groups::Direct(groups))?;
         }
         let loaded = batch.loaded();
         if loaded != 0 {
@@ -1004,7 +1152,7 @@ impl Renderer {
                 std::slice::from_ref(&loads),
             ];
             let groups = Groups::Direct([(TMEM / 2 / GROUP) as u32, 1, 1]);
-            recorder.run(&load, &sets, &bytes(&[loaded as u32]), groups)?;
+            recorder.run(&load, &sets, bytes([loaded as u32]).as_flattened(), groups)?;
         }
         if draws {
             recorder.compute_indirect_barrier();
@@ -1068,7 +1216,7 @@ impl Renderer {
             recorder.mark("rasterize");
 
             let before = if passes[0] != 0 {
-                self.copy_before(&mut recorder, &drawn_pages)?
+                self.copy_before(&mut recorder)?
             } else {
                 [self.rdram.clone(), self.hidden.clone()]
             };
@@ -1110,7 +1258,7 @@ impl Renderer {
                 Format::Rgba8888 => target.color >> 2,
             };
             let groups_of_32 = batch.primitives().div_ceil(32) as u32;
-            let push = bytes(&[
+            let push = bytes([
                 address,
                 target.depth >> 1,
                 target.width,
@@ -1121,7 +1269,7 @@ impl Renderer {
             let groups = [target.width.div_ceil(tile), batch.height.div_ceil(tile), 1];
             for (idx, pipeline) in pipelines.iter().enumerate() {
                 let sets: [&[Part<'_>]; 3] = [&first, &second, std::slice::from_ref(&constants)];
-                recorder.run(pipeline, &sets, &push, Groups::Direct(groups))?;
+                recorder.run(pipeline, &sets, push.as_flattened(), Groups::Direct(groups))?;
                 if idx + 1 == pipelines.len() {
                     let clear_groups = Groups::Direct([(STATIC_STATES / GROUP) as u32, 1, 1]);
                     recorder.run(&clear, &[&[Part::all(&self.counts)]], &[], clear_groups)?;
@@ -1129,13 +1277,13 @@ impl Renderer {
                 recorder.compute_barrier();
             }
             recorder.mark("depth_blend");
-            // Where color and depth overlap, nothing is drawn upscaled: mark those pages dirty so the next sync takes the exact result.
+            // Where color and depth overlap, and in a batch from before the scale was set that has too many states, nothing is drawn upscaled: mark those pages dirty so the next sync takes the exact result.
             if let Some(up) = &up {
                 let [written_color, written_depth] =
                     target.rows(batch.top.unwrap_or(0), batch.height);
-                if passes == [0] {
+                if passes == [0] && batch.statics().len() <= self.most_states() {
                     if self.copy_all {
-                        self.sync_scaled(&mut recorder, up, &image, 1)?;
+                        self.sync_scaled(&mut recorder, up, image, 1)?;
                     } else {
                         let mut synced = Vec::with_capacity(2);
                         synced.push(written_color);
@@ -1158,6 +1306,8 @@ impl Renderer {
         self.recorder = Some(recorder);
         self.batches += 1;
         self.primitives += batch.primitives();
+        let scaled = self.upscaled.as_ref().map_or(0, |up| 1 << (2 * up.log2));
+        self.pixels = self.pixels.saturating_add(batch.pixels().saturating_mul(1 + scaled));
         if self.batches >= MOST_BATCHES || self.primitives >= MOST_PRIMITIVES {
             self.submit()?;
         }
@@ -1233,16 +1383,16 @@ impl Renderer {
             all(&up.bins_coarse),
             all(&up.offsets),
             all(&up.counts),
-            all(&up.work),
+            Part(&up.work, 0..batch.statics().len() * compile::scaled_instances(log2) * 16),
         ];
-        let push = bytes(&[width, height, batch.primitives() as u32]);
+        let push = bytes([width, height, batch.primitives() as u32]);
         let tile = TILE as u32;
         let groups = [
             batch.primitives().div_ceil(32) as u32,
             width.div_ceil(tile * 8),
             height.div_ceil(tile * 4),
         ];
-        recorder.run(&binning, &[&sets], &push, Groups::Direct(groups))?;
+        recorder.run(&binning, &[&sets], push.as_flattened(), Groups::Direct(groups))?;
         recorder.compute_indirect_barrier();
 
         let size = compile::scaled_instances(log2) * 16;
@@ -1308,10 +1458,10 @@ impl Renderer {
             Format::Rgba8888 => target.color >> 2,
         };
         let groups_of_32 = batch.primitives().div_ceil(32) as u32;
-        let push = bytes(&[address, target.depth >> 1, width, height, (1 << groups_of_32) - 1]);
+        let push = bytes([address, target.depth >> 1, width, height, (1 << groups_of_32) - 1]);
         let groups = [width.div_ceil(tile), height.div_ceil(tile), 1];
         let sets: [&[Part<'_>]; 3] = [&first, &second, std::slice::from_ref(&constants)];
-        recorder.run(&blender, &sets, &push, Groups::Direct(groups))?;
+        recorder.run(&blender, &sets, push.as_flattened(), Groups::Direct(groups))?;
         let _ = scale;
         self.clear_scaled_counts(recorder, up)?;
         recorder.compute_barrier();
@@ -1344,12 +1494,8 @@ impl Renderer {
         Ok(())
     }
 
-    /// Copies the pages that a batch can draw to, so that they can be read while the batch changes them.
-    fn copy_before(
-        &mut self,
-        recorder: &mut Recorder,
-        drawn: &[usize],
-    ) -> Result<[Arc<Buffer>; 2], Error> {
+    /// Copies the pages of [`Renderer::drawn`], which a batch can draw to, so that they can be read while the batch changes them.
+    fn copy_before(&mut self, recorder: &mut Recorder) -> Result<[Arc<Buffer>; 2], Error> {
         let before = match &self.before {
             Some(there) => there.clone(),
             None => {
@@ -1361,7 +1507,9 @@ impl Renderer {
             }
         };
         recorder.barrier();
-        for (first, count) in runs(drawn) {
+        let mut drawn = Vec::new();
+        self.drawn.pages(&mut drawn);
+        for (first, count) in runs(&drawn) {
             for (from, to, unit) in
                 [(&self.rdram, &before[0], PAGE_BYTES), (&self.hidden, &before[1], PAGE_PAIRS)]
             {
@@ -1411,6 +1559,20 @@ impl Renderer {
         self.pipeline(Shader::Blender(target.format as u32, target.color == target.depth, pass))
     }
 
+    /// For tests: from now on, no wait makes the GPU get its work early.
+    pub(crate) fn never_hurry(&mut self) {
+        (self.hurry, self.hurry_after_wait) = (0, 0);
+    }
+
+    /// The end of a list of commands. The GPU gets what was recorded now, unless it is little and this process did not wait for the GPU lately.
+    pub(crate) fn full_sync(&mut self) -> Result<(), Error> {
+        if self.hurry == 0 && self.pixels <= MOST_PIXELS_HELD {
+            return Ok(());
+        }
+        self.hurry = self.hurry.saturating_sub(1);
+        self.submit()
+    }
+
     /// Gives the GPU what was recorded.
     pub(crate) fn submit(&mut self) -> Result<(), Error> {
         self.profile.enter();
@@ -1420,7 +1582,7 @@ impl Renderer {
     }
 
     fn submit_untimed(&mut self) -> Result<(), Error> {
-        (self.batches, self.primitives) = (0, 0);
+        (self.batches, self.primitives, self.pixels) = (0, 0, 0);
         if let Some(recorder) = self.recorder.take() {
             self.submitted.push(recorder.submit()?);
         }
@@ -1437,20 +1599,22 @@ impl Renderer {
     }
 
     fn reclaim_untimed(&mut self) -> Result<(), Error> {
-        let mut done = 0;
-        let mut full = false;
+        // The GPU takes them in their order: of those that it is done with, only the first `done` are known to be.
+        let (mut done, mut most) = (0, 0);
         for (i, submitted) in self.submitted.iter().enumerate() {
-            let is_done = submitted.is_done()?;
-            if i + MOST_SUBMITTED >= self.submitted.len() && !is_done {
+            let is_done = done == i && submitted.is_done()?;
+            if is_done {
+                done = i + 1;
+            } else if i + MOST_SUBMITTED >= self.submitted.len() {
                 break;
             }
-            full |= !is_done;
-            done = i + 1;
+            most = i + 1;
         }
+        let full = most > done;
         let began = self.began(full);
-        let finished: Vec<Submitted> = self.submitted.drain(..done).collect();
-        for submitted in finished {
-            self.keep_spare(submitted.wait()?);
+        for i in 0..most {
+            let submitted = self.submitted.remove(0);
+            self.keep_spare(submitted.wait(i < done)?);
         }
         if full {
             self.waited(Why::Full, began);
@@ -1465,6 +1629,7 @@ impl Renderer {
 
     /// Counts a wait, with its time since `began`.
     fn waited(&mut self, why: Why, began: Option<std::time::Instant>) {
+        self.hurry = self.hurry_after_wait;
         let wait = match why {
             Why::Finish => &mut self.waits.finish,
             Why::Picture => &mut self.waits.picture,
@@ -1490,8 +1655,9 @@ impl Renderer {
         let mut waited = false;
         while !buffer.is_free() && !self.submitted.is_empty() {
             let first = self.submitted.remove(0);
-            waited |= !first.is_done()?;
-            self.keep_spare(first.wait()?);
+            let done = first.is_done()?;
+            waited |= !done;
+            self.keep_spare(first.wait(done)?);
         }
         if waited {
             self.waited(why, began);
@@ -1512,7 +1678,7 @@ impl Renderer {
         let began = self.began(!submitted.is_empty());
         let any = !submitted.is_empty();
         for submitted in submitted {
-            self.keep_spare(submitted.wait()?);
+            self.keep_spare(submitted.wait(false)?);
         }
         if any {
             self.waited(why, began);
@@ -1541,18 +1707,24 @@ impl Renderer {
         exact: &[Range<u32>],
         memory: &mut Rdram,
     ) -> Result<(), Error> {
-        let all: Vec<usize> = (0..(self.size / PAGE) as usize).collect();
-        let written = if self.copy_all { &all[..] } else { written };
+        let all: Vec<usize>;
+        let written = if self.copy_all {
+            all = (0..(self.size / PAGE) as usize).collect();
+            &all[..]
+        } else {
+            written
+        };
         if written.is_empty() {
             self.submit()?;
             return self.wait(Why::Finish);
         }
         if self.copy_all {
             // What the console changed and the GPU does not have yet would be lost.
-            let upload = self.changed(memory, &all, &all, exact);
+            let upload = self.changed(memory, &PageSet::default(), &PageSet::default(), exact);
             let mut recorder = self.recorder()?;
             let buffer = self.data.clone();
-            self.copy_up(&mut recorder, &upload, &[], &buffer)?;
+            self.copy_up(&mut recorder, (&upload, memory), &[], &buffer)?;
+            self.keep_upload(upload);
             self.recorder = Some(recorder);
         }
         let mut recorder = self.recorder()?;
@@ -1594,12 +1766,9 @@ impl Renderer {
         host.with(0..pairs + written.len() * PAGE_PAIRS, |bytes| {
             let (words, hidden) = bytes.split_at(pairs);
             for (i, page) in written.iter().enumerate() {
-                let parts = if copy_all {
-                    std::iter::once(0..PAGE_BYTES).collect()
-                } else {
-                    parts_of_page(*page, exact, true)
-                };
-                for part in parts {
+                let everything = [Range { start: 0, end: u32::MAX }];
+                let exact = if copy_all { &everything } else { exact };
+                parts_of_page(*page, exact, true, |part| {
                     swap_words(
                         &words[i * PAGE_BYTES + part.start..][..part.len()],
                         &mut memory.bytes[page * PAGE_BYTES + part.start..][..part.len()],
@@ -1610,7 +1779,7 @@ impl Renderer {
                     for (packed, four) in packed.iter_mut().zip(pairs.as_chunks::<4>().0) {
                         *packed = pack_ninth(*four);
                     }
-                }
+                });
             }
         })
     }
@@ -1632,7 +1801,7 @@ impl Renderer {
     /// Drops what was recorded and not submitted, waits for the rest, and sets TMEM. `tmem` has [`TMEM`] bytes.
     pub(crate) fn restart(&mut self, tmem: &[u8]) -> Result<(), Error> {
         self.recorder = None;
-        (self.batches, self.primitives) = (0, 0);
+        (self.batches, self.primitives, self.pixels) = (0, 0, 0);
         self.wait(Why::State)?;
         self.begin()?;
         let mut recorder = self.recorder()?;
