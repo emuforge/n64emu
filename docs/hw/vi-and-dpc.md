@@ -122,4 +122,4 @@ A test runs the same random programs with a GPU that does each command at once a
 | US 6,331,856, its text | what the bits of the status register are about | |
 
 **What we need and could not find:** how long the RDP takes for anything, how many lines the VI reads, its fetches' times, and how long a
-command waits in the buffer.
+command waits in the buffer. Our program 3 measures the first on a console, and has not run there yet ([what each result would mean](../development.md#measurement-programs-on-the-console)).

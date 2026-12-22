@@ -411,7 +411,7 @@ documents that were read speak of 6102 only.
 screen. On the computer, `sc64deployer debug` prints it, or:
 
 ```
-tools/console/receive.py --device /dev/ttyUSB0 --out m1-console.txt   # stops at a complete record
+tools/console/receive.py --device /dev/ttyUSB0 --out m1-console.txt   # stops when a complete record comes twice in a row
 tools/console/decode.py m1-console.txt                                # names and values
 ```
 
@@ -464,6 +464,49 @@ a time limit:
 | 8 | One SD and one LD on VI_X_SCALE and VI_Y_SCALE | 64-bit accesses to RCP registers are not described |
 
 The screen shows the record 16 lines at a time, and the next 16 every four seconds.
+
+**Program 3 (`m3`)** measures how long loops of cache misses and writes take, and how long the RDP takes. **It has not run on a console yet.** It
+needs no input and no Expansion Pak, measures for about a second, and then sends and shows its record as program 2 does:
+
+```
+tools/console/build.sh m3
+tools/console/receive.py --device /dev/ttyUSB0 --out m3-console.txt
+tools/console/decode.py m3-console.txt | grep derived
+target/release/n64emu-dev target/console/m3.z64 --isviewer --frames 900 | sed -n 's/^isviewer //p' | tools/console/decode.py   # the same from n64emu
+```
+
+The VI is off and the RSP halted. Each time is the least of 16. `decode.py` fits a line to each kind and says how far the worst time is from it, so a wrong
+form of the model shows as well as a wrong value. In n64emu the refresh alone moves a time by up to about 20 cycles.
+
+| Group | What |
+|---|---|
+| 0 | PRId, MI_VERSION and libdragon's boot flags |
+| 1 | Loops of 32, 128, 256 and 512 loads, stores, 64-bit writes without the cache, and write-backs: in one row and in another row each time, with a data cache that is empty, or full of changed lines of the same bank or of another |
+| 2 | 256 writes without the cache, with 0 to 48 NOPs after each |
+| 3 | The RDP from the write of DPC_END to the full sync's interrupt: 0 to 1024 commands that draw nothing, rectangles of six sizes in seven modes, and 1 to 128 small ones |
+| 4 | Loops of 512 loads and writes while the RDP draws, and how long the RDP takes meanwhile |
+
+**What each result would mean,** in cycles of the RCP. The first column of numbers is what n64emu gives for its own values, and it gives back other values when those are
+changed (`WRITE_REQUEST` and `WRITE_REST`, `COMMAND_LINE`, `FILLED_DOTS` and `RDP_WAIT` were tried).
+
+| `derived` | n64emu | Another result would mean |
+|---|---|---|
+| `load_miss` | 24.4 each | a control, as `READ_ANSWER` is fitted to single loads: something else counts when they follow each other |
+| `sd_uncached`, `write_back` | 12.2, 14.2 each | the sum of `WRITE_REQUEST` and `WRITE_REST` is another. **Their split cannot be seen:** 6 and 3, and 3 and 6, give the same. If only one of the two differs, a line's four words take another time than here |
+| `sd_N_nops` | the same up to 12 NOPs, then the NOPs' time | when each NOP adds its time from the first one on, the write buffer does not let the processor go on as it does here |
+| `sd_uncached_other_rows` | 8.0 more than in one row | `MISS_DIRTY`, or that a row stays open, is wrong for this console |
+| `load_miss_other_rows` | 6.0 more than in one row | the same for `MISS_CLEAN` |
+| `load_miss_puts_out_...` | 48.6 for the same bank, 34.6 for another | the line goes out in another order, or without waiting for the read's end, when the two are the same |
+| `fill_16`, `fill_32` | 0.25 a dot, both | `FILLED_DOTS` is another, or, when `fill_32` takes twice `fill_16`, it is a number of bytes and not of dots |
+| each mode's time a line | 3.8 to 4.0 | `COMMAND_LINE` is another. When the modes differ, one number is not enough |
+| each mode's `worst` | under 7 | well above that, the time does not grow with the dots and the lines alone |
+| `one_cycle_reads`, `one_cycle_depth` | 1.0 a dot, as `one_cycle` | when they take longer, the memory limits the RDP, which the model does not have |
+| `commands` | 1.2 each, 99 once | `COMMAND_WORD`, and `SYNC_FULL` with the way to the interrupt |
+| `loads while ...`, `sds while ...` | 8.1 more each | `RDP_WAIT` is another. When it depends on the mode, it follows from how much memory the RDP uses |
+| `the RDP takes ... times as long` | 1.000 | above that, the processor's accesses delay the RDP's drawing, which the model does not have |
+
+A value is changed only to what makes n64emu give the console's result here, and not to what a game needs. A result that the model's form cannot give is written down as that,
+and no value is bent to it.
 
 ### The reset dump and the entry dump
 
