@@ -44,6 +44,39 @@ pub const fn is_unconditional(word: u32) -> bool {
     }
 }
 
+/// The cycles that an instruction is charged. **Measured in this emulator's exact mode,** as averages of each kind in 14 games, with the misses of
+/// both caches and without loops that wait: loads take 1.4 to 6.3 cycles, stores 2.1 to 6.7 and branches 1.0 to 3.7. The numbers here are near
+/// those of the games that use all of the processor's time, which miss least.
+#[must_use]
+pub const fn cycles(word: u32) -> i32 {
+    let i = Instruction(word);
+    match i.opcode() {
+        0x00 => match i.function() {
+            0x08 | 0x09 => 2,
+            0x18 | 0x19 => 5,
+            0x1C | 0x1D => 8,
+            0x1A | 0x1B => 37,
+            0x1E | 0x1F => 69,
+            _ => 1,
+        },
+        0x01..=0x07 | 0x14..=0x17 => 2,
+        0x1A | 0x1B | 0x20..=0x27 | 0x31 | 0x35 | 0x37 => 3,
+        0x28..=0x2E | 0x39 | 0x3D | 0x3F => 4,
+        0x2F => 7,
+        0x10 => 2,
+        0x11 if i.rs() == 8 => 2,
+        0x11 if i.rs() < 8 => 1,
+        0x11 => match (i.function(), i.rs()) {
+            (0x02, _) => 4,
+            (0x03 | 0x04, 16) => 29,
+            (0x03 | 0x04, _) => 58,
+            (0x05..=0x07 | 0x30..=0x3F, _) => 1,
+            _ => 4,
+        },
+        _ => 1,
+    }
+}
+
 /// **Whether a block that branches back to its own start is a loop that waits:** each round then does what the one before did, until a load
 /// gives something else. `words` ends with the branch and its delay slot.
 ///

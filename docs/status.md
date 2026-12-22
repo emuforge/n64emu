@@ -55,6 +55,8 @@ Against [the ten commandments](https://github.com/emuforge/harness/blob/main/gui
   early-silicon VR4300 multiplication bug are open or named guesses.
 - **Host platform limits for CPU HLE:** `CPU mode = Fast (HLE)` (`n64-vr4300-jit`) currently
   targets x86-64 Unix hosts; other hosts run the VR4300 interpreter.
+- **Time in CPU HLE:** each kind of instruction takes a fixed number of cycles, a guess from averages, and the caches are not modelled.
+  A program that needs its real speed can fail with it ([the processor](hw/cpu.md#fast-hle-dynarec-n64-vr4300-jit)).
 - **Saves and paks:** Banked 768 Kbit / 1 Mbit SRAM and multi-bank Controller Paks are not
   implemented yet. Because the joybus clock advances inside `PIF `, loading a savestate writes a
   backup copy (`saves/*.before-state-*.sav`) even on titles without an RTC.

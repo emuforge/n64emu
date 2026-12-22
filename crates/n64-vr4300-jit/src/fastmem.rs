@@ -11,16 +11,12 @@ use std::time::Instant;
 
 use crate::Error;
 use n64_vr4300::recompile::{
-    HleBusEvent, Instruction, KSEG0_BASE, Layout, MODE_FR, MODE_WIDE_ADDR, layout,
+    HleBusEvent, HleValues, Instruction, KSEG0_BASE, Layout, MODE_FR, MODE_WIDE_ADDR, layout,
 };
 use n64_vr4300::{Bus, Vr4300};
 
-use crate::plan::{is_likely_branch, is_load, is_unconditional, is_wait, static_target};
+use crate::plan::{cycles, is_likely_branch, is_load, is_unconditional, is_wait, static_target};
 use crate::x64::{Asm, Cc, DualCodeHeap, Label, Reg, patch_rel32};
-
-/// **A power of two.** Emulated VR4300 cycles charged per guest instruction in fast HLE mode (matches real hardware ~2 CPI average
-/// including cache misses, preventing audio/timer runaway and halving busy-wait iterations).
-const CYCLES_PER_INSN: i32 = 2;
 
 /// Maximum guest instructions per compiled fastmem basic block.
 const MAX_FAST_INSNS: usize = 32;
@@ -184,6 +180,8 @@ struct FastCtx {
     passed: u64,
     /// The 4 KB pages of regions in `rdp_write_mask` that the RDP writes nothing to.
     rdp_spares: [u64; 32],
+    /// It goes up with all that a loop that waits may not do ([`Round`]): what a device does or answers can be something else each time.
+    effects: u64,
 }
 
 const CTX_LIMIT: i32 = 0;
@@ -202,6 +200,7 @@ const CTX_CODE_MAP: i32 = 88 + 528;
 const CTX_DEVICE_READS: i32 = 88 + 536;
 const CTX_PASSED: i32 = 88 + 544;
 const CTX_RDP_SPARES: i32 = 88 + 552;
+const CTX_EFFECTS: i32 = 88 + 808;
 
 const _: () = {
     assert!(std::mem::offset_of!(FastCtx, limit) == CTX_LIMIT as usize);
@@ -220,6 +219,7 @@ const _: () = {
     assert!(std::mem::offset_of!(FastCtx, device_reads) == CTX_DEVICE_READS as usize);
     assert!(std::mem::offset_of!(FastCtx, passed) == CTX_PASSED as usize);
     assert!(std::mem::offset_of!(FastCtx, rdp_spares) == CTX_RDP_SPARES as usize);
+    assert!(std::mem::offset_of!(FastCtx, effects) == CTX_EFFECTS as usize);
 };
 
 type FastTrampolineFn = unsafe extern "C" fn(entry: *const u8, cpu: *mut Vr4300, ctx: *mut FastCtx);
@@ -248,6 +248,7 @@ unsafe extern "C" fn helper_icache_inval(
 ) {
     // SAFETY: valid pointers to live `FastmemJit` and `Vr4300`.
     let (jit, cpu) = unsafe { (&mut *jit_ptr.cast::<FastmemJit>(), &mut *cpu) };
+    jit.ctx.effects += 1;
     cpu.hle_clear_icache();
     if cache_op == 0x10 {
         // Hit_Invalidate_I: invalidate the specific virtual address's 4 KiB page.
@@ -269,6 +270,13 @@ unsafe extern "C" fn helper_system(jit_ptr: *mut c_void, cpu: *mut Vr4300, word:
     // SAFETY: valid pointers to live `FastmemJit` and `Vr4300`.
     let (jit, cpu) = unsafe { (&mut *jit_ptr.cast::<FastmemJit>(), &mut *cpu) };
     let target = cpu.hle_system(word);
+    // What the others change is in `HleValues`
+    let i = Instruction(word);
+    if !(i.rs() == 4 && matches!(i.rd(), STATUS | CAUSE | EPC)
+        || i.rs() == 16 && i.function() == 0x18)
+    {
+        jit.ctx.effects += 1;
+    }
     jit.follow_tlb(cpu);
     // The next block sees the limit first. So an interrupt is taken there, and a mode that it is not for leaves the compiled code.
     if u64::from(cpu.hle_mode()) == jit.ctx.expected_mode {
@@ -291,6 +299,7 @@ unsafe extern "C" fn helper_hle_limit<B: Bus>(
     let (jit, cpu, bus) =
         unsafe { (&mut *jit_ptr.cast::<FastmemJit>(), &mut *cpu, &mut *bus_ptr.cast::<B>()) };
     jit.counts.limit_hits += 1;
+    jit.ctx.effects += 1;
     jit.commit_dirty(bus);
     // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus` for this call.
     let rdram_slice =
@@ -362,7 +371,13 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
             }
         }
         Some(phys) if !is_write && bus.fastmem_is_steady(cpu.now(), phys) => {}
-        _ => jit.ctx.device_reads += 1,
+        phys => {
+            jit.ctx.device_reads += 1;
+            // The mask is the processor's own, and an interrupt that comes changes the pins, which are in `HleValues`
+            if phys != Some(MI_MASK) {
+                jit.ctx.effects += 1;
+            }
+        }
     }
     if !jit.lockstep && status == 0 {
         jit.sync_dma_dirty(bus);
@@ -380,6 +395,16 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
     }
     // Also a read can bring the next stop nearer, as it brings the RSP up to now.
     cpu.hle_lower_limit(bus.stop_at().min(jit.ctx.until));
+    if status == 3 {
+        jit.ctx.effects += 1;
+    } else if status < 2
+        && is_write
+        && reached == Some(MI_MASK)
+        && jit.passes_waits
+        && !jit.lockstep
+    {
+        pass_round(jit, cpu, bus, pc);
+    }
     jit.ctx.limit = cpu.limit();
     jit.see_rdp(bus);
     if let Some(phys) = in_region
@@ -388,6 +413,86 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
         jit.ctx.rdp_spares[phys as usize >> 18] |= 1 << (phys >> 12 & 63);
     }
     status
+}
+
+/// The physical address of the MI's register that says which interrupts may come. Programs that keep interrupts away for a while write it.
+const MI_MASK: u32 = 0x0430_000C;
+/// How many pages a loop that waits may write to.
+const ROUND_PAGES: usize = 4;
+
+/// **A loop that waits, of any number of blocks.** An idle loop through a game's operating system keeps interrupts away and lets them come in each
+/// round, so a round is looked at where it writes [`MI_MASK`].
+///
+/// If a round begins and ends with the same [`HleValues`], has the same bytes at both in all pages that it writes to, and has no effect in it
+/// ([`FastCtx::effects`]), then the next one does the same, and so on up to the limit.
+struct Round {
+    /// The instruction that writes, and the processor there.
+    pc: u64,
+    values: Option<HleValues>,
+    /// The cycle and the number of instructions there.
+    at: (u64, u64),
+    effects: u64,
+    /// The pages that this round has written to and that were handed to the bus since. The others are in `FastCtx::dirty_pages`.
+    written: [u64; 32],
+    /// The pages that the last round wrote to, and their bytes after it. Empty before a whole round was seen.
+    pages: Vec<(u32, Vec<u8>)>,
+    seen: u8,
+}
+
+/// Looks at the round that ends with this write of [`MI_MASK`], and passes those after it that are the same.
+fn pass_round<B: Bus>(jit: &mut FastmemJit, cpu: &mut Vr4300, bus: &mut B, pc: u64) {
+    let values = cpu.hle_values();
+    let at = (cpu.now(), cpu.instructions());
+    let same = jit.round.pc == pc
+        && jit.round.effects == jit.ctx.effects
+        && jit.round.values.as_ref() == Some(&values);
+    let before = std::mem::replace(&mut jit.round.at, at);
+    if !same {
+        jit.round.pc = pc;
+        jit.round.effects = jit.ctx.effects;
+        jit.round.values = Some(values);
+        jit.round.seen = 0;
+        return;
+    }
+    if jit.round.seen == 0 {
+        // From here on, the written pages are those of one round
+        jit.commit_dirty(bus);
+        jit.round.written = [0; 32];
+        jit.round.pages.clear();
+        jit.round.seen = 1;
+        return;
+    }
+    jit.commit_dirty(bus);
+    let dirty = std::mem::take(&mut jit.round.written);
+    let count: u32 = dirty.iter().map(|word| word.count_ones()).sum();
+    if count as usize > ROUND_PAGES {
+        jit.round.seen = 0;
+        return;
+    }
+    // SAFETY: `rdram_ptr` points to contiguous RDRAM of length `rdram_size` owned by `bus` for this call.
+    let rdram = unsafe { std::slice::from_raw_parts(jit.ctx.rdram_ptr, jit.rdram_size as usize) };
+    let bytes = |page: u32| &rdram[(page as usize) << 12..(page as usize + 1) << 12];
+    let written = |page: u32| dirty[page as usize >> 6] >> (page & 63) & 1 != 0;
+    let is_same = jit.round.seen == 2
+        && jit.round.pages.len() == count as usize
+        && jit.round.pages.iter().all(|(page, old)| written(*page) && old == bytes(*page));
+    if !is_same {
+        jit.round.pages.clear();
+        for page in (0..jit.rdram_size >> 12).filter(|&page| written(page)) {
+            jit.round.pages.push((page, bytes(page).to_vec()));
+        }
+        jit.round.seen = 2;
+        return;
+    }
+    let (cycles, instructions) = (at.0 - before.0, at.1 - before.1);
+    let limit = cpu.limit();
+    if cycles != 0 && at.0 < limit {
+        // Each block of these rounds begins before the limit. The last one is run, so its accesses bring the RSP up to their time
+        let rounds = ((limit - 1 - at.0) / cycles).saturating_sub(1);
+        cpu.hle_pass(rounds * instructions, rounds * cycles);
+        jit.ctx.passed += rounds * instructions;
+        jit.round.at = (cpu.now(), cpu.instructions());
+    }
 }
 
 /// Demand-paged 16 MiB flat PC -> native code pointer table covering 8 MiB of RDRAM.
@@ -698,6 +803,7 @@ pub struct FastmemJit {
     /// Bitmap of 4 KiB RDRAM pages that had compiled code and were written by CPU JIT stores since
     /// the last `Index_Invalidate_I` (`osInvalICache` >=16 KiB overlay flush).
     written_code_pages: [u64; 32],
+    round: Round,
     /// What [`Bus::fastmem_rdp_changes`] was when `ctx.rdp_spares` began.
     rdp_changes: u64,
     counts: FastCounts,
@@ -907,6 +1013,7 @@ impl FastmemJit {
             rdram_ptr: std::ptr::null_mut(),
             rdp_write_mask: 0,
             rdp_spares: [0; 32],
+            effects: 0,
             dirty_pages: [0; 32],
             code_pages: [0; 32],
             read_map: data_map.read.ptr,
@@ -931,6 +1038,15 @@ impl FastmemJit {
             active_mode_idx: 0,
             dcache_flushed: false,
             written_code_pages: [0; 32],
+            round: Round {
+                pc: 0,
+                values: None,
+                at: (0, 0),
+                effects: 0,
+                written: [0; 32],
+                pages: Vec::new(),
+                seen: 0,
+            },
             rdp_changes: 0,
             counts: FastCounts::default(),
             passes_waits: true,
@@ -1095,6 +1211,7 @@ impl FastmemJit {
         let mut any = false;
         for i in 0..32 {
             let d = self.ctx.dirty_pages[i];
+            self.round.written[i] |= d;
             if d != 0 {
                 any = true;
                 self.written_code_pages[i] |= d & self.ctx.code_pages[i];
@@ -1146,6 +1263,7 @@ impl FastmemJit {
             self.dcache_flushed = true;
             self.lockstep_shadow_dirty = true;
         }
+        self.ctx.effects += 1;
         // The pins and the stop can be others since the last run.
         cpu.hle_lower_limit(0);
         if self.passes_waits != cpu.hle_passes_waits() {
@@ -1192,6 +1310,7 @@ impl FastmemJit {
                 }
                 self.sync_dma_dirty(bus);
                 self.counts.interp_steps += 1;
+                self.ctx.effects += 1;
                 continue;
             }
 
@@ -1238,6 +1357,7 @@ impl FastmemJit {
                         }
                         self.sync_dma_dirty(bus);
                         self.counts.interp_steps += 1;
+                        self.ctx.effects += 1;
                         continue;
                     }
                 }
@@ -1285,6 +1405,7 @@ impl FastmemJit {
                 }
                 self.sync_dma_dirty(bus);
                 self.counts.interp_steps += 1;
+                self.ctx.effects += 1;
                 continue;
             };
 
@@ -1428,6 +1549,7 @@ impl FastmemJit {
                     }
                     self.sync_dma_dirty(bus);
                     self.counts.interp_steps += 1;
+                    self.ctx.effects += 1;
                     self.lockstep_shadow_dirty = true;
                 }
                 EXIT_REENTER => {
@@ -2004,7 +2126,7 @@ impl FastCompiler<'_> {
 
     fn emit(&mut self) {
         let n = self.words.len();
-        let total_cycles = (n as i32) * CYCLES_PER_INSN;
+        let total_cycles = self.time(n);
 
         // 1. Entry cycle-limit check: 9 bytes (`cmp r14, r11; jae l_limit`)!
         let l_limit = self.a.label();
@@ -2043,6 +2165,11 @@ impl FastCompiler<'_> {
 
         // 4. Emit cold stubs into the separate cold arena!
         self.emit_stubs();
+    }
+
+    /// The cycles of the block's first `n` instructions.
+    fn time(&self, n: usize) -> i32 {
+        self.words[..n].iter().map(|&word| cycles(word)).sum()
     }
 
     /// The physical address of code in kseg0 or kseg1, or `u32::MAX`.
@@ -2109,7 +2236,8 @@ impl FastCompiler<'_> {
         self.rax_holds_gpr = None;
         match i.rd() {
             COUNT => {
-                self.a.lea64(dst, NOW, k as i32 * CYCLES_PER_INSN);
+                self.a.add64_mi(CTX, CTX_EFFECTS, 1);
+                self.a.lea64(dst, NOW, self.time(k));
                 self.a.shr64_imm(dst, 1);
                 self.a.add32_rm(dst, CPU, self.l.cop0_count_base as i32);
                 self.a.movsxd(dst, dst);
@@ -2148,12 +2276,13 @@ impl FastCompiler<'_> {
         self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
         self.a.mov32_ri(Reg::Rcx, cycles as u32);
         self.a.div64_r(Reg::Rcx);
+        self.a.mov64_rr(Reg::R8, Reg::Rax);
         self.a.mov32_ri(Reg::Rcx, instructions as u32);
         self.a.mul64_r(Reg::Rcx);
         self.a.add64_mr(CPU, self.l.instructions as i32, Reg::Rax);
         self.a.add64_mr(CTX, CTX_PASSED, Reg::Rax);
-        // A block takes the same number of cycles for each instruction
-        self.a.shl64_imm(Reg::Rax, CYCLES_PER_INSN.trailing_zeros() as u8);
+        self.a.mov32_ri(Reg::Rax, cycles as u32);
+        self.a.mul64_r(Reg::R8);
         self.a.add64_rr(NOW, Reg::Rax);
         self.a.bind(l_chain);
     }
@@ -3770,7 +3899,7 @@ impl FastCompiler<'_> {
                 FastStub::ExitAt { label, kind, k, next_pc } => {
                     self.a.bind(label);
                     if k > 0 {
-                        self.a.add64_ri(NOW, (k as i32) * CYCLES_PER_INSN);
+                        self.a.add64_ri(NOW, self.time(k));
                         self.a.add64_mi(CPU, self.l.instructions as i32, k as i32);
                     }
                     self.a.mov32_ri(Reg::Rdi, kind);
@@ -3821,7 +3950,7 @@ impl FastCompiler<'_> {
                     self.a.cmp64_rr(NOW, LIMIT);
                     self.a.jcc(Cc::B, l_ok_continue);
                     // Charge cycles up to & including `k`, exit at next instruction!
-                    self.a.add64_ri(NOW, ((k + 1) as i32) * CYCLES_PER_INSN);
+                    self.a.add64_ri(NOW, self.time(k + 1));
                     self.a.add64_mi(CPU, self.l.instructions as i32, (k + 1) as i32);
                     if is_delay_slot {
                         self.a.mov64_rm(Reg::Rsi, Reg::Rsp, STK_TARGET_PC);
@@ -3841,7 +3970,7 @@ impl FastCompiler<'_> {
                     // Status 2: `now >= stop_at` before MMIO; charge `k` insns and exit to interpreter/attend BEFORE `k`!
                     self.a.bind(l_need_attend);
                     if k > 0 {
-                        self.a.add64_ri(NOW, (k as i32) * CYCLES_PER_INSN);
+                        self.a.add64_ri(NOW, self.time(k));
                         self.a.add64_mi(CPU, self.l.instructions as i32, k as i32);
                     }
                     self.a.mov32_ri(Reg::Rdi, EXIT_INTERP);
@@ -3852,7 +3981,7 @@ impl FastCompiler<'_> {
                     // Status 3: Exception raised (pipe.pc already set by `hle_raise_at`); exit immediately!
                     self.a.bind(l_reenter_ex);
                     if k > 0 {
-                        self.a.add64_ri(NOW, (k as i32) * CYCLES_PER_INSN);
+                        self.a.add64_ri(NOW, self.time(k));
                         self.a.add64_mi(CPU, self.l.instructions as i32, k as i32);
                     }
                     self.a.mov32_ri(Reg::Rdi, EXIT_REENTER);
@@ -3869,7 +3998,7 @@ impl FastCompiler<'_> {
                     self.a.call_rm64(Reg::Rax, HLP_SMC_INVAL);
                     self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
                     self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
-                    self.a.add64_ri(NOW, ((k + 1) as i32) * CYCLES_PER_INSN);
+                    self.a.add64_ri(NOW, self.time(k + 1));
                     self.a.add64_mi(CPU, self.l.instructions as i32, (k + 1) as i32);
                     self.a.mov32_ri(Reg::Rdi, EXIT_REENTER);
                     if next_pc == 0 {
@@ -3949,6 +4078,9 @@ mod tests {
             if address == STEADY {
                 return (self.steady, 0);
             }
+            if address == MI_MASK {
+                return (0, 0);
+            }
             if p >= self.ram.len() {
                 // A device whose next event is 100 cycles after a read of it
                 self.stop = at + 100;
@@ -3969,6 +4101,9 @@ mod tests {
         }
         fn write(&mut self, at: u64, address: u32, size: Size, value: u64) -> u32 {
             let p = address as usize;
+            if address == MI_MASK {
+                return 0;
+            }
             if p >= self.ram.len() {
                 // A device that takes its interrupt back, and that has its next event 100 cycles after a write to its first register
                 self.written_at = at;
@@ -4196,6 +4331,77 @@ mod tests {
         assert_eq!((each.1, each.2), (8, 1));
         assert_eq!(each.3, 0);
         assert!(passed.3 > 40_000);
+    }
+
+    /// A loop of two blocks that adds `step` to a word, reads and writes the MI's mask, and leaves all registers as they were. It gives where
+    /// the processor is and the word after two runs up to `until`, and how many instructions were passed.
+    fn mask_loop(step: u16, passes: bool, until: u64) -> (Vec<(u64, u64, u64, u32)>, u64) {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x23, 4, 8, 0x100), // lw $8, 0x100($4)
+            immediate(0x09, 8, 8, step),  // addiu $8, $8, step
+            immediate(0x2B, 4, 8, 0x100), // sw $8, 0x100($4)
+            0x1000_0001,                  // beq $0, $0, past the slot
+            immediate(0x23, 5, 9, 0),     // lw $9, 0($5)
+            immediate(0x09, 0, 8, 0),     // addiu $8, $0, 0
+            immediate(0x2B, 5, 9, 0),     // sw $9, 0($5)
+            0x1000_FFF8,                  // beq $0, $0, the start
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        let mut cpu = processor();
+        cpu.set_register(4, KSEG0_BASE);
+        cpu.set_register(5, 0xFFFF_FFFF_A000_0000 | u64::from(MI_MASK));
+        cpu.pass_waits(passes);
+        let mut jit = FastmemJit::new().expect("jit");
+        let mut places = Vec::new();
+        for until in [until, 2 * until] {
+            jit.run(&mut cpu, &mut bus, until);
+            let word = u32::from_be_bytes(bus.ram[0x100..0x104].try_into().unwrap());
+            places.push((cpu.now(), cpu.instructions(), cpu.pc(), word));
+        }
+        (places, jit.counts().passed_instructions)
+    }
+
+    #[test]
+    fn a_loop_of_blocks_that_writes_the_interrupt_mask_is_passed_and_ends_where_running_it_does() {
+        for until in 20_000..20_024 {
+            let (each, passed) = (mask_loop(0, false, until), mask_loop(0, true, until));
+            assert_eq!(each.0, passed.0);
+            assert_eq!(each.1, 0);
+            assert!(passed.1 > 10_000, "{}", passed.1);
+        }
+    }
+
+    #[test]
+    fn a_loop_of_blocks_that_changes_memory_before_it_reads_the_interrupt_mask_is_not_passed() {
+        let (each, passed) = (mask_loop(1, false, 20_000), mask_loop(1, true, 20_000));
+        assert_eq!(each.0, passed.0);
+        assert_eq!(passed.1, 0);
+        assert!(each.0[1].3 > 1000);
+    }
+
+    #[test]
+    fn a_block_takes_the_time_of_each_kind_of_instruction_in_it() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x09, 0, 5, 7),     // addiu $5, $0, 7
+            immediate(0x23, 4, 8, 0x100), // lw $8, 0x100($4)
+            immediate(0x2B, 4, 8, 0x104), // sw $8, 0x104($4)
+            0x00A8_0018,                  // mult $5, $8
+            0x1000_0002,                  // beq $0, $0, past the next two
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        let mut cpu = processor();
+        cpu.set_register(4, KSEG0_BASE);
+        let mut jit = FastmemJit::new().expect("jit");
+        jit.run(&mut cpu, &mut bus, 1);
+        assert_eq!((cpu.now(), cpu.instructions()), (1 + 3 + 4 + 5 + 2 + 1, 6));
     }
 
     #[test]
