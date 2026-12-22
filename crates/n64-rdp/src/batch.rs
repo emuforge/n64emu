@@ -369,6 +369,45 @@ impl Edges {
         if self.flags & FLIP != 0 { (long, short) } else { (short, long) }
     }
 
+    /// The first and last pixel of the edges on the lines from `first` to `last`, as they are and as the shader has them.
+    fn reach(&self, first: i32, last: i32) -> (i32, i32) {
+        // Each edge is a straight line, so its extremes are at these lines. Where the shader's own numbers are too much is also from one line on,
+        // or up to one, and so it is at one of these too.
+        let lines = [first, last, (self.ym - 1).clamp(first, last), self.ym.clamp(first, last)];
+        let (mut start, mut end) = (i32::MAX, i32::MIN);
+        for y in lines {
+            for (a, b) in [self.across(y), self.across_in_shader(y)] {
+                start = start.min(a).min(b);
+                end = end.max(a).max(b);
+            }
+        }
+        (start, end)
+    }
+
+    /// The same as [`Edges::reach`], or nothing where the shader's numbers are not the edges' own: when an edge starts below 0, or gets to
+    /// what 32 bits do not hold. Most triangles have neither.
+    fn reach_in_range(&self, first: i32, last: i32) -> Option<(i32, i32)> {
+        if self.x.iter().any(|x| *x < 0) {
+            return None;
+        }
+        let [xh, xm, xl] = self.x.map(i64::from);
+        let [dxh, dxm, dxl] = self.dx.map(i64::from);
+        let from_top = |y: i32| i64::from(y - (self.yh & !3));
+        let from_middle = |y: i32| i64::from(y - self.ym);
+        // Each edge at the ends of the lines that it is on.
+        let (a, b) = (xh + from_top(first) * dxh, xh + from_top(last) * dxh);
+        let (mut start, mut end) = (a.min(b), a.max(b));
+        if first < self.ym {
+            let (a, b) = (xm + from_top(first) * dxm, xm + from_top(last.min(self.ym - 1)) * dxm);
+            (start, end) = (start.min(a).min(b), end.max(a).max(b));
+        }
+        if last >= self.ym {
+            let (a, b) = (xl + from_middle(first.max(self.ym)) * dxl, xl + from_middle(last) * dxl);
+            (start, end) = (start.min(a).min(b), end.max(a).max(b));
+        }
+        Some((i32::try_from(start).ok()? >> 15, i32::try_from(end).ok()? >> 15))
+    }
+
     /// The most squares of the picture that the binning shader can take for it. **It has to be too much rather than too little:** it decides if
     /// a batch still fits into the buffers. The shader also has a limit of its own.
     ///
@@ -381,16 +420,8 @@ impl Edges {
         if last < first {
             return 0;
         }
-        // Each edge is a straight line, so its extremes are at these lines. Where the shader's own numbers are too much is also from one line on,
-        // or up to one, and so it is at one of these too.
-        let lines = [first, last, (self.ym - 1).clamp(first, last), self.ym.clamp(first, last)];
-        let (mut start, mut end) = (i32::MAX, i32::MIN);
-        for y in lines {
-            for (a, b) in [self.across(y), self.across_in_shader(y)] {
-                start = start.min(a).min(b);
-                end = end.max(a).max(b);
-            }
-        }
+        let (start, end) =
+            self.reach_in_range(first, last).unwrap_or_else(|| self.reach(first, last));
         // Past about 2047, the hardware's numbers are too small for it, and it can be anywhere. Everything has a pixel to spare, as the
         // shader rounds in another way.
         let anywhere = start < -2040 || end > 2040;
@@ -465,6 +496,9 @@ pub(crate) struct Batch {
     pub(crate) reserved_states: usize,
     /// What the last primitive got from the registers, while they have not changed. It is only a shortcut.
     known: Option<Known>,
+    /// For each tile, the registers (Set Tile Size and Set Tile) that it was last added with, and its place in `tiles`. It is only a
+    /// shortcut.
+    placed: [Option<([u64; 2], u32)>; 8],
 }
 
 /// What a primitive gets from the registers that are not about its place: the same for each primitive until one of them changes.
@@ -775,8 +809,17 @@ impl Batch {
             bits(modes, 8, 2) | bits(modes, 10, 2) << 8,
         ];
         let states = self.statics.add(state) | self.blends.add(blend) << 8;
-        let [a, b, c, d, e, f, g, h]: [u32; 8] =
-            std::array::from_fn(|tile| self.tiles.add(r.tile(tile)));
+        let [a, b, c, d, e, f, g, h]: [u32; 8] = std::array::from_fn(|tile| {
+            let registers = [r.sizes[tile], r.tiles[tile]];
+            match self.placed[tile] {
+                Some((of, place)) if of == registers => place,
+                _ => {
+                    let place = self.tiles.add(r.tile(tile));
+                    self.placed[tile] = Some((registers, place));
+                    place
+                }
+            }
+        });
         Known { tile, derived, states, tiles: [word([a, b, c, d]), word([e, f, g, h])] }
     }
 
@@ -1454,7 +1497,7 @@ mod tests {
     /// Triangles at random, and every second one at the edges: of the picture and of the scissor box, with steps that are very small, very large or 0. Some are empty.
     fn estimate_against_shader(seed: u64, count: usize) {
         let mut r = Random(seed);
-        let (mut taken_at_all, mut beside) = (0, 0);
+        let (mut taken_at_all, mut beside, mut quick) = (0, 0, 0);
         for i in 0..count {
             let edge_case = i % 2 == 1;
             let wide = r.below(3) == 0;
@@ -1493,6 +1536,11 @@ mod tests {
                 flags: r.next() as u32 & (FLIP | FILL_COPY),
                 tile: 0,
             };
+            let (first, last) = (r.below(4400) - 200, r.below(900));
+            if let Some(reach) = edges.reach_in_range(first, first + last) {
+                assert_eq!(reach, edges.reach(first, first + last), "{edges:?} {first} {last}");
+                quick += 1;
+            }
             let mut scissor = [0; 4].map(|_| r.below(4096) as u32);
             if edge_case && r.below(2) == 0 {
                 scissor =
@@ -1523,8 +1571,8 @@ mod tests {
             beside += usize::from(taken != 0 && reach.0.max(reach.1) < scissor[0] as i32 >> 2);
         }
         assert!(
-            taken_at_all > count / 6 && beside > count / 120,
-            "this hardly tested anything: {taken_at_all}, {beside}"
+            taken_at_all > count / 6 && beside > count / 120 && quick > count / 10,
+            "this hardly tested anything: {taken_at_all}, {beside}, {quick}"
         );
     }
 
@@ -1654,7 +1702,7 @@ mod tests {
                 words[0] &= !(0x3E << 48);
             }
             let words = &words[..crate::length(words[0])];
-            slow.1.known = None;
+            (slow.1.known, slow.1.placed) = (None, Default::default());
             taken_over += u32::from(draws && quick.1.known.is_some());
             let took = take(words, &mut quick.0, &mut quick.1, &mut quick.2, size);
             assert_eq!(took, take(words, &mut slow.0, &mut slow.1, &mut slow.2, size));
@@ -1666,7 +1714,9 @@ mod tests {
                 ran += 1;
             }
             let shown = |(registers, batch, overlaps): &(Registers, Batch, Overlaps)| {
-                format!("{registers:?} {overlaps:?} {:?}", Batch { known: None, ..batch.clone() })
+                let mut batch = Batch { known: None, placed: Default::default(), ..batch.clone() };
+                batch.tiles.last = 0;
+                format!("{registers:?} {overlaps:?} {batch:?}")
             };
             if r.below(50) == 0 || took == Taken::RunFirst {
                 assert_eq!(shown(&quick), shown(&slow), "{words:x?}");

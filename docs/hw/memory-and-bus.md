@@ -141,6 +141,13 @@ most are 57, 32 and 46 ticks for a miss and 33, 44 and 32 for an uncached load, 
 sums are within 6% (n64emu 1,223, 1,232 and 1,250 for a miss, the console 1,231, 1,305 and 1,297). In n64emu, what comes between is the
 refresh and the VI's bursts. Which of them it is on the console, the record does not say.
 
+**Who wins a race can rest on these guesses.** A program can change a display list in the data cache while the RSP may still have to read it from RDRAM. The new
+lines get there as the cache puts them out, so whether the RSP reads the old list, the new one or a mix depends on how long the program's work takes, and on when the RSP comes to
+the list. The first depends on `WRITE_REQUEST` and `WRITE_REST`, as such work is full of misses that put changed lines out, and the second on how long the RDP takes (`COMMAND_LINE`, `FILLED_DOTS` and
+`RDP_WAIT`, [the RDP's time](vi-and-dpc.md)). All five are guesses. A mix can stop a program here that goes on on a console, or the other way around. **They are not
+tuned to such a program:** other values in the same range, and another time of power-on, can turn out either way. Program 3 ([Measurement programs](../development.md#measurement-programs-on-the-console))
+measures what they stand for, and has not run on a console yet.
+
 ### Who gets the memory
 
 **Whoever asks first is served first, which is a guess.** A transfer of a DMA is long, so others can come between its bursts of 128 bytes:

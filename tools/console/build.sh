@@ -2,7 +2,7 @@
 # Builds one of our measurement programs into a ROM that boots on a console and in emulators, with tools that need
 # no N64 toolchain: clang and ld.lld (LLVM 19) for MIPS III, big-endian, and python3.
 #
-#   tools/console/build.sh [PROGRAM]       PROGRAM is m1 (the default) or m2; writes target/console/PROGRAM.z64
+#   tools/console/build.sh [PROGRAM]       PROGRAM is m1 (the default), m2 or m3; writes target/console/PROGRAM.z64
 #
 # The ROM is libdragon's own IPL3 (Unlicense, prebuilt and signed for CIC 6102 by libdragon), followed by our ELF
 # file at a 256-byte boundary, as libdragon's boot/README.md says. The IPL3 is not in this repository: it is read from
