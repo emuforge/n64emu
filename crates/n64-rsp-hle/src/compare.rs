@@ -112,11 +112,14 @@ fn parse_stream(words: &[u64], lens: &[u8], stop_after_syncs: Option<usize>) -> 
             // Skip NoOp and Sync* commands; normalize benign hardware-ignored bits:
             // - SetOtherMode (0x2F): low 8 bits of upper word (dither/reserved defaults)
             // - SetTimg/SetZimg/SetCimg (0x3D..=0x3F): bits 24..31 of RDRAM address (RDP is 24-bit)
+            // - LoadTlut, SetTileSize, LoadBlock, LoadTile and SetTile: bits 27..31, above the tile
             let mut w0 = cmd[0];
             if op == 0x2F {
                 w0 &= !0x0000_00FF_0000_0000;
             } else if (0x3D..=0x3F).contains(&op) {
                 w0 &= !0x0000_0000_FF00_0000;
+            } else if matches!(op, 0x30 | 0x32..=0x35) {
+                w0 &= !0x0000_0000_F800_0000;
             }
             let w1 = if cmd.len() > 1 { cmd[1] } else { 0 };
             state.push((op, w0, w1));

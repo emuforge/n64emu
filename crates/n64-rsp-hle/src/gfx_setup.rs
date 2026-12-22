@@ -314,12 +314,18 @@ pub(crate) struct TriStyle {
     pub(crate) whole_lines: bool,
     /// `.Rej`: slopes have no limit, and equal heights are ordered in their own way.
     pub(crate) reject: bool,
-    /// F3DLP: attributes are less exact and have no change per line, and textures no perspective.
+    /// F3DLP: textures have no perspective, and `s` and `t` no change per line.
     pub(crate) low_precision: bool,
 }
 
 impl TriStyle {
-    /// F3DLX.Rej 2.08 and F3DLP.Rej 1.23 divide by the number of lines, 2.05 by its quarters.
+    /// F3DLX.Rej and F3DLP.Rej 1.23, whose attributes are less exact.
+    #[inline(always)]
+    fn rejects_in_gbi_1(&self) -> bool {
+        self.reject && self.arith == Arith::Gbi1
+    }
+
+    /// F3DLX.Rej 2.08 and the `.Rej` of 1.23 divide by the number of lines, 2.05 by its quarters.
     #[inline(always)]
     fn by_lines(&self) -> bool {
         self.reject
@@ -364,7 +370,7 @@ fn inv_area(area: i32, arith: Arith, rough: bool) -> i64 {
     let a = -i64::from(area);
     let r = i64::from(rcp(-area));
     let v = match arith {
-        // F3DLP leaves out the refinement.
+        // The `.Rej` of 1.23 leave out the refinement.
         _ if rough => 2 * r,
         Arith::Gbi1 => (2 * r * ((2 << 16) - ((a * 2 * r) >> 16))) >> 16,
         Arith::Gbi2(_) => (r * ((2 << 15) - ((a * r) >> 16))) >> 12,
@@ -382,7 +388,7 @@ struct Plane {
     slope_h: i64,
     /// Quarters of a pixel from the scanline to the first corner.
     frac: i64,
-    /// F3DLP: one over the height in lines, which the change along the edge is taken from.
+    /// The `.Rej` of 1.23: one over the height in lines, which the change along the edge is taken from.
     line: Option<i64>,
     arith: Arith,
 }
@@ -423,13 +429,13 @@ impl Plane {
 
 /// Scales of `1/w` for the three corners, with the nearest at about `0x7FFF`.
 #[inline(always)]
-fn w_weights(v: &[&Vertex; 3], arith: Arith) -> [i32; 3] {
-    match arith {
-        Arith::Gbi1 => {
+fn w_weights(v: &[&Vertex; 3], style: &TriStyle) -> [i32; 3] {
+    match style.arith {
+        Arith::Gbi1 if !style.reject => {
             let half = i64::from(v[0].w.min(v[1].w).min(v[2].w) >> 1);
             v.map(|v| sat32((i64::from(v.inv_w) * half) >> 16))
         }
-        Arith::Gbi2(_) => {
+        _ => {
             let r = i64::from(rcp(v[0].inv_w.max(v[1].inv_w).max(v[2].inv_w)));
             v.map(|v| sat32((i64::from(v.inv_w) * r) >> 16))
         }
@@ -559,14 +565,14 @@ pub(crate) fn triangle(
         dym: i64::from(dym),
         dxh: i64::from(dxh),
         dyh: i64::from(dyh),
-        inv: inv_area(area, arith, style.low_precision),
-        line: style.low_precision.then(|| line_reciprocal(dyh)),
+        inv: inv_area(area, arith, style.rejects_in_gbi_1()),
+        line: style.rejects_in_gbi_1().then(|| line_reciprocal(dyh)),
         slope_h: i64::from(slope_h),
         frac: i64::from(frac),
         arith,
     };
     if style.shade {
-        let round = if style.low_precision { 0 } else { 0x8000 };
+        let round = if style.rejects_in_gbi_1() { 0 } else { 0x8000 };
         // With flat shading, GBI 2 keeps the alpha smooth, and F3DFLX.Rej does not.
         let smooth_alpha = match arith {
             Arith::Gbi1 => false,
@@ -576,7 +582,7 @@ pub(crate) fn triangle(
             Some(rgba) if k < 3 || !smooth_alpha => [(i32::from(rgba[k]) << 16) + round, 0, 0, 0],
             _ => {
                 let [at, dx, de, dy] = plane.solve(v.map(|v| i32::from(v.rgba[k]) << 16), round);
-                [at, dx, de, if style.low_precision { 0 } else { dy }]
+                [at, dx, de, if style.rejects_in_gbi_1() { 0 } else { dy }]
             }
         });
         pack(&mut out[len..len + 8], ch);
@@ -590,11 +596,15 @@ pub(crate) fn triangle(
             };
             [st(0), st(1), [0x7FFF << 16, 0, 0, 0], [0; 4]]
         } else {
-            let w = w_weights(&v, arith);
-            let st = |k: usize| {
-                plane.solve(std::array::from_fn(|i| i32::from(v[i].st[k]).wrapping_mul(w[i])), 0)
+            let w = w_weights(&v, style);
+            // F3DLX.Rej 1.23 starts from the whole part.
+            let cut = if style.rejects_in_gbi_1() { 0xFFFF } else { 0 };
+            let weighted = |a: [i32; 3]| {
+                let a: [i32; 3] = std::array::from_fn(|i| a[i].wrapping_mul(w[i]));
+                plane.solve(a, -(a[0] & cut))
             };
-            let planes = [st(0), st(1), plane.solve(w.map(|w| w.wrapping_mul(0x7FFF)), 0)];
+            let st = |k: usize| weighted(v.map(|v| i32::from(v.st[k])));
+            let planes = [st(0), st(1), weighted([0x7FFF; 3])];
             let [s, t, w] = if arith == Arith::Gbi1 { calm(planes) } else { planes };
             [s, t, w, [0; 4]]
         };
