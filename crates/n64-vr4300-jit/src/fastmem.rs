@@ -361,6 +361,7 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
                 in_region = (jit.ctx.rdp_write_mask >> (phys >> 17) & 1 != 0).then_some(phys);
             }
         }
+        Some(phys) if !is_write && bus.fastmem_is_steady(cpu.now(), phys) => {}
         _ => jit.ctx.device_reads += 1,
     }
     if !jit.lockstep && status == 0 {
@@ -2053,6 +2054,24 @@ impl FastCompiler<'_> {
     /// The instruction of CP0 that ends the block, after the time of the whole block, and where the program goes on.
     fn emit_system(&mut self, word: u32, next_pc: u64) {
         let i = Instruction(word);
+        let (l_call, l_done) = (self.a.label(), self.a.label());
+        let is_status = i.rs() == 4 && i.rd() == STATUS;
+        if is_status {
+            // The same as in `Vr4300::hle_system`, if no interrupt can come now.
+            self.load_gpr(Reg::Rax, i.rt());
+            self.a.mov32_rm(Reg::Rcx, CPU, self.l.cop0_status as i32);
+            self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+            self.a.test32_ri(Reg::Rcx, !0xFF01);
+            self.a.jcc(Cc::NE, l_call);
+            self.a.mov32_rm(Reg::Rcx, CPU, self.l.cop0_cause as i32);
+            self.a.or32_rm(Reg::Rcx, CPU, self.l.cop0_pins as i32);
+            self.a.and32_rr(Reg::Rcx, Reg::Rax);
+            self.a.test32_ri(Reg::Rcx, 0xFF00);
+            self.a.jcc(Cc::NE, l_call);
+            self.a.mov32_mr(CPU, self.l.cop0_status as i32, Reg::Rax);
+            self.a.enter_cold();
+            self.a.bind(l_call);
+        }
         if i.rs() == 4
             && let Some(preg) = pinned_reg(i.rt())
         {
@@ -2066,6 +2085,11 @@ impl FastCompiler<'_> {
         self.a.call_rm64(Reg::Rax, HLP_SYSTEM);
         self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
         self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
+        if is_status {
+            self.a.jmp(l_done);
+            self.a.enter_hot();
+        }
+        self.a.bind(l_done);
         self.rax_holds_gpr = None;
         if i.rs() == 16 && i.function() == 0x18 {
             self.a.mov64_rr(Reg::Rdi, Reg::Rax);
@@ -2104,11 +2128,13 @@ impl FastCompiler<'_> {
     }
 
     /// **At the end of a round of a loop that waits,** passes the rounds that start before the limit: nothing changes what they load before that,
-    /// as only this processor and the bus's events write to RDRAM, and an access to a device is not one that is passed. What is left is as
-    /// if each round had been run.
+    /// as only this processor and the bus's events write to RDRAM, and a device is asked only if its answer stays the same
+    /// ([`Bus::fastmem_is_steady`]). What is left is as if each round had been run. A round that loads and that the limit is in is run, as a
+    /// device answers in the middle of it.
     fn emit_pass_rounds(&mut self, cycles: i32, instructions: i32) {
         let l_chain = self.a.label();
-        if self.words.iter().any(|&word| is_load(word)) {
+        let loads = self.words.iter().any(|&word| is_load(word));
+        if loads {
             self.a.mov64_rm(Reg::Rax, CTX, CTX_DEVICE_READS);
             self.a.test64_rr(Reg::Rax, Reg::Rax);
             self.a.jcc(Cc::NE, l_chain);
@@ -2116,7 +2142,9 @@ impl FastCompiler<'_> {
         self.a.mov64_rr(Reg::Rax, LIMIT);
         self.a.sub64_rr(Reg::Rax, NOW);
         self.a.jcc(Cc::BE, l_chain);
-        self.a.add64_ri(Reg::Rax, cycles - 1);
+        if !loads {
+            self.a.add64_ri(Reg::Rax, cycles - 1);
+        }
         self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
         self.a.mov32_ri(Reg::Rcx, cycles as u32);
         self.a.div64_r(Reg::Rcx);
@@ -3892,11 +3920,23 @@ mod tests {
         written_at: u64,
         /// The part that the RDP will still write, all in the first region of 128 KB.
         rdp_writes: std::ops::Range<u32>,
+        /// What the device at `STEADY` answers, which changes between runs only.
+        steady: u64,
     }
+
+    /// The physical address of a device whose reads do nothing.
+    const STEADY: u32 = 0x0470_0000;
 
     impl RamBus {
         fn new(size: usize) -> Self {
-            Self { ram: vec![0; size], stop: u64::MAX, pins: 0, written_at: 0, rdp_writes: 0..0 }
+            Self {
+                ram: vec![0; size],
+                stop: u64::MAX,
+                pins: 0,
+                written_at: 0,
+                rdp_writes: 0..0,
+                steady: 0,
+            }
         }
         fn write_word(&mut self, phys: usize, word: u32) {
             self.ram[phys..phys + 4].copy_from_slice(&word.to_be_bytes());
@@ -3906,6 +3946,9 @@ mod tests {
     impl Bus for RamBus {
         fn read(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
             let p = address as usize;
+            if address == STEADY {
+                return (self.steady, 0);
+            }
             if p >= self.ram.len() {
                 // A device whose next event is 100 cycles after a read of it
                 self.stop = at + 100;
@@ -3972,6 +4015,9 @@ mod tests {
         }
         fn interrupts(&self) -> u8 {
             self.pins
+        }
+        fn fastmem_is_steady(&self, _at: u64, phys: u32) -> bool {
+            phys == STEADY
         }
         fn fastmem_rdp_write_mask(&self) -> u64 {
             u64::from(!self.rdp_writes.is_empty())
@@ -4150,6 +4196,40 @@ mod tests {
         assert_eq!((each.1, each.2), (8, 1));
         assert_eq!(each.3, 0);
         assert!(passed.3 > 40_000);
+    }
+
+    #[test]
+    fn a_loop_that_waits_for_a_steady_device_is_passed_and_ends_where_running_it_does() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x23, 4, 8, 0),      // lw $8, 0($4)
+            immediate(0x04, 8, 0, 0xFFFE), // beq $8, $0, the load
+            0,
+            immediate(0x09, 5, 5, 1), // addiu $5, $5, 1
+            0x1000_FFFF,              // beq $0, $0, .
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        for until in 5000..5012 {
+            let mut run = |passes: bool| {
+                let mut cpu = processor();
+                cpu.set_register(4, 0xFFFF_FFFF_A000_0000 | u64::from(STEADY));
+                cpu.pass_waits(passes);
+                let mut jit = FastmemJit::new().expect("jit");
+                let mut places = Vec::new();
+                for (until, answer) in [(until, 0), (2 * until, 1)] {
+                    bus.steady = answer;
+                    jit.run(&mut cpu, &mut bus, until);
+                    places.push((cpu.now(), cpu.instructions(), cpu.pc(), cpu.register(5)));
+                }
+                (places, jit.counts().mem_slow_calls)
+            };
+            let (each, passed) = (run(false), run(true));
+            assert_eq!(each.0, passed.0);
+            assert!(passed.1 < 5 && each.1 > 500, "{} and {}", passed.1, each.1);
+        }
     }
 
     #[test]

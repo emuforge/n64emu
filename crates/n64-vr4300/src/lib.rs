@@ -181,6 +181,12 @@ pub trait Bus {
         true
     }
 
+    /// Whether reads at this address outside of RDRAM do nothing, and give the same from cycle `at` to [`Bus::stop_at`]. Then a loop that waits
+    /// for another answer can be passed up to there.
+    fn fastmem_is_steady(&self, _at: u64, _phys: u32) -> bool {
+        false
+    }
+
     /// Whether an access to this address outside of RDRAM neither starts nor continues anything that uses RDRAM. Then the pages that the
     /// processor wrote need not be told before it ([`Bus::fastmem_commit_dirty`]).
     fn fastmem_is_apart(&self, _phys: u32, _write: bool) -> bool {

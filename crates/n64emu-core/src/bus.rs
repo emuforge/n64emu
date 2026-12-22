@@ -682,6 +682,17 @@ impl<P: Parts> Bus<P> {
         self.rcp.memory.fastmem_rdp_writes(phys, len)
     }
 
+    /// The interrupts of the MI, and the PI's status but for a direct write that is still on the bus, change only with an event. The RSP, which can
+    /// change the first, is idle.
+    pub(crate) fn fastmem_is_steady(&self, at: u64, phys: u32) -> bool {
+        let steady = match phys {
+            0x0430_0008 => true,
+            0x0460_0010 => self.rcp.devices.pi.writing(at * PROCESSOR / RCP).is_none(),
+            _ => false,
+        };
+        steady && self.fastmem_is_apart(phys, false)
+    }
+
     /// The MI's registers, and reads of the PI's, use no memory. **While the RSP is idle,** it is not run for them either ([`Bus::arrive`]).
     #[inline]
     pub(crate) fn fastmem_is_apart(&self, phys: u32, write: bool) -> bool {

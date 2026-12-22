@@ -595,6 +595,9 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
     fn fastmem_rdp_writes(&self, phys: u32, len: u32) -> bool {
         Self::fastmem_rdp_writes(self, phys, len)
     }
+    fn fastmem_is_steady(&self, at: u64, phys: u32) -> bool {
+        Self::fastmem_is_steady(self, at, phys)
+    }
     fn fastmem_is_apart(&self, phys: u32, write: bool) -> bool {
         Self::fastmem_is_apart(self, phys, write)
     }
