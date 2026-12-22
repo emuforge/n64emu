@@ -188,6 +188,8 @@ fn decode(rev: Rev, op: u8) -> Op {
         (false, 0xB2) | (true, 0xDA) => object(false, Some(Draw::RectMatrix)),
         (false, 0xC1) | (true, 0x05) => object(true, None),
         (false, 0xC2) | (true, 0x06) => object(true, Some(Draw::Sprite)),
+        // 1.03 moves the rectangle by the matrix when a load comes with it.
+        (false, 0xC3) if rev == Rev::V1_03 => object(true, Some(Draw::RectMatrix)),
         (false, 0xC3) | (true, 0x07) => object(true, Some(Draw::Rect)),
         (false, 0xC4) | (true, 0x08) => object(true, Some(Draw::RectMatrix)),
         (false, 0x05) | (true, 0xDC) => Op::MoveMem,
@@ -1070,6 +1072,21 @@ mod tests {
         // Both have the level line through the other two corners as their edge.
         assert_eq!(ends(&got[0])[0], ends(&got[0])[1]);
         assert_eq!(ends(&got[1])[1], ends(&got[1])[2]);
+    }
+
+    #[test]
+    fn a_rectangle_that_comes_with_a_load_is_moved_by_the_matrix_in_1_03() {
+        let load = [0, 0x1033, 0x10, 0, 0, 127, 0x200, 0, 0, 1, 0, 1];
+        let object = [300, 1024, 512, 0, 200, 1024, 512, 0, 4, 0, 2, 0];
+        let matrix = [1, 0, 0, 0, 0, 0, 1, 0, 100, 60, 1024, 1024];
+        let rect = |rev| {
+            let data = [(OBJECT, &load[..]), (OBJECT + 24, &object), (MATRIX, &matrix)];
+            let commands =
+                [(0xB100_0000, 8), (0x0517_0000, MATRIX as u32), (0xC300_002F, OBJECT as u32)];
+            run(rev, &data, &commands, &[0x24])[0][0] & 0xFF_FFFF
+        };
+        assert_eq!(rect(Rev::V1_03), 398 << 12 | 258);
+        assert_eq!(rect(Rev::V1_06), 298 << 12 | 198);
     }
 
     #[test]
