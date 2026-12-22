@@ -30,6 +30,10 @@ fn misuse(what: &str) -> Error {
     Error { device_lost: false, message: what.into() }
 }
 
+/// Whoever makes, lists or destroys an instance holds this lock: the loader frees the drivers that it lists extensions from when another thread
+/// makes or destroys an instance meanwhile, and crashes.
+static LOADER: Mutex<()> = Mutex::new(());
+
 /// A Vulkan instance that this crate made.
 struct Instance {
     instance: ash::Instance,
@@ -39,6 +43,7 @@ struct Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        let _alone = LOADER.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: everything made from it keeps an `Arc` of it, so nothing of it is left or in use.
         unsafe { self.instance.destroy_instance(None) };
     }
@@ -136,10 +141,9 @@ impl Device {
     /// # Errors
     /// There is no Vulkan 1.1 loader, or it failed.
     pub fn all() -> Result<Vec<Device>, Error> {
-        // One at a time: the loader frees the drivers that it lists extensions from when another thread
-        // makes an instance meanwhile, and crashes.
-        static OPENS: Mutex<()> = Mutex::new(());
-        let _opens = OPENS.lock().unwrap_or_else(PoisonError::into_inner);
+        // Declared before the lock, so that an instance without devices is let go of after it: that takes the lock too.
+        let _last: Arc<Instance>;
+        let _alone = LOADER.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = load_entry()?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"n64emu")
@@ -167,6 +171,7 @@ impl Device {
         let instance = unsafe { entry.create_instance(&info, None) }
             .map_err(|e| error("making an instance", e))?;
         let instance = Arc::new(Instance { instance, _entry: entry });
+        _last = instance.clone();
         // SAFETY: the instance is valid.
         let found = unsafe { instance.instance.enumerate_physical_devices() }
             .map_err(|e| error("listing the devices", e))?;
