@@ -127,6 +127,40 @@ fn our_own_start_leaves_the_megabyte_the_words_the_memory_and_the_rcp_as_found_a
 }
 
 #[test]
+fn our_own_start_gives_the_rsp_its_registers_after_a_power_on_and_after_a_reset() {
+    let mut game = game();
+    game[0x520..0x524].copy_from_slice(&0x3333_4444_u32.to_be_bytes());
+    let first = u32::from_be_bytes(game[0x40..0x44].try_into().unwrap());
+    let given = |console: &Console| {
+        let rsp = &console.machine.bus.rsp;
+        ([4, 5, 6, 11].map(|n| rsp.scalar.r[n]), rsp.vector.r[13].0)
+    };
+    let expected = ([first, 0x4_E000, 0x3333_4444, 0x3D8], [0xE2B0, 0, 0, 0, 0, 0, 0, 0]);
+    let mut console = Console::new(&game, &options(1)).unwrap();
+    assert_eq!(given(&console), expected);
+    assert!(boots(&mut console));
+    let rsp = &mut console.machine.bus.rsp;
+    rsp.scalar.r = [0; 32];
+    rsp.vector.r[13].0 = [0; 8];
+    console.press_reset(true);
+    console.run_frame(NO_PADS, false).unwrap();
+    console.press_reset(false);
+    assert!((0..120).any(|_| {
+        console.run_frame(NO_PADS, false).unwrap();
+        given(&console) == expected
+    }));
+    // Another chip's boot leaves them as they are
+    let console =
+        Console::new(&file_with_game(&end_boot(), &own_start_game()), &options(2)).unwrap();
+    assert_eq!(given(&console), ([0; 4], [0; 8]));
+    // And a try reaches it
+    let tries = vec![("rsp_r5".into(), 7), ("rsp_v13".into(), 8)];
+    let console = Console::new(&game, &Options { own_start_tries: tries, ..options(1) }).unwrap();
+    assert_eq!(given(&console).0[1], 7);
+    assert_eq!(given(&console).1[0], 8);
+}
+
+#[test]
 fn after_a_reset_our_own_start_begins_the_game_again() {
     let mut console = Console::new(&game(), &options(1)).unwrap();
     assert!(boots(&mut console));

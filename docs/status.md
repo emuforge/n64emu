@@ -50,9 +50,8 @@ Against [the ten commandments](https://github.com/emuforge/harness/blob/main/gui
   checksum-remnant registers unset; at least one CIC-6105 title checks a boot-code word (`0xA5C`)
   against an as-yet-unidentified value. CIC-6105 challenge nibble order (`0x30` onward, high
   nibble first) and instant response timing are documented guesses.
-- **RSP start program of CIC-6105 games:** it reads `DPC_CLOCK` when a task starts, and when bits 0 to 6 are 0 it writes 8 bytes to
-  RDRAM at the clock shifted right by 2. This can damage a running game, in every mode, though `Fast (HLE)` seldom runs that program. A console
-  has to keep it from this, and what does is not known.
+- **RSP start program of CIC-6105 games:** it tests five of the RSP's registers, and our start sets them to values that fit. None of the five was
+  measured on a console ([which and why](hw/controllers-and-pif.md#the-rsps-registers-after-a-6105s-boot)).
 - **CPU, FPU, and bus guesses:** Power-on stack pointer / `t3` values, 32-bit normal-mode MI
   write behavior on the unused half-bus, two FPU edge cases (`hw/fpu.md#what-is-a-guess`), and the
   early-silicon VR4300 multiplication bug are open or named guesses.

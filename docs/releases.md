@@ -16,6 +16,7 @@ that wait in loops.
 - **Accurate:** loops that wait while they mask interrupts, compare times or draw random numbers are passed, with the same result in every frame.
 - **RSP and RDP:** the RSP's code is compiled on a thread of its own, and less work goes to the GPU for the same picture.
 - **Fixed:** the RSP could read the RDP's registers as they were a little later, or miss a change of them, so that some frames came out differently.
+- **Fixed:** games with the CIC-6105 chip could crash or stop at a random moment (Jet Force Gemini and Ocarina of Time), in every mode.
 - **Fixed:** a crash when the app closes while shaders are still being compiled.
 
 ## 0.1.2

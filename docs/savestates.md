@@ -83,5 +83,7 @@ Persistent battery saves (`saves/<game id>.sav`) also use `forge-state`, wrappin
 - **Controller Pak state on load:** `PIF ` stores plugged Controller Pak contents, so loading a
   state restores whatever pak state existed when the state was saved (with previous pak data
   backed up via `Loaded::paks_before`).
+- **Savestates of CIC-6105 games made with 0.1.2 or older:** their RDRAM has the RSP start program as it changed itself
+  ([why](hw/controllers-and-pif.md#the-rsps-registers-after-a-6105s-boot)), so it still can damage the game after such a state is loaded.
 - **GPU failure halt:** If Vulkan encounters a fatal device error during `load_state` or normal
   execution, further frames and savestate writes are halted until reset or a clean state reload.

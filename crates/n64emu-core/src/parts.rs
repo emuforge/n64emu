@@ -87,6 +87,10 @@ pub(crate) struct OwnBoot {
     pub(crate) mi_repeat: u32,
     /// `PI_DRAM_ADDR` and `PI_CART_ADDR`.
     pub(crate) pi_addresses: (u32, u32),
+    /// The RSP's scalar registers that are given, by number.
+    pub(crate) rsp_scalar: Vec<(usize, u32)>,
+    /// Its vector registers that are given, by number, from element 0 on.
+    pub(crate) rsp_vector: Vec<(usize, [u16; 8])>,
 }
 
 /// The processor. **It leads:** it calls [`Bus`] for each access that leaves its caches.
@@ -133,6 +137,10 @@ pub(crate) trait Rsp<P: Parts>: Kept {
     /// it is halted, or for a part that has no program.
     fn place(&self) -> Option<(u16, u64, bool, u64)> {
         None
+    }
+    /// Our own start gives it these registers, and leaves its others ([`OwnBoot`]). A part without registers does nothing.
+    fn own_start(&mut self, own: &OwnBoot) {
+        let _ = own;
     }
     /// Runs up to this time and at it.
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>);
