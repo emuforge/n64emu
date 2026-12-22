@@ -5,211 +5,88 @@
 
 use crate::UcodeKind;
 
-/// Decoded summary of a single RDP triangle command (`0x08..=0x0F`).
-#[derive(Clone, Copy, Debug)]
-struct TriSummary {
-    op: u8,
-    yh: f32,
-    yl: f32,
-    xh: f32,
-    rgba: Option<[f32; 4]>,
-    st: Option<[f32; 2]>,
-    z: Option<f32>,
-}
+/// One triangle command, with the bits that the RDP does not use set to 0.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Tri(Vec<u64>);
 
-/// Summary of one batch of triangles between consecutive non-triangle RDP commands.
-#[derive(Clone, Debug, Default)]
-struct BatchSummary {
-    count: usize,
-    op_mask: u8,
-    min_rgba: [f32; 4],
-    max_rgba: [f32; 4],
-    has_rgba: bool,
-    min_y: f32,
-    max_y: f32,
-    min_x: f32,
-    max_x: f32,
-    min_st: [f32; 2],
-    max_st: [f32; 2],
-    has_st: bool,
-    min_z: f32,
-    max_z: f32,
-    has_z: bool,
-}
+impl Tri {
+    fn new(words: &[u64]) -> Self {
+        let mut w = words.to_vec();
+        let op = w[0] >> 56 & 7;
+        let texture_at = if op & 4 == 0 { 4 } else { 12 };
+        if op & 2 != 0 {
+            // `s`, `t` and `w` fill three of the four parts of each word.
+            w.iter_mut().skip(texture_at).take(8).for_each(|w| *w &= !0xFFFF);
+        }
+        Self(w)
+    }
 
-impl BatchSummary {
-    fn push(&mut self, t: TriSummary) {
-        if self.count == 0 {
-            self.min_y = t.yh;
-            self.max_y = t.yl;
-            self.min_x = t.xh;
-            self.max_x = t.xh;
-        } else {
-            self.min_y = self.min_y.min(t.yh);
-            self.max_y = self.max_y.max(t.yl);
-            self.min_x = self.min_x.min(t.xh);
-            self.max_x = self.max_x.max(t.xh);
+    fn op(&self) -> u8 {
+        (self.0[0] >> 56 & 7) as u8
+    }
+
+    /// Bottom, middle and top in quarter lines, and the first X in 16.16.
+    fn place(&self) -> [i32; 4] {
+        let y = |shift: u32| (((self.0[0] >> shift & 0x3FFF) as i32) << 18) >> 18;
+        [y(32), y(16), y(0), (self.0[2] >> 32) as i32]
+    }
+
+    /// First values of a group of four, in 16.16: of the colour, or of `s`, `t` and `w`.
+    fn first(&self, at: usize) -> [f64; 4] {
+        std::array::from_fn(|c| {
+            let part = |w: u64| (w >> (48 - 16 * c)) as u16;
+            f64::from((i32::from(part(self.0[at]) as i16) << 16) | i32::from(part(self.0[at + 2])))
+                / 65536.0
+        })
+    }
+
+    /// Largest difference of the first colours, of the texture place in texels, and of the depth.
+    fn differences(&self, other: &Self) -> [f64; 3] {
+        let largest =
+            |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        let (mut d, mut at) = ([0.0; 3], 4);
+        if self.op() & 4 != 0 {
+            let level = |v: [f64; 4]| v.map(|c| c.clamp(0.0, 255.0));
+            d[0] = largest(&level(self.first(at)), &level(other.first(at)));
+            at += 8;
         }
-        self.count += 1;
-        self.op_mask |= 1u8 << (t.op & 7);
-        if let Some(rgba) = t.rgba {
-            if !self.has_rgba {
-                self.min_rgba = rgba;
-                self.max_rgba = rgba;
-                self.has_rgba = true;
-            } else {
-                for i in 0..4 {
-                    self.min_rgba[i] = self.min_rgba[i].min(rgba[i]);
-                    self.max_rgba[i] = self.max_rgba[i].max(rgba[i]);
-                }
-            }
+        if self.op() & 2 != 0 {
+            let texel = |[s, t, w, _]: [f64; 4]| {
+                let scale = 1024.0 / w.max(1.0);
+                [s * scale, t * scale]
+            };
+            d[1] = largest(&texel(self.first(at)), &texel(other.first(at)));
+            at += 8;
         }
-        if let Some(st) = t.st {
-            if !self.has_st {
-                self.min_st = st;
-                self.max_st = st;
-                self.has_st = true;
-            } else {
-                for i in 0..2 {
-                    self.min_st[i] = self.min_st[i].min(st[i]);
-                    self.max_st[i] = self.max_st[i].max(st[i]);
-                }
-            }
+        if self.op() & 1 != 0 {
+            let z = |t: &Self| f64::from((t.0[at] >> 32) as i32) / 65536.0;
+            d[2] = (z(self) - z(other)).abs();
         }
-        if let Some(z) = t.z {
-            if !self.has_z {
-                self.min_z = z;
-                self.max_z = z;
-                self.has_z = true;
-            } else {
-                self.min_z = self.min_z.min(z);
-                self.max_z = self.max_z.max(z);
-            }
-        }
+        d
+    }
+
+    /// Whether both seem to come from the same corners.
+    fn pairs_with(&self, other: &Self) -> bool {
+        let (a, b) = (self.place(), other.place());
+        self.op() == other.op()
+            && (0..3).all(|i| a[i].abs_diff(b[i]) <= 2)
+            && a[3].abs_diff(b[3]) < 1 << 17
     }
 }
 
-/// Parsed RDP command stream split into non-triangle state commands and interleaved triangle batches.
+/// Parsed RDP command stream split into non-triangle state commands and the triangles between them.
 struct ParsedStream {
     /// Non-triangle state commands `(op, word0, opt_word1)` excluding `NoOp` and `Sync*`.
     state: Vec<(u8, u64, u64)>,
-    /// Triangle batches: `batches[k]` holds triangles preceding `state[k]` (`batches.len() == state.len() + 1`).
-    batches: Vec<BatchSummary>,
-    /// Total triangles in the stream.
-    total_tris: usize,
+    /// `batches[k]` holds the triangles before `state[k]` (`batches.len() == state.len() + 1`).
+    batches: Vec<Vec<Tri>>,
     /// Number of `DP_FULL_SYNC` (`0x29`) commands seen.
     full_syncs: usize,
 }
 
-#[inline]
-fn s14(v: u64) -> f32 {
-    let x = (v & 0x3FFF) as i32;
-    let signed = if x >= 8192 { x - 16384 } else { x };
-    (signed as f32) * 0.25
-}
-
-#[inline]
-fn s32_fixed(v: u64) -> f32 {
-    ((v as u32) as i32 as f32) * (1.0 / 65536.0)
-}
-
-#[inline]
-fn unpack4(wi: u64, wf: u64) -> [f32; 4] {
-    let ch = |shift: u32| -> f32 {
-        let int_part = ((wi >> shift) & 0xFFFF) as u32;
-        let frac_part = ((wf >> shift) & 0xFFFF) as u32;
-        let fixed = ((int_part << 16) | frac_part) as i32;
-        (fixed as f32) * (1.0 / 65536.0)
-    };
-    [ch(48), ch(32), ch(16), ch(0)]
-}
-
-fn decode_tri(op: u8, words: &[u64]) -> Option<TriSummary> {
-    if words.len() < 4 {
-        return None;
-    }
-    let w0 = words[0];
-    let yl = s14(w0 >> 32).clamp(0.0, 240.0);
-    let yh = s14(w0).clamp(0.0, 240.0);
-    let xh = s32_fixed(words[2] >> 32).clamp(0.0, 320.0);
-    let xl = s32_fixed(words[1] >> 32);
-    let dxh = s32_fixed(words[2] & 0xFFFF_FFFF);
-    let xm = s32_fixed(words[3] >> 32);
-    let dxm = s32_fixed(words[3] & 0xFFFF_FFFF);
-    let dxl = s32_fixed(words[1] & 0xFFFF_FFFF);
-    let ym = s14(w0 >> 16);
-    let yh_raw = s14(w0);
-    let yl_raw = s14(w0 >> 32);
-    let py = (yh_raw + yl_raw) * 0.5;
-    let yh_i = yh_raw.floor();
-    let x_maj = s32_fixed(words[2] >> 32) + (py - yh_i) * dxh;
-    let x_min = if py < ym { xm + (py - yh_i) * dxm } else { xl + (py - ym) * dxl };
-    let px = (x_maj + x_min) * 0.5;
-    let dy_e = py - yh_i;
-    let dx_e = px - x_maj;
-    let mut idx = 4usize;
-    let rgba = if (op & 4) != 0 {
-        if words.len() < idx + 8 {
-            return None;
-        }
-        let b = unpack4(words[idx], words[idx + 2]);
-        let dx = unpack4(words[idx + 1], words[idx + 3]);
-        let de = unpack4(words[idx + 4], words[idx + 6]);
-        // Evaluate RGBA at the triangle's interior vertical midpoint so flat-top quad
-        // vertex tie-breaking (`v0.y == v1.y`) does not produce false-positive base diffs.
-        let mut c = [0.0f32; 4];
-        for k in 0..4 {
-            c[k] = b[k] + dy_e * de[k] + dx_e * dx[k];
-        }
-        idx += 8;
-        Some(c)
-    } else {
-        None
-    };
-    let st = if (op & 2) != 0 {
-        if words.len() < idx + 8 {
-            return None;
-        }
-        let b = unpack4(words[idx], words[idx + 2]);
-        let dx = unpack4(words[idx + 1], words[idx + 3]);
-        let de = unpack4(words[idx + 4], words[idx + 6]);
-        let sw = b[0] + dy_e * de[0] + dx_e * dx[0];
-        let tw = b[1] + dy_e * de[1] + dx_e * dx[1];
-        let w = (b[2] + dy_e * de[2] + dx_e * dx[2]) / 32768.0;
-        idx += 8;
-        if w.abs() > 1e-4 {
-            let s = (sw / w) / 32.0;
-            let t = (tw / w) / 32.0;
-            if s.is_finite() && t.is_finite() && s.abs() < 4096.0 && t.abs() < 4096.0 {
-                Some([s, t])
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let z = if (op & 1) != 0 {
-        if words.len() < idx + 2 {
-            return None;
-        }
-        let zb = s32_fixed(words[idx] >> 32);
-        let dzdx = s32_fixed(words[idx] & 0xFFFF_FFFF);
-        let dzde = s32_fixed(words[idx + 1] >> 32);
-        let zv = (zb + dy_e * dzde + dx_e * dzdx).clamp(0.0, 32767.0);
-        Some(zv)
-    } else {
-        None
-    };
-    Some(TriSummary { op, yh, yl, xh, rgba, st, z })
-}
-
 fn parse_stream(words: &[u64], lens: &[u8], stop_after_syncs: Option<usize>) -> ParsedStream {
     let mut state = Vec::new();
-    let mut batches = vec![BatchSummary::default()];
-    let mut total_tris = 0usize;
+    let mut batches = vec![Vec::new()];
     let mut full_syncs = 0usize;
     let mut off = 0usize;
     for &len in lens {
@@ -228,11 +105,8 @@ fn parse_stream(words: &[u64], lens: &[u8], stop_after_syncs: Option<usize>) -> 
                 break;
             }
         } else if (0x08..=0x0F).contains(&op) {
-            if let Some(t) = decode_tri(op, cmd) {
-                if let Some(b) = batches.last_mut() {
-                    b.push(t);
-                }
-                total_tris += 1;
+            if let Some(b) = batches.last_mut() {
+                b.push(Tri::new(cmd));
             }
         } else if !matches!(op, 0x00 | 0x26 | 0x27 | 0x28) {
             // Skip NoOp and Sync* commands; normalize benign hardware-ignored bits:
@@ -246,10 +120,71 @@ fn parse_stream(words: &[u64], lens: &[u8], stop_after_syncs: Option<usize>) -> 
             }
             let w1 = if cmd.len() > 1 { cmd[1] } else { 0 };
             state.push((op, w0, w1));
-            batches.push(BatchSummary::default());
+            batches.push(Vec::new());
         }
     }
-    ParsedStream { state, batches, total_tris, full_syncs }
+    ParsedStream { state, batches, full_syncs }
+}
+
+/// How the triangles of some tasks compare.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TriCounts {
+    /// Triangles that LLE drew.
+    pub lle: u64,
+    /// Triangles that HLE drew.
+    pub hle: u64,
+    /// Triangles with the same bits in both.
+    pub same: u64,
+    /// Pairs at the same place, with values that a picture hardly shows: at most 2 colour levels,
+    /// a quarter of a texel and 8 depth units apart.
+    pub close: u64,
+    /// Pairs at the same place that differ by more.
+    pub off: u64,
+}
+
+impl TriCounts {
+    fn add(&mut self, o: Self) {
+        self.lle += o.lle;
+        self.hle += o.hle;
+        self.same += o.same;
+        self.close += o.close;
+        self.off += o.off;
+    }
+
+    /// Triangles that one side drew alone, and pairs that differ visibly.
+    #[must_use]
+    pub fn wrong(&self) -> u64 {
+        let paired = self.same + self.close + self.off;
+        self.lle + self.hle - 2 * paired + self.off
+    }
+
+    /// Pairs the triangles of a batch in their order.
+    fn count(&mut self, lle: &[Tri], hle: &[Tri]) {
+        /// How far a partner may lie ahead.
+        const AHEAD: usize = 16;
+        self.lle += lle.len() as u64;
+        self.hle += hle.len() as u64;
+        let mut rest = hle;
+        for l in lle {
+            let near = &rest[..rest.len().min(AHEAD)];
+            let Some(at) = near
+                .iter()
+                .position(|h| h == l)
+                .or_else(|| near.iter().position(|h| h.pairs_with(l)))
+            else {
+                continue;
+            };
+            let [colour, texel, depth] = l.differences(&rest[at]);
+            if rest[at] == *l {
+                self.same += 1;
+            } else if colour <= 2.0 && texel <= 0.25 && depth <= 8.0 {
+                self.close += 1;
+            } else {
+                self.off += 1;
+            }
+            rest = &rest[at + 1..];
+        }
+    }
 }
 
 /// Aggregated graphics and audio HLE vs LLE comparison statistics across a run.
@@ -267,30 +202,12 @@ pub struct CompareStats {
     pub state_diffs: u64,
     /// First non-triangle state command mismatch `(task_idx, lle_op, hle_op, lle_w0, hle_w0, lle_w1, hle_w1)`.
     pub first_state_diff: Option<(u64, u8, u8, u64, u64, u64, u64)>,
-    /// Total triangles emitted by LLE across compared graphics tasks.
-    pub tri_lle: u64,
-    /// Total triangles emitted by HLE across compared graphics tasks.
-    pub tri_hle: u64,
-    /// Sum of `|lle_batch_count - hle_batch_count|` across aligned batches.
-    pub tri_batch_count_diffs: u64,
-    /// Aligned batches where triangle op flags (shade/tex/zbuf) differed.
-    pub tri_op_diffs: u64,
-    /// Maximum clamped R/G/B shade channel difference across aligned batches (0..255).
-    pub max_rgb_diff: f32,
-    /// Maximum unclamped R/G/B extrapolation difference (catches thin-triangle slope blowups).
-    pub max_raw_rgb_diff: f32,
-    /// Maximum clamped shade alpha (fog / vertex alpha) difference across aligned batches (0..255).
-    pub max_a_diff: f32,
-    /// Maximum screen-space bounding box difference (pixels) across aligned batches.
-    pub max_bbox_diff: f32,
-    /// Maximum texel S/T range difference across aligned textured batches.
-    pub max_st_diff: f32,
-    /// Maximum midpoint screen-space Z difference across aligned Z-buffered batches (0..32767).
-    pub max_z_diff: f32,
-    /// Task index with the largest `max_rgb_diff.max(max_a_diff)`.
-    pub worst_shade_task: u64,
-    /// Microcode kind of `worst_shade_task`.
-    pub worst_shade_kind: Option<UcodeKind>,
+    /// Triangles of all aligned tasks.
+    pub tris: TriCounts,
+    /// Triangles by microcode.
+    pub tris_by_kind: Vec<(UcodeKind, TriCounts)>,
+    /// The tasks with the most triangles that are wrong, worst first.
+    pub worst_tasks: Vec<(u64, UcodeKind, TriCounts)>,
     /// Audio tasks compared.
     pub audio_tasks: u64,
     /// Audio tasks that fell back to LLE.
@@ -327,8 +244,6 @@ impl CompareStats {
             lle_lens,
             if hle.full_syncs > 0 { Some(hle.full_syncs) } else { None },
         );
-        self.tri_lle += lle.total_tris as u64;
-        self.tri_hle += hle.total_tris as u64;
 
         let mut task_state_diffs = 0u64;
         let min_state = lle.state.len().min(hle.state.len());
@@ -367,75 +282,19 @@ impl CompareStats {
         }
         self.gfx_aligned_tasks += 1;
 
-        let prev_worst = self.max_rgb_diff.max(self.max_a_diff);
-        for (bl, bh) in lle.batches.iter().zip(hle.batches.iter()) {
-            if bl.count == 0 && bh.count == 0 {
-                continue;
-            }
-            self.tri_batch_count_diffs += bl.count.abs_diff(bh.count) as u64;
-            if bl.count == 0 || bh.count == 0 {
-                continue;
-            }
-            if bl.op_mask != bh.op_mask {
-                self.tri_op_diffs += 1;
-            }
-            if bl.has_rgba && bh.has_rgba {
-                let mut batch_rgb = 0.0f32;
-                for ch in 0..3 {
-                    let raw_d = (bl.min_rgba[ch] - bh.min_rgba[ch])
-                        .abs()
-                        .max((bl.max_rgba[ch] - bh.max_rgba[ch]).abs());
-                    if raw_d > self.max_raw_rgb_diff {
-                        self.max_raw_rgb_diff = raw_d;
-                    }
-                    let d = (bl.min_rgba[ch].clamp(0.0, 255.0) - bh.min_rgba[ch].clamp(0.0, 255.0))
-                        .abs()
-                        .max(
-                            (bl.max_rgba[ch].clamp(0.0, 255.0) - bh.max_rgba[ch].clamp(0.0, 255.0))
-                                .abs(),
-                        );
-                    batch_rgb = batch_rgb.max(d);
-                    if d > self.max_rgb_diff {
-                        self.max_rgb_diff = d;
-                    }
-                }
-                let da = (bl.min_rgba[3].clamp(0.0, 255.0) - bh.min_rgba[3].clamp(0.0, 255.0))
-                    .abs()
-                    .max(
-                        (bl.max_rgba[3].clamp(0.0, 255.0) - bh.max_rgba[3].clamp(0.0, 255.0)).abs(),
-                    );
-                if da > self.max_a_diff {
-                    self.max_a_diff = da;
-                }
-            }
-            let db = (bl.min_y - bh.min_y)
-                .abs()
-                .max((bl.max_y - bh.max_y).abs())
-                .max((bl.min_x - bh.min_x).abs())
-                .max((bl.max_x - bh.max_x).abs());
-            if db > self.max_bbox_diff {
-                self.max_bbox_diff = db;
-            }
-            if bl.has_st && bh.has_st {
-                for ch in 0..2 {
-                    let ds = (bl.min_st[ch] - bh.min_st[ch])
-                        .abs()
-                        .max((bl.max_st[ch] - bh.max_st[ch]).abs());
-                    if ds > self.max_st_diff {
-                        self.max_st_diff = ds;
-                    }
-                }
-            }
-            if bl.has_z && bh.has_z {
-                let dz = (bl.min_z - bh.min_z).abs().max((bl.max_z - bh.max_z).abs());
-                if dz > self.max_z_diff {
-                    self.max_z_diff = dz;
-                }
-            }
+        let mut tris = TriCounts::default();
+        for (l, h) in lle.batches.iter().zip(&hle.batches) {
+            tris.count(l, h);
         }
-        if self.max_rgb_diff.max(self.max_a_diff) > prev_worst {
-            self.worst_shade_task = task_idx;
-            self.worst_shade_kind = Some(kind);
+        self.tris.add(tris);
+        match self.tris_by_kind.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, sum)) => sum.add(tris),
+            None => self.tris_by_kind.push((kind, tris)),
+        }
+        if tris.wrong() > 0 {
+            self.worst_tasks.push((task_idx, kind, tris));
+            self.worst_tasks.sort_by_key(|(_, _, t)| std::cmp::Reverse(t.wrong()));
+            self.worst_tasks.truncate(4);
         }
     }
 
@@ -522,25 +381,31 @@ impl CompareStats {
     #[must_use]
     pub fn report(&self) -> String {
         let mut out = format!(
-            "rsp_hle_compare_gfx tasks {} aligned {} fallback {} state_diff_tasks {} state_diffs {} tri_lle {} tri_hle {} tri_batch_diffs {} tri_op_diffs {} max_rgb_diff {:.1} max_raw_rgb_diff {:.1} max_a_diff {:.1} max_bbox_diff {:.1} max_st_diff {:.1} max_z_diff {:.1} worst_task {} worst_kind {:?}\n",
+            "rsp_hle_compare_gfx tasks {} aligned {} fallback {} state_diff_tasks {} state_diffs {}\n",
             self.gfx_tasks,
             self.gfx_aligned_tasks,
             self.gfx_fallback_tasks,
             self.state_diff_tasks,
             self.state_diffs,
-            self.tri_lle,
-            self.tri_hle,
-            self.tri_batch_count_diffs,
-            self.tri_op_diffs,
-            self.max_rgb_diff,
-            self.max_raw_rgb_diff,
-            self.max_a_diff,
-            self.max_bbox_diff,
-            self.max_st_diff,
-            self.max_z_diff,
-            self.worst_shade_task,
-            self.worst_shade_kind,
         );
+        let tris = |t: &TriCounts| {
+            format!(
+                "lle {} hle {} same {} close {} off {} wrong {}",
+                t.lle,
+                t.hle,
+                t.same,
+                t.close,
+                t.off,
+                t.wrong()
+            )
+        };
+        out.push_str(&format!("rsp_hle_compare_tris all {}\n", tris(&self.tris)));
+        for (kind, t) in &self.tris_by_kind {
+            out.push_str(&format!("rsp_hle_compare_tris {kind:?} {}\n", tris(t)));
+        }
+        for (task, kind, t) in &self.worst_tasks {
+            out.push_str(&format!("rsp_hle_compare_worst task {task} {kind:?} {}\n", tris(t)));
+        }
         if let Some((task, lo, ho, lw0, hw0, lw1, hw1)) = self.first_state_diff {
             out.push_str(&format!(
                 "rsp_hle_compare_first_state_diff task {task} lle_op {lo:02x} hle_op {ho:02x} lle_w0 {lw0:016x} hle_w0 {hw0:016x} lle_w1 {lw1:016x} hle_w1 {hw1:016x}\n"
@@ -594,16 +459,24 @@ mod tests {
         // Identical task -> zero diffs.
         stats.record_gfx_task(UcodeKind::GfxFast3D, &lle_w, &lens, &lle_w, &lens);
         assert_eq!(stats.state_diffs, 0);
-        assert_eq!(stats.max_a_diff, 0.0);
-        assert_eq!(stats.max_rgb_diff, 0.0);
+        assert_eq!(stats.tris, TriCounts { lle: 1, hle: 1, same: 1, ..TriCounts::default() });
 
         // Alpha mismatch (0 vs 255) -> caught immediately.
         let mut hle_w = vec![state];
         hle_w.extend_from_slice(&hle_bad);
         stats.record_gfx_task(UcodeKind::GfxFast3D, &lle_w, &lens, &hle_w, &lens);
         assert_eq!(stats.gfx_aligned_tasks, 2);
-        assert!((stats.max_a_diff - 255.0).abs() < 0.1);
-        assert_eq!(stats.worst_shade_task, 1);
+        assert_eq!((stats.tris.same, stats.tris.off), (1, 1));
+        assert_eq!(stats.worst_tasks[0].0, 1);
+
+        // One level is close enough, and a triangle that is missing is wrong.
+        let near = shaded_tri([255, 254, 255, 0]);
+        let mut hle_w = vec![state];
+        hle_w.extend_from_slice(&near);
+        stats.record_gfx_task(UcodeKind::GfxFast3D, &lle_w, &lens, &hle_w, &lens);
+        assert_eq!((stats.tris.close, stats.tris.wrong()), (1, 1));
+        stats.record_gfx_task(UcodeKind::GfxFast3D, &lle_w, &lens, &[state], &lens[..1]);
+        assert_eq!(stats.tris.wrong(), 2);
     }
 
     #[test]

@@ -31,7 +31,7 @@ CIC-6105 edge cases, and additional peripherals remain in progress.
 | Libretro + `forge-c` core (`apps/n64emu-libretro`) | Dual-exports libretro (`retro_*`) and `forge-c` v0.2 (`emuforge_*`) with embedded N64 controller assets and ROM identification; creates its own Vulkan device and reads back pixels to the front end; published for Linux, macOS, Windows, Android, and iOS (`n64emu_core.framework`). |
 | WebAssembly | Not supported (`n64-rdp` requires Vulkan 1.1 and recompilers target native architectures). |
 | Developer tool (`apps/n64emu-dev`) | Headless diagnostics, hash verification, lockstep CPU/RSP JIT and HLE verification (`--cpu-hle-lockstep`, `--rsp-jit-lockstep`, `--rsp-hle-compare`), boot comparison, and GPU/frame timing (`--frame-times`, `--gpu-times`, `--rdp-waits`). |
-| Compatibility lab (`apps/n64emu-lab`) | Built on `forge-sweep` using Vulkan GPU execution; retail release list (`games.tsv`) is not populated yet. |
+| Compatibility lab (`apps/n64emu-lab`) | Built on `forge-sweep` using Vulkan GPU execution; its list (`games.tsv`) has 896 retail releases of 480 titles, by the SHA-1 of their data. |
 
 ## Commandments not kept yet
 
@@ -42,7 +42,7 @@ Against [the ten commandments](https://github.com/emuforge/harness/blob/main/gui
 | 1, 2 (Single binary packaging) | Standalone, `--core`, and `--control` are in one binary, and `apps/n64emu-libretro` dual-exports libretro and `forge-c` v0.2, but desktop packages still ship the dynamic library beside the executable rather than as a single file. |
 | 5 (Rewind and 3D base extras) | Fast forward and FXAA are implemented; interactive rewind buffer in `forge-app` and anisotropic filtering (not applicable directly to software-accurate RDP texturing) remain open. |
 | 8 (Standard speed benchmark) | Automated cross-emulator benchmark standard is not yet finalized in `forge`. |
-| 9 (Lab list and automated test runs) | `apps/n64emu-lab/games.tsv` is not yet populated for automated compatibility sweeps, and external libdragon test ROMs are not yet run in CI. |
+| 9 (Automated test runs) | External libdragon test ROMs are not yet run in CI. |
 
 ## Known gaps and guesses
 
@@ -55,6 +55,8 @@ Against [the ten commandments](https://github.com/emuforge/harness/blob/main/gui
   early-silicon VR4300 multiplication bug are open or named guesses.
 - **Host platform limits for CPU HLE:** `CPU mode = Fast (HLE)` (`n64-vr4300-jit`) currently
   targets x86-64 Unix hosts; other hosts run the VR4300 interpreter.
+- **Time in CPU HLE:** each kind of instruction takes a fixed number of cycles, a guess from averages, and the caches are not modelled.
+  A program that needs its real speed can fail with it ([the processor](hw/cpu.md#fast-hle-dynarec-n64-vr4300-jit)).
 - **Saves and paks:** Banked 768 Kbit / 1 Mbit SRAM and multi-bank Controller Paks are not
   implemented yet. Because the joybus clock advances inside `PIF `, loading a savestate writes a
   backup copy (`saves/*.before-state-*.sav`) even on titles without an RTC.

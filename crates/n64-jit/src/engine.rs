@@ -5,13 +5,14 @@ use std::fmt;
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{AbiParam, Signature, types};
-use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 
 use crate::FrontEnd;
+use crate::calls::Slots;
 use crate::emit::Emit;
-use crate::frame::{Exit, RawFrame, Slot, Stop};
+use crate::frame::{Exit, RawFrame, Stop};
 use crate::heap::Heap;
 use crate::jit::OnHost;
 
@@ -77,6 +78,15 @@ pub struct Unit {
 }
 
 impl Unit {
+    /// A unit whose code is not made yet. It is no engine's, so [`Engine::enter`] refuses it.
+    pub(crate) const PENDING: Self =
+        Self { code: std::ptr::null(), entries: 0, bytes: 0, engine: 0, made_for: (0, 0, 0) };
+
+    /// Whether its code is not made yet.
+    pub(crate) const fn is_pending(&self) -> bool {
+        self.engine == 0
+    }
+
     /// Whether it can run with front end `F`: its state is at least as large, and it has at least as many regions and calls as the unit
     /// was made for.
     pub(crate) fn fits<F: FrontEnd>(&self) -> bool {
@@ -95,6 +105,21 @@ impl Unit {
     pub const fn bytes(&self) -> u32 {
         self.bytes
     }
+}
+
+/// The machine code of a function. It is copied as it is, and runs at another address than Cranelift's, so it may not need to be told where
+/// it is.
+pub(crate) fn machine_code<'a>(
+    context: &'a mut Context,
+    isa: &dyn TargetIsa,
+) -> Result<&'a [u8], Error> {
+    let compiled = context
+        .compile(isa, &mut ControlPlane::default())
+        .map_err(|why| Error::Ir(format!("{:?}", why.inner)))?;
+    if !compiled.buffer.relocs().is_empty() {
+        return Err(Error::Ir("the code needs relocations, which the heap does not make".into()));
+    }
+    Ok(compiled.code_buffer())
 }
 
 /// The type of a unit's function.
@@ -199,6 +224,40 @@ impl Engine {
         lockstep: bool,
         build: impl FnOnce(&mut Emit<'_>) -> Result<(), Error>,
     ) -> Result<Unit, Error> {
+        self.emit::<F>(entries, lockstep, build)?;
+        let code = machine_code(&mut self.context, &*self.isa)?;
+        let code = self.heap.add(code).map(|at| (at, code.len())).ok_or(Error::Full)?;
+        Ok(self.unit::<F>(entries, code))
+    }
+
+    /// The first half of [`Engine::compile`]: a unit's IR, for [`Worker`](crate::worker::Worker) to compile.
+    pub(crate) fn ir<F: FrontEnd>(
+        &mut self,
+        entries: u32,
+        build: impl FnOnce(&mut Emit<'_>) -> Result<(), Error>,
+    ) -> Result<Context, Error> {
+        self.emit::<F>(entries, false, build)?;
+        Ok(std::mem::replace(&mut self.context, Context::new()))
+    }
+
+    /// The second half: a unit of machine code that was made of [`Engine::ir`] for the same front end and number of entries.
+    pub(crate) fn add<F: FrontEnd>(&mut self, entries: u32, code: &[u8]) -> Result<Unit, Error> {
+        let at = self.heap.add(code).ok_or(Error::Full)?;
+        Ok(self.unit::<F>(entries, (at, code.len())))
+    }
+
+    /// The setup for the host, for another thread.
+    pub(crate) fn isa(&self) -> OwnedTargetIsa {
+        self.isa.clone()
+    }
+
+    /// Emits a unit's function into [`Engine::context`].
+    fn emit<F: FrontEnd>(
+        &mut self,
+        entries: u32,
+        lockstep: bool,
+        build: impl FnOnce(&mut Emit<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let signature = self.unit_signature();
         let call_signature = self.call_signature();
         self.context.clear();
@@ -211,30 +270,24 @@ impl Engine {
             size_of::<F::State>(),
             F::REGIONS,
             F::CALL_COUNT,
+            F::FIXED,
             entries,
             lockstep,
         );
         build(&mut emit)?;
-        emit.finish()?;
-        let compiled = self
-            .context
-            .compile(&*self.isa, &mut ControlPlane::default())
-            .map_err(|why| Error::Ir(format!("{:?}", why.inner)))?;
-        // The code is copied as it is, and runs at another address than Cranelift's: it may not need to be told where it is
-        if !compiled.buffer.relocs().is_empty() {
-            return Err(Error::Ir(
-                "the code needs relocations, which the heap does not make".into(),
-            ));
-        }
-        let code = self.heap.add(compiled.code_buffer()).ok_or(Error::Full)?;
-        let bytes = u32::try_from(compiled.code_buffer().len()).unwrap_or(u32::MAX);
+        emit.finish()
+    }
+
+    /// A unit for front end `F` whose code is in the heap at an address, with so many bytes.
+    fn unit<F: FrontEnd>(&self, entries: u32, (code, bytes): (*const u8, usize)) -> Unit {
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
         let made_for = (size_of::<F::State>(), F::REGIONS, F::CALL_COUNT);
-        Ok(Unit { code, entries, bytes, engine: self.id, made_for })
+        Unit { code, entries, bytes, engine: self.id, made_for }
     }
 
     /// **Enters a unit** at one of its entries, on a host of type `H`, with `left` guest cycles before the limit, and returns when it
-    /// stops. It is one call of a unit's function: [`Jit::run`](crate::Jit::run) is the dispatcher that goes from unit to unit. It makes
-    /// the table of calls for `H` each time, which allocates: it is for tests.
+    /// stops. It is one call of a unit's function: [`Jit::run`](crate::Jit::run) is the dispatcher that goes from unit to unit. It is for
+    /// tests.
     ///
     /// # Panics
     /// If `unit` is another engine's or was made for a front end with a smaller state, or fewer regions or calls, or the unit returned a
@@ -249,11 +302,11 @@ impl Engine {
     ) -> Exit {
         assert_eq!(unit.engine, self.id, "a unit of another engine");
         assert!(unit.fits::<F>(), "a unit made for another front end");
-        let slots = crate::calls::slots::<F, H>();
+        let slots = Slots::<F, H>::new();
         self.enter_with::<F, H>(unit, entry, state, host, &slots, left).0
     }
 
-    /// The same, with a table of calls that [`crate::calls::slots`] made for `F` and `H` (or one that is equal to it), and how many
+    /// The same, with a table of calls that [`Slots::new`] made for `F` and `H`, and how many
     /// cycles calls into Rust moved the limit earlier ([`Call::stop_within`](crate::Call::stop_within)), for the dispatcher, which keeps
     /// the limit for the rest of its run.
     pub(crate) fn enter_with<F: OnHost<H>, H: ?Sized>(
@@ -262,14 +315,38 @@ impl Engine {
         entry: u32,
         state: &mut F::State,
         host: &mut H,
-        slots: &[Slot],
+        slots: &Slots<F, H>,
         left: i64,
     ) -> (Exit, u64) {
+        let (exit, moved, _) =
+            self.enter_chain::<F, H>(unit, entry, state, host, slots, left, |_| None);
+        (exit, moved)
+    }
+
+    /// **The same, and it goes on from unit to unit:** after each [`Stop::Leave`] without a note, `following` is asked for the unit and the
+    /// entry at the key where the run goes on, and that one is entered in the same frame, as if both were one unit. The exit is the last
+    /// one's, with the cycles of all of them, and the third number is how many units were entered after the first. `following` gives only units
+    /// of this engine that were made for `F`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn enter_chain<'u, F: OnHost<H>, H: ?Sized>(
+        &self,
+        unit: Unit,
+        entry: u32,
+        state: &mut F::State,
+        host: &mut H,
+        slots: &Slots<F, H>,
+        left: i64,
+        following: impl Fn(u64) -> Option<(&'u Unit, u32)>,
+    ) -> (Exit, u64, u64) {
         // The dispatcher's units are all made by this engine for `F`; `enter` checks those that it is given
         debug_assert_eq!(unit.engine, self.id, "a unit of another engine");
         debug_assert!(unit.fits::<F>(), "a unit made for another front end");
-        debug_assert!(crate::calls::are_slots::<F, H>(slots), "a table of calls of another host");
         let regions = F::regions(state, host);
+        // Units of such a front end have the sizes in their code
+        if let Some(sizes) = F::FIXED {
+            crate::frame::check_fixed(&regions, sizes, F::REGIONS);
+        }
         // The frame points to this reference, which is thin whether the host is sized or not
         let mut host: &mut H = host;
         let mut frame = RawFrame {
@@ -284,22 +361,41 @@ impl Engine {
             note: 0,
             regions,
         };
-        // SAFETY: `unit.code` is the start of a function that `compile` copied into this engine's heap, which is never given back while the
-        // engine lives (`enter` checks the engine of a unit that it is given; the dispatcher's units are all its engine's), and
-        // which has the signature `Code`. The frame lives on this stack for the whole call, and so does the
-        // reference to the host that it points to; its state and host come from the `&mut` given here, which are not used until the call
-        // returns (only the trampolines of `slots`, which were made
-        // for `F` and `H`, make references from them while compiled code waits). Compiled code reaches memory only through the frame, by
-        // `Emit`'s checked offsets and masked regions, and calls only entries below the number that `Emit::call` checked against
-        // `F::CALL_COUNT`, which `slots` has, for the state, regions and calls of `F` (`Unit::fits`); that is the contract of `Emit`, which
-        // the crate's docs state.
-        let stop = unsafe {
-            let code: Code = std::mem::transmute::<*const u8, Code>(unit.code);
-            code(&raw mut frame, entry)
+        let (mut code, mut entry) = (unit.code, entry);
+        let mut followed = 0;
+        let stop = loop {
+            // SAFETY: `code` is the start of a function that `compile` copied into this engine's heap, which is never given back while the
+            // engine lives (`enter` checks the engine of a unit that it is given; the dispatcher's units, and those that `following` gives,
+            // are all its engine's), and
+            // which has the signature `Code`. The frame lives on this stack for the whole call, and so does the
+            // reference to the host that it points to; its state and host come from the `&mut` given here, which are not used until the
+            // last unit returned (only the trampolines of `slots`, which were made
+            // for `F` and `H`, make references from them while compiled code waits; `following` has neither). Compiled code reaches memory
+            // only through the frame, by
+            // `Emit`'s checked offsets and masked regions, and calls only entries below the number that `Emit::call` checked against
+            // `F::CALL_COUNT`, which `slots` has, for the state, regions and calls of `F` (`Unit::fits`); that is the contract of `Emit`,
+            // which the crate's docs state. The regions stay good from one unit to the next, as only a trampoline can move them, and it
+            // makes them again.
+            let stop = unsafe {
+                let code: Code = std::mem::transmute::<*const u8, Code>(code);
+                code(&raw mut frame, entry)
+            };
+            if stop == Stop::Leave as u32
+                && frame.note == 0
+                && frame.left > 0
+                && let Some((unit, at)) = following(frame.next)
+            {
+                debug_assert_eq!(unit.engine, self.id, "a unit of another engine");
+                debug_assert!(unit.fits::<F>(), "a unit made for another front end");
+                (code, entry) = (unit.code, at);
+                followed += 1;
+                continue;
+            }
+            break stop;
         };
         let stop = Stop::from_u32(stop).expect("a unit returned no stop");
         let cycles = u64::try_from(left - frame.left - frame.moved).unwrap_or(0);
         let moved = u64::try_from(frame.moved).unwrap_or(0);
-        (Exit { stop, next: frame.next, cycles, note: frame.note }, moved)
+        (Exit { stop, next: frame.next, cycles, note: frame.note }, moved, followed)
     }
 }

@@ -250,7 +250,8 @@ is right. `boot::choose` goes in this order:
 **Each trial runs on a console of its own,** with empty saves, a fixed time and no controllers. So it is the same each time, and it changes nothing of
 the player's. A trial passes when the game ends the boot (08h). A trial is over when the 5 seconds are over, after which the PIF would stop the game
 anyway. The console also ends it early when the processor can never go on: **a loop that goes back to exactly the same state, when nothing
-from outside can change it** ([architecture](../architecture.md#the-trials)).
+from outside can change it** ([architecture](../architecture.md#the-trials)). With a wrong seed, some boot code ends in exceptions that raise each
+other for ever, which is such a loop too.
 
 - n64brew's page and libdragon's boot code both give those 5 seconds.
 - **More than one can pass,** such as with homebrew that does not check anything. Then the first one wins, so the order decides. That is our choice.
