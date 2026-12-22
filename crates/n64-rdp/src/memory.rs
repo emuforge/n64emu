@@ -38,14 +38,24 @@ const HIGH_BIT_IS_FIRST: bool = true;
 
 /// Four pairs as the GPU has them, as one byte of [`Memory::ninth`].
 pub(crate) fn pack_ninth(pairs: [u8; 4]) -> u8 {
-    let pair = |v: u8| if HIGH_BIT_IS_FIRST { v & 3 } else { (v & 1) << 1 | v >> 1 & 1 };
-    pairs.iter().fold(0, |byte, v| byte << 2 | pair(*v))
+    // Two pairs at a time and then all four, so that a compiler can do many of them side by side.
+    let v = u32::from_le_bytes(pairs);
+    let v = if HIGH_BIT_IS_FIRST {
+        v & 0x0303_0303
+    } else {
+        (v & 0x0101_0101) << 1 | v >> 1 & 0x0101_0101
+    };
+    let v = (v << 2 | v >> 8) & 0x000F_000F;
+    (v << 4 | v >> 16) as u8
 }
 
 /// The other way round.
 pub(crate) fn unpack_ninth(byte: u8) -> [u8; 4] {
-    let pair = |v: u8| if HIGH_BIT_IS_FIRST { v & 3 } else { (v & 1) << 1 | v >> 1 & 1 };
-    [6, 4, 2, 0].map(|shift| pair(byte >> shift))
+    let v = u32::from(byte);
+    let v = v >> 4 | (v & 0xF) << 16;
+    let v = v >> 2 & 0x0003_0003 | (v & 0x0003_0003) << 8;
+    let v = if HIGH_BIT_IS_FIRST { v } else { (v & 0x0101_0101) << 1 | v >> 1 & 0x0101_0101 };
+    v.to_le_bytes()
 }
 
 /// Which pages were changed: one bit for each.
@@ -316,6 +326,22 @@ mod tests {
             let pairs = unpack_ninth(byte);
             assert!(pairs.iter().all(|pair| *pair < 4));
             assert_eq!(pack_ninth(pairs), byte);
+        }
+    }
+
+    #[test]
+    fn four_pairs_at_once_are_packed_as_one_after_another() {
+        let pair = |v: u8| if HIGH_BIT_IS_FIRST { v & 3 } else { (v & 1) << 1 | v >> 1 & 1 };
+        for byte in 0..=255u8 {
+            assert_eq!(unpack_ninth(byte), [6, 4, 2, 0].map(|shift| pair(byte >> shift)));
+            for at in 0..4 {
+                for others in [0, 0x55, 0xAA, 0xFF] {
+                    let mut pairs = [others; 4];
+                    pairs[at] = byte;
+                    let plain = pairs.iter().fold(0, |byte, v| byte << 2 | pair(*v));
+                    assert_eq!(pack_ninth(pairs), plain, "{pairs:x?}");
+                }
+            }
         }
     }
 
