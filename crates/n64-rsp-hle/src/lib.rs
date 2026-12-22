@@ -11,7 +11,9 @@ pub mod audio;
 pub mod compare;
 pub mod gfx;
 pub mod probe;
+mod s2dex;
 
+pub use s2dex::Rev as S2dexRev;
 use std::collections::HashMap;
 
 /// `OSTask` header parsed from `DMEM[0xFC0..0x1000]` (64 bytes, big-endian).
@@ -183,6 +185,8 @@ pub enum UcodeKind {
     GfxF3dex2NoN,
     /// Graphics F3DEX2.Rej / F3DLX2.Rej (GBI 2 rejection microcodes).
     GfxF3dex2Rej,
+    /// Graphics S2DEX (backgrounds and sprites; 1.0x with GBI 1, 2.0x with GBI 2).
+    GfxS2dex(S2dexRev),
     /// Unrecognized microcode (fall back to LLE RSP).
     Unknown,
 }
@@ -294,36 +298,7 @@ impl RspHle {
             UcodeKind::AudioAbi2 => audio::run_abi2(&mut self.audio, task, bus),
             UcodeKind::AudioEadEarly => audio::run_ead(&mut self.audio, task, bus, true),
             UcodeKind::AudioEad => audio::run_ead(&mut self.audio, task, bus, false),
-            UcodeKind::GfxFast3D => gfx::run_fast3d(&mut self.gfx, task, bus, &mut self.counts),
-            UcodeKind::GfxF3dGoldenEye => {
-                gfx::run_f3d_goldeneye(&mut self.gfx, task, bus, &mut self.counts)
-            }
-            UcodeKind::GfxF3dWrus => gfx::run_f3dwrus(&mut self.gfx, task, bus, &mut self.counts),
-            UcodeKind::GfxF3dex => {
-                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, false, false, false)
-            }
-            UcodeKind::GfxF3dexNoN => {
-                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true, false, false)
-            }
-            UcodeKind::GfxF3dlx => {
-                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, false, false, true)
-            }
-            UcodeKind::GfxF3dlxNoN => {
-                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true, false, true)
-            }
-            UcodeKind::GfxF3dexRej => {
-                gfx::run_f3dex(&mut self.gfx, task, bus, &mut self.counts, true, true, true)
-            }
-            UcodeKind::GfxF3dex2 => {
-                gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, false, false)
-            }
-            UcodeKind::GfxF3dex2NoN => {
-                gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, true, false)
-            }
-            UcodeKind::GfxF3dex2Rej => {
-                gfx::run_f3dex2(&mut self.gfx, task, bus, &mut self.counts, true, true)
-            }
-            UcodeKind::Unknown => false,
+            kind => gfx::run(&mut self.gfx, kind, task, bus, &mut self.counts),
         };
 
         if handled {
@@ -467,6 +442,33 @@ impl RspHle {
     }
 }
 
+/// Recognizes a graphics microcode by its code and data in RDRAM.
+fn identify_loaded_ucode<B: HleBus>(
+    code: u32,
+    data: u32,
+    data_size: u32,
+    bus: &mut B,
+) -> UcodeKind {
+    let mut code_buf = [0u8; 4096];
+    bus.rdram_read(code, &mut code_buf);
+    let mut data_buf = [0u8; 2048];
+    let data_len = (data_size as usize).clamp(64, 2048);
+    bus.rdram_read(data, &mut data_buf[..data_len]);
+    let data = &data_buf[..data_len];
+    let (code_hash, code_hash_2k) = fnv1a_32_pair(&code_buf);
+    classify_ucode(1, &extract_banner(data), fnv1a_32(data), code_hash, code_hash_2k)
+}
+
+/// The fingerprint of the microcode at two addresses, or 0 when RDRAM cannot be read in place.
+fn loaded_ucode_fingerprint<B: HleBus>(code: u32, data: u32, bus: &mut B) -> u64 {
+    let Some(mem) = bus.rdram_slice() else { return 0 };
+    let (code, data) = (code as usize, data as usize);
+    match (mem.get(code..code + 4096), mem.get(data..data + 8)) {
+        (Some(code), Some(data)) => quick_ucode_sig(code, data),
+        _ => 0,
+    }
+}
+
 /// Computes a fast 64-bit fingerprint from 8 strided 8-byte words across the microcode plus the
 /// first 8 bytes of `ucode_data`.
 #[inline(always)]
@@ -525,8 +527,9 @@ fn classify_ucode(
 ) -> UcodeKind {
     match task_type {
         1 => {
-            if banner.contains("S2DEX")
-                || banner.contains("L3DEX")
+            if banner.contains("S2DEX") {
+                UcodeKind::GfxS2dex(S2dexRev::of(banner))
+            } else if banner.contains("L3DEX")
                 || banner.contains("ZSort")
                 || banner.contains("F3DEXBG")
                 || banner.contains("F3DAM")
@@ -734,7 +737,7 @@ mod tests {
         };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(gfx::run_fast3d(&mut state, &task, &mut bus, &mut counts));
+        assert!(gfx::run(&mut state, UcodeKind::GfxFast3D, &task, &mut bus, &mut counts));
         assert_eq!(bus.synced, 1);
         assert_eq!(bus.rdp.len(), 2); // 1 shaded triangle (12 words) + 1 SyncFull (1 word)
         assert_eq!(bus.rdp[0].len(), 12);
@@ -826,7 +829,7 @@ mod tests {
         };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(gfx::run_fast3d(&mut state, &task, &mut bus, &mut counts));
+        assert!(gfx::run(&mut state, UcodeKind::GfxFast3D, &task, &mut bus, &mut counts));
         assert_eq!(bus.rdp.len(), 1);
         let tri = &bus.rdp[0];
         let xh = ((tri[2] >> 32) as i32) as f32 / 65536.0;
@@ -931,7 +934,7 @@ mod tests {
                 0,
                 0
             ),
-            UcodeKind::Unknown
+            UcodeKind::GfxS2dex(S2dexRev::V2)
         );
         assert_eq!(
             classify_ucode(
@@ -966,7 +969,7 @@ mod tests {
         };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false, false));
+        assert!(gfx::run(&mut state, UcodeKind::GfxF3dex2, &task, &mut bus, &mut counts));
         assert_eq!(counts.unknown_gfx_ops, 0);
         assert_eq!(bus.synced, 1);
         assert_eq!(bus.rdp.len(), 1); // Only SyncFull; 0xF1 must not be emitted to RDP.
@@ -1002,7 +1005,7 @@ mod tests {
         let task = OsTask { task_type: 1, data_ptr: 0x2000, ..OsTask::default() };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false, false));
+        assert!(gfx::run(&mut state, UcodeKind::GfxF3dex2, &task, &mut bus, &mut counts));
         assert_eq!(bus.rdp.len(), 1); // 1 emitted triangle from modified screen XY.
 
         // Self-branching G_DL (`0xDE01_0000` -> self) must discard buffered RDP cmds and fall back.
@@ -1010,7 +1013,7 @@ mod tests {
         bus.write_u64(0x3000, 0xE900_0000_0000_0000); // G_RDPFULLSYNC
         bus.write_u64(0x3008, 0xDE01_0000_0000_3008); // G_DL branch to self (0x3008)
         let loop_task = OsTask { task_type: 1, data_ptr: 0x3000, ..OsTask::default() };
-        assert!(!gfx::run_f3dex2(&mut state, &loop_task, &mut bus, &mut counts, false, false));
+        assert!(!gfx::run(&mut state, UcodeKind::GfxF3dex2, &loop_task, &mut bus, &mut counts));
         assert!(bus.rdp.is_empty());
     }
 
@@ -1033,9 +1036,9 @@ mod tests {
         let task = OsTask { task_type: 1, data_ptr: 0x2000, ..OsTask::default() };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
-        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, false, false));
+        assert!(gfx::run(&mut state, UcodeKind::GfxF3dex2, &task, &mut bus, &mut counts));
         assert!(bus.rdp.is_empty()); // Standard mode clips z < -w.
-        assert!(gfx::run_f3dex2(&mut state, &task, &mut bus, &mut counts, true, false));
+        assert!(gfx::run(&mut state, UcodeKind::GfxF3dex2NoN, &task, &mut bus, &mut counts));
         assert_eq!(bus.rdp.len(), 1); // .NoN mode keeps z < -w and clamps screen Z.
     }
 
