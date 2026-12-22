@@ -619,6 +619,9 @@ impl Vr4300 {
     /// Cause has the interrupt pins as they are after an access to a device.
     pub fn hle_see_pins(&mut self, pins: u8) {
         self.cop0.pins = u32::from(pins & 0x1F) << 10;
+        if self.cop0.has_interrupt() {
+            self.scratch.limit = 0;
+        }
     }
 
     /// MTC0, ERET, TLBR, TLBWI, TLBWR or TLBP, after its own time and with its number counted. **What it writes is there at once.** It

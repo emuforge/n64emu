@@ -386,12 +386,11 @@ unsafe extern "C" fn helper_hle_mem_slow<B: Bus>(
         if !jit.lockstep {
             jit.sync_dma_dirty(bus);
         }
-        // Refresh limit from bus & timer; if interrupts changed or limit <= now, force immediate re-sync.
-        let pins = bus.interrupts();
-        cpu.hle_see_pins(pins);
-        if pins != 0 {
-            cpu.hle_lower_limit(0);
-        }
+    }
+    // Any access can bring a device up to now, and its interrupt with that. It comes before the next block: a game that reads that the RSP
+    // has ended may not start it again before that.
+    if status < 2 && device.is_some() {
+        cpu.hle_see_pins(bus.interrupts());
     }
     // Also a read can bring the next stop nearer, as it brings the RSP up to now.
     cpu.hle_lower_limit(bus.stop_at().min(jit.ctx.until));
@@ -4056,6 +4055,9 @@ mod tests {
     /// The physical address of a device whose reads do nothing.
     const STEADY: u32 = 0x0470_0000;
 
+    /// The physical address of a device that is brought up to now by a read of it: it is found to have ended, and raises its interrupt.
+    const ENDS: u32 = 0x0404_0010;
+
     impl RamBus {
         fn new(size: usize) -> Self {
             Self {
@@ -4080,6 +4082,11 @@ mod tests {
             }
             if address == MI_MASK {
                 return (0, 0);
+            }
+            if address == ENDS {
+                // It has ended by itself, and its interrupt came with that
+                self.pins = 1;
+                return (1, 0);
             }
             if p >= self.ram.len() {
                 // A device whose next event is 100 cycles after a read of it
@@ -4331,6 +4338,34 @@ mod tests {
         assert_eq!((each.1, each.2), (8, 1));
         assert_eq!(each.3, 0);
         assert!(passed.3 > 40_000);
+    }
+
+    #[test]
+    fn an_interrupt_that_a_read_of_a_device_brings_comes_before_the_next_block() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x23, 4, 8, 0),      // lw $8, 0($4)
+            immediate(0x04, 8, 0, 0xFFFE), // beq $8, $0, the load
+            0,
+            immediate(0x09, 0, 9, 1), // addiu $9, $0, 1
+            0x1000_FFFF,              // beq $0, $0, .
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        bus.write_word(0x180, 0x1000_FFFF); // the handler: beq $0, $0, .
+        // The first run links the blocks: one that is new is looked for with the pins as they are
+        let mut jit = FastmemJit::new().expect("jit");
+        for (status, came) in [(0x400, false), (0x401, true)] {
+            bus.pins = 0;
+            let mut cpu = processor();
+            cpu.set_system(12, status);
+            cpu.set_register(4, 0xFFFF_FFFF_A000_0000 | u64::from(ENDS));
+            jit.run(&mut cpu, &mut bus, 2000);
+            assert_eq!((cpu.register(8), cpu.register(9)), (1, u64::from(!came)));
+            assert_eq!(cpu.pc() == KSEG0_BASE + 0x180, came);
+        }
     }
 
     /// A loop of two blocks that adds `step` to a word, reads and writes the MI's mask, and leaves all registers as they were. It gives where
