@@ -1,4 +1,4 @@
-//! **Clean-room N64 RSP High-Level Emulation (`n64-rsp-hle`).**
+//! **N64 RSP High-Level Emulation (`n64-rsp-hle`).**
 //!
 //! Intercepts standard libultra `OSTask` submissions (`DMEM[0xFC0..0x1000]`) when the VR4300 unhalts
 //! the RSP, runs recognized audio (ABI1/ABI2) and graphics (Fast3D/F3DEX/F3DEX2) microcodes natively
@@ -9,7 +9,8 @@
 
 pub mod audio;
 pub mod compare;
-pub mod gfx;
+mod diddy;
+mod gfx;
 mod gfx_setup;
 mod point_light;
 pub mod probe;
@@ -177,6 +178,12 @@ pub enum UcodeKind {
     GfxFast3D,
     /// Graphics Rare Fast3D variant with `G_TRI4` on opcode `0xB1` (GoldenEye 007).
     GfxF3dGoldenEye,
+    /// Graphics Fast3D of Perfect Dark: GoldenEye's with short vertices and a table of colours.
+    GfxF3dPerfectDark,
+    /// Graphics of Diddy Kong Racing: Fast3D with its own matrices, vertices and triangles.
+    GfxF3dDiddy,
+    /// Graphics of Jet Force Gemini and Mickey's Speedway USA, made from Diddy Kong Racing's.
+    GfxF3dJet,
     /// Graphics Wave Race 64 `F3DWRUS` (Fast3D variant with 32-vertex cache, stride-5 indices, and `G_QUAD`).
     GfxF3dWrus,
     /// Graphics F3DEX (GBI 1: Star Fox 64, Banjo-Kazooie, DKR, Mario Kart 64 variants).
@@ -489,6 +496,9 @@ impl RspHle {
     }
 }
 
+/// The hash of bytes 0xB00 to 0xC00 of GoldenEye's audio microcode.
+const GOLDENEYE_ENVELOPE: u32 = 0xed8c_42b1;
+
 /// Recognizes a graphics microcode by its code and data in RDRAM.
 fn identify_loaded_ucode<B: HleBus>(
     code: u32,
@@ -515,9 +525,6 @@ fn loaded_ucode_fingerprint<B: HleBus>(code: u32, data: u32, bus: &mut B) -> u64
         _ => 0,
     }
 }
-
-/// The hash of bytes 0xB00 to 0xC00 of GoldenEye's audio microcode.
-const GOLDENEYE_ENVELOPE: u32 = 0xed8c_42b1;
 
 /// Computes a fast 64-bit fingerprint from 8 strided 8-byte words across the microcode plus the
 /// first 8 bytes of `ucode_data`.
@@ -645,8 +652,18 @@ fn classify_ucode(
                 UcodeKind::GfxF3dWrus
             } else if code_hash == 0x4819_bf4b {
                 UcodeKind::GfxF3dGoldenEye
+            } else if code_hash == 0x8dd6_373b {
+                UcodeKind::GfxF3dDiddy
+            } else if code_hash == 0xebae_ab63 {
+                UcodeKind::GfxF3dJet
+            } else if code_hash == 0xe114_c257 {
+                UcodeKind::GfxF3dPerfectDark
             } else if code_hash == 0x6e5d_65f0 {
                 // Star Wars: Shadows of the Empire custom Fast3D variant; fall back cleanly to LLE.
+                UcodeKind::Unknown
+            } else if code_hash == 0x1213_8898 {
+                // The second Fast3D of Blast Corps leaves its RDP commands in memory for the CPU
+                // to send. What is written there is only known from LLE.
                 UcodeKind::Unknown
             } else if banner.contains("RSP SW Version: 2.0") || banner.contains("Fast3D") {
                 UcodeKind::GfxFast3D
@@ -1212,9 +1229,11 @@ mod tests {
             classify_ucode(2, "RSP SW Version: 2.0D, 04-01-96", 0, 0xf445_f9aa, 0),
             UcodeKind::AudioAbi1Linear
         );
-        assert_eq!(
-            classify_ucode(1, "RSP SW Version: 2.0D, 04-01-96", 0, 0x6e5d_65f0, 0),
-            UcodeKind::Unknown
-        );
+        for code_hash in [0x6e5d_65f0, 0x1213_8898] {
+            assert_eq!(
+                classify_ucode(1, "RSP SW Version: 2.0D, 04-01-96", 0, code_hash, 0),
+                UcodeKind::Unknown
+            );
+        }
     }
 }

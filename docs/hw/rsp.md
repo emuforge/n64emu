@@ -218,7 +218,7 @@ It takes 1.2% more instructions in all in the first two, as the interpreter runs
 ## High-level emulation (`n64-rsp-hle`)
 
 **Off by default** (`RSP mode = Accurate`). Selecting `RSP mode = Fast (HLE)` in settings (or `--rsp-hle` / `--hle` in `n64emu-dev`) enables
-clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, and can be toggled live while a game runs.
+RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, and can be toggled live while a game runs.
 
 - **Task interception and transparent fallback:** when the processor clears `SP_STATUS` halt with no SP DMA in flight, `KeptRsp` reads the
   64-byte `OSTask` header from `DMEM[0xFC0..0x1000]` and classifies the microcode by its `ucode_data` banner, full 4 KiB code hash, and
@@ -250,6 +250,9 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   - `F3DWRUS` and the GBI 1 `.Rej` microcodes ignore `G_CULL_FRONT`.
   - `F3DLP.Rej` holds 80 vertices (Quake II uses more than 64).
   - GoldenEye's Fast3D gives the RDP the words of `0xB4` with those of the `0xB2` or `0xB3` after it as they are. The game draws its sky so.
+  - Perfect Dark's Fast3D is GoldenEye's with vertices of 12 bytes: place, the offset of the colour or normal in a table, and texture coordinates. `0x07` loads the table, of up to 64 entries.
+  - A corner on a clip plane counts as outside, so what only touches the edge of the screen from outside is not drawn. The `.Rej` microcodes draw it.
+  - A task starts with the other modes `0xEF080CFF00000000`. A whole `0xEF` command changes what later partial changes build on in F3DEX2 and S2DEX, and not in Fast3D and F3DEX.
   - F3DEX2 multiplies the ambient light, and the alpha of a lit vertex, by `0x7FFF / 0x8000`: 255 becomes 254.
   - Linear texture generation is a cubic, `x * a + x^3 * b`: `a` is 0.340 and `b` 0.182 in Fast3D and F3DEX, 0.269 and 0.231 in F3DEX2. F3DEX2 up
     to 2.04 takes the first part as if `x` were 1, so its coordinates lie between 17,618 and 32,767. It also gives no light at all to a normal that
@@ -260,6 +263,7 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   - Without `gSPLookAt`, Fast3D and F3DEX take `s` from the normal's `y` and `t` from its `x` (Mario Kart 64's spinning Nintendo logo needs this),
     and F3DEX2 gives the middle of the texture. In Fast3D and F3DEX the red and green of the vertical look-at vector weigh it in `s` and `t`.
   - GoldenEye's Fast3D has no near plane.
+  - Blast Corps has a second Fast3D that writes its RDP commands to memory and sends none. It is known by the hash of its code and runs on LLE.
 
   What the variants do, each found on the microcodes named:
 
@@ -273,6 +277,20 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   | F3DFLX.Rej 2.03F (F-Zero X) | The command `0xD6` loads a table of 256 bytes to `0x8B0` in DMEM. Texture generation leaves `s` and `t` alone and takes the alpha of the corner from the table, at 128 plus the cosine between the normal and the vector at byte 8 of the vertical look-at slot (three halves of 16 bits, 256 is a length of 1, longer ones are shortened). Lights have finer directions |
   | F3DEXBG.NoN 2.08 and a second microcode with the banner of F3DEX.NoN 2.08, known by the hash of its code (both Conker's Bad Fur Day) | `0x10` to `0x1F` draw four triangles, with twelve numbers of 5 bits. Lights have positions, below |
 
+  **Rare's microcodes for Diddy Kong Racing and Jet Force Gemini (`diddy.rs`; Mickey's Speedway USA has the second)** are Fast3D with other
+  matrices, vertices and triangles, and no lights:
+
+  | | |
+  |---|---|
+  | `0x01` | loads one of four matrices from model to clip space and chooses it: its number is in bits 22 and 23, in Jet Force Gemini in bits 16 and 17. There, bit 23 multiplies it with the first |
+  | `0xBC`, index `0x0A` | chooses a matrix by its number times 64 |
+  | `0x04` | vertices of 10 bytes: place and colour. The count less one is in bits 19 to 23, and bit 16 adds them after those before. In Jet Force Gemini the count is whole, and the first place is in bits 9 to 15 |
+  | `0xBC`, index 2 | with 1, vertices stand around vertex 0 in clip space, for sprites |
+  | `0x05` | up to 16 triangles of 16 bytes: a flag (`0x40` shows the back too), three vertices, and `s` and `t` of each corner. Bit 16 is for textures |
+  | `0x07` | a display list of as many commands as bits 16 to 23 say |
+  | `0xBF` | Jet Force Gemini: what the addresses of matrices and vertices count from |
+  | `0x02` | Jet Force Gemini: reads 80 bytes. No value in them changed a triangle, so it is left out |
+
   **Conker's lights (`point_light.rs`)** take 48 bytes: the colour, a direction, a power at byte 12, and at byte 40 a position with four
   coordinates. The last light has a direction only, and there has to be an odd number: with an even one the microcode hangs. A corner's place among
   them is `(clip + offset) * scale`, with both from `G_MOVEWORD` `0x10`. A light gives `power * 2048 / distance^2` of its colour, at most all of it. The
@@ -285,6 +303,20 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   the edge ends more than about 170 clip units outside; linear texture coordinates can be one unit off, and so can a colour under
   many of Conker's lights. F3DEX2 up to 2.06 with a near plane loses a
   corner when an edge that it clips spans less than 1.0 in clip space; this is not imitated.
+- **Audio HLE:** runs a task's command list with the RSP's own integer arithmetic, so that it writes the samples that LLE writes. The
+  arithmetic is learnt with `audio_lab` ([development](../development.md#the-audio-lab)), which gives commands to the game's microcode on an
+  RSP of its own and compares what comes out. Three families are known, each in more than one form:
+  - `aspMain` (`AudioAbi1`): the envelopes' rate multiplies the volume. In `AudioAbi1Linear` (Blast Corps, Diddy Kong Racing, GoldenEye 007) it
+    is added. GoldenEye's first 2 KiB of code are those of the multiplying form, and it is told apart by what follows them.
+  - `n_aspMain` (`AudioAbi2`), 184 samples at a time. In `AudioAbi2Surround`, which Rare had from Donkey Kong 64 on, bit 0 of the dry gain
+    turns the left side over, and bit 0 of the wet gain the right one.
+  - Nintendo EAD's: Mario Kart 64's (`AudioEadEarly`), Star Fox 64's (`AudioEadMiddle`), 1080 Snowboarding's (`AudioEad1080`) and the later
+    ones' (`AudioEad`).
+
+  The resampler's filter (64 rows of 4) is read from the microcode's data in RDRAM, where it is found by its shape: the last rows are the first
+  ones backwards. A microcode without one falls back to LLE, as do unknown ones. What a command does with counts and addresses that games do not
+  send (a count of 0, buffers of the mixers off a multiple of 16) is not reproduced. After the start of a voice, the resampler's state has
+  unused words that differ from the RSP's, which leaves its scratch there.
 - **Switching microcodes (`G_LOAD_UCODE`, `0xDD` / `0xAF`):** the display list goes on with the microcode at the given address when it is one
   that the HLE knows. Watched with our own display lists on F3DZEX and S2DEX 2.08: segments, matrices and their stack, the viewport, the
   perspective scale, other modes and the scissor stay; geometry mode, texture state, lights, fog and vertices do not. GBI 1 also takes other
@@ -313,20 +345,6 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   same as the exact RSP's in every random case, other than bits that the RDP does not use. Scaled ones, and ones that start inside a line, are left to
   the exact RSP.
 - **L3DEX:** lists that only set state are handled as F3DEX. One that draws a line or a triangle is left to the exact RSP.
-- **Audio HLE:** runs a task's command list with the RSP's own integer arithmetic, so that it writes the samples that LLE writes. The
-  arithmetic is learnt with `audio_lab` ([development](../development.md#the-audio-lab)), which gives commands to the game's microcode on an
-  RSP of its own and compares what comes out. Three families are known, each in more than one form:
-  - `aspMain` (`AudioAbi1`): the envelopes' rate multiplies the volume. In `AudioAbi1Linear` (Blast Corps, Diddy Kong Racing, GoldenEye 007) it
-    is added. GoldenEye's first 2 KiB of code are those of the multiplying form, and it is told apart by what follows them.
-  - `n_aspMain` (`AudioAbi2`), 184 samples at a time. In `AudioAbi2Surround`, which Rare had from Donkey Kong 64 on, bit 0 of the dry gain
-    turns the left side over, and bit 0 of the wet gain the right one.
-  - Nintendo EAD's: Mario Kart 64's (`AudioEadEarly`), Star Fox 64's (`AudioEadMiddle`), 1080 Snowboarding's (`AudioEad1080`) and the later
-    ones' (`AudioEad`).
-
-  The resampler's filter (64 rows of 4) is read from the microcode's data in RDRAM, where it is found by its shape: the last rows are the first
-  ones backwards. A microcode without one falls back to LLE, as do unknown ones. What a command does with counts and addresses that games do not
-  send (a count of 0, buffers of the mixers off a multiple of 16) is not reproduced. After the start of a voice, the resampler's state has
-  unused words that differ from the RSP's, which leaves its scratch there.
 - **Timing and `DPC_FREEZE` pacing:** handled tasks complete natively and schedule `SP_INTR` and `DP_INTR` independently so `osSpTaskStartGo`
   and OS schedulers observe authentic completion ordering. Audio tasks complete in `2,000` RCP cycles. Graphics tasks mirror real
   `F3DEX`/`F3DEX2` FIFO microcode: they clear `DPC_XBUS` (leaving `DPC_FREEZE` untouched), and if the processor had set `DPC_FREEZE` (as
