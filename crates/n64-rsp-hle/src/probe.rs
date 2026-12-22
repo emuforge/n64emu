@@ -2,7 +2,8 @@
 //!
 //! What a microcode does is learnt by watching what comes out for what goes in. `n64emu-dev --gfx-probe FILE` waits until a game starts a
 //! graphics task with a given microcode, gives it a display list from the file in place of the game's, and prints the RDP commands that the
-//! exact RSP makes of it, beside those of [`crate::RspHle`]. The file has only values that its writer chose, so nothing of the game is shown.
+//! exact RSP makes of it, beside those of [`crate::RspHle`]. A case without bytes leaves the game its own display list; the RDP commands
+//! shown are then the game's, and are not for publishing.
 //!
 //! ```text
 //! ucode S2DEX        # a part of the banner, or the hash of the code (`code_hash`, 8 hex digits)

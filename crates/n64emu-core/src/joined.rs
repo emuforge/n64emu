@@ -1219,8 +1219,10 @@ impl<P: Parts> Rsp<P> for KeptRsp {
                             for (offset, bytes) in &case.writes {
                                 shadow.rcp.hle_rdram_write(area + offset, bytes);
                             }
-                            task.data_ptr = area;
-                            self.rsp.write(at, 0x0400_0FF0, area, shadow.rcp);
+                            if !case.writes.is_empty() {
+                                task.data_ptr = area;
+                                self.rsp.write(at, 0x0400_0FF0, area, shadow.rcp);
+                            }
                             cmp.probing = Some(None);
                         }
                     }
