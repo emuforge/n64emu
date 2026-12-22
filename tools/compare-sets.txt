@@ -1,0 +1,106 @@
+# Short lists for `tools/hle-compare.py quick SET` (docs/development.md, "Comparing modes and builds"): each takes a minute or two with two runs
+# at once. [SET] MODES FRAMES, then a title in each line, as No-Intro's file names have it. The games are here because a comparison of
+# the modes over the USA titles found something in them, so a set changes when that is fixed or another is found.
+
+# The picture stops or stays black with the HLE CPU
+[cpu-hle-stops] acc,cpu,hle 600
+BattleTanx
+BattleTanx - Global Assault
+Donkey Kong 64
+Mischief Makers
+Ogre Battle 64 - Person of Lordly Caliber
+Excitebike 64
+WinBack - Covert Operations
+
+# The HLE CPU costs more than the interpreter
+[cpu-hle-speed] acc,cpu 300
+Re-Volt
+Turok 2 - Seeds of Evil
+GoldenEye 007
+Conker's Bad Fur Day
+Gauntlet Legends
+South Park
+StarCraft 64
+Mischief Makers
+Monopoly
+Bassmasters 2000
+Virtual Pool 64
+Nuclear Strike 64
+Indiana Jones and the Infernal Machine
+Star Wars Episode I - Battle for Naboo
+All-Star Baseball 2000
+
+# Tasks of the F3D family that fall back, or that draw something else
+[gfx-f3d] acc,rsp 600
+Kirby 64 - The Crystal Shards
+Starshot - Space Circus Fever
+Command & Conquer
+Bomberman 64 - The Second Attack!
+Destruction Derby 64
+International Superstar Soccer 2000
+Space Invaders
+Fighting Force 64
+International Superstar Soccer '98
+Fighters Destiny
+WCW Nitro
+Midway's Greatest Arcade Hits - Volume 1
+Star Wars - Shadows of the Empire
+Dark Rift
+F-Zero X
+Conker's Bad Fur Day
+Bust-A-Move '99
+Ready 2 Rumble Boxing - Round 2
+Extreme-G
+
+# Graphics microcodes of the other families that fall back
+[gfx-other] acc,rsp 600
+Yoshi's Story
+Worms Armageddon
+StarCraft 64
+GT 64 - Championship Edition
+Magical Tetris Challenge
+Snowboard Kids 2
+Wipeout 64
+WinBack - Covert Operations
+Flying Dragon
+Mia Hamm Soccer 64
+Diddy Kong Racing
+Jet Force Gemini
+World Driver Championship
+Perfect Dark
+Star Wars - Rogue Squadron
+Star Wars Episode I - Battle for Naboo
+Indiana Jones and the Infernal Machine
+
+# Audio microcodes that fall back, or sound that is apart
+[audio] acc,rsp 600
+007 - The World Is Not Enough
+1080 Snowboarding
+Gauntlet Legends
+Hydro Thunder
+Indy Racing 2000
+NBA Showtime - NBA on NBC
+Polaris SnoCross
+Resident Evil 2
+Rugrats in Paris - The Movie
+San Francisco Rush 2049
+Tarzan
+Star Wars - Rogue Squadron
+Indiana Jones and the Infernal Machine
+Monster Truck Madness 64
+V-Rally Edition 99
+Nagano Winter Olympics '98
+
+# The heaviest in Accurate, and Hybrid Heaven, which stops there
+[accurate] acc 600
+Cruis'n USA
+Quake
+Doom 64
+NFL Quarterback Club 98
+Indiana Jones and the Infernal Machine
+Quake II
+Lode Runner 3-D
+Duke Nukem 64
+Super Mario 64
+Donkey Kong 64
+Hybrid Heaven

@@ -15,7 +15,7 @@ Where n64emu is going. `docs/status.md` says where it is.
 5. **One binary**, with the modes from forge: standalone, `--core` and the C API,
    then libretro, in forge's standard wrapping. The rest of the base, with button
    mapping (`docs/features.md`). *Started:* the standalone app has the base from forge, with the render scale.
-6. **The lab and the first results.** The lab is there, and its list of games is empty.
+6. **The lab and the first results.** *Started:* the lab is there, with a list of 896 retail releases.
 7. **Speed** on modest hardware: the core, measured on movies that stay in sync,
    and each mode in use, from the core to the screen. One command measures the
    standard build against the standard in this repository. *Started:* waits are passed, the RSP runs ahead of the processor, and optional live

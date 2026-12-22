@@ -190,10 +190,23 @@ tools/hle-compare.py sheet --out OUT --to sheet.png GAME...                     
 tools/hle-compare.py sheet --out OUT --last rsp --to last.png GAME...                # the last pictures, and their difference
 ```
 
+**While working on a part, `quick` runs one of the short sets** in `tools/compare-sets.txt`, in a minute or two with two runs at once: `cpu-hle-stops`,
+`cpu-hle-speed`, `gfx-f3d`, `gfx-other`, `audio` or `accurate`. Each has the games in which a comparison over the USA titles found something. With
+`--against` it compares the same modes of two builds, else the set's modes with Accurate:
+
+```sh
+tools/hle-compare.py quick gfx-f3d --out OUT --games GAMES --build target/release/n64emu-dev
+tools/hle-compare.py quick gfx-f3d --out OUT2 --games GAMES --build target/release/n64emu-dev --against PATH
+```
+
 `run` starts no new run after `--budget` seconds (55), exits with 3 when something is left, and goes on from there the next time. The modes are
 `acc` (Accurate), `cpu`, `rsp` and `hle` (both). The first variant is what the others are compared with, or the one that `--base` names. With two
 builds, `report --by-mode` compares each mode of the second with the same mode of the first. That finds what changed for a player; whether
 Accurate is still the same in every frame is for `--hashes` to say.
+
+A result is kept until the build, the frames or the options change; then that run is made again. Each game is started once more at first to
+learn its security chip, which every run is then given with `--cic`. Without that, trying out the chips before the first frame is a part of what
+is measured, and for a 6106 game it is several times the cost of the run itself.
 
 What the lists say, and what they do not:
 
