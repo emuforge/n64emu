@@ -29,8 +29,8 @@ Players can toggle two independent live settings in the menu (both default to `A
   with coarse RCP synchronization. Verified at the instruction/block level via
   `n64emu-dev --cpu-hle-lockstep` against the LLE VR4300 interpreter ([Verifying HLE against LLE](development.md#verifying-hle-against-lle)).
 - **`RSP mode = Fast (HLE)` (`crates/n64-rsp-hle`):** clean-room high-level implementation of
-  standard Audio ABI 1 and Fast3D / F3DEX / F3DEX2 graphics microcodes emitting authentic 64-bit
-  commands to `n64-rdp`, with transparent LLE fallback for unrecognized or Audio ABI 2 microcodes.
+  the common audio microcodes and of Fast3D / F3DEX / F3DEX2 graphics microcodes emitting authentic 64-bit
+  commands to `n64-rdp`, with transparent LLE fallback for unrecognized microcodes.
   Verified per `OSTask` against LLE using `n64emu-dev --rsp-hle-compare`.
 
 ## Measured results
