@@ -230,7 +230,7 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
 
   | | |
   |---|---|
-  | whole lines: F3DLX 1.21 and 1.23, F3DLP.Rej 1.23, F3DLX.Rej 2.05 and 2.08, F3DFLX.Rej | the height of a corner is rounded to the nearest line |
+  | whole lines: F3DLX 1.21 and 1.23, F3DLP.Rej 1.23, F3DLX.Rej 1.23, 2.05 and 2.08, F3DFLX.Rej | the height of a corner is rounded to the nearest line |
   | `.Rej` | a triangle with a corner outside the clip box is not drawn, and none is cut. In F3DEX2 the clip ratio (2) widens the box in depth too, on both sides; in F3DEX only the far plane counts |
   | `.Rej`, F3DEX2 | the first triangle of a pair is drawn first, and slopes have no limit |
   | F3DLX.Rej 2.08 and 1.23, F3DLP.Rej 1.23 | slopes are the width times 65536 / lines, without a fraction |
