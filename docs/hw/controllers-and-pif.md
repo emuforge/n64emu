@@ -432,13 +432,33 @@ all of this** (`after_6105` in `boot.rs`), and takes every byte that comes from 
 | RDRAM 2FB1F0h and on | 24 pairs of words, FF0h apart (2FB1F0h, 2FC1E0h, ... 312080h): the boot code's ROM 738h to 7F7h, 8 bytes each | the RSP's DMA wrote them: `SP_DRAM_ADDR` was 312088h. Donkey Kong 64 checks the pair at 2FE1C0h right after its boot (800009E0h) |
 | DMEM | `A4002000` in every word | |
 | the processor's registers | at, t0, t3, t5, t7, s0, s1, s2, s6, k1, gp, sp, s8 and ra the same in both runs; a3 the header's word at 10h; t1 the entry | the same after a power-on and after a reset |
-| the RSP | halted, the semaphore taken, PC 25Ch | **our start does not set the semaphore or the PC yet** |
+| the RSP | halted, the semaphore taken, PC 25Ch | **our start does not set the semaphore or the PC yet**. Its registers were not measured ([below](#the-rsps-registers-after-a-6105s-boot)) |
 | time | Count `17BDCA0h` (49.8 million cycles of the processor) after the power-on | **from the power-on, with IPL1 and IPL2:** our start waits as for the 6102 |
 
 **What our start does not set yet:** the semaphore and the RSP's PC; HI and LO; and a1, a2, t2, t4, t6, t8 and t9, which hold what is left of
 the boot code's checksum of the first megabyte and so depend on the game (how that checksum is made is not in an allowed source). The FPU's
 registers were the same in three runs of the console, also before the boot, so they are not from it. **The game's entry and the copy** are as
 n64brew's CIC-NUS table says. **IMEM was not read:** it holds the maker's IPL2, and nothing that we run reads it.
+
+##### The RSP's registers after a 6105's boot
+
+**Our start sets five of them (`rsp_after_6105` in `boot.rs`), and none was measured on a console.** In the first task, the RSP's boot program of
+6105 games tests them. When one does not fit, it changes itself in RDRAM. In later tasks it then reads DPC_CLOCK, and when bits 0 to 6 are 0, it
+writes 8 bytes to RDRAM at the clock shifted right by 2, which can damage anything there.
+
+**How this was found:** a scratch build of n64emu logged which of the RSP's registers were read before anything had written them, and which
+registers a step changed. It printed no instruction, no opcode and no byte of the program. Then every value was tried on the exact RSP, to see which way the
+program goes: all 2^32 of them for each of scalars 4, 6 and 11.
+
+| Register | What fits | Our start | |
+|---|---|---|---|
+| scalar 4 | one value | the ROM's word at 40h | **supported:** in all four games that were looked at, the value that fits is this word of the boot code |
+| scalar 6 | one value | the ROM's word at 520h | **supported** in the same way. 530h and 6D0h have the same word, so which of the three it comes from is open |
+| scalar 11 | one value, 3D8h | 3D8h | **supported:** nothing else fits. Where the boot has it from is not known |
+| scalar 5 | 4C000h to 4FFFFh | 4E000h, the middle | **a guess** within what fits |
+| vector 13 | the sum of its eight elements is E2AAh to E2B9h | E2B0h in element 0, and 0 in the others | **a guess** within what fits |
+
+That they are the same after a power-on and after a reset is a guess too. `--own-start-try rsp_r4=VALUE` and `rsp_v13=VALUE` (element 0) try others.
 
 **The 6105's answer to the challenge (02h)** is `n64-cic-6105`, X-Scale's algorithm, ported ([the security chip](#the-security-chip)).
 

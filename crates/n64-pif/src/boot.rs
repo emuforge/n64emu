@@ -422,6 +422,10 @@ pub struct OwnStart {
     pub dmem: [u8; 4096],
     /// Its IMEM.
     pub imem: [u8; 4096],
+    /// The RSP's scalar registers that are given, by number. The others stay as they are.
+    pub rsp_scalar: Vec<(usize, u32)>,
+    /// Its vector registers that are given, by number, with their eight elements from element 0 on.
+    pub rsp_vector: Vec<(usize, [u16; 8])>,
     /// The PI's settings for domain 1.
     pub pi: PiSettings,
     /// The PIF's RAM.
@@ -513,7 +517,24 @@ impl OwnStart {
                 part.fill(0);
             }
             _ => {
-                if let Some(number) = name.strip_prefix('r').and_then(|n| n.parse::<usize>().ok()) {
+                let number = |prefix| name.strip_prefix(prefix).and_then(|n| n.parse().ok());
+                if let Some(number) = number("rsp_r") {
+                    // The first one is always 0
+                    if !(1..32).contains(&number) {
+                        return false;
+                    }
+                    self.rsp_scalar.retain(|&(n, _)| n != number);
+                    self.rsp_scalar.push((number, word));
+                } else if let Some(number) = number("rsp_v") {
+                    // The value is element 0, and the others are 0
+                    if number >= 32 {
+                        return false;
+                    }
+                    self.rsp_vector.retain(|&(n, _)| n != number);
+                    self.rsp_vector.push((number, [value as u16, 0, 0, 0, 0, 0, 0, 0]));
+                } else if let Some(number) =
+                    name.strip_prefix('r').and_then(|n| n.parse::<usize>().ok())
+                {
                     let Some(register) = self.registers.get_mut(number) else { return false };
                     *register = value;
                 } else if let Some(address) = name.strip_prefix("word:") {
@@ -595,6 +616,28 @@ fn after_6105(
     }
 }
 
+/// The RSP's registers that are given, by number: scalar ones, and vector ones with their eight elements.
+type RspRegisters = (Vec<(usize, u32)>, Vec<(usize, [u16; 8])>);
+
+/// **Five registers that the RSP has after a 6105's boot. None was measured on a console.**
+///
+/// In the first task, the RSP's boot program of 6105 games tests them. When one does not fit, it changes itself in RDRAM, and in later tasks
+/// it writes to RDRAM by DPC_CLOCK. Which values fit was found by trying every value on n64emu's exact RSP (docs/hw/controllers-and-pif.md).
+fn rsp_after_6105(rom: &[u8]) -> RspRegisters {
+    let scalar = vec![
+        // **Supported:** one value fits each of 4 and 6, and it is the word of the boot code at this place in all four games that were looked
+        // at. The second is also at 530h and 6D0h
+        (4, rom_word(rom, 0x40)),
+        (6, rom_word(rom, 0x520)),
+        // **Supported:** the only value that fits. Where the boot has it from is not known
+        (11, 0x3D8),
+        // **A guess within what fits,** 4C000h to 4FFFFh: the middle
+        (5, 0x4_E000),
+    ];
+    // **A guess within what fits:** the sum of the eight elements has to be E2AAh to E2B9h
+    (scalar, vec![(13, [0xE2B0, 0, 0, 0, 0, 0, 0, 0])])
+}
+
 /// Our own start, for this chip, region and memory. `rom` is the game's data. `reset` is after the NMI.
 #[must_use]
 pub fn own_start(
@@ -626,6 +669,8 @@ pub fn own_start(
         // **Measured on a console** for the 6105 (tools/console/entry-dump): what the real boot leaves at the game's entry
         after_6105(rom, &mut registers, &mut dmem, &mut words);
     }
+    let (rsp_scalar, rsp_vector) =
+        if cic == Cic::C6105 { rsp_after_6105(rom) } else { RspRegisters::default() };
     // The TV type, s3, the cartridge's address through KSEG1 (Memory map), the reset, and s7. 31Ch is not written
     words.extend([
         (0x300, begin.registers[20] as u32),
@@ -653,6 +698,8 @@ pub fn own_start(
         cop0: begin.cop0,
         dmem,
         imem: begin.imem,
+        rsp_scalar,
+        rsp_vector,
         pi: begin.pi,
         pif_ram: begin.pif_ram,
         words,

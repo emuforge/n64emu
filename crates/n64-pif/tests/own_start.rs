@@ -94,12 +94,44 @@ fn a_6105_gets_what_the_console_s_6105_boot_left_taken_from_the_rom_after_a_powe
 }
 
 #[test]
+fn a_6105_s_rsp_gets_the_registers_that_its_games_test_after_a_power_on_and_after_a_reset_and_a_6102_s_none()
+ {
+    let mut rom = rom(0x8000_0400);
+    rom[0x40..0x44].copy_from_slice(&0x1111_2222_u32.to_be_bytes());
+    rom[0x520..0x524].copy_from_slice(&0x3333_4444_u32.to_be_bytes());
+    let start =
+        |cic, reset| own_start(cic, Region::Ntsc, reset, &rom, 8 << 20, &Unknown::default());
+    for reset in [false, true] {
+        let own = start(Cic::C6105, reset);
+        let scalar: std::collections::BTreeMap<_, _> = own.rsp_scalar.iter().copied().collect();
+        assert_eq!(
+            scalar.into_iter().collect::<Vec<_>>(),
+            [(4, 0x1111_2222), (5, 0x4_E000), (6, 0x3333_4444), (11, 0x3D8)]
+        );
+        assert_eq!(own.rsp_vector, [(13, [0xE2B0, 0, 0, 0, 0, 0, 0, 0])]);
+        let own = start(Cic::C6102, reset);
+        assert!(own.rsp_scalar.is_empty() && own.rsp_vector.is_empty());
+    }
+    // A try takes the place of what is there
+    let mut own = start(Cic::C6105, false);
+    assert!(own.try_value("rsp_r4", 5) && own.try_value("rsp_v13", 6));
+    assert_eq!(own.rsp_scalar.iter().filter(|(n, _)| *n == 4).collect::<Vec<_>>(), [&(4, 5)]);
+    assert_eq!(own.rsp_vector, [(13, [6, 0, 0, 0, 0, 0, 0, 0])]);
+}
+
+#[test]
 fn a_try_changes_only_the_part_that_it_names() {
     let rom = rom(0x8000_0400);
     let own = own_start(Cic::C6102, Region::Ntsc, false, &rom, 8 << 20, &Unknown::default());
-    for (name, value) in
-        [("wait", 5), ("chip_mode", 6), ("ri_error", 7), ("r9", 8), ("word:3F0", 9)]
-    {
+    for (name, value) in [
+        ("wait", 5),
+        ("chip_mode", 6),
+        ("ri_error", 7),
+        ("r9", 8),
+        ("word:3F0", 9),
+        ("rsp_r4", 1),
+        ("rsp_v13", 2),
+    ] {
         let mut tried = own.clone();
         assert!(tried.try_value(name, value), "{name}");
         assert_ne!(tried, own, "{name}");
@@ -109,6 +141,9 @@ fn a_try_changes_only_the_part_that_it_names() {
     assert!(tried.try_value("dmem_zero", 0x0040_0010));
     assert!(!tried.try_value("nothing", 1));
     assert!(!tried.try_value("r32", 1));
+    assert!(!tried.try_value("rsp_r0", 1));
+    assert!(!tried.try_value("rsp_r32", 1));
+    assert!(!tried.try_value("rsp_v32", 1));
     assert!(!tried.try_value("dmem_zero", 0x0FFF_0010));
     assert_eq!(tried, own);
 }

@@ -102,6 +102,7 @@ impl<P: Parts> Machine<P> {
         rcp.devices.pi.domains[0] = boot.domain;
         if let Some(own) = &boot.own {
             rcp.own_start(own);
+            rsp.own_start(own);
         }
         self.bus.look_at_rsp();
         self.processor.start(&boot.start, nmi);

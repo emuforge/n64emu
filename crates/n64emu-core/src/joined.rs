@@ -146,6 +146,8 @@ pub(crate) fn own_boot(own: &OwnStart, rom: &[u8]) -> Boot {
             rdram: own.rdram,
             mi_repeat: own.mi_repeat,
             pi_addresses: own.pi_addresses,
+            rsp_scalar: own.rsp_scalar.clone(),
+            rsp_vector: own.rsp_vector.clone(),
         })),
     }
 }
@@ -1024,6 +1026,14 @@ impl<P: Parts> Rsp<P> for KeptRsp {
             .fold(0u64, |sum, &r| sum.rotate_left(7) ^ u64::from(r))
             .wrapping_mul(0x9E37_79B9_7F4A_7C15);
         Some((self.scalar.pc, registers, self.dma.is_busy(), self.clock))
+    }
+    fn own_start(&mut self, own: &OwnBoot) {
+        for &(number, value) in &own.rsp_scalar {
+            self.rsp.scalar.r[number] = value;
+        }
+        for &(number, elements) in &own.rsp_vector {
+            self.rsp.vector.r[number].0 = elements;
+        }
     }
     fn run_to(&mut self, at: u64, bus: &mut Rcp<P>) {
         self.rsp.run_to(at, bus);
