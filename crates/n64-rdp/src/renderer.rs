@@ -639,6 +639,7 @@ impl Renderer {
             recorder.clear(buffer)?;
         }
         if let Some(up) = self.upscaled.clone() {
+            recorder.barrier();
             self.clear_scaled_counts(&mut recorder, &up)?;
             self.upscaled_dirty.fill_all(self.size);
         }
@@ -686,6 +687,12 @@ impl Renderer {
         self.upscaled = Some(up);
         self.upscaled_dirty.fill_all(self.size);
         Ok(())
+    }
+
+    /// How many states a batch can have, so that the device can bind their lists of upscaled work.
+    pub(crate) fn most_states(&self) -> usize {
+        let Some(up) = &self.upscaled else { return STATIC_STATES };
+        (self.gpu.most_bound() / (compile::scaled_instances(up.log2) * 16)).min(STATIC_STATES)
     }
 
     fn clear_scaled_counts(&mut self, recorder: &mut Recorder, up: &Upscaled) -> Result<(), Error> {
@@ -1266,11 +1273,11 @@ impl Renderer {
                 recorder.compute_barrier();
             }
             recorder.mark("depth_blend");
-            // Where color and depth overlap, nothing is drawn upscaled: mark those pages dirty so the next sync takes the exact result.
+            // Where color and depth overlap, and in a batch from before the scale was set that has too many states, nothing is drawn upscaled: mark those pages dirty so the next sync takes the exact result.
             if let Some(up) = &up {
                 let [written_color, written_depth] =
                     target.rows(batch.top.unwrap_or(0), batch.height);
-                if passes == [0] {
+                if passes == [0] && batch.statics().len() <= self.most_states() {
                     if self.copy_all {
                         self.sync_scaled(&mut recorder, up, image, 1)?;
                     } else {
@@ -1375,7 +1382,7 @@ impl Renderer {
             all(&up.bins_coarse),
             all(&up.offsets),
             all(&up.counts),
-            all(&up.work),
+            Part(&up.work, 0..batch.statics().len() * compile::scaled_instances(log2) * 16),
         ];
         let push = bytes([width, height, batch.primitives() as u32]);
         let tile = TILE as u32;
