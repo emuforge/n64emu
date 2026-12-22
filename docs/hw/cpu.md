@@ -253,7 +253,13 @@ commit `bae7f7d`. What it was, and what was learned:
   `Vr4300::hle_system`; in mapped code, those that can take the block's page away are left to the interpreter, as are SYSCALL, BREAK, CTC1, LL and SC.
 - **Loops that wait are passed** up to the next event, unless `--exact-waits` is given. Such a loop is one block that branches to its own start, only
   loads and calculates, and reads no register that the round before wrote (`plan::is_wait`). Its loads are of RDRAM, of the PI's status or of the
-  MI's interrupts while the RSP is idle. A loop that counts, stores or calls something is run.
+  MI's interrupts while the RSP is idle.
+- **A loop of any number of blocks that writes the MI's mask is passed too** (`pass_round`), as an idle loop through a game's operating system does
+  in each round. Two rounds have to begin with the same registers and leave the same bytes in all pages that they write to, at most 4, and use no
+  other device, Count or CACHE. Any other loop that counts, stores or calls something is run.
+- **An interrupt of the RSP can come late:** the RSP stops the processor no earlier than 4096 of its cycles (65 microseconds) after the last access to a
+  device. A loop that is passed makes no accesses, so it sees the interrupt at the end of that time. With `--quantum 1`, which takes this away, frames
+  are the same as with `--exact-waits`.
 - **When it stops:** compiled code runs up to the processor's own limit, which is the next event, the timer or the end of the run. Each access to a
   device can bring the next event nearer, also a read. So the limit is looked at again after each one.
 - **Time:** each kind of instruction has a fixed number of cycles (`plan::cycles`), from averages measured in `Accurate`: 1 for most, 2 for a branch,

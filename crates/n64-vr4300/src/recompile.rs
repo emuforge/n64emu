@@ -91,6 +91,14 @@ pub const fn layout() -> Layout {
 /// The mode in Status, where 0 is Kernel mode (NEC's manual, figure 6-6).
 const KSU: u32 = 3 << 3;
 
+/// See [`Vr4300::hle_values`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HleValues {
+    general: [u64; 32],
+    others: [u64; 5],
+    floats: [u64; 32],
+}
+
 impl Vr4300 {
     /// Current cycle limit (`attend` is required once `now >= limit`).
     #[inline(always)]
@@ -582,6 +590,30 @@ impl Vr4300 {
             self.cop0.bad_vaddr = a;
         }
         self.end(Halt::Raised(ex));
+    }
+
+    /// What instructions leave in the processor that compiled code runs, but for the time and the number of instructions. The other registers of
+    /// CP0 are changed only by MTC0 and by the TLB's instructions.
+    #[must_use]
+    pub fn hle_values(&self) -> HleValues {
+        let (cop0, cop1) = (&self.cop0, &self.cop1);
+        HleValues {
+            general: self.registers.general,
+            others: [
+                self.registers.hi,
+                self.registers.lo,
+                u64::from(cop0.status) << 32 | u64::from(cop0.cause),
+                cop0.epc,
+                u64::from(cop0.pins) << 32 | u64::from(cop1.control),
+            ],
+            floats: cop1.registers,
+        }
+    }
+
+    /// As many instructions and cycles later, with all else as it is.
+    pub fn hle_pass(&mut self, instructions: u64, cycles: u64) {
+        self.instructions += instructions;
+        self.now += cycles;
     }
 
     /// Cause has the interrupt pins as they are after an access to a device.
