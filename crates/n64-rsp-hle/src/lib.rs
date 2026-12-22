@@ -247,7 +247,7 @@ pub struct RspHle {
     /// Persistent graphics HLE state.
     pub gfx: gfx::GfxState,
     /// Cached microcode classification keyed by `(task_type, ucode_addr, code_hash)`.
-    cache: HashMap<(u32, u32, u32), UcodeKind>,
+    cache: HashMap<(u32, u32, u32, u32), UcodeKind>,
     /// 1-entry fast caches for steady-state Gfx (`[0]`) and Audio (`[1]`) tasks.
     fast_slots: [FastUcodeSlot; 2],
     /// Unique microcodes observed during this session (capped at 32 entries).
@@ -292,6 +292,12 @@ impl RspHle {
         let ucode_data_addr = task.ucode_data & 0x1FFF_FFFF;
         let ucode_addr = task.ucode & 0x1FFF_FFFF;
         if ucode_data_addr >= (8 << 20) || ucode_addr >= (8 << 20) {
+            self.counts.fallback_tasks += 1;
+            return (TaskOutcome::Fallback, UcodeKind::Unknown);
+        }
+
+        // A graphics task that goes on after a yield has the exact RSP's memory as its data.
+        if task.task_type == 1 && task.flags & 1 != 0 {
             self.counts.fallback_tasks += 1;
             return (TaskOutcome::Fallback, UcodeKind::Unknown);
         }
@@ -414,7 +420,7 @@ impl RspHle {
         code_hash_2k: u32,
         bus: &mut B,
     ) -> UcodeKind {
-        let key = (task.task_type, code_addr, code_hash);
+        let key = (task.task_type, code_addr, code_hash, data_addr);
         if let Some(&cached) = self.cache.get(&key) {
             return cached;
         }
@@ -844,6 +850,26 @@ mod tests {
         // XH = 160.25 - 0.5 * 0.5 = 160.0, XM = 160.25 - 0.5 * (-1.0) = 160.75.
         assert!((xh - 160.0).abs() < 1e-3, "expected xh=160.0, got {xh}");
         assert!((xm - 160.75).abs() < 1e-3, "expected xm=160.75, got {xm}");
+    }
+
+    #[test]
+    fn a_resumed_task_leaves_the_microcode_known() {
+        let mut bus = TestBus::new(0x10000);
+        bus.ram[0x2000..0x2025].copy_from_slice(b"RSP Gfx ucode F3DEX       fifo 2.08  ");
+        bus.ram[0x5000] = 0xDF; // the end of the display list
+        let task = OsTask {
+            task_type: 1,
+            ucode: 0x1000,
+            ucode_size: 0x1000,
+            ucode_data: 0x2000,
+            ucode_data_size: 0x800,
+            data_ptr: 0x5000,
+            ..OsTask::default()
+        };
+        let resumed = OsTask { flags: 1, ucode_data: 0x4000, ..task };
+        let mut hle = RspHle::default();
+        assert_eq!(hle.try_execute(&resumed, &mut bus), TaskOutcome::Fallback);
+        assert_eq!(hle.try_execute(&task, &mut bus), TaskOutcome::Handled);
     }
 
     #[test]

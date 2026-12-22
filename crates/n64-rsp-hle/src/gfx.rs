@@ -212,6 +212,8 @@ pub struct GfxState {
     clip_ratio: f32,
     rdp_half_1: u32,
     rdp_half_2: u32,
+    /// The texture rectangle that `G_RDPHALF_2` draws (GBI 2).
+    texture_rectangle: [u32; 2],
     /// Buffered RDP command words for the active task so an unsupported mid-list opcode
     /// (`G_LOAD_UCODE`, `G_SPRITE2D_BASE`, `G_SPECIAL_1`) can cleanly fall back to LLE without
     /// leaving partial RDP commands in the pipeline.
@@ -312,6 +314,7 @@ impl Default for GfxState {
             clip_ratio: 1.0,
             rdp_half_1: 0,
             rdp_half_2: 0,
+            texture_rectangle: [0; 2],
             pending_words: Vec::with_capacity(4096),
             pending_lens: Vec::with_capacity(1024),
             pending_full_sync: false,
@@ -336,6 +339,7 @@ impl GfxState {
         self.reset_ucode_data(gbi, opts);
         self.rdp_half_1 = 0;
         self.rdp_half_2 = 0;
+        self.texture_rectangle = [0; 2];
         self.pending_words.clear();
         self.pending_lens.clear();
         self.pending_full_sync = false;
@@ -1001,22 +1005,19 @@ impl GfxState {
         op: u8,
         w0: u32,
         w1: u32,
-        gbi: Gbi,
         pc: &mut u32,
         bus: &mut B,
     ) -> bool {
         match op {
             0xE4 | 0xE5 => {
                 // G_TEXRECT / G_TEXRECTFLIP:
-                // - F3DEX2 uses `0xE1` (`G_RDPHALF_1`) and `0xF1` (`G_RDPHALF_2`), or raw `0x00`.
                 // - GBI 0/1 uses `0xB4` (`G_RDPHALF_1`) and `0xB3` (`G_RDPHALF_2`), while Fast3D
                 //   and early F3DEX (e.g. Mario Kart 64 `F3DEX 0.95`) also use `0xB200_0000`
                 //   (`G_RDPHALF_CONT`, distinct from `G_MODIFYVTX` whose `w0[23:16]` field is non-zero).
-                // - Both F3DEX2 and F3DEX/F3DLX 1.2x allow `G_RDPHALF_1` to be pre-loaded earlier,
+                // - F3DEX/F3DLX 1.2x allow `G_RDPHALF_1` to be pre-loaded earlier,
                 //   leaving only `G_RDPHALF_2` after `0xE4`/`0xE5` (e.g. All-Star Baseball 99).
                 let is_rdphalf_cont = |word: u64| -> bool { (word >> 32) == 0xB200_0000 };
-                let (h1_op, h2_op) =
-                    if gbi == Gbi::F3dex2 { (0xE1u8, 0xF1u8) } else { (0xB4u8, 0xB3u8) };
+                let (h1_op, h2_op) = (0xB4u8, 0xB3u8);
                 let next0 = bus.read_u64(*pc);
                 let op0 = (next0 >> 56) as u8;
                 if op0 == h1_op {
@@ -1024,14 +1025,13 @@ impl GfxState {
                     *pc = pc.wrapping_add(8);
                     let next1 = bus.read_u64(*pc);
                     let op1 = (next1 >> 56) as u8;
-                    if op1 == h2_op || op1 == 0x00 || (gbi != Gbi::F3dex2 && is_rdphalf_cont(next1))
-                    {
+                    if op1 == h2_op || op1 == 0x00 || is_rdphalf_cont(next1) {
                         self.rdp_half_2 = next1 as u32;
                         *pc = pc.wrapping_add(8);
                     }
                 } else if op0 == h2_op {
                     let next1 = bus.read_u64(pc.wrapping_add(8));
-                    if gbi != Gbi::F3dex2 && is_rdphalf_cont(next1) {
+                    if is_rdphalf_cont(next1) {
                         self.rdp_half_1 = next0 as u32;
                         self.rdp_half_2 = next1 as u32;
                         *pc = pc.wrapping_add(16);
@@ -1039,7 +1039,7 @@ impl GfxState {
                         self.rdp_half_2 = next0 as u32;
                         *pc = pc.wrapping_add(8);
                     }
-                } else if op0 == 0x00 || (gbi != Gbi::F3dex2 && is_rdphalf_cont(next0)) {
+                } else if op0 == 0x00 || is_rdphalf_cont(next0) {
                     self.rdp_half_1 = next0 as u32;
                     let next1 = bus.read_u64(pc.wrapping_add(8));
                     self.rdp_half_2 = next1 as u32;
@@ -1088,25 +1088,27 @@ impl GfxState {
         if start > end || end >= self.vtx.len() {
             return false;
         }
+        // A point on a plane counts as outside (watched on F3DEX 1.23 and 2.08).
         let mut all_out = 0x3Fu8;
         for v in &self.vtx[start..=end] {
             let mut out = 0u8;
-            if v.x + v.w < 0.0 {
+            if v.x + v.w <= 0.0 {
                 out |= 1 << 0;
             }
-            if v.w - v.x < 0.0 {
+            if v.w - v.x <= 0.0 {
                 out |= 1 << 1;
             }
-            if v.y + v.w < 0.0 {
+            if v.y + v.w <= 0.0 {
                 out |= 1 << 2;
             }
-            if v.w - v.y < 0.0 {
+            if v.w - v.y <= 0.0 {
                 out |= 1 << 3;
             }
-            if v.w - v.z < 0.0 {
+            if v.w - v.z <= 0.0 {
                 out |= 1 << 4;
             }
-            if !no_near_clip && v.z + v.w < 0.0 {
+            // Without near clipping it is the plane of the eye.
+            if if no_near_clip { v.w <= 0.0 } else { v.z + v.w <= 0.0 } {
                 out |= 1 << 5;
             }
             all_out &= out;
@@ -1221,9 +1223,20 @@ impl GfxState {
             let w1 = raw as u32;
             let op = (w0 >> 24) as u8;
 
-            // In F3DEX2, `0xF1` is `G_RDPHALF_2` (not an RDP command).
+            // GBI 2 keeps a texture rectangle, and `G_RDPHALF_2` draws it, each time that it comes
+            // (watched on F3DEX 2.08).
+            if gbi == Gbi::F3dex2 && matches!(op, 0xE4 | 0xE5) {
+                self.texture_rectangle = [w0, w1];
+                continue;
+            }
             if gbi == Gbi::F3dex2 && op == 0xF1 {
                 self.rdp_half_2 = w1;
+                if self.texture_rectangle[0] == 0 {
+                    continue;
+                }
+                let [w0, w1] = self.texture_rectangle.map(u64::from);
+                let half = u64::from(self.rdp_half_1);
+                self.push_rdp(&[w0 << 32 | w1, half << 32 | u64::from(self.rdp_half_2)]);
                 continue;
             }
 
@@ -1280,7 +1293,7 @@ impl GfxState {
             }
 
             // Common RDP commands (`0xE4..=0xFF`) are shared across Fast3D, F3DEX, and F3DEX2!
-            if op >= 0xE4 && self.handle_rdp_common(op, w0, w1, gbi, &mut pc, bus) {
+            if op >= 0xE4 && self.handle_rdp_common(op, w0, w1, &mut pc, bus) {
                 continue;
             }
 
@@ -1648,7 +1661,7 @@ impl GfxState {
                         // G_CULLDL (F3DEX2: vstart*2 in w0[15:0], vend*2 in w1[15:0]).
                         let v0 = ((w0 & 0xFFFF) >> 1) as usize;
                         let vn = ((w1 & 0xFFFF) >> 1) as usize;
-                        if self.cull_dl(v0, vn, false) {
+                        if self.cull_dl(v0, vn, opts.no_near_clip) {
                             if sp == 0 {
                                 break;
                             }
@@ -2412,20 +2425,74 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_before_the_near_plane_is_culled_without_near_clipping_too() {
-        let mut bus = MockBus::new();
-        // The identity matrix leaves w at 1: z is before the near plane, x and y are inside.
-        for i in 0..2 {
-            bus.write_bytes(0x2000 + i * 16, &[0, 0, 0, 0, 0xFF, 0x00]);
+    fn a_volume_on_a_plane_is_culled_and_non_leaves_the_near_plane_out() {
+        // The identity matrix leaves w at 1. Positions, and whether the list is culled.
+        for (at, kind, culled) in [
+            ([1i16, 0, 0], UcodeKind::GfxF3dex2, true),
+            ([0, -1, 0], UcodeKind::GfxF3dex2, true),
+            ([0, 0, 0], UcodeKind::GfxF3dex2, false),
+            ([0, 0, -2], UcodeKind::GfxF3dex2, true),
+            ([0, 0, -2], UcodeKind::GfxF3dex2NoN, false),
+            ([0, 0, 1], UcodeKind::GfxF3dex2NoN, true),
+        ] {
+            let mut bus = MockBus::new();
+            for (i, half) in at.iter().enumerate() {
+                for vertex in [0x2000, 0x2010] {
+                    bus.write_bytes(vertex + i as u32 * 2, &half.to_be_bytes());
+                }
+            }
+            bus.write_u64(0x1000, 0x0100_2004_0000_2000);
+            bus.write_u64(0x1008, 0x0300_0000_0000_0002);
+            bus.write_u64(0x1010, 0xFA00_0000_DEAD_BEEF);
+            bus.write_u64(0x1018, 0xDF00_0000_0000_0000);
+            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+            assert!(run(&mut st, kind, &task, &mut bus, &mut counts));
+            assert_eq!(bus.rdp_cmds.is_empty(), culled, "{at:?} {kind:?}");
         }
-        bus.write_u64(0x1000, 0x0100_2004_0000_2000);
-        bus.write_u64(0x1008, 0x0300_0000_0000_0002);
-        bus.write_u64(0x1010, 0xFA00_0000_DEAD_BEEF);
-        bus.write_u64(0x1018, 0xDF00_0000_0000_0000);
+    }
+
+    #[test]
+    fn a_volume_behind_the_eye_is_culled_without_near_clipping() {
+        let behind = |w: f32| {
+            let mut st = GfxState::default();
+            // Corners to the left and to the right, so that no side has them all.
+            for (vertex, x) in st.vtx.iter_mut().zip([-83.0, 83.0]) {
+                *vertex = ClipVert { x, y: 0.0, z: -84.0, w, ..ClipVert::default() };
+            }
+            st.cull_dl(0, 1, true)
+        };
+        assert!(behind(-64.0));
+        assert!(!behind(64.0));
+    }
+
+    #[test]
+    fn gbi_2_draws_a_texture_rectangle_with_each_second_half_and_not_without() {
+        let mut bus = MockBus::new();
+        for (i, word) in [
+            0xE41E_81E8_000E_80E8u64,
+            0xFA00_0000_1122_3344, // nothing is drawn yet
+            0xF100_0000_0100_0200,
+            0xF100_0000_0500_0600,
+            0xE41E_81E8_000E_80E8, // never drawn
+            0xDF00_0000_0000_0000,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bus.write_u64(0x1000 + i as u32 * 8, word);
+        }
         let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
         let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
-        assert!(run(&mut st, UcodeKind::GfxF3dex2NoN, &task, &mut bus, &mut counts));
-        assert!(bus.rdp_cmds.is_empty());
+        assert!(run(&mut st, UcodeKind::GfxF3dex2, &task, &mut bus, &mut counts));
+        assert_eq!(
+            bus.rdp_cmds,
+            [
+                vec![0xFA00_0000_1122_3344],
+                vec![0xE41E_81E8_000E_80E8, 0x0100_0200],
+                vec![0xE41E_81E8_000E_80E8, 0x0500_0600],
+            ]
+        );
     }
 
     /// Draws a triangle after `G_LOAD_UCODE` to a microcode with this banner, with S2DEX between.
