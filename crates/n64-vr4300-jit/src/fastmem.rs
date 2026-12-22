@@ -2400,23 +2400,7 @@ impl FastCompiler<'_> {
             FastOp::FloatStore(bytes) => {
                 self.emit_fast_mem(k, word, bytes, false, true, true, is_delay_slot);
             }
-            FastOp::PartMem => {
-                let i = Instruction(word);
-                self.calc_addr(Reg::R8, i.rs(), i.signed());
-                let l_slow = self.a.label();
-                let l_resume = self.a.label();
-                self.stubs.push(FastStub::MemSlow {
-                    label: l_slow,
-                    resume: l_resume,
-                    k,
-                    word,
-                    is_delay_slot,
-                    reload_gpr: None,
-                });
-                self.a.jmp(l_slow);
-                self.a.bind(l_resume);
-                self.rax_holds_gpr = None;
-            }
+            FastOp::PartMem => self.emit_part_mem(k, word, is_delay_slot),
             FastOp::FloatOp => self.emit_sse2_float(word),
             FastOp::MultDiv => self.emit_mult_div(word),
             FastOp::CacheOp => {
@@ -2473,25 +2457,18 @@ impl FastCompiler<'_> {
         }
     }
 
-    /// Emits ~32-48 byte direct-RDRAM fastmem load/store (KSEG0 -> `[RDRAM + phys]` with `bswap` + dirty/SMC bitmaps!).
-    #[allow(clippy::too_many_arguments)]
-    fn emit_fast_mem(
+    /// `rcx` gets the physical address in RDRAM of a load or store that is aligned to `1 << shift` bytes. All others are left to the helper,
+    /// which goes on at the label that this returns. `r8` has the address, and `rax` stays.
+    fn emit_find_ram(
         &mut self,
         k: usize,
         word: u32,
-        bytes: u8,
-        signed: bool,
+        shift: u8,
         is_store: bool,
-        is_float: bool,
+        reload_gpr: Option<usize>,
         is_delay_slot: bool,
-    ) {
+    ) -> Label {
         let i = Instruction(word);
-        let shift = bytes.trailing_zeros() as u8;
-        let reload_gpr = if !is_store && !is_float && i.rt() != 0 && pinned_reg(i.rt()).is_none() {
-            Some(i.rt())
-        } else {
-            None
-        };
         let l_slow = self.a.label();
         let l_resume = self.a.label();
         let l_other = self.a.label();
@@ -2556,7 +2533,7 @@ impl FastCompiler<'_> {
         self.a.enter_cold();
         self.a.bind(l_other);
         if shift != 0 {
-            self.a.test32_ri(Reg::R8, u32::from(bytes) - 1);
+            self.a.test32_ri(Reg::R8, (1 << shift) - 1);
             self.a.jcc(Cc::NE, l_slow);
         }
         if self.wide_addr {
@@ -2593,6 +2570,100 @@ impl FastCompiler<'_> {
         self.a.jmp(l_free);
         self.a.enter_hot();
         self.a.bind(l_free);
+        l_resume
+    }
+
+    /// LWL, LWR, LDL, LDR, SWL, SWR, SDL and SDR. **What is moved is shifted to its place, and the rest stays as it was.**
+    fn emit_part_mem(&mut self, k: usize, word: u32, is_delay_slot: bool) {
+        let i = Instruction(word);
+        let op = i.opcode();
+        let is_store = op >= 0x28;
+        let wide = matches!(op, 0x1A | 0x1B | 0x2C | 0x2D);
+        // The ones that begin at the end of the word count the shift from there
+        let from_end = matches!(op, 0x26 | 0x1B | 0x2E | 0x2D);
+        let up = from_end == is_store;
+        let l_resume = self.emit_find_ram(k, word, 0, is_store, None, is_delay_slot);
+        self.rax_holds_gpr = None;
+        let last = if wide { 7 } else { 3 };
+        self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
+        self.a.and32_ri(Reg::Rdx, !last);
+        self.a.and32_ri(Reg::Rcx, last);
+        if from_end {
+            self.a.xor32_ri(Reg::Rcx, last);
+        }
+        self.a.shl32_imm(Reg::Rcx, 3);
+        // `rax` is moved into `r8`, where `r9` has ones
+        let (register, memory) = if is_store { (Reg::Rax, Reg::R8) } else { (Reg::R8, Reg::Rax) };
+        self.load_gpr(register, i.rt());
+        if wide {
+            self.a.mov64_rm_idx(memory, RDRAM, Reg::Rdx, 1, 0);
+            self.a.bswap64(memory);
+        } else {
+            self.a.mov32_rm_idx(memory, RDRAM, Reg::Rdx, 1, 0);
+            self.a.bswap32(memory);
+        }
+        self.a.mov64_ri(Reg::R9, if wide { u64::MAX } else { u64::from(u32::MAX) });
+        for reg in [Reg::Rax, Reg::R9] {
+            match (wide, up) {
+                (true, true) => self.a.shl64_cl(reg),
+                (true, false) => self.a.shr64_cl(reg),
+                (false, true) => self.a.shl32_cl(reg),
+                (false, false) => self.a.shr32_cl(reg),
+            }
+        }
+        self.a.not64(Reg::R9);
+        self.a.and64_rr(Reg::R8, Reg::R9);
+        self.a.or64_rr(Reg::Rax, Reg::R8);
+        if is_store {
+            if wide {
+                self.a.bswap64(Reg::Rax);
+                self.a.mov64_mr_idx(RDRAM, Reg::Rdx, 1, 0, Reg::Rax);
+            } else {
+                self.a.bswap32(Reg::Rax);
+                self.a.mov32_mr_idx(RDRAM, Reg::Rdx, 1, 0, Reg::Rax);
+            }
+            self.a.shr32_imm(Reg::Rdx, 12);
+            self.a.bts32_mr(CTX, CTX_DIRTY, Reg::Rdx);
+        } else if i.rt() != 0 {
+            let l_kept = self.a.label();
+            if op == 0x26 && !self.wide_addr {
+                // LWR of less than the whole word leaves the upper 32 bits as they are, in 32-bit mode
+                self.a.test32_ri(Reg::Rcx, 31);
+                self.a.jcc(Cc::NE, l_kept);
+            }
+            if !wide {
+                self.a.movsxd(Reg::Rax, Reg::Rax);
+            }
+            self.a.bind(l_kept);
+            match pinned_reg(i.rt()) {
+                Some(reg) => self.a.mov64_rr(reg, Reg::Rax),
+                None => self.a.mov64_mr(CPU, self.gpr_off(i.rt()), Reg::Rax),
+            }
+        }
+        self.a.bind(l_resume);
+        self.rax_holds_gpr = None;
+    }
+
+    /// Emits ~32-48 byte direct-RDRAM fastmem load/store (KSEG0 -> `[RDRAM + phys]` with `bswap` + dirty/SMC bitmaps!).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fast_mem(
+        &mut self,
+        k: usize,
+        word: u32,
+        bytes: u8,
+        signed: bool,
+        is_store: bool,
+        is_float: bool,
+        is_delay_slot: bool,
+    ) {
+        let i = Instruction(word);
+        let shift = bytes.trailing_zeros() as u8;
+        let reload_gpr = if !is_store && !is_float && i.rt() != 0 && pinned_reg(i.rt()).is_none() {
+            Some(i.rt())
+        } else {
+            None
+        };
+        let l_resume = self.emit_find_ram(k, word, shift, is_store, reload_gpr, is_delay_slot);
 
         // 2. Direct host-memory access on `[RDRAM + rcx]` (big-endian RDRAM -> bswap)!
         if is_store {
@@ -4365,6 +4436,52 @@ mod tests {
             jit.run(&mut cpu, &mut bus, 2000);
             assert_eq!((cpu.register(8), cpu.register(9)), (1, u64::from(!came)));
             assert_eq!(cpu.pc() == KSEG0_BASE + 0x180, came);
+        }
+    }
+
+    #[test]
+    fn loads_and_stores_of_a_part_of_a_word_do_as_the_exact_processor_does() {
+        // How they run: in the exact processor, in compiled code, and in the helper, as the RDP has drawn there
+        let run = |way: usize, status: u64, op: u32, at: u16, register: u32| {
+            let mut bus = RamBus::new(0x10000);
+            let program = [
+                immediate(op, 4, register, 0x100 + at),
+                immediate(0x37, 4, 9, 0x100), // ld $9, 0x100($4)
+                0x1000_FFFF,                  // beq $0, $0, .
+                0,
+            ];
+            for (i, word) in program.into_iter().enumerate() {
+                bus.write_word(i * 4, word);
+            }
+            bus.write_word(0x100, 0x8192_A3B4);
+            bus.write_word(0x104, 0xC5D6_E7F8);
+            bus.rdp_writes = if way == 2 { 0..0x1000 } else { 0..0 };
+            let mut cpu = processor();
+            cpu.set_system(12, status);
+            cpu.set_register(4, KSEG0_BASE);
+            cpu.set_register(register as usize, 0x0102_0304_F506_0708);
+            if way == 0 {
+                cpu.run(&mut bus, 1000);
+            } else {
+                let mut jit = FastmemJit::new().expect("jit");
+                jit.run(&mut cpu, &mut bus, 100);
+                assert_eq!(jit.counts().mem_slow_calls != 0, way == 2);
+            }
+            (cpu.register(register as usize), cpu.register(9))
+        };
+        // Addresses of 32 and of 64 bits
+        for status in [0x2400_0000, 0x2400_0080] {
+            // LDL, LDR, LWL, LWR, SWL, SDL, SDR and SWR
+            for op in [0x1A, 0x1B, 0x22, 0x26, 0x2A, 0x2C, 0x2D, 0x2E] {
+                // $29 has a host register of its own
+                for (at, register) in (0..8).flat_map(|at| [(at, 8), (at, 29)]) {
+                    let [exact, compiled, helped] =
+                        [0, 1, 2].map(|way| run(way, status, op, at, register));
+                    let what = format!("{status:x} {op:x} {at} {register}");
+                    assert_eq!(exact, compiled, "{what}");
+                    assert_eq!(exact, helped, "{what}");
+                }
+            }
         }
     }
 
