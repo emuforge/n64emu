@@ -46,7 +46,7 @@ use n64_jit::ir::{
 use n64_jit::{Emit, Error, RegionId, Stop};
 use n64_rsp::decode::{Instruction, Op};
 use n64_rsp::vector::Vector;
-use n64_rsp::{Rsp, Scalar};
+use n64_rsp::{Dma, Rsp, Scalar, Status, Transfer};
 
 use crate::calls;
 use crate::key;
@@ -93,6 +93,10 @@ const fn scalar_offset(n: u32) -> usize {
     offset_of!(Rsp, scalar) + offset_of!(Scalar, r) + 4 * (n as usize & 31)
 }
 
+/// Where SP_STATUS and the DMA are in the state.
+const STATUS: usize = offset_of!(Rsp, status);
+const DMA: usize = offset_of!(Rsp, dma);
+
 const SCALAR_NEXT_PC: usize = offset_of!(Rsp, scalar) + offset_of!(Scalar, next_pc);
 const SCALAR_DELAY: usize = offset_of!(Rsp, scalar) + offset_of!(Scalar, delay);
 
@@ -129,8 +133,6 @@ pub(crate) struct Cache {
 pub(crate) struct Gen<'e, 'a> {
     pub(crate) e: &'e mut Emit<'a>,
     pub(crate) c: Cache,
-    /// A value of 32 bits that two paths make.
-    merge: Variable,
     /// A vector register that two paths make.
     pub(crate) vmerge: Variable,
     /// Cached `!rsp.copied` within the current node (refreshed in `will_store`'s cold path).
@@ -391,6 +393,11 @@ impl<'a> Gen<'_, 'a> {
         self.c.scalar_dirty &= !(1 << n);
     }
 
+    /// A vector register's value, if the node holds it.
+    pub(crate) const fn held(&self, n: u32) -> Option<Value> {
+        self.c.vector[n as usize & 31]
+    }
+
     /// A vector register as the state has it now, after a call that wrote it.
     pub(crate) fn vreload(&mut self, n: u32) -> Value {
         self.e.load_state(I16X8, vector_offset(n))
@@ -401,6 +408,15 @@ impl<'a> Gen<'_, 'a> {
         self.flush();
         let unseen = self.c.unseen;
         self.c = Cache { unseen, ..Cache::default() };
+    }
+
+    /// Writes back all of a node that changed, with the count, at its branch: whether an instruction with `UNSEEN` was among its steps
+    /// before the delay slot.
+    fn flush_all(&mut self, node: &Node) -> bool {
+        self.flush();
+        self.sync_unseen();
+        let slot = usize::from(matches!(node.end, End::Branch { .. }));
+        node.steps[..node.steps.len() - slot].iter().any(|step| step.unseen != 0)
     }
 
     /// Adds the instructions with `UNSEEN` to the state's count.
@@ -429,44 +445,54 @@ impl<'a> Gen<'_, 'a> {
         self.b().ins().uextend(I64, address)
     }
 
-    /// A byte of DMEM, as 32 bits without a sign. The address wraps within DMEM.
-    fn load_byte(&mut self, address: Value, plus: i64) -> Value {
-        let address = if plus == 0 { address } else { self.b().ins().iadd_imm(address, plus) };
+    /// An integer of type `ty` from DMEM at any address, with the first byte in its lowest bits: one access, but where it goes on at DMEM's
+    /// start.
+    pub(crate) fn load_dmem(&mut self, ty: Type, address: Value) -> Value {
         let index = self.index(address);
-        let byte = self.e.load_region(DMEM, I8, index);
-        self.b().ins().uextend(I32, byte)
+        if ty == I8 {
+            return self.e.load_region(DMEM, I8, index);
+        }
+        let (past, join) = (self.b().create_block(), self.b().create_block());
+        self.b().set_cold_block(past);
+        let merged = self.b().append_block_param(join, ty);
+        let value = self.e.load_region_at_any(DMEM, ty, index, past);
+        self.b().ins().jump(join, &[value.into()]);
+        self.b().switch_to_block(past);
+        let bytes = self.u64(u64::from(ty.bytes()));
+        let value = self.e.call(calls::LOAD_ACROSS, index, bytes, None);
+        let value = if ty == I64 { value } else { self.b().ins().ireduce(ty, value) };
+        self.b().ins().jump(join, &[value.into()]);
+        self.b().switch_to_block(join);
+        merged
     }
 
-    /// `bytes` bytes of DMEM from an address on, the first one on top, as 32 bits without a sign: one access when it is aligned, and
-    /// byte by byte when not.
-    fn read(&mut self, address: Value, bytes: u32) -> Value {
-        if bytes == 1 {
-            return self.load_byte(address, 0);
-        }
-        let ty = if bytes == 2 { I16 } else { I32 };
-        let low = self.b().ins().band_imm(address, i64::from(bytes - 1));
-        let (aligned, unaligned, join) =
-            (self.b().create_block(), self.b().create_block(), self.b().create_block());
-        self.b().ins().brif(low, unaligned, &[], aligned, &[]);
-        self.b().switch_to_block(aligned);
+    /// Writes an integer to DMEM at any address, its lowest bits first, as [`Gen::load_dmem`] reads it.
+    pub(crate) fn store_dmem(&mut self, address: Value, value: Value) {
         let index = self.index(address);
-        let value = self.e.load_region(DMEM, ty, index);
-        let value = self.b().ins().bswap(value);
-        let value = if ty == I32 { value } else { self.b().ins().uextend(I32, value) };
-        let merge = self.merge;
-        self.b().def_var(merge, value);
-        self.b().ins().jump(join, &[]);
-        self.b().switch_to_block(unaligned);
-        let mut value = self.u32(0);
-        for n in 0..bytes {
-            let byte = self.load_byte(address, i64::from(n));
-            let shifted = self.b().ins().ishl_imm(value, 8);
-            value = self.b().ins().bor(shifted, byte);
+        let ty = self.b().func.dfg.value_type(value);
+        if ty == I8 {
+            self.e.store_region(DMEM, index, value);
+            return;
         }
-        self.b().def_var(merge, value);
+        let (past, join) = (self.b().create_block(), self.b().create_block());
+        self.b().set_cold_block(past);
+        self.e.store_region_at_any(DMEM, index, value, past);
+        self.b().ins().jump(join, &[]);
+        self.b().switch_to_block(past);
+        let bytes = self.u64(u64::from(ty.bytes()) << 32);
+        let place = self.b().ins().bor(index, bytes);
+        let wide = if ty == I64 { value } else { self.b().ins().uextend(I64, value) };
+        self.e.call(calls::STORE_ACROSS, place, wide, None);
         self.b().ins().jump(join, &[]);
         self.b().switch_to_block(join);
-        self.b().use_var(merge)
+    }
+
+    /// `bytes` bytes of DMEM (1, 2 or 4) from an address on, the first one on top, as 32 bits without a sign.
+    fn read(&mut self, address: Value, bytes: u32) -> Value {
+        let ty = [I8, I16, I32][bytes.ilog2() as usize];
+        let value = self.load_dmem(ty, address);
+        let value = if bytes == 1 { value } else { self.b().ins().bswap(value) };
+        if bytes == 4 { value } else { self.b().ins().uextend(I32, value) }
     }
 
     /// Tells a mark of a store at this address, if its lines were not copied yet (`Rsp::will_store`).
@@ -493,6 +519,7 @@ impl<'a> Gen<'_, 'a> {
         let mask = b.ins().uextend(I64, mask32);
         let missing = b.ins().band(rot, mask);
         let (call, after) = (b.create_block(), b.create_block());
+        b.set_cold_block(call);
         b.ins().brif(missing, call, &[], after, &[]);
         b.switch_to_block(call);
         let a = self.b().ins().uextend(I64, address);
@@ -508,32 +535,83 @@ impl<'a> Gen<'_, 'a> {
     /// Writes the lowest `bytes` bytes of a value to DMEM, the first one on top, after telling a mark.
     fn write(&mut self, address: Value, value: Value, bytes: u32) {
         self.will_store(address);
-        if bytes == 1 {
-            let index = self.index(address);
-            let byte = self.b().ins().ireduce(I8, value);
-            self.e.store_region(DMEM, index, byte);
-            return;
+        let value = match bytes {
+            1 => self.b().ins().ireduce(I8, value),
+            2 => self.b().ins().ireduce(I16, value),
+            _ => value,
+        };
+        let value = if bytes == 1 { value } else { self.b().ins().bswap(value) };
+        self.store_dmem(address, value);
+    }
+
+    /// Counts an access of COP0's register, for developers.
+    fn count_access(&mut self, counters: usize, register: u32) {
+        let at = counters + 8 * register as usize;
+        let count = self.e.load_state(I64, at);
+        let count = self.b().ins().iadd_imm(count, 1);
+        self.e.store_state(at, count);
+    }
+
+    /// Whether a byte of the state is not 0, as bit `bit` of 32.
+    fn state_bit(&mut self, offset: usize, bit: i64) -> Value {
+        let byte = self.e.load_state(I8, offset);
+        let set = self.b().ins().icmp_imm(IntCC::NotEqual, byte, 0);
+        let set = self.b().ins().uextend(I32, set);
+        if bit == 0 { set } else { self.b().ins().ishl_imm(set, bit) }
+    }
+
+    /// **MFC0 from the RSP's own registers that programs read most:** SP_STATUS, SP_DMA_FULL and SP_DMA_BUSY, as `Rsp::read_register` does.
+    /// The others are a call.
+    fn own_register(&mut self, register: u32) -> Value {
+        match register {
+            4 => {
+                self.count_access(Rsp::offsets().reads, register);
+                // Bit 0 is that the RSP is halted, which it is not while this runs.
+                let signals = self.e.load_state(I8, STATUS + offset_of!(Status, signals));
+                let signals = self.b().ins().uextend(I32, signals);
+                let mut value = self.b().ins().ishl_imm(signals, 7);
+                for (offset, bit) in [
+                    (STATUS + offset_of!(Status, broken), 1),
+                    (DMA + offset_of!(Dma, busy), 2),
+                    (DMA + offset_of!(Dma, full), 3),
+                    (STATUS + offset_of!(Status, single_step), 5),
+                    (STATUS + offset_of!(Status, interrupt_on_break), 6),
+                ] {
+                    let set = self.state_bit(offset, bit);
+                    value = self.b().ins().bor(value, set);
+                }
+                value
+            }
+            5 | 6 => {
+                self.count_access(Rsp::offsets().reads, register);
+                let direction =
+                    if register == 5 { offset_of!(Dma, full) } else { offset_of!(Dma, busy) };
+                self.state_bit(DMA + direction, 0)
+            }
+            _ => {
+                let (register, zero) = (self.u64(u64::from(register)), self.u64(0));
+                let value = self.e.call(calls::READ, register, zero, None);
+                self.b().ins().ireduce(I32, value)
+            }
         }
-        let low = self.b().ins().band_imm(address, i64::from(bytes - 1));
-        let (aligned, unaligned, join) =
-            (self.b().create_block(), self.b().create_block(), self.b().create_block());
-        self.b().ins().brif(low, unaligned, &[], aligned, &[]);
-        self.b().switch_to_block(aligned);
-        let index = self.index(address);
-        let narrow = if bytes == 2 { self.b().ins().ireduce(I16, value) } else { value };
-        let swapped = self.b().ins().bswap(narrow);
-        self.e.store_region(DMEM, index, swapped);
-        self.b().ins().jump(join, &[]);
-        self.b().switch_to_block(unaligned);
-        for n in 0..bytes {
-            let at = self.b().ins().iadd_imm(address, i64::from(n));
-            let index = self.index(at);
-            let shifted = self.b().ins().ushr_imm(value, i64::from(8 * (bytes - 1 - n)));
-            let byte = self.b().ins().ireduce(I8, shifted);
-            self.e.store_region(DMEM, index, byte);
+    }
+
+    /// **MTC0 to the DMA's two addresses,** as `Rsp::write_register` does: only what the next transfer has.
+    fn dma_address(&mut self, register: u32, value: Value) {
+        self.count_access(Rsp::offsets().writes, register);
+        let pending = DMA + offset_of!(Dma, pending);
+        if register == 0 {
+            let address = self.b().ins().band_imm(value, 0xff8);
+            let address = self.b().ins().ireduce(I16, address);
+            self.e.store_state(pending + offset_of!(Transfer, address), address);
+            let imem = self.b().ins().ushr_imm(value, 12);
+            let imem = self.b().ins().band_imm(imem, 1);
+            let imem = self.b().ins().ireduce(I8, imem);
+            self.e.store_state(pending + offset_of!(Transfer, imem), imem);
+        } else {
+            let address = self.b().ins().band_imm(value, 0xff_fff8);
+            self.e.store_state(pending + offset_of!(Transfer, ram_address), address);
         }
-        self.b().ins().jump(join, &[]);
-        self.b().switch_to_block(join);
     }
 
     /// The interpreter does this instruction: all that changed is written back first, and nothing is held after it.
@@ -663,20 +741,24 @@ impl<'a> Gen<'_, 'a> {
             Op::Sh => store!(2),
             Op::Sw => store!(4),
             Op::Mfc0 => {
-                let (register, zero) = (self.u64(u64::from(rd & 7)), self.u64(0));
-                let value = self.e.call(calls::READ, register, zero, None);
-                let value = self.b().ins().ireduce(I32, value);
+                let value = self.own_register(rd & 7);
                 self.set(rt, value);
             }
-            Op::Mtc0 => {
-                // Only 0, 1, 5, 6 and 7 come here; 5 and 6 do nothing.
-                if matches!(rd & 15, 0 | 1 | 7) {
-                    let register = self.u64(u64::from(rd & 15));
+            // Only 0, 1, 5, 6 and 7 come here.
+            Op::Mtc0 => match rd & 15 {
+                register @ (0 | 1) => {
+                    let t = self.get(rt);
+                    self.dma_address(register, t);
+                }
+                7 => {
+                    let register = self.u64(7);
                     let t = self.get(rt);
                     let value = self.b().ins().uextend(I64, t);
                     self.e.call(calls::WRITE, register, value, None);
                 }
-            }
+                // It does nothing.
+                register => self.count_access(Rsp::offsets().writes, register),
+            },
             op => {
                 if !self.vector(op, word) && !self.transfer(op, word) && !self.lane_move(op, word) {
                     self.interpret(word);
@@ -765,6 +847,20 @@ impl Ending<'_> {
         self.plan.by_key.get(&key).map(|&n| self.heads[n])
     }
 
+    /// **The end of a node that goes on at a known key:** in its node, or in another piece, or at a step that calls the console. The time is
+    /// looked at where the run goes on ([`Emit::go_on`]) and by the dispatcher, which find it used up with the same key as here.
+    fn go_on(&self, g: &mut Gen<'_, '_>, cycles: u32, next: u64) {
+        if g.e.lockstep() {
+            g.e.end_block(cycles, next, None);
+        } else if let Some(then) = self.head(next) {
+            g.e.go_on(cycles, then);
+        } else {
+            let contact = self.plan.contacts.contains(&next);
+            g.e.spend_known(cycles);
+            g.e.exit_at(if contact { Stop::Contact } else { Stop::Leave }, next);
+        }
+    }
+
     /// Returns this node's single `JR`/`JALR` dispatch switch block, creating it on first use.
     fn jump_table(&mut self, b: &mut FunctionBuilder<'_>, even: u64, odd: u64) -> Block {
         if let Some((_, _, table)) = self.jump_table {
@@ -777,14 +873,8 @@ impl Ending<'_> {
 }
 
 /// **The end of a node after its branch:** the delay slot, what changed written back, and the end of the block. `taken` is whether the
-/// branch was taken, `spent` the cycles that a call already spent, and `dynamic` the target in a register.
-fn tail(
-    g: &mut Gen<'_, '_>,
-    end: &mut Ending<'_>,
-    taken: bool,
-    spent: u32,
-    dynamic: Option<Value>,
-) {
+/// branch was taken, and `dynamic` the target in a register.
+fn tail(g: &mut Gen<'_, '_>, end: &mut Ending<'_>, taken: bool, dynamic: Option<Value>) {
     let node = end.node;
     let slot = node.steps[node.steps.len() - 1];
     g.pc = slot.pc;
@@ -792,37 +882,29 @@ fn tail(
     g.c.unseen += slot.unseen;
     g.flush();
     g.sync_unseen();
-    let cycles = node.cycles() + u32::from(taken) - spent;
+    let cycles = node.cycles() + u32::from(taken);
     let End::Branch { target, .. } = node.end else { return };
     if !taken {
         let Some(next) = key::encode(slot.next_pc(), &slot.after) else { return };
-        if let Some(then) = end.head(next) {
-            g.e.end_block(cycles, next, Some(then));
-        } else if end.plan.contacts.contains(&next) {
-            g.e.end_block_stop(cycles, next, Stop::Contact);
-        } else {
-            g.e.end_block(cycles, next, None);
-        }
+        end.go_on(g, cycles, next);
         return;
     }
     match (target, dynamic) {
         (Target::Known(target), _) => {
             let Some(next) = key::encode(target, &slot.after.jumped(target)) else { return };
-            if let Some(then) = end.head(next) {
-                g.e.end_block(cycles, next, Some(then));
-            } else if end.plan.contacts.contains(&next) {
-                g.e.end_block_stop(cycles, next, Stop::Contact);
-            } else {
-                g.e.end_block(cycles, next, None);
-            }
+            end.go_on(g, cycles, next);
         }
         (Target::Register, Some(target)) => {
             // The key of the target: its address, with the pipeline after a jump to an even or an odd word.
             let keys = [0, 4].map(|word| key::encode(0, &slot.after.jumped(word)));
             let [Some(even), Some(odd)] = keys else { return };
-            let next = jump_key(g, target, even, odd);
             let table = end.jump_table(g.b(), even, odd);
-            g.e.end_block_to(cycles, next, Some(table));
+            if g.e.lockstep() {
+                let next = jump_key(g, target, even, odd);
+                g.e.end_block_to(cycles, next, Some(table));
+            } else {
+                g.e.go_on(cycles, table);
+            }
         }
         (Target::Register, None) => {}
     }
@@ -892,58 +974,64 @@ fn jump_key(g: &mut Gen<'_, '_>, target: Value, even: u64, odd: u64) -> Value {
     b.ins().bor(target, rest)
 }
 
-/// **After a branch back that was taken,** the check for loops that wait, and then the end of the node. All is written back first. Where
-/// the check would only note this place ([`Rsp::arrive_compiled`] says when), the code does that itself; otherwise it calls the
-/// interpreter's check ([`calls::ARRIVE`]), which spends the node's cycles up to the end of the step.
+/// **The check for loops that wait, after a branch back that was taken** to `target`, from the delay slot at `slot_pc` with the key `slot`,
+/// with `pending` cycles of the node up to it. All was written back before. Where the check would only note this place
+/// ([`Rsp::arrive_compiled`] says when), the code does that itself; otherwise it calls the interpreter's check ([`calls::ARRIVE`]). The
+/// builder is where both go on. `counted` says that an instruction with `UNSEEN` ran since the last branch back in any case, as
+/// one is in this node: then the last one there was with another count, and there is only the note.
+fn arrive(
+    g: &mut Gen<'_, '_>,
+    slot: u64,
+    slot_pc: u16,
+    target: Value,
+    pending: u32,
+    counted: bool,
+) {
+    let o = Rsp::offsets();
+    let unseen = g.e.load_state(I32, o.unseen);
+    let b = g.b();
+    let count = b.ins().uextend(I64, unseen);
+    let count = b.ins().ishl_imm(count, 32);
+    let wide = b.ins().uextend(I64, target);
+    let to = b.ins().ishl_imm(wide, 16);
+    let to = b.ins().bor_imm(to, i64::from(slot_pc));
+    let place = b.ins().bor(count, to);
+    let join = b.create_block();
+    if !counted {
+        let last = g.e.load_state(I64, o.wait_place);
+        let known = g.e.load_state(I8, o.wait_flags);
+        let b = g.b();
+        let other = b.ins().bxor(last, place);
+        let (maybe, call, note) = (b.create_block(), b.create_block(), b.create_block());
+        b.ins().brif(other, note, &[], maybe, &[]);
+        b.switch_to_block(maybe);
+        b.ins().brif(known, call, &[], note, &[]);
+        b.switch_to_block(call);
+        let slot = g.u64(slot);
+        let pending = g.u64(u64::from(pending) << 16);
+        let packed = g.b().ins().bor(wide, pending);
+        g.e.call(calls::ARRIVE, slot, packed, Some(key::NONE));
+        g.b().ins().jump(join, &[]);
+        g.b().switch_to_block(note);
+    }
+    g.e.store_state(o.wait_place, place);
+    // Known, and the other three cleared.
+    let known = g.u32(1);
+    g.e.store_state(o.wait_flags, known);
+    g.b().ins().jump(join, &[]);
+    g.b().switch_to_block(join);
+}
+
+/// **After a branch back that was taken:** the check for loops that wait, and then the end of the node.
 fn back(g: &mut Gen<'_, '_>, end: &mut Ending<'_>, target: Value, dynamic: Option<Value>) {
     let node = end.node;
     let branch = node.steps[node.steps.len() - 2];
     let slot = node.steps[node.steps.len() - 1];
-    g.flush();
-    g.sync_unseen();
-    let Some(key) = key::encode(slot.pc, &branch.after) else {
-        tail(g, end, true, 0, dynamic);
-        return;
-    };
-    let o = Rsp::offsets();
-    let known = g.e.load_state(I8, o.wait_known);
-    let pc = g.e.load_state(I16, o.wait_pc);
-    let next = g.e.load_state(I16, o.wait_next_pc);
-    let count = g.e.load_state(I32, o.wait_count);
-    let unseen = g.e.load_state(I32, o.unseen);
-    let b = g.b();
-    let target16 = b.ins().ireduce(I16, target);
-    let same_pc = b.ins().icmp_imm(IntCC::Equal, pc, i64::from(slot.pc));
-    let same_next = b.ins().icmp(IntCC::Equal, next, target16);
-    let same_count = b.ins().icmp(IntCC::Equal, count, unseen);
-    let known = b.ins().icmp_imm(IntCC::NotEqual, known, 0);
-    let same = b.ins().band(known, same_pc);
-    let same_too = b.ins().band(same_next, same_count);
-    let same = b.ins().band(same, same_too);
-    let (call, note) = (b.create_block(), b.create_block());
-    b.ins().brif(same, call, &[], note, &[]);
-    let saved = g.c;
-
-    g.b().switch_to_block(call);
-    let key = g.u64(key);
-    let pending = g.u64(u64::from(node.before_last()) << 16);
-    let wide = g.b().ins().uextend(I64, target);
-    let packed = g.b().ins().bor(wide, pending);
-    g.e.call(calls::ARRIVE, key, packed, Some(key::NONE));
-    tail(g, end, true, node.before_last(), dynamic);
-    g.c = saved;
-
-    g.b().switch_to_block(note);
-    let (yes, no) = (g.b().ins().iconst(I8, 1), g.b().ins().iconst(I8, 0));
-    let slot_pc = g.b().ins().iconst(I16, i64::from(slot.pc));
-    g.e.store_state(o.dpc_read, no);
-    g.e.store_state(o.wait_known, yes);
-    g.e.store_state(o.wait_pc, slot_pc);
-    g.e.store_state(o.wait_next_pc, target16);
-    g.e.store_state(o.wait_count, unseen);
-    g.e.store_state(o.wait_copied, no);
-    g.e.store_state(o.wait_proven, no);
-    tail(g, end, true, 0, dynamic);
+    let counted = g.flush_all(node);
+    if let Some(key) = key::encode(slot.pc, &branch.after) {
+        arrive(g, key, slot.pc, target, node.before_last(), counted);
+    }
+    tail(g, end, true, dynamic);
 }
 
 /// Exits right before a contact delay slot after a branch step (`End::BranchContact`).
@@ -956,66 +1044,31 @@ fn branch_contact_exit(
     taken: bool,
     target: Option<Value>,
 ) {
-    g.flush();
-    g.sync_unseen();
+    let counted = g.flush_all(node);
     let cycles = node.cycles();
-    if !taken {
-        g.e.end_block_stop(cycles, slot_key, Stop::Contact);
-        return;
-    }
-    let Some(target) = target else {
-        g.e.end_block_stop(cycles, slot_key, Stop::Contact);
-        return;
+    let leave = |g: &mut Gen<'_, '_>| {
+        if g.e.lockstep() {
+            g.e.end_block(cycles, slot_key, None);
+        } else {
+            g.e.spend_known(cycles);
+            g.e.exit_at(Stop::Contact, slot_key);
+        }
     };
     let finish_delay = |g: &mut Gen<'_, '_>, target: Value| {
         let target16 = g.b().ins().ireduce(I16, target);
         let one = g.b().ins().iconst(I8, 1);
         g.e.store_state(SCALAR_NEXT_PC, target16);
         g.e.store_state(SCALAR_DELAY, one);
-        g.e.end_block_stop(cycles, slot_key, Stop::Contact);
+        leave(g);
     };
-    // Backward branch check for wait loops (same semantics as `back()`, stopping at the delay slot).
+    // The check for loops that wait after a branch back, stopping in the delay slot.
     let emit_back_contact = |g: &mut Gen<'_, '_>, target: Value| {
-        let o = Rsp::offsets();
-        let known = g.e.load_state(I8, o.wait_known);
-        let pc = g.e.load_state(I16, o.wait_pc);
-        let next = g.e.load_state(I16, o.wait_next_pc);
-        let count = g.e.load_state(I32, o.wait_count);
-        let unseen = g.e.load_state(I32, o.unseen);
-        let b = g.b();
-        let target16 = b.ins().ireduce(I16, target);
-        let same_pc = b.ins().icmp_imm(IntCC::Equal, pc, i64::from(slot_pc));
-        let same_next = b.ins().icmp(IntCC::Equal, next, target16);
-        let same_count = b.ins().icmp(IntCC::Equal, count, unseen);
-        let known = b.ins().icmp_imm(IntCC::NotEqual, known, 0);
-        let same = b.ins().band(known, same_pc);
-        let same_too = b.ins().band(same_next, same_count);
-        let same = b.ins().band(same, same_too);
-        let (call, note) = (b.create_block(), b.create_block());
-        b.ins().brif(same, call, &[], note, &[]);
-
-        g.b().switch_to_block(call);
-        let key_val = g.u64(slot_key);
-        let pending = g.u64(u64::from(cycles) << 16);
-        let wide = g.b().ins().uextend(I64, target);
-        let packed = g.b().ins().bor(wide, pending);
-        g.e.call(calls::ARRIVE, key_val, packed, Some(key::NONE));
-        let one = g.b().ins().iconst(I8, 1);
-        g.e.store_state(SCALAR_DELAY, one);
-        let stop = if g.e.lockstep() { Stop::Leave } else { Stop::Contact };
-        g.e.exit_at(stop, key::NONE);
-
-        g.b().switch_to_block(note);
-        let (yes, no) = (g.b().ins().iconst(I8, 1), g.b().ins().iconst(I8, 0));
-        let slot_pc_val = g.b().ins().iconst(I16, i64::from(slot_pc));
-        g.e.store_state(o.dpc_read, no);
-        g.e.store_state(o.wait_known, yes);
-        g.e.store_state(o.wait_pc, slot_pc_val);
-        g.e.store_state(o.wait_next_pc, target16);
-        g.e.store_state(o.wait_count, unseen);
-        g.e.store_state(o.wait_copied, no);
-        g.e.store_state(o.wait_proven, no);
+        arrive(g, slot_key, slot_pc, target, cycles, counted);
         finish_delay(g, target);
+    };
+    let Some(target) = target.filter(|_| taken) else {
+        leave(g);
+        return;
     };
     match node.end {
         End::BranchContact { target: Target::Known(to), .. } if to < slot_pc => {
@@ -1053,8 +1106,7 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             }
             g.flush();
             g.sync_unseen();
-            let then = end.head(next);
-            g.e.end_block(node.cycles(), next, then);
+            end.go_on(g, node.cycles(), next);
         }
         End::Contact(next) => {
             for step in &node.steps {
@@ -1062,7 +1114,12 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             }
             g.flush();
             g.sync_unseen();
-            g.e.end_block_stop(node.cycles(), next, Stop::Contact);
+            if g.e.lockstep() {
+                g.e.end_block(node.cycles(), next, None);
+            } else {
+                g.e.spend_known(node.cycles());
+                g.e.exit_at(Stop::Contact, next);
+            }
         }
         End::BranchContact { target, slot_pc, .. } => {
             let steps = node.steps.len();
@@ -1159,7 +1216,7 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
                     let to = g.u32(u32::from(to));
                     back(g, &mut end, to, None);
                 }
-                (Target::Known(_), _) => tail(g, &mut end, true, 0, None),
+                (Target::Known(_), _) => tail(g, &mut end, true, None),
                 (Target::Register, Some(to)) => {
                     let backwards =
                         g.b().ins().icmp_imm(IntCC::UnsignedLessThan, to, i64::from(slot.pc));
@@ -1169,7 +1226,7 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
                     back(g, &mut end, to, Some(to));
                     g.c = saved;
                     g.b().switch_to_block(plain);
-                    tail(g, &mut end, true, 0, Some(to));
+                    tail(g, &mut end, true, Some(to));
                     emit_jump_table(g, &end, to);
                 }
                 // A jump in a register always has its target.
@@ -1178,7 +1235,7 @@ fn node(g: &mut Gen<'_, '_>, plan: &Plan, heads: &[Block], n: usize) {
             g.c = saved;
             if let Some(not_taken_block) = not_taken_block {
                 g.b().switch_to_block(not_taken_block);
-                tail(g, &mut end, false, 0, None);
+                tail(g, &mut end, false, None);
             }
         }
     }
@@ -1202,10 +1259,9 @@ pub fn unit(plan: &Plan, entries: &[u64], emit: &mut Emit<'_>) -> Result<(), Err
             None => emit.exit_at(Stop::Fallback, key),
         }
     }
-    let merge = emit.builder().declare_var(I32);
     let vmerge = emit.builder().declare_var(I16X8);
     let copied_inv = emit.builder().declare_var(I64);
-    let mut g = Gen { e: emit, c: Cache::default(), merge, vmerge, copied_inv, pc: 0 };
+    let mut g = Gen { e: emit, c: Cache::default(), vmerge, copied_inv, pc: 0 };
     for n in 0..plan.nodes.len() {
         node(&mut g, plan, &heads, n);
     }

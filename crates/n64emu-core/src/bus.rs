@@ -14,6 +14,9 @@ use crate::{
     },
 };
 
+/// The MI's registers that an idle loop uses when it turns interrupts off and on.
+pub(crate) const MI_INTERRUPT: u32 = 0x0430_0008;
+pub(crate) const MI_MASK: u32 = 0x0430_000C;
 /// Nothing answers a read, so the processor waits until the console is turned off.
 pub(crate) const NO_ANSWER: u32 = u32::MAX;
 /// How many of its cycles the RSP leads at the most, before it is looked at again.
@@ -644,6 +647,19 @@ impl<P: Parts> Bus<P> {
         u8::from(self.rcp.devices.mi.line()) | u8::from(self.rcp.pif.warns_of_reset()) << 2
     }
 
+    /// Whether a loop that waits may repeat an access to this address ([`n64_vr4300::Bus::repeats`]): it is MI_INTERRUPT or MI_MASK. These always take the same
+    /// time. Reads change nothing, and a write only changes the mask. What developers count or note needs each access.
+    pub(crate) fn repeats(&self, address: u32) -> bool {
+        matches!(address, MI_INTERRUPT | MI_MASK)
+            && self.probe.is_none()
+            && self.rcp.trace.is_none()
+    }
+
+    /// What the interrupt pins depend on that others than the processor change: the MI's interrupts, and the reset button's warning in bit 8.
+    pub(crate) fn raised(&self) -> u32 {
+        u32::from(self.rcp.devices.mi.interrupts()) | u32::from(self.rcp.pif.warns_of_reset()) << 8
+    }
+
     /// Exposes a direct pointer to straight plain RDRAM for fast HLE mode.
     pub(crate) fn fastmem_rdram(&mut self) -> Option<(*mut u8, u32)> {
         if !self.rcp.devices.mi.plain() {
@@ -669,6 +685,35 @@ impl<P: Parts> Bus<P> {
     #[inline]
     pub(crate) fn fastmem_prepare_rdp_range(&mut self, phys: u32, len: u32, write: bool) {
         self.rcp.memory.fastmem_prepare_rdp_range(phys, len, write);
+    }
+
+    /// A number that is another one after each change of what the RDP will still write.
+    #[inline]
+    pub(crate) fn fastmem_rdp_changes(&self) -> u64 {
+        self.rcp.memory.rdp_changes
+    }
+
+    /// Whether the RDP will still write to any of these bytes.
+    pub(crate) fn fastmem_rdp_writes(&self, phys: u32, len: u32) -> bool {
+        self.rcp.memory.fastmem_rdp_writes(phys, len)
+    }
+
+    /// The interrupts of the MI, and the PI's status but for a direct write that is still on the bus, change only with an event. The RSP, which can
+    /// change the first, is idle.
+    pub(crate) fn fastmem_is_steady(&self, at: u64, phys: u32) -> bool {
+        let steady = match phys {
+            0x0430_0008 => true,
+            0x0460_0010 => self.rcp.devices.pi.writing(at * PROCESSOR / RCP).is_none(),
+            _ => false,
+        };
+        steady && self.fastmem_is_apart(phys, false)
+    }
+
+    /// The MI's registers, and reads of the PI's, use no memory. **While the RSP is idle,** it is not run for them either ([`Bus::arrive`]).
+    #[inline]
+    pub(crate) fn fastmem_is_apart(&self, phys: u32, write: bool) -> bool {
+        let apart = matches!((phys >> 20, write), (0x043, _) | (0x046, false));
+        apart && self.rsp_idle && self.skips_idle_rsp
     }
 
     /// Marks the 4 KiB RDRAM pages set in `dirty_pages` as CPU-written for RDP coherence and clears `dirty_pages`.

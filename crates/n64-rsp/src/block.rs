@@ -65,6 +65,8 @@ pub(crate) struct Blocks {
     steps: Box<[Planned]>,
     /// The pipeline after each step, if no branch was taken before it.
     pipelines: Box<[Pipeline]>,
+    /// For [`Blocks::is_worth`]: the [`Blocks::generation`] in which each address was asked about.
+    asked: Box<[u32]>,
     /// The first step that is not used.
     used: usize,
     /// It goes on when IMEM changes. 0 is never valid.
@@ -85,6 +87,7 @@ impl Default for Blocks {
             headers: vec![Header::default(); COUNT].into_boxed_slice(),
             steps: vec![Planned::default(); ROOM].into_boxed_slice(),
             pipelines: vec![Pipeline::default(); ROOM].into_boxed_slice(),
+            asked: vec![0; COUNT].into_boxed_slice(),
             used: 0,
             generation: 1,
             epoch: 0,
@@ -128,6 +131,19 @@ impl Blocks {
     #[inline(always)]
     pub(crate) fn leave(&mut self) {
         self.resume = None;
+    }
+
+    /// **Whether a block is worth running from this address, beside a recompiler:** if there is one, or the address was asked about before
+    /// since IMEM last changed. The interpreter then only runs the few steps that compiled code left before a limit, and finding a block takes
+    /// longer than running them once.
+    #[inline]
+    pub(crate) fn is_worth(&mut self, pc: u16, pipeline: &Pipeline) -> bool {
+        let index = usize::from(pc >> 2) % COUNT;
+        let header = &self.headers[index];
+        if self.resumes(pc) || header.generation == self.generation && header.entry == *pipeline {
+            return true;
+        }
+        core::mem::replace(&mut self.asked[index], self.generation) == self.generation
     }
 
     /// Whether the RSP goes on in a block that it left at this address.

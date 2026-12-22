@@ -108,6 +108,12 @@ impl CodeCache {
         id
     }
 
+    /// Gives a unit that was added as [`Unit::PENDING`] its code.
+    pub(crate) fn finish(&mut self, id: UnitId, unit: Unit) {
+        self.units[id.0 as usize].1 = unit;
+        self.codes[id.0 as usize] = unit;
+    }
+
     /// A unit, its source and its entries' keys.
     #[must_use]
     pub fn get(&self, id: UnitId) -> Option<(&Source, Unit, &[u64])> {
@@ -221,6 +227,14 @@ impl Directory {
             *self.map.get(&key)?
         };
         (unit.0 != NONE).then_some((unit, entry))
+    }
+
+    /// The number of the unit and the entry for this key, if the direct table has them: for going from one unit to the next, where anything
+    /// else is [`Directory::look`]'s. It counts no visit.
+    #[inline(always)]
+    pub(crate) fn peek(&self, key: u64) -> Option<(u32, u32)> {
+        let place = &self.table[Self::place(key)];
+        (place.key == key && place.unit < NONE).then_some((place.unit, place.entry))
     }
 
     /// **What the dispatcher does at this key,** and the visit counted for a key that the interpreter runs. A key that was found in the map

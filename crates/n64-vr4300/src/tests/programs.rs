@@ -12,6 +12,8 @@ use crate::{AFTER_ANSWER, BEHIND, Bus, NO_ANSWER, Size, register};
 pub enum Event {
     /// Changes the pins.
     Pins(u8),
+    /// Changes what [`MASK`] lets through to a pin.
+    Raised(u8),
     /// Changes a word of memory.
     Memory(u32, u32),
     /// Nothing, but the processor has to stop.
@@ -21,11 +23,18 @@ pub enum Event {
 /// Where the console's device is. A write there changes the pins at once, or makes an event.
 pub const DEVICE: u32 = 0x0400_0000;
 
+/// A register that a loop that waits may use again and again, as the MI's mask: which bits of [`Console::raised`] get to a pin. A write of 32 bits
+/// sets it, and the time of its accesses is always the same.
+pub const MASK: u32 = DEVICE + 0x1000;
+
 /// A bus whose device makes events.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Console {
     pub bus: TestBus,
     pub events: Vec<(u64, Event)>,
+    /// What [`MASK`] lets through, and the mask.
+    pub raised: u8,
+    pub mask: u8,
     /// How many writes made the stop earlier, or changed the pins.
     pub earlier: usize,
     pub changed: usize,
@@ -50,7 +59,12 @@ impl Console {
                 self.events.push((time, Event::Memory(value as u32 & 0xFC0 | 0x4000, value as u32)))
             }
             5 => self.events.push((time, Event::Nothing)),
+            6 if value & 0x8000 != 0 => self.raised = (value >> 3) as u8,
+            7 => self.events.push((time, Event::Raised((value >> 3) as u8))),
             _ => self.bus.pins = 0,
+        }
+        if value == 0x8006 {
+            self.bus.pins = 0;
         }
         self.events.truncate(6);
         self.update();
@@ -63,6 +77,7 @@ impl Console {
         for (_, event) in due {
             match event {
                 Event::Pins(pins) => self.bus.pins = pins,
+                Event::Raised(raised) => self.raised = raised,
                 Event::Memory(address, value) => self.bus.set_word(address, value),
                 Event::Nothing => {}
             }
@@ -73,12 +88,21 @@ impl Console {
 
 impl Bus for Console {
     fn read(&mut self, at: u64, address: u32, size: Size) -> (u64, u32) {
+        if self.repeats(address) && size == Size::Word {
+            self.bus.read(at, address, size);
+            return (self.mask.into(), 2);
+        }
         let (value, wait) = self.bus.read(at, address, size);
         // It depends on the time, so that a difference there is seen.
         (value, if wait == NO_ANSWER { wait } else { wait + (at % 5) as u32 })
     }
 
     fn write(&mut self, at: u64, address: u32, size: Size, value: u64) -> u32 {
+        if self.repeats(address) && size == Size::Word {
+            self.bus.calls.push((at, Call::Write(address, size, value)));
+            self.mask = value as u8;
+            return 2;
+        }
         if (DEVICE..DEVICE + 0x1000).contains(&address) {
             self.bus.calls.push((at, Call::Write(address, size, value)));
             self.device(at, value);
@@ -104,7 +128,19 @@ impl Bus for Console {
     }
 
     fn interrupts(&self) -> u8 {
-        self.bus.interrupts()
+        self.bus.interrupts() | u8::from(self.raised & self.mask != 0) << 1
+    }
+
+    fn repeats(&self, address: u32) -> bool {
+        address == MASK
+    }
+
+    fn kept(&self) -> u32 {
+        self.mask.into()
+    }
+
+    fn raised(&self) -> u32 {
+        u32::from(self.raised) << 8 | u32::from(self.bus.pins)
     }
 
     fn failed(&mut self) -> bool {
@@ -237,8 +273,10 @@ pub fn start_with(random: &mut Random, mut words: Vec<u32>) -> (Vr4300, Console)
         lui(25, 0x8000),
         addu(27, 27, 25),
         addu(26, 26, 27),
-        // The device takes this as "no pins".
-        ori(27, 0, 6),
+        // The device takes this as "no pins" and "nothing is raised".
+        ori(27, 0, 0x8006),
+        sw(27, 0, 4),
+        ori(27, 0, 0),
         sw(27, 0, 4),
         mtc0(0, register::WATCH_LO),
         mtc0(26, register::EPC),
@@ -287,7 +325,7 @@ pub fn start_with(random: &mut Random, mut words: Vec<u32>) -> (Vr4300, Console)
         rig.cpu.code.tags = [0; 512];
     }
     let events = vec![(200 + random.below(300), Event::Pins(1)), (50, Event::Nothing)];
-    let mut console = Console { bus: rig.bus, events, earlier: 0, changed: 0 };
+    let mut console = Console { bus: rig.bus, events, raised: 0, mask: 0, earlier: 0, changed: 0 };
     console.bus.waits = [(); 5].map(|()| random.below(40) as u32);
     console.update();
     (rig.cpu, console)

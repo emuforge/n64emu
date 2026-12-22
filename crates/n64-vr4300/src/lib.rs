@@ -43,6 +43,7 @@ mod processor;
 pub mod recompile;
 mod space;
 mod state;
+mod steps;
 #[cfg(test)]
 pub mod testkit;
 #[cfg(test)]
@@ -148,6 +149,25 @@ pub trait Bus {
         false
     }
 
+    /// **Whether a loop that waits may repeat an access of 32 bits to this address** ([`crate`]'s waits): it takes the same time whenever it comes, but for the
+    /// wait for the bus's clock. A read gives what follows from [`Bus::kept`] and [`Bus::raised`], and a write only changes [`Bus::kept`], in a way that
+    /// follows from the value and from these two. The default is none.
+    fn repeats(&self, address: u32) -> bool {
+        let _ = address;
+        false
+    }
+
+    /// What accesses that a loop may repeat can change. Nothing else changes it but a call above. It is looked at right after such an access.
+    fn kept(&self) -> u32 {
+        0
+    }
+
+    /// What such accesses, and the interrupt pins together with [`Bus::kept`], depend on, and others change: while the processor is not running, or in
+    /// [`Bus::pass_stop`].
+    fn raised(&self) -> u32 {
+        0
+    }
+
     /// Whether the answer to the last [`Bus::read`] or [`Bus::read_line`] was an error: a bus error exception (6.4.9). It is called once, right
     /// after each of them and before anything else, unless that returned [`NO_ANSWER`]. What was read is not used then.
     /// A console that never answers with one leaves this out.
@@ -170,6 +190,28 @@ pub trait Bus {
 
     /// Ensures any pending RDP GPU writes overlapping `[phys, phys + len)` have completed in RDRAM.
     fn fastmem_prepare_rdp_range(&mut self, _phys: u32, _len: u32, _write: bool) {}
+
+    /// A number that is another one after each change of what the RDP will still write to RDRAM.
+    fn fastmem_rdp_changes(&self) -> u64 {
+        0
+    }
+
+    /// Whether the RDP will still write to any of these bytes of RDRAM. The answer is good until [`Bus::fastmem_rdp_changes`] is another number.
+    fn fastmem_rdp_writes(&self, _phys: u32, _len: u32) -> bool {
+        true
+    }
+
+    /// Whether reads at this address outside of RDRAM do nothing, and give the same from cycle `at` to [`Bus::stop_at`]. Then a loop that waits
+    /// for another answer can be passed up to there.
+    fn fastmem_is_steady(&self, _at: u64, _phys: u32) -> bool {
+        false
+    }
+
+    /// Whether an access to this address outside of RDRAM neither starts nor continues anything that uses RDRAM. Then the pages that the
+    /// processor wrote need not be told before it ([`Bus::fastmem_commit_dirty`]).
+    fn fastmem_is_apart(&self, _phys: u32, _write: bool) -> bool {
+        false
+    }
 
     /// Marks the 4 KiB RDRAM pages set in `dirty_pages` as written by the CPU (for RDP coherence) and clears `dirty_pages`.
     fn fastmem_commit_dirty(&mut self, _dirty_pages: &mut [u64; 32]) {}

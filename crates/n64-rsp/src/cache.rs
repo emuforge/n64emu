@@ -57,6 +57,8 @@ struct Found {
     ahead: Box<[Ahead; COUNT]>,
     /// The slack that `ahead` was found with.
     slack: (u64, u64),
+    /// One bit for each instruction: whether it, or one of the two after it, can call the [`Bus`](crate::Bus) ([`Cache::may_call`]).
+    may_call: [u64; COUNT / 64],
     /// Monotonic tick of last use, for LRU eviction.
     last_used: u64,
 }
@@ -75,6 +77,7 @@ impl Found {
             jump_writes: vec![0; COUNT].into_boxed_slice().try_into().unwrap(),
             ahead: vec![Ahead::default(); COUNT].into_boxed_slice().try_into().unwrap(),
             slack: (0, 0),
+            may_call: [0; COUNT / 64],
             last_used: 0,
         }
     }
@@ -135,6 +138,14 @@ impl Found {
             };
             self.jump[index] = jump;
             self.jump_writes[index] = writes;
+        }
+        self.may_call = [0; COUNT / 64];
+        for (index, instruction) in self.decoded.iter().enumerate() {
+            if is_seen(instruction) {
+                for at in (0..3).map(|before| (index + COUNT - before) % COUNT) {
+                    self.may_call[at / 64] |= 1 << (at % 64);
+                }
+            }
         }
         self.find_ahead(dpc_slack, dma_slack);
     }
@@ -359,6 +370,17 @@ impl Cache {
             return self.kept.entries[active].decoded[index];
         }
         self.fetch_stale(imem, index)
+    }
+
+    /// Whether the instruction at an address or one of the two after it can call the [`Bus`](crate::Bus), as [`is_seen`] says. `true` where it
+    /// is not known.
+    #[inline(always)]
+    pub(crate) fn may_call(&self, pc: u16) -> bool {
+        let index = usize::from(pc >> 2) % COUNT;
+        self.stale
+            || self
+                .active_entry()
+                .is_none_or(|entry| entry.may_call[index / 64] >> (index % 64) & 1 != 0)
     }
 
     /// Lazy fetch while IMEM has pending unanalyzed changes.
@@ -590,6 +612,8 @@ impl Cache {
 
 /// The most words in which IMEM can differ from a kept content that is taken with them decoded again.
 const FEW: usize = 8;
+/// The bytes of IMEM that are compared at once before their words are.
+const LINE: usize = 64;
 
 /// Whether an instruction changes none of the tables but through the scalar registers that it writes: no branch, jump or BREAK, and none
 /// of the kinds of the tables.
@@ -605,15 +629,24 @@ fn plain(instruction: &Instruction) -> bool {
 /// [`scalar_writes`]: then all tables are the same.
 fn neutral_changes(found: &Found, imem: &Memory) -> bool {
     let mut changes = 0;
-    for (index, (old, new)) in
-        found.imem.as_chunks::<4>().0.iter().zip(imem.as_chunks::<4>().0).enumerate()
+    // Most lines are the same, or most are not.
+    for (line, (old, new)) in
+        found.imem.as_chunks::<LINE>().0.iter().zip(imem.as_chunks::<LINE>().0).enumerate()
     {
-        if old != new {
+        if old == new {
+            continue;
+        }
+        for (n, (old, new)) in old.as_chunks::<4>().0.iter().zip(new.as_chunks::<4>().0).enumerate()
+        {
+            if old == new {
+                continue;
+            }
             changes += 1;
             if changes > FEW {
                 return false;
             }
-            let (before, after) = (&found.decoded[index], decode(u32::from_be_bytes(*new)));
+            let before = &found.decoded[line * (LINE / 4) + n];
+            let after = decode(u32::from_be_bytes(*new));
             if !plain(before) || !plain(&after) || scalar_writes(before) != scalar_writes(&after) {
                 return false;
             }

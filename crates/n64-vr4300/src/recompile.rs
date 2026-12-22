@@ -4,10 +4,10 @@
 use std::mem::offset_of;
 
 use crate::cache;
-use crate::cop0::status;
+use crate::cop0::{Cop0, register, status};
 use crate::cop1::Cop1;
-use crate::processor::{Cause, Exception, Fault, Halt, Pipe, Registers, Stage, Vr4300};
-use crate::space::{KSEG0, SEGMENT};
+use crate::processor::{Cause, Exception, Fault, Halt, PAGES, Pipe, Registers, Stage, Vr4300};
+use crate::space::{KSEG0, Mode, SEGMENT, Segment};
 use crate::{Bus, NO_ANSWER, Size};
 
 pub use crate::instruction::Instruction;
@@ -54,6 +54,14 @@ pub struct Layout {
     pub cop1_control: usize,
     /// `Vr4300::cop0.status` (`u32`).
     pub cop0_status: usize,
+    /// `Vr4300::cop0.cause` (`u32`), without IP6 to IP2.
+    pub cop0_cause: usize,
+    /// `Vr4300::cop0.pins` (`u32`): IP6 to IP2, as they are in Cause.
+    pub cop0_pins: usize,
+    /// `Vr4300::cop0.count_base` (`u32`): what half the cycles are added to for Count.
+    pub cop0_count_base: usize,
+    /// `Vr4300::cop0.epc` (`u64`).
+    pub cop0_epc: usize,
 }
 
 /// Returns the fixed byte offsets into [`Vr4300`].
@@ -62,6 +70,7 @@ pub const fn layout() -> Layout {
     let pipe = offset_of!(Vr4300, pipe);
     let regs = offset_of!(Vr4300, registers);
     let cop1 = offset_of!(Vr4300, cop1);
+    let cop0 = offset_of!(Vr4300, cop0);
     Layout {
         now: offset_of!(Vr4300, now),
         instructions: offset_of!(Vr4300, instructions),
@@ -71,8 +80,23 @@ pub const fn layout() -> Layout {
         lo: regs + offset_of!(Registers, lo),
         cop1_registers: cop1 + offset_of!(Cop1, registers),
         cop1_control: cop1 + offset_of!(Cop1, control),
-        cop0_status: offset_of!(Vr4300, cop0) + offset_of!(crate::cop0::Cop0, status),
+        cop0_status: cop0 + offset_of!(Cop0, status),
+        cop0_cause: cop0 + offset_of!(Cop0, cause),
+        cop0_pins: cop0 + offset_of!(Cop0, pins),
+        cop0_count_base: cop0 + offset_of!(Cop0, count_base),
+        cop0_epc: cop0 + offset_of!(Cop0, epc),
     }
+}
+
+/// The mode in Status, where 0 is Kernel mode (NEC's manual, figure 6-6).
+const KSU: u32 = 3 << 3;
+
+/// See [`Vr4300::hle_values`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HleValues {
+    general: [u64; 32],
+    others: [u64; 5],
+    floats: [u64; 32],
 }
 
 impl Vr4300 {
@@ -81,6 +105,12 @@ impl Vr4300 {
     #[must_use]
     pub const fn limit(&self) -> u64 {
         self.scratch.limit
+    }
+
+    /// Everything has to be looked at again at `limit`, or earlier if it already was.
+    #[inline]
+    pub fn hle_lower_limit(&mut self, limit: u64) {
+        self.scratch.limit = self.scratch.limit.min(limit);
     }
 
     /// Flushes any dirty data-cache lines back to `bus` and marks all data-cache tags invalid so direct RDRAM fastmem
@@ -118,12 +148,44 @@ impl Vr4300 {
     #[must_use]
     pub const fn hle_can_enter(&self) -> bool {
         !self.is_stopped
-            && matches!(self.pipe.stage, Stage::Start)
+            && matches!(self.pipe.stage, Stage::Start | Stage::Refill)
             && !self.pipe.delayed
             && matches!(self.pipe.fault, Fault::None)
             && !self.scratch.careful
             && !self.scratch.reversed
+            && matches!(self.scratch.space.mode, Mode::Kernel)
+            && self.cop0.watch_lo & 3 == 0
             && (self.cop0.status & status::ERL) == 0
+    }
+
+    /// Whether loops that wait are passed ([`Vr4300::pass_waits`]).
+    #[must_use]
+    pub const fn hle_passes_waits(&self) -> bool {
+        self.scratch.watch.passes
+    }
+
+    /// A number that changes when a translation of the TLB may not be used any more: with an entry of the TLB, the address space and the
+    /// size of addresses.
+    #[inline(always)]
+    #[must_use]
+    pub const fn hle_translations(&self) -> u32 {
+        self.scratch.pages_epoch
+    }
+
+    /// The physical address of a load or a store that was just made at `address`.
+    #[must_use]
+    pub fn hle_reached(&self, address: u64, is_write: bool) -> Option<u32> {
+        match self.scratch.space.segment(address) {
+            Segment::Direct(physical, _) => Some(physical),
+            Segment::Mapped => {
+                let known = self.needs_cache.pages[(address >> 12) as usize & (PAGES - 1)];
+                (known.epoch == self.scratch.pages_epoch
+                    && known.page == address >> 12
+                    && (known.dirty() || !is_write))
+                    .then_some(known.physical() | address as u32 & 0xFFF)
+            }
+            Segment::Error => None,
+        }
     }
 
     /// Mode bits for fast HLE compiled blocks (`MODE_WIDE_ADDR`, `MODE_FR`; `CU1` is checked dynamically per FP block
@@ -464,8 +526,6 @@ impl Vr4300 {
         if at >= stop {
             return 2;
         }
-        // Commit CPU dirty RDRAM pages before any MMIO access that could trigger DMA or RDP/RSP/VI!
-        bus.fastmem_commit_dirty(dirty_pages);
         self.scratch.used_at = at;
 
         let size = match op {
@@ -530,6 +590,66 @@ impl Vr4300 {
             self.cop0.bad_vaddr = a;
         }
         self.end(Halt::Raised(ex));
+    }
+
+    /// What instructions leave in the processor that compiled code runs, but for the time and the number of instructions. The other registers of
+    /// CP0 are changed only by MTC0 and by the TLB's instructions.
+    #[must_use]
+    pub fn hle_values(&self) -> HleValues {
+        let (cop0, cop1) = (&self.cop0, &self.cop1);
+        HleValues {
+            general: self.registers.general,
+            others: [
+                self.registers.hi,
+                self.registers.lo,
+                u64::from(cop0.status) << 32 | u64::from(cop0.cause),
+                cop0.epc,
+                u64::from(cop0.pins) << 32 | u64::from(cop1.control),
+            ],
+            floats: cop1.registers,
+        }
+    }
+
+    /// As many instructions and cycles later, with all else as it is.
+    pub fn hle_pass(&mut self, instructions: u64, cycles: u64) {
+        self.instructions += instructions;
+        self.now += cycles;
+    }
+
+    /// Cause has the interrupt pins as they are after an access to a device.
+    pub fn hle_see_pins(&mut self, pins: u8) {
+        self.cop0.pins = u32::from(pins & 0x1F) << 10;
+    }
+
+    /// MTC0, ERET, TLBR, TLBWI, TLBWR or TLBP, after its own time and with its number counted. **What it writes is there at once.** It
+    /// returns where ERET goes. The limit is 0 after it if everything has to be looked at, as for an interrupt that it lets come.
+    pub fn hle_system(&mut self, word: u32) -> u64 {
+        let i = Instruction(word);
+        let limit = self.scratch.limit;
+        let mut target = 0;
+        if i.rs() == 4 {
+            let value = self.get(i.rt()) as i32 as u64;
+            // Only these bits differ when a program keeps interrupts away for a while, and nothing but interrupts depends on them.
+            let changed = value as u32 ^ self.cop0.status;
+            if i.rd() == register::STATUS && changed & !(status::IE | 0xFF00) == 0 {
+                self.cop0.status = value as u32;
+            } else {
+                self.set_system_internal(i.rd(), value);
+            }
+        } else if i.function() == 0x18 && self.cop0.status & (status::ERL | KSU) == 0 {
+            // ERET to Kernel mode, which this mode already is: all that depends on Status stays.
+            self.cop0.status &= !status::EXL;
+            self.registers.linked = false;
+            target = self.address(self.cop0.epc, 0);
+        } else if self.tlb_instruction(i) == Err(Halt::Returned) {
+            target = self.scratch.target;
+        }
+        self.scratch.limit = if self.cop0.has_interrupt() || !self.hle_can_enter() {
+            0
+        } else {
+            limit.min(self.cop0.timer_at)
+        };
+        target
     }
 
     /// Executes a CP1 compute instruction in fast HLE mode without pausing at `limit` or advancing `now`.

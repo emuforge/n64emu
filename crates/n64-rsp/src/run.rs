@@ -95,6 +95,7 @@ impl Rsp {
                 if !(self.blocks.plain
                     || self.recompiler.is_some()
                     || pc & 3 != 0
+                    || self.recompiler.runs() && !self.blocks.is_worth(pc, &self.pipeline)
                     || self.scalar.delay && !self.blocks.resumes(pc))
                 {
                     if self.run_block::<MODE, B>(at, bus) {
@@ -129,7 +130,7 @@ impl Rsp {
         self.cache.set_slack(bus.dpc_write_slack(), bus.dma_start_slack());
         self.look_ahead();
         if running && self.recompiler.is_some() {
-            self.recompiler.called(self.clock.saturating_sub(start));
+            self.calls.add(self.clock.saturating_sub(start));
         }
         stop
     }
@@ -150,8 +151,14 @@ impl Rsp {
 
     /// Whether the next step must be run by the interpreter rather than the recompiler: it calls
     /// the [`Bus`] itself, or it is a branch with a pending RDP read whose delay slot calls the bus.
-    #[inline]
+    #[inline(always)]
     fn jit_must_skip(&mut self) -> bool {
+        self.cache.may_call(self.scalar.pc) && self.step_is_the_interpreters()
+    }
+
+    /// [`Rsp::jit_must_skip`], looking at the instructions.
+    #[inline(never)]
+    fn step_is_the_interpreters(&mut self) -> bool {
         let first = self.fetch(self.scalar.pc);
         if self.calls(first.op, first.word) {
             return true;

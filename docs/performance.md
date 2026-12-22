@@ -13,7 +13,9 @@ against exact execution:
 | Optimization | Crate / Module | Why output stays identical |
 |---|---|---|
 | RDP dirty-page bitmaps | `n64-rdp` | Replaces sorted page lists with bitmaps; tracks the same RDRAM pages without changing RDP commands or pixels |
-| VR4300 wait-loop skipping | `n64-vr4300/src/wait.rs` | At backward branches, compares full CPU/CP0/CP1/pipeline/TLB state and side-effect counter; skips whole iterations only when no bus/timer/interrupt change can occur, and always executes the final iteration normally (`--exact-waits` disables) |
+| VR4300 wait-loop skipping | `n64-vr4300/src/wait.rs` | At backward branches, compares full CPU/CP0/CP1/pipeline/TLB state and side-effect counter; skips whole iterations only when no bus/timer/interrupt change can occur, and always executes the final iteration normally (`--exact-waits` disables). Loops that mask interrupts at the MI are covered |
+| VR4300 loops that count or wait for a time | `n64-vr4300/src/steps.rs` | Follows one iteration with the per-iteration step of each value, which bounds for how many iterations every branch, mask and address stays the same; skips only inside that bound ([Architecture](architecture.md#speed)) |
+| VR4300 loops that calculate while they wait | `n64-vr4300/src/steps/made.rs`, `steps/floats.rs` | Values that decide nothing, such as random numbers, are computed for each skipped iteration without the rest of the loop. Floating-point time comparisons are bounded by a search over the iteration number, as every operation in them is monotone ([Architecture](architecture.md#speed)) |
 | Parked CPU across RSP stops | `n64emu-core` (`Machine::parked`) | While the VR4300 is in a wait loop, skips waking it for RSP/RCP events that cannot affect its interrupt pins, NMI, or freeze line |
 | RSP lookahead (`Bus::lead`) | `n64emu-core`, `n64-rsp` | Lets the RSP run ahead to its next bus/RDP interaction (and across steady DPC status reads), rewinding cleanly from a saved mark if the VR4300 touches RSP state earlier (`--no-lead` / `--each-rsp-step` disable) |
 | Halted RSP skip | `n64emu-core` | Skips calling `rsp.run_to` while the RSP is halted and has no pending DMA or autonomous events |
@@ -46,6 +48,10 @@ hardware notes (naming the test workload, GPU/host, and options):
   reduced user cycles by 22% to 45% across four workloads (Banjo-Kazooie: 73.6 G to 40.4 G;
   Super Mario 64: 55.0 G to 41.3 G; GoldenEye 007: 45.4 G to 35.4 G; Mario Kart 64: 34.2 G to
   26.2 G), verified frame-by-frame against the reference build ([How it was made](how-it-was-made.md#speed)).
+- **VR4300 loops that mask interrupts, wait for a time, or calculate while they wait (against `8d2f74b`, `perf` user instructions, `n64emu-dev --gpu Arc --frames 900 --hashes`, which includes the time to hash):**
+  Quake II 206 G to 95 G, Lode Runner 3-D 202 G to 97 G, All-Star Baseball 2000 167 G to 96 G,
+  Resident Evil 2 150 G to 92 G, NBA Jam 2000 162 G to 105 G, WWF No Mercy 150 G to 115 G, with
+  identical memory, sound, state, and picture hashes on every frame ([Architecture](architecture.md#speed)).
 - **Apple M2 / MoltenVK RDP shader and unified-memory pass (2026-12-09, `n64emu-dev --scale 2 --scaled-pictures --pictures-late --frame-times`):**
   on 900 frames of Ocarina of Time (USA) without a saved shader list, `rdp_host record` dropped
   from 1,805.8 ms (641.8 ms worst compile pause, 10 frames over 33.3 ms) to 38.4 ms (0.10 ms worst
@@ -55,6 +61,13 @@ hardware notes (naming the test workload, GPU/host, and options):
 - **Optional Fast (HLE) modes (Intel Arc A750, `n64emu-dev`, 600 frames of Super Mario 64 at `4x`):**
   wall time dropped from 3.70 s (`Accurate`) to 2.03 s (`--cpu-hle`), 1.65 s (`--rsp-hle`), and
   0.74 s (`--hle`, roughly 5.0x speedup).
+
+- **`CPU mode = Fast (HLE)` with mapped code, waits and system instructions compiled (against 0.1.2, Intel Arc A750,
+  `n64emu-dev --gpu Arc --frames 600 --hle`, `perf` user instructions, on a machine that was busy):** GoldenEye 007 183 G to
+  6.5 G, Conker's Bad Fur Day 153 G to 10.7 G, Indiana Jones and the Infernal Machine 113 G to 13.3 G, Quake II 38.5 G to
+  5.8 G, WWF No Mercy 12.4 G to 8.6 G, Super Mario 64 8.6 G to 6.7 G. With `--cpu-hle` alone it executes fewer instructions than
+  `Accurate` in each of 53 games: half of them in the median, and 0.79 of them at most (Cruis'n USA). For 300 frames from 20 savestates
+  in play, it is 0.78 of them at most (Quake II) ([Fast HLE dynarec](hw/cpu.md#fast-hle-dynarec-n64-vr4300-jit)).
 
 ## How to measure and verify
 

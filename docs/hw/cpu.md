@@ -238,10 +238,41 @@ commit `bae7f7d`. What it was, and what was learned:
   (accumulating CPU-written code pages in `written_code_pages` so `CACHE 0x00` `Index_Invalidate_I` loops from `osInvalICache` on >=16 KiB
   decompressed overlays hash-verify and invalidate only overwritten code pages without flushing the rest of the JIT cache), checks a
   64-bit `rdp_write_mask` (1 bit per 128 KiB) inline on fastmem loads and stores so CPU framebuffer/Z-buffer reads or writes flush pending GPU
-  renders once on demand without stalling normal memory traffic, delegates MMIO, ROM, TLB misses, partial loads/stores (`LWL`/`LWR`/`SWL`/`SWR`),
-  `CACHE Index_Load_Tag`, and CP0/system instructions to `n64-vr4300`, guards inline SSE2 floating-point ops with a runtime `FCR31.RM != 0` fallback
-  to exact `n64-vr4300` rounding, and charges a fixed 2 cycles per guest instruction with coarse RCP synchronization. It trades away cycle-exact
+  renders once on demand without stalling normal memory traffic (in such a region, each 4 KiB page that the RDP does not write to is asked for
+  once, until the RDP's writes change), delegates MMIO, ROM, TLB misses, partial loads/stores (`LWL`/`LWR`/`SWL`/`SWR`) and
+  `CACHE Index_Load_Tag` to `n64-vr4300`, guards inline SSE2 floating-point ops with a runtime `FCR31.RM != 0` fallback
+  to exact `n64-vr4300` rounding, and charges each kind of guest instruction a fixed number of cycles with coarse RCP synchronization. It trades away cycle-exact
   cache-tag and pipeline stall timing in exchange for low host CPU overhead; games that depend on exact CPU timing or D-cache coherency can switch
   `CPU mode` back to `Accurate` at any time.
+- **Mapped addresses:** compiled code finds the RDRAM behind a mapped address in two tables, for loads and for stores, with one entry for each
+  virtual page of 4 KiB, and mapped code in a third one. The processor's own translation fills them, so an access that raises an exception always
+  goes there. All three are emptied when an entry of the TLB is written, or when the ASID or the size of addresses changes. The compiled code of a
+  page stays, under its virtual and its physical page, and is found again when they meet again. Blocks are linked directly within a page only, as
+  a page that runs is mapped. A block that begins at the end of a page and has its delay slot in the next one is left to the interpreter.
+- **System instructions:** MFC0 of Count, Status, Cause and EPC is calculated in place. MTC0, ERET and the TLB's instructions end a block and call
+  `Vr4300::hle_system`; in mapped code, those that can take the block's page away are left to the interpreter, as are SYSCALL, BREAK, CTC1, LL and SC.
+- **Loops that wait are passed** up to the next event, unless `--exact-waits` is given. Such a loop is one block that branches to its own start, only
+  loads and calculates, and reads no register that the round before wrote (`plan::is_wait`). Its loads are of RDRAM, of the PI's status or of the
+  MI's interrupts while the RSP is idle.
+- **A loop of any number of blocks that writes the MI's mask is passed too** (`pass_round`), as an idle loop through a game's operating system does
+  in each round. Two rounds have to begin with the same registers and leave the same bytes in all pages that they write to, at most 4, and use no
+  other device, Count or CACHE. Any other loop that counts, stores or calls something is run.
+- **An interrupt of the RSP can come late:** the RSP stops the processor no earlier than 4096 of its cycles (65 microseconds) after the last access to a
+  device. A loop that is passed makes no accesses, so it sees the interrupt at the end of that time. With `--quantum 1`, which takes this away, frames
+  are the same as with `--exact-waits`.
+- **When it stops:** compiled code runs up to the processor's own limit, which is the next event, the timer or the end of the run. Each access to a
+  device can bring the next event nearer, also a read. So the limit is looked at again after each one.
+- **Time:** each kind of instruction has a fixed number of cycles (`plan::cycles`), from averages measured in `Accurate`: 1 for most, 2 for a branch,
+  3 for a load, 4 for a store, and more for multiplications, divisions and floating point. A whole block's time is known when it is compiled. The
+  caches are not modelled. So code that misses a lot is faster than on a console, such as a program that clears memory as it starts.
+  **BattleTanx (USA) does not start for that reason:** it comes to a place in its start before Count has reached 500 ms, and hangs there. In
+  `Accurate` it hangs in the same way if Count is 1,000,000 cycles behind there. Tags of the data cache in compiled code would model this, and are
+  not written.
+- **What is not exact:** JR to an address that is not a multiple of 4 goes to the instruction that has it. The sticky flags of FCR31 are not set by
+  the inline floating point.
+- **Another host:** `x64.rs` writes the machine code and `FastCompiler` in `fastmem.rs` chooses it; the tables, the links, the helpers and
+  `Vr4300::hle_*` do not depend on the host. AArch64 needs its own versions of the first two, the trampolines for its calling convention, a flush of
+  the instruction cache after each block and each link that is written, and on macOS memory that is either written or run (`MAP_JIT`). Conversions of
+  floats to integers and NaN results are different there and need their own guards. Nothing of it exists.
 - **Lockstep verification:** `n64emu-dev --cpu-hle-lockstep` verifies every compiled block against the LLE VR4300 interpreter on GPRs, HI/LO,
   FPRs, `FCR31.C`, PC, CP0 exception state, MMIO bus events, and dirty 4 KiB RDRAM pages ([verifying HLE](../development.md#verifying-hle-against-lle)).

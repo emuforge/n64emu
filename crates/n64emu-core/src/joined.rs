@@ -29,7 +29,7 @@ use crate::{
     rcp::Rcp,
     real_rdp::{self, RealRdp},
     settings::{CIC, OWN_START, SAVE},
-    trial,
+    timing, trial,
 };
 
 /// A console made of the real parts, with this RDP.
@@ -505,9 +505,18 @@ impl<P: Parts> Processor<P> for Cpu {
     fn freeze(&mut self) {
         self.frozen = true;
     }
+    fn seen(&self, bus: &Bus<P>) -> u32 {
+        // The processor changes the pins by itself in a loop that uses the mask
+        if self.processor.wait_uses_bus() { bus.raised() } else { bus.interrupts().into() }
+    }
+
     /// The bus gives 5 pins, as Cause has them.
-    fn sees_pins(&self, pins: u8) -> bool {
-        self.processor.pins() == pins & 0x1F
+    fn saw(&self, seen: u32) -> bool {
+        if self.processor.wait_uses_bus() {
+            self.processor.raised() == seen
+        } else {
+            u32::from(self.processor.pins()) == seen & 0x1F
+        }
     }
 
     fn waits_until(&self) -> Option<u64> {
@@ -517,13 +526,15 @@ impl<P: Parts> Processor<P> for Cpu {
         self.processor.waits_until()
     }
 
-    fn run_held(&mut self, bus: &mut Bus<P>, pins: u8, stop: u64) {
+    fn run_held(&mut self, bus: &mut Bus<P>, seen: u32, stop: u64) {
         debug_assert!(
             stop <= bus.stop_at()
                 && Processor::<P>::waits_until(self).is_some_and(|until| stop < until)
         );
-        // While it waits, with the pins as they were
-        self.processor.run(&mut Waiting { bus, pins, stop }, u64::MAX);
+        // While it waits, with what it sees as it was
+        let raised = self.processor.wait_uses_bus().then_some(seen);
+        let pins = seen as u8;
+        self.processor.run(&mut Waiting { bus, pins, raised, stop }, u64::MAX);
     }
 
     fn now(&self) -> u64 {
@@ -574,6 +585,17 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
     fn interrupts(&self) -> u8 {
         Self::interrupts(self)
     }
+    fn repeats(&self, address: u32) -> bool {
+        Self::repeats(self, address)
+    }
+    #[inline]
+    fn kept(&self) -> u32 {
+        self.rcp.devices.mi.mask().into()
+    }
+    #[inline]
+    fn raised(&self) -> u32 {
+        Self::raised(self)
+    }
     fn pass_stop(&mut self, waiting: bool) -> bool {
         Self::pass_stop(self, waiting)
     }
@@ -589,6 +611,18 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
     fn fastmem_prepare_rdp_range(&mut self, phys: u32, len: u32, write: bool) {
         Self::fastmem_prepare_rdp_range(self, phys, len, write);
     }
+    fn fastmem_rdp_changes(&self) -> u64 {
+        Self::fastmem_rdp_changes(self)
+    }
+    fn fastmem_rdp_writes(&self, phys: u32, len: u32) -> bool {
+        Self::fastmem_rdp_writes(self, phys, len)
+    }
+    fn fastmem_is_steady(&self, at: u64, phys: u32) -> bool {
+        Self::fastmem_is_steady(self, at, phys)
+    }
+    fn fastmem_is_apart(&self, phys: u32, write: bool) -> bool {
+        Self::fastmem_is_apart(self, phys, write)
+    }
     fn fastmem_commit_dirty(&mut self, dirty_pages: &mut [u64; 32]) {
         Self::fastmem_commit_dirty(self, dirty_pages);
     }
@@ -598,20 +632,34 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
 }
 
 /// **The bus as it was,** for a processor that waits and catches up: its pins and its stop are those of an earlier time. It is only used
-/// where the processor makes no access, as it goes around a loop that waits ([`Processor::run_held`]). An access would come too late, so
-/// debug builds panic.
+/// where the processor makes no access but to MI_INTERRUPT and MI_MASK, as it goes around a loop that waits ([`Processor::run_held`]). Any other access would
+/// come too late, so debug builds panic.
 struct Waiting<'a, P: Parts> {
     bus: &'a mut Bus<P>,
+    /// The interrupt pins, for a loop that does not use the bus.
     pins: u8,
+    /// [`Bus::raised`], for one that does.
+    raised: Option<u32>,
     stop: u64,
 }
 
 impl<P: Parts> n64_vr4300::Bus for Waiting<'_, P> {
     fn read(&mut self, at: u64, address: u32, size: n64_vr4300::Size) -> (u64, u32) {
-        debug_assert!(false, "an access while the processor waits");
-        n64_vr4300::Bus::read(self.bus, at, address, size)
+        let mask = u64::from(self.bus.rcp.devices.mi.mask());
+        match (address, self.raised) {
+            (bus::MI_INTERRUPT, Some(raised)) => (u64::from(raised as u8), timing::MI_REGISTER),
+            (bus::MI_MASK, Some(_)) => (mask, timing::MI_REGISTER),
+            _ => {
+                debug_assert!(false, "an access while the processor waits");
+                n64_vr4300::Bus::read(self.bus, at, address, size)
+            }
+        }
     }
     fn write(&mut self, at: u64, address: u32, size: n64_vr4300::Size, value: u64) -> u32 {
+        if matches!(address, bus::MI_INTERRUPT | bus::MI_MASK) && self.raised.is_some() {
+            self.bus.rcp.devices.mi.write(address >> 2 & 3, value as u32);
+            return timing::MI_REGISTER;
+        }
         debug_assert!(false, "an access while the processor waits");
         n64_vr4300::Bus::write(self.bus, at, address, size, value)
     }
@@ -631,7 +679,19 @@ impl<P: Parts> n64_vr4300::Bus for Waiting<'_, P> {
         self.stop
     }
     fn interrupts(&self) -> u8 {
-        self.pins
+        self.raised.map_or(self.pins, |raised| {
+            let on = raised as u8 & self.bus.rcp.devices.mi.mask() != 0;
+            u8::from(on) | u8::from(raised >> 8 != 0) << 2
+        })
+    }
+    fn repeats(&self, address: u32) -> bool {
+        self.raised.is_some() && self.bus.repeats(address)
+    }
+    fn kept(&self) -> u32 {
+        self.bus.rcp.devices.mi.mask().into()
+    }
+    fn raised(&self) -> u32 {
+        self.raised.unwrap_or_default()
     }
 }
 
@@ -1328,6 +1388,12 @@ impl<P: Parts> n64_rsp::Bus for Rcp<P> {
     /// During a lead, the first of these registers' steady times from its start.
     fn dpc_steady_until(&mut self, at: u64, registers: u8) -> u64 {
         match &self.ahead {
+            // It asks for the time of its last read, which can be before the lead and before a change
+            Some(ahead)
+                if at < ahead.from && self.devices.dpc.changed_after(at, ahead.from, registers) =>
+            {
+                at + 1
+            }
             Some(ahead) => (0..8)
                 .filter(|register| registers >> register & 1 != 0)
                 .map(|register| ahead.steady[register])

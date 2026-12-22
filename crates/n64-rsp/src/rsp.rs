@@ -79,6 +79,7 @@ pub struct Rsp {
     pub(crate) mark: Mark,
     pub(crate) recompiler: crate::recompile::Slot,
     pub(crate) accesses: crate::count::Accesses,
+    pub(crate) calls: crate::count::Calls,
 }
 
 impl Default for Rsp {
@@ -98,6 +99,7 @@ impl Default for Rsp {
             mark: Mark::default(),
             recompiler: crate::recompile::Slot::default(),
             accesses: crate::count::Accesses::default(),
+            calls: crate::count::Calls::default(),
         }
     }
 }
@@ -117,8 +119,8 @@ impl Rsp {
     pub fn reset(&mut self, at: u64) {
         let (exact, plain, epoch) = (self.wait.exact, self.blocks.plain, self.blocks.epoch);
         let recompiler = core::mem::take(&mut self.recompiler);
-        let accesses = self.accesses;
-        *self = Self { clock: at, recompiler, accesses, ..Self::default() };
+        let (accesses, calls) = (self.accesses, self.calls);
+        *self = Self { clock: at, recompiler, accesses, calls, ..Self::default() };
         self.wait.exact = exact;
         self.blocks.plain = plain;
         // IMEM changed, for a recompiler that stays.
@@ -203,7 +205,12 @@ impl Rsp {
         let quiet = if usize::from(next >> 2) % 1024 == (usize::from(pc >> 2) + 1) % 1024 {
             cache.quiet_signals(pc, &self.scalar.r)
         } else {
-            [Kind::Halt, Kind::Dpc, Kind::Dma].map(|kind| cache.quiet(kind, pc, next))
+            // In a delay slot.
+            [
+                cache.quiet(Kind::Halt, pc, next),
+                cache.quiet(Kind::Dpc, pc, next),
+                cache.quiet(Kind::Dma, pc, next),
+            ]
         };
         let after = |quiet: u16, slack: u64| {
             if quiet == u16::MAX {
