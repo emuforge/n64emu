@@ -123,6 +123,11 @@ def states(options):
     with ThreadPoolExecutor(options.jobs) as pool:
         for line in pool.map(make, wanted.items()):
             print(line, flush=True)
+    # A core's state does not say which game it is of, and with another revision the game soon crashes
+    with open(os.path.join(options.out, "games.tsv"), "w") as file:
+        for title in inputs(options.inputs):
+            if os.path.exists(os.path.join(options.out, slug(title) + ".state")):
+                print(slug(title) + ".state", newest(options.games, title), sep="\t", file=file)
 
 
 def numbers(log):

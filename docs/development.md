@@ -248,7 +248,8 @@ tools/hle-compare.py run --out OUT --games GAMES --states STATES --shots-from 10
 ```
 
 An input is `FROM-TO[/EVERY]:WHAT`, as `--hold` of `n64emu-dev` takes it: `10-900/40:start` presses Start every 40 frames, and `1-200:0,80` holds
-the stick forward. They go by frames, so a change to Accurate's timing can make one miss: look at the pictures beside the savestates.
+the stick forward. **A state is only right with the file that `games.tsv` beside the states names for it:** `n64emu-dev` does not notice another revision of the game,
+which then crashes or stops. The inputs go by frames, so a change to Accurate's timing can make one miss: look at the pictures beside the savestates.
 
 ## The audio lab
 
