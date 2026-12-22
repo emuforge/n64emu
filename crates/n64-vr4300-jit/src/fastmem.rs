@@ -4200,7 +4200,13 @@ mod tests {
             }
             0
         }
-        fn write_masked(&mut self, _at: u64, _address: u32, _value: u64, _mask: u8) -> u32 {
+        fn write_masked(&mut self, _at: u64, address: u32, value: u64, mask: u8) -> u32 {
+            let start = address as usize & !7;
+            for (i, byte) in value.to_be_bytes().into_iter().enumerate() {
+                if mask & 0x80 >> i != 0 {
+                    self.ram[start + i] = byte;
+                }
+            }
             0
         }
         fn read_line(&mut self, _at: u64, address: u32, line: &mut [u32]) -> u32 {
@@ -4684,6 +4690,96 @@ mod tests {
         let mut jit = FastmemJit::new().expect("jit");
         jit.run(&mut cpu, &mut bus, 2000);
         assert_eq!(cpu.register(7), 2);
+    }
+
+    /// A program calls a function, writes to it, does `cache` at `cache_at`, and calls it again. This is what each call gave.
+    fn calls_around_a_write_to_code(
+        way: usize,
+        store: (u32, u16, u64),
+        store_at: u64,
+        cache: Option<u32>,
+        cache_at: u64,
+    ) -> (u64, u64) {
+        let (op, offset, value) = store;
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            0x4200_0002, // tlbwi
+            0,
+            0,
+            0x0C00_0400, // jal 0x1000
+            0,
+            0x00E0_6025,                                      // or $12, $7, $0
+            immediate(op, 5, 6, offset),                      // the store of $6 at $5
+            immediate(0x2F, 10, 0x19, 0),                     // cache Hit_Write_Back_D, 0($10)
+            cache.map_or(0, |op| immediate(0x2F, 11, op, 0)), // cache op, 0($11)
+            0x0C00_0400,                                      // jal 0x1000
+            0,
+            0x1000_FFFF, // beq $0, $0, .
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        bus.write_word(0x1000, 0x2407_0001); // addiu $7, $0, 1
+        bus.write_word(0x1004, 0x03E0_0008); // jr $31
+        bus.rdp_writes = if way == 2 { 0..0x10000 } else { 0..0 };
+        let mut cpu = processor();
+        // The page at 0x0010_1000 is the function's
+        for (register, value) in [(0, 0), (2, 1), (3, 0x1000 >> 6 | 7), (5, 0), (10, 0x0010_0000)] {
+            cpu.set_system(register, value);
+        }
+        cpu.set_register(5, store_at);
+        cpu.set_register(6, value);
+        cpu.set_register(10, KSEG0_BASE + 0x1000);
+        cpu.set_register(11, cache_at);
+        if way == 0 {
+            cpu.run(&mut bus, 5000);
+        } else {
+            FastmemJit::new().expect("jit").run(&mut cpu, &mut bus, 5000);
+        }
+        assert!((11 * 4..=12 * 4).contains(&(cpu.pc() - KSEG0_BASE)), "the program has ended");
+        (cpu.register(12), cpu.register(7))
+    }
+
+    #[test]
+    fn code_that_any_store_changes_runs_after_each_cache_instruction_that_drops_it() {
+        const KSEG1: u64 = 0xFFFF_FFFF_A000_1000;
+        const MAPPED: u64 = 0x0010_1000;
+        const KSEG0: u64 = KSEG0_BASE + 0x1000;
+        // The function gives 2 after these, or 0x101. The last four leave a part of the word as it was.
+        let stores = [
+            ((0x2B, 0, 0x2407_0002), 2),           // SW
+            ((0x3F, 0, 0x2407_0002_03E0_0008), 2), // SD
+            ((0x29, 2, 0x0002), 2),                // SH
+            ((0x28, 3, 0x02), 2),                  // SB
+            ((0x2A, 1, 0x0700_0200), 2),           // SWL
+            ((0x2E, 2, 0x0024_0701), 0x101),       // SWR
+            ((0x2C, 1, 0x0700_0203_E000_0800), 2), // SDL
+            ((0x2D, 2, 0x0024_0701), 0x101),       // SDR
+        ];
+        // Index_Invalidate_I, Index_Store_Tag_I, Hit_Invalidate_I and Fill_I
+        let caches = [Some(0x00), Some(0x08), Some(0x10), Some(0x14)];
+        for (store, new) in stores {
+            for store_at in [KSEG0, KSEG1, MAPPED] {
+                for cache_at in [KSEG0, MAPPED] {
+                    // In the exact processor, in compiled code, and through the helper
+                    for way in 0..3 {
+                        let run = |cache| {
+                            calls_around_a_write_to_code(way, store, store_at, cache, cache_at)
+                        };
+                        let what = format!("{store:x?} {store_at:x} {cache_at:x} {way}");
+                        for cache in caches {
+                            assert_eq!(run(cache), (1, new), "{what} {cache:x?}");
+                        }
+                        assert_eq!(
+                            run(None),
+                            (1, 1),
+                            "{what}: the instruction cache has the old code"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
