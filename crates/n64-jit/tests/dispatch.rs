@@ -638,6 +638,7 @@ fn runs_give_what_the_interpreter_alone_gives_for_the_same_limits() {
         counts.fallbacks > 100 && counts.not_compiled > 100 && counts.limit_steps > 100,
         "{counts:?}"
     );
+    assert!(counts.followed > 100, "no unit was followed by another at once: {counts:?}");
     // Units of one program are entered at the same keys of the next, whose words are others
     assert!(
         counts.stops[Stop::Contact as usize] > 10 && counts.stops[Stop::Changed as usize] > 10,

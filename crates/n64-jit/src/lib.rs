@@ -61,7 +61,7 @@ mod hot;
 mod jit;
 
 pub use cache::{CodeCache, Directory, Source, UnitId};
-pub use calls::{Call, CallFn};
+pub use calls::{Call, CallFn, Slots};
 pub use counts::{CallStats, Counts, STOPS};
 pub use emit::{Emit, RegionId};
 pub use engine::{Engine, Error, Settings, Unit};

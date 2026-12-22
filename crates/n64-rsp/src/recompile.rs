@@ -16,7 +16,7 @@
 use crate::decode::{BRANCH, Instruction, decode};
 use crate::pipeline::{Pipeline, Step as Issue};
 use crate::transfer::Memory;
-use crate::{Bus, Rsp};
+use crate::{Bus, Calls, Rsp};
 
 /// A recompiler, which the RSP asks to run its program between calls of the [`Bus`](crate::Bus).
 pub trait Recompiler {
@@ -26,14 +26,9 @@ pub trait Recompiler {
     /// it ran nothing: then the interpreter does the next step or block.
     fn run(&mut self, rsp: &mut Rsp, limit: u64) -> bool;
 
-    /// For developers: one call of [`Rsp::run_to`] (or of the others) ended, in which the program ran for these cycles. It changes nothing.
-    fn called(&mut self, cycles: u64) {
-        let _ = cycles;
-    }
-
-    /// For developers: what it did, as text of one or more lines that start with `rsp_jit`.
-    fn report(&self) -> String {
-        String::new()
+    /// For developers: what it did, as text of one or more lines that start with `rsp_jit`. `calls` is how the console called the RSP.
+    fn report(&self, calls: &Calls) -> String {
+        calls.report()
     }
 
     /// **Compiles the code that was hot in an earlier run** (the bytes of [`Recompiler::hot_code`]), before the game runs. It changes no
@@ -54,39 +49,43 @@ pub trait Recompiler {
 
 /// Where the recompiler is kept. A copy of the RSP has none, and it is not in a state.
 #[derive(Default)]
-pub(crate) struct Slot(Option<Box<dyn Recompiler>>);
+pub(crate) struct Slot {
+    recompiler: Option<Box<dyn Recompiler>>,
+    /// Whether it was taken out for a call, and calls the interpreter in turn.
+    runs: bool,
+}
 
 impl Slot {
     /// Whether there is one.
     #[inline(always)]
     pub(crate) fn is_some(&self) -> bool {
-        self.0.is_some()
+        self.recompiler.is_some()
+    }
+
+    /// Whether it runs now, and called the interpreter.
+    #[inline(always)]
+    pub(crate) fn runs(&self) -> bool {
+        self.runs
     }
 
     /// Takes it out, for a call.
     #[inline(always)]
     pub(crate) fn take(&mut self) -> Option<Box<dyn Recompiler>> {
-        self.0.take()
+        self.runs = self.recompiler.is_some();
+        self.recompiler.take()
     }
 
     /// Puts it back.
     #[inline(always)]
     pub(crate) fn set(&mut self, recompiler: Box<dyn Recompiler>) {
-        self.0 = Some(recompiler);
-    }
-
-    /// A call of [`Rsp::run_to`] or of the others ended.
-    #[inline(always)]
-    pub(crate) fn called(&mut self, cycles: u64) {
-        if let Some(recompiler) = &mut self.0 {
-            recompiler.called(cycles);
-        }
+        self.runs = false;
+        self.recompiler = Some(recompiler);
     }
 }
 
 impl Clone for Slot {
     fn clone(&self) -> Self {
-        Self(None)
+        Self::default()
     }
 }
 
@@ -99,7 +98,7 @@ impl PartialEq for Slot {
 
 impl core::fmt::Debug for Slot {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(if self.0.is_some() { "Recompiler" } else { "None" })
+        f.write_str(if self.recompiler.is_some() { "Recompiler" } else { "None" })
     }
 }
 
@@ -174,32 +173,31 @@ pub struct Offsets {
     /// The lines of DMEM that a mark has copied, one bit for each 64 bytes (`u64`): before a store to a line whose bit is not set,
     /// [`Rsp::store_follows`] has to be called.
     pub copied: usize,
-    /// What the check for loops that wait keeps of the last branch back ([`Rsp::arrive_compiled`]): whether it is known (`bool`).
-    pub wait_known: usize,
-    /// Its delay slot's address (`u16`).
-    pub wait_pc: usize,
-    /// Its target (`u16`).
-    pub wait_next_pc: usize,
-    /// The count of [`Offsets::unseen`] then (`u32`).
-    pub wait_count: usize,
-    /// Whether the state was copied there (`bool`).
-    pub wait_copied: usize,
-    /// Whether the loop is known to wait (`bool`).
-    pub wait_proven: usize,
-    /// The RDP's registers that were read since the last branch back, one bit for each (`u8`).
-    pub dpc_read: usize,
+    /// **What the check for loops that wait keeps of the last branch back** ([`Rsp::arrive_compiled`]), in 8 bytes: its delay slot's address
+    /// (`u16`), its target (`u16`), and the count of [`Offsets::unseen`] then (`u32`).
+    pub wait_place: usize,
+    /// Four bytes after them: whether it is known (`bool`), whether the state was copied there (`bool`), whether the loop is known to wait
+    /// (`bool`), and the RDP's registers that were read since the last branch back, one bit for each (`u8`).
+    pub wait_flags: usize,
+    /// How often the program read each of COP0's 16 registers, for developers (`u64` each).
+    pub reads: usize,
+    /// The same for writes.
+    pub writes: usize,
 }
 
 impl Rsp {
     /// Uses this recompiler from now on, or none. It stays through [`Rsp::reset`], and a copy of the RSP has none.
     pub fn set_recompiler(&mut self, recompiler: Option<Box<dyn Recompiler>>) {
-        self.recompiler = Slot(recompiler);
+        self.recompiler = Slot { recompiler, runs: false };
     }
 
     /// For developers: what the recompiler did ([`Recompiler::report`]), if there is one.
     #[must_use]
     pub fn recompiler_report(&self) -> Option<String> {
-        self.recompiler.0.as_ref().map(|recompiler| recompiler.report() + &self.accesses.report())
+        self.recompiler
+            .recompiler
+            .as_ref()
+            .map(|recompiler| recompiler.report(&self.calls) + &self.accesses.report())
     }
 
     /// **Compiles the recompiler's hot code of an earlier run** ([`Recompiler::prepare`]). An error if there is no recompiler.
@@ -207,7 +205,7 @@ impl Rsp {
     /// # Errors
     /// What [`Recompiler::prepare`] says, or that there is no recompiler.
     pub fn prepare_recompiler(&mut self, list: &[u8]) -> Result<(), String> {
-        match &mut self.recompiler.0 {
+        match &mut self.recompiler.recompiler {
             Some(recompiler) => recompiler.prepare(list),
             None => Err("no recompiler".into()),
         }
@@ -216,7 +214,7 @@ impl Rsp {
     /// The recompiler's hot code of this run ([`Recompiler::hot_code`]), if there is a recompiler that keeps it.
     #[must_use]
     pub fn recompiler_hot_code(&self) -> Option<Vec<u8>> {
-        self.recompiler.0.as_ref().and_then(|recompiler| recompiler.hot_code())
+        self.recompiler.recompiler.as_ref().and_then(|recompiler| recompiler.hot_code())
     }
 
     /// For a recompiler: does what one instruction does that calls no [`Bus`](crate::Bus) and is no branch, as the interpreter does,
@@ -237,8 +235,8 @@ impl Rsp {
 
     /// For a recompiler: what the interpreter does after a step with a jump or branch back that was taken, for loops that wait. `limit` is
     /// as for [`Recompiler::run`]. **Where the last branch back was elsewhere** (not known, at another delay slot or target, or with another
-    /// count of [`Offsets::unseen`]), all that it does is clear [`Offsets::dpc_read`] and note this one: known, the delay slot, the target
-    /// and the count, and the two flags cleared. It asks the console nothing and moves no time then, so compiled code may do that itself.
+    /// count of [`Offsets::unseen`]), all that it does is note this one in [`Offsets::wait_place`], and that it is known in
+    /// [`Offsets::wait_flags`], with the other three cleared. It asks the console nothing and moves no time then, so compiled code may do that itself.
     /// The fields have to be as the interpreter's are at that point: the program counter in the delay slot, the time at the end of the step.
     /// It can move the time on, by rounds of the loop that are passed. It asks the console nothing, as [`Rsp::run_to_call`] does not: a
     /// round that read the RDP's registers is then not passed.
@@ -299,13 +297,21 @@ impl Rsp {
         Offsets {
             unseen: wait + offset_of!(Wait, unseen),
             copied: offset_of!(Rsp, mark) + offset_of!(crate::mark::Mark, copied),
-            wait_known: wait + offset_of!(Wait, known),
-            wait_pc: wait + offset_of!(Wait, pc),
-            wait_next_pc: wait + offset_of!(Wait, next_pc),
-            wait_count: wait + offset_of!(Wait, count),
-            wait_copied: wait + offset_of!(Wait, copied),
-            wait_proven: wait + offset_of!(Wait, proven),
-            dpc_read: wait + offset_of!(Wait, dpc_read),
+            wait_place: {
+                let place = offset_of!(Wait, pc);
+                assert!(offset_of!(Wait, next_pc) == place + 2);
+                assert!(offset_of!(Wait, count) == place + 4);
+                wait + place
+            },
+            wait_flags: {
+                let flags = offset_of!(Wait, known);
+                assert!(offset_of!(Wait, copied) == flags + 1);
+                assert!(offset_of!(Wait, proven) == flags + 2);
+                assert!(offset_of!(Wait, dpc_read) == flags + 3);
+                wait + flags
+            },
+            reads: offset_of!(Rsp, accesses) + offset_of!(crate::count::Accesses, reads),
+            writes: offset_of!(Rsp, accesses) + offset_of!(crate::count::Accesses, writes),
         }
     }
 

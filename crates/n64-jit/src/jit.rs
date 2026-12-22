@@ -32,11 +32,11 @@
 use std::collections::HashMap;
 
 use crate::cache::{CodeCache, Directory, Looked, Source, UnitId};
-use crate::calls::CallFn;
+use crate::calls::{CallFn, Slots};
 use crate::counts::Counts;
 use crate::emit::Emit;
 use crate::engine::{Engine, Error, Settings};
-use crate::frame::{REGIONS, RawRegion, Slot, Stop};
+use crate::frame::{REGIONS, RawRegion, Stop};
 use crate::hot::HotList;
 
 /// **One processor that is recompiled,** such as the RSP's front end in `n64-rsp-jit`. See the crate's docs. What does not depend on
@@ -49,6 +49,10 @@ pub trait FrontEnd: Sized {
     type State: Clone;
     /// How many regions it uses (at most 4).
     const REGIONS: usize;
+    /// **The sizes of the regions in bytes, if they never change and no call into Rust moves a region** (`None`, the default: units read
+    /// where each is, and its size, again after each call). Then units have the sizes in their code and read once where the regions are.
+    /// Both are checked, at each entry and after each call, and another region ends the program with a panic. Each is a power of two.
+    const FIXED: Option<&'static [u32]> = None;
     /// **How many calls into Rust its units make:** [`Emit::call`] refuses a number that is not below it, and [`OnHost::call`] gives each.
     const CALL_COUNT: usize;
     /// Its name in a [`HotList`].
@@ -56,6 +60,10 @@ pub trait FrontEnd: Sized {
     /// **Whether an exit's key is always the key that [`FrontEnd::key`] gives after it** (after [`FrontEnd::place`]): then the dispatcher
     /// takes it, and does not ask for the key again after an exit. The default, `false`, asks: as for a processor whose key is a
     /// place where no unit may start ([`FrontEnd::key`] gives another key there) after some exits.
+    ///
+    /// **With it, a unit that leaves for a key of another unit is followed by that one at once** ([`Stop::Leave`]), and [`FrontEnd::place`] and
+    /// [`FrontEnd::spend`] are called only after the last of them, with its key and the cycles of all: so units may not read from the state
+    /// what [`FrontEnd::place`] writes, and a call into Rust has the time from [`Call::spent`](crate::Call::spent), as within one unit.
     const EXIT_IS_KEY: bool = false;
 
     /// **The key of where the state is now:** an address with the bits of the mode it runs in, so that one key is one place to enter a
@@ -139,7 +147,7 @@ pub trait FrontEnd: Sized {
 /// same, and only the table of calls is made for each.
 pub trait OnHost<H: ?Sized>: FrontEnd {
     /// **The call into Rust of this number** in [`Emit::call`], below [`FrontEnd::CALL_COUNT`]: the same calls by the same numbers on every
-    /// host. It is asked when a run's table of calls is made or looked for, so it should only pick a function.
+    /// host. It is asked at each run, whose table of calls it makes, so it should only pick a function.
     fn call(number: usize) -> CallFn<Self, H>;
 
     /// The memories that compiled code reaches, made from the state and the host. It is called at each entry and after each call into Rust,
@@ -232,8 +240,6 @@ pub struct Jit<F: FrontEnd> {
     prepare_as_pieces: bool,
     /// For each unit, by its number: the keys of its entries that were entered, or that a hot list had, for [`Jit::hot_list`].
     hot: Vec<Vec<u64>>,
-    /// The tables of calls that were made for the hosts that it ran on ([`OnHost::call`]).
-    tables: Vec<Box<[Slot]>>,
 }
 
 impl<F: FrontEnd> std::fmt::Debug for Jit<F> {
@@ -262,7 +268,6 @@ impl<F: FrontEnd> Jit<F> {
             compile_in_play: true,
             prepare_as_pieces: false,
             hot: Vec::new(),
-            tables: Vec::new(),
         })
     }
 
@@ -284,30 +289,39 @@ impl<F: FrontEnd> Jit<F> {
     where
         F: OnHost<H>,
     {
+        self.run_with(&Slots::new(), state, host, limit)
+    }
+
+    /// [`Jit::run`] with a table of calls that the caller keeps.
+    #[inline]
+    pub fn run_with<H: ?Sized>(
+        &mut self,
+        slots: &Slots<F, H>,
+        state: &mut F::State,
+        host: &mut H,
+        limit: u64,
+    ) -> RunEnd
+    where
+        F: OnHost<H>,
+    {
         self.counts.runs += 1;
         let began = F::now(state);
-        // The table of calls for this host: one that was made before, or a new one. It is taken out while it runs.
-        let at = match self.tables.iter().position(|table| crate::calls::are_slots::<F, H>(table)) {
-            Some(at) => at,
-            None => {
-                self.tables.push(crate::calls::slots::<F, H>());
-                self.tables.len() - 1
-            }
+        let end = match self.check {
+            Check::Off => self.dispatch::<H, false>(state, host, slots, limit),
+            Check::Lockstep => self.dispatch::<H, true>(state, host, slots, limit),
         };
-        let slots = std::mem::take(&mut self.tables[at]);
-        let end = self.dispatch(state, host, &slots, limit);
-        self.tables[at] = slots;
         self.counts.run_cycles.add(F::now(state).saturating_sub(began));
         end
     }
 
-    /// The loop of [`Jit::run`].
+    /// The loop of [`Jit::run`]. `LOCKSTEP` is whether each block is compared ([`Check::Lockstep`]), which copies the state.
     #[allow(clippy::too_many_lines)]
-    fn dispatch<H: ?Sized>(
+    #[inline(never)]
+    fn dispatch<H: ?Sized, const LOCKSTEP: bool>(
         &mut self,
         state: &mut F::State,
         host: &mut H,
-        slots: &[Slot],
+        slots: &Slots<F, H>,
         mut limit: u64,
     ) -> RunEnd
     where
@@ -365,10 +379,27 @@ impl<F: FrontEnd> Jit<F> {
                 continue;
             };
             self.counts.entries += 1;
-            let before = (self.check == Check::Lockstep).then(|| state.clone());
+            let before = LOCKSTEP.then(|| Box::new(state.clone()));
             let left = i64::try_from(limit - now).unwrap_or(i64::MAX);
-            let (exit, moved) =
-                self.engine.enter_with::<F, H>(unit, entry, state, host, slots, left);
+            // From unit to unit in one frame, where exits give the key and each unit does not have to be compared.
+            let (directory, codes) = (&self.directories[self.active_dir], &self.cache.codes);
+            let chained = F::EXIT_IS_KEY && !LOCKSTEP;
+            let last = std::cell::Cell::new(id);
+            let (exit, moved, followed) =
+                self.engine.enter_chain::<F, H>(unit, entry, state, host, slots, left, |key| {
+                    if !chained {
+                        return None;
+                    }
+                    let (unit, entry) = directory.peek(key)?;
+                    let code = codes.get(unit as usize)?;
+                    last.set(UnitId(unit));
+                    Some((code, entry))
+                });
+            // The unit that stopped
+            let id = last.get();
+            self.counts.entries += followed;
+            self.counts.followed += followed;
+            self.counts.stops[Stop::Leave as usize] += followed;
             F::place(state, exit.next);
             F::spend(state, exit.cycles);
             compiled_ran = true;
@@ -425,6 +456,8 @@ impl<F: FrontEnd> Jit<F> {
 
     /// **After a [`Stop::Changed`] at `key` of unit `id`:** whether the front end found its words again ([`FrontEnd::recheck`]) and the
     /// unit has an entry there; then the key enters it.
+    #[cold]
+    #[inline(never)]
     fn recheck(&mut self, id: UnitId, key: u64, state: &mut F::State) -> bool {
         let Some((source, _, keys)) = self.cache.units.get(id.0 as usize) else { return false };
         let Some(entry) = keys.iter().position(|&other| other == key) else { return false };
@@ -473,6 +506,8 @@ impl<F: FrontEnd> Jit<F> {
 
     /// **What enters at a key that the directory does not know,** or that it asks about again: the unit of its source, found by its words or
     /// compiled. `None`: the interpreter runs it, and the directory says so.
+    #[cold]
+    #[inline(never)]
     fn resolve(&mut self, key: u64, state: &mut F::State) -> Result<Option<(UnitId, u32)>, Error> {
         let Some(source) = self.front.source(state, key) else {
             self.directories[self.active_dir].interpret(key);

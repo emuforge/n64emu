@@ -13,6 +13,8 @@ pub struct Counts {
     pub run_cycles: CallStats,
     /// Units entered, from the scheduler or from another unit.
     pub entries: u64,
+    /// The entries that came from another unit, in the same frame ([`FrontEnd::EXIT_IS_KEY`](crate::FrontEnd::EXIT_IS_KEY)).
+    pub followed: u64,
     /// Guest cycles that compiled code spent.
     pub compiled_cycles: u64,
     /// Guest cycles that the interpreter spent inside a run: in fallbacks, and at keys without a unit.
