@@ -74,6 +74,17 @@ impl Mat4 {
         Self(m)
     }
 
+    /// The inverse of [`from_n64_bytes`](Self::from_n64_bytes).
+    fn to_n64_bytes(self) -> [u8; 64] {
+        let mut b = [0; 64];
+        for (i, cell) in self.0.iter().flatten().enumerate() {
+            let fixed = ((cell * 65536.0) as i32).to_be_bytes();
+            b[i * 2..][..2].copy_from_slice(&fixed[..2]);
+            b[32 + i * 2..][..2].copy_from_slice(&fixed[2..]);
+        }
+        b
+    }
+
     /// Row-vector matrix product `a * b` (N64 convention: `v' = v * MV * Proj`).
     #[inline]
     fn mul(&self, rhs: &Self) -> Self {
@@ -189,6 +200,8 @@ pub struct GfxState {
     proj: Mat4,
     mvp: Mat4,
     mvp_dirty: bool,
+    /// The combined matrix as the display list writes it, word by word.
+    mvp_written: Option<[u8; 64]>,
     /// Staging buffer for GBI 0/1 `gSPForceMatrix` (`G_MV_MATRIX_1..4` = 0x9E/0x98/0x9A/0x9C).
     force_mtx_raw: [u8; 64],
     vtx: [ClipVert; 64],
@@ -248,12 +261,14 @@ struct Variant {
     s2dex: Option<s2dex::Rev>,
     /// L3DEX, which draws lines, also for the sides of a triangle.
     lines: bool,
+    /// F3DEX 2.04H: `G_SPECIAL_1` makes the combined matrix.
+    makes_matrix: bool,
 }
 
 impl Variant {
     fn new(gbi: Gbi, no_near_clip: bool, reject_mode: bool, no_subpixel: bool) -> Self {
         let opts = DlOpts { no_near_clip, reject_mode, no_subpixel };
-        Self { gbi, opts, s2dex: None, lines: false }
+        Self { gbi, opts, s2dex: None, lines: false, makes_matrix: false }
     }
 
     fn of(kind: UcodeKind) -> Option<Self> {
@@ -267,6 +282,9 @@ impl Variant {
             UcodeKind::GfxF3dlxNoN => Self::new(Gbi::F3dex, true, false, true),
             UcodeKind::GfxF3dexRej => Self::new(Gbi::F3dex, true, true, true),
             UcodeKind::GfxF3dex2 => Self::new(Gbi::F3dex2, false, false, false),
+            UcodeKind::GfxF3dex2V204H => {
+                Self { makes_matrix: true, ..Self::new(Gbi::F3dex2, false, false, false) }
+            }
             UcodeKind::GfxF3dex2NoN => Self::new(Gbi::F3dex2, true, false, false),
             UcodeKind::GfxF3dex2Rej => Self::new(Gbi::F3dex2, true, true, false),
             UcodeKind::GfxL3dex => {
@@ -293,6 +311,7 @@ impl Default for GfxState {
             proj: Mat4::IDENTITY,
             mvp: Mat4::IDENTITY,
             mvp_dirty: false,
+            mvp_written: None,
             force_mtx_raw: [0; 64],
             vtx: [ClipVert::default(); 64],
             viewport: Viewport::default(),
@@ -335,6 +354,7 @@ impl GfxState {
         self.mv = Mat4::IDENTITY;
         self.proj = Mat4::IDENTITY;
         self.mvp = Mat4::IDENTITY;
+        self.mvp_written = None;
         self.mvp_dirty = false;
         self.force_mtx_raw = [0; 64];
         self.other_mode_h = FIRST_OTHER_MODES;
@@ -410,7 +430,20 @@ impl GfxState {
         if self.mvp_dirty {
             self.mvp = self.mv.mul(&self.proj);
             self.mvp_dirty = false;
+            self.mvp_written = None;
         }
+    }
+
+    /// Writes one word of the combined matrix. It is lost when that matrix has yet to be made
+    /// (watched on F3DEX 2.04H).
+    fn write_mvp(&mut self, offset: usize, word: u32) {
+        if self.mvp_dirty || offset > 60 {
+            return;
+        }
+        let mut raw = self.mvp_written.unwrap_or_else(|| self.mvp.to_n64_bytes());
+        raw[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        self.mvp = Mat4::from_n64_bytes(&raw);
+        self.mvp_written = Some(raw);
     }
 
     #[inline(always)]
@@ -1201,7 +1234,7 @@ impl GfxState {
     fn run_dl_walk<B: HleBus>(
         &mut self,
         task: &OsTask,
-        Variant { mut gbi, mut opts, s2dex, mut lines }: Variant,
+        Variant { mut gbi, mut opts, s2dex, mut lines, mut makes_matrix }: Variant,
         bus: &mut B,
         counts: &mut HleCounts,
     ) -> bool {
@@ -1290,6 +1323,7 @@ impl GfxState {
                 let kind = self.loaded_kind(w1, self.rdp_half_1, w0 & 0xFFFF, bus);
                 let Some(variant) = Variant::of(kind) else { return self.give_up() };
                 (gbi, opts, lines) = (variant.gbi, variant.opts, variant.lines);
+                makes_matrix = variant.makes_matrix;
                 self.load_ucode(variant);
                 sprite = None;
                 continue;
@@ -1339,6 +1373,7 @@ impl GfxState {
                                     &mut self.force_mtx_raw[dst_off..dst_off + 16],
                                 );
                                 self.mvp = Mat4::from_n64_bytes(&self.force_mtx_raw);
+                                self.mvp_written = None;
                                 self.mvp_dirty = false;
                             }
                             _ => {}
@@ -1701,8 +1736,15 @@ impl GfxState {
                         self.draw_tri([a0, a1, a2], 0, gbi, opts);
                         self.draw_tri([b0, b1, b2], 0, gbi, opts);
                     }
+                    // G_SPECIAL_1: the combined matrix is made now from the two current ones, so
+                    // that words of it can be written (watched, with any parameter).
+                    0xD5 if makes_matrix && w1 == 0 => {
+                        self.mvp_dirty = true;
+                        self.ensure_mvp();
+                    }
                     0x09 | 0xD5 | 0xDD => {
-                        // Unsupported Sprite2D (0x09), G_SPECIAL_1 (0xD5), or G_LOAD_UCODE (0xDD):
+                        // Unsupported Sprite2D (0x09), G_SPECIAL_1 (0xD5) with an address, or
+                        // G_LOAD_UCODE (0xDD):
                         // discard buffered RDP commands and fall back cleanly to LLE RSP.
                         return self.give_up();
                     }
@@ -1736,6 +1778,8 @@ impl GfxState {
                         let index = ((w0 >> 16) & 0xFF) as u8;
                         let offset = (w0 & 0xFFFF) as u16;
                         match index {
+                            // G_MW_MATRIX
+                            0x00 => self.write_mvp(usize::from(offset), w1),
                             0x02 => {
                                 // G_MW_NUMLIGHT: F3DEX2 stores `num_lights * 24`
                                 self.num_lights = ((w1 / 24) as usize).min(8);
@@ -1798,6 +1842,7 @@ impl GfxState {
                                 let mut raw = [0u8; 64];
                                 bus.rdram_read(addr, &mut raw);
                                 self.mvp = Mat4::from_n64_bytes(&raw);
+                                self.mvp_written = None;
                                 self.mvp_dirty = false;
                             }
                             _ => {}
@@ -2467,6 +2512,36 @@ mod tests {
         };
         assert!(behind(-64.0));
         assert!(!behind(64.0));
+    }
+
+    #[test]
+    fn a_word_of_the_combined_matrix_counts_only_once_that_matrix_is_made() {
+        const MODEL: u64 = 0xDA38_0003_0000_2000;
+        const WORD: u64 = 0xDB00_0000_0003_0000; // m00 = 3, m01 = 0
+        const FRACTION: u64 = 0xDB00_0020_8000_0000;
+        const MAKE: u64 = 0xD500_0001_0000_0000;
+        const VERTEX: u64 = 0x0100_1002_0000_2100;
+        let x = |kind, list: &[u64]| {
+            let mut bus = MockBus::new();
+            for i in 0..4 {
+                bus.write_bytes(0x2000 + i * 10, &1u16.to_be_bytes());
+            }
+            bus.write_bytes(0x2100, &10i16.to_be_bytes());
+            for (i, word) in list.iter().chain(&[0xDF00_0000_0000_0000]).enumerate() {
+                bus.write_u64(0x1000 + i as u32 * 8, *word);
+            }
+            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+            run(&mut st, kind, &task, &mut bus, &mut counts).then_some(st.vtx[0].x)
+        };
+        let (hal, plain) = (UcodeKind::GfxF3dex2V204H, UcodeKind::GfxF3dex2);
+        assert_eq!(x(hal, &[MODEL, WORD, VERTEX]), Some(10.0));
+        assert_eq!(x(hal, &[MODEL, MAKE, WORD, VERTEX]), Some(30.0));
+        assert_eq!(x(hal, &[MODEL, MAKE, WORD, FRACTION, VERTEX]), Some(35.0));
+        assert_eq!(x(hal, &[MODEL, MAKE, WORD, MAKE, VERTEX]), Some(10.0));
+        assert_eq!(x(hal, &[MODEL, MAKE, WORD, MODEL, VERTEX]), Some(10.0));
+        assert_eq!(x(plain, &[MODEL, VERTEX, WORD, VERTEX]), Some(30.0));
+        assert_eq!(x(plain, &[MODEL, MAKE, VERTEX]), None);
     }
 
     #[test]

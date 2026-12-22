@@ -202,6 +202,13 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   that the HLE knows. Watched with our own display lists on F3DZEX and S2DEX 2.08: segments, matrices and their stack, the viewport, the
   perspective scale, other modes and the scissor stay; geometry mode, texture state, lights, fog and vertices do not. GBI 1 also takes other
   modes back to their start, seen with F3DLX 1.21 and F3DEX 1.23. That the rest is the same in GBI 1 is a guess.
+- **What a task starts with:** the high half of the other modes is `0x080CFF` in every microcode watched (Fast3D, and F3DEX, F3DLX and S2DEX
+  of both GBIs): perspective, bilinear filter, and both dithers off.
+- **Texture rectangles in GBI 2:** `G_TEXRECT` keeps the rectangle, and each `G_RDPHALF_2` draws it. Without one nothing is drawn.
+- **`G_CULLDL`:** a corner on a plane counts as outside. GBI 2 `.NoN` leaves the near plane out and culls a volume behind the eye; the limit at
+  `w = 0` is a guess.
+- **Writing the combined matrix (`G_MW_MATRIX`, GBI 2):** a word counts when the matrix has been made, that is after a vertex load, and until a
+  matrix command. In F3DEX 2.04H `0xD5` makes it at once; in 2.08 `0xD5` does not. A task of any other version with a `0xD5` goes to the LLE.
 - **S2DEX (`s2dex.rs`):** backgrounds in copy mode and scaled backgrounds, rectangles, rectangles moved by the matrix, sprites, texture loads
   with their status, and the render mode. Command numbers and structures were guesses from general knowledge, and each was confirmed by
   what the exact RSP makes of display lists of ours (`n64emu-dev --gfx-probe`); the arithmetic was fitted to such recordings. Compared on

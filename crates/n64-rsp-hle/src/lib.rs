@@ -182,6 +182,8 @@ pub enum UcodeKind {
     GfxF3dexRej,
     /// Graphics F3DEX2 (GBI 2: Ocarina of Time, Majora's Mask, Paper Mario, Smash Bros).
     GfxF3dex2,
+    /// F3DEX 2.04H, whose `G_SPECIAL_1` makes the combined matrix.
+    GfxF3dex2V204H,
     /// Graphics F3DEX2 with near-plane clipping disabled (`.NoN` variants).
     GfxF3dex2NoN,
     /// Graphics F3DEX2.Rej / F3DLX2.Rej (GBI 2 rejection microcodes).
@@ -561,6 +563,8 @@ fn classify_ucode(
                     UcodeKind::GfxF3dex2Rej
                 } else if banner.contains(".NoN") {
                     UcodeKind::GfxF3dex2NoN
+                } else if banner.contains("2.04H") {
+                    UcodeKind::GfxF3dex2V204H
                 } else {
                     UcodeKind::GfxF3dex2
                 }
