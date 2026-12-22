@@ -11,6 +11,9 @@ use crate::{
 };
 
 // Common geometry mode bits (Fast3D / F3DEX).
+/// High half of the other modes that a task starts with: perspective, bilinear filter and no
+/// dither (watched on Fast3D and on F3DEX, F3DLX and S2DEX of both GBIs).
+const FIRST_OTHER_MODES: u32 = 0x0008_0CFF;
 const F3D_ZBUFFER: u32 = 0x0000_0001;
 const F3D_SHADE: u32 = 0x0000_0004;
 const F3D_SHADING_SMOOTH: u32 = 0x0000_0200;
@@ -302,7 +305,7 @@ impl Default for GfxState {
             lights_dirty: true,
             num_lights: 0,
             geometry_mode: 0,
-            other_mode_h: 0x0008_0C00, // G_TP_PERSP | G_TC_FILT
+            other_mode_h: FIRST_OTHER_MODES,
             other_mode_l: 0,
             tex_on: false,
             tex_tile: 0,
@@ -334,7 +337,7 @@ impl GfxState {
         self.mvp = Mat4::IDENTITY;
         self.mvp_dirty = false;
         self.force_mtx_raw = [0; 64];
-        self.other_mode_h = 0x0008_0C00; // G_TP_PERSP | G_TC_FILT (never YUV G_TC_CONV!)
+        self.other_mode_h = FIRST_OTHER_MODES;
         self.other_mode_l = 0;
         self.reset_ucode_data(gbi, opts);
         self.rdp_half_1 = 0;
@@ -1164,7 +1167,7 @@ impl GfxState {
         self.reset_ucode_data(variant.gbi, variant.opts);
         (self.fog_mul, self.fog_off) = (0.0, 0.0);
         if variant.gbi != Gbi::F3dex2 {
-            (self.other_mode_h, self.other_mode_l) = (0x0008_0C00, 0);
+            (self.other_mode_h, self.other_mode_l) = (FIRST_OTHER_MODES, 0);
         }
         self.vtx = [ClipVert::default(); 64];
         self.s2dex = variant.s2dex.map(|rev| {
@@ -2464,6 +2467,24 @@ mod tests {
         };
         assert!(behind(-64.0));
         assert!(!behind(64.0));
+    }
+
+    #[test]
+    fn a_task_starts_without_dither() {
+        // Each list changes one bit of the low half, which shows the high half.
+        for (kind, change, end) in [
+            (UcodeKind::GfxFast3D, 0xB900_0002_0000_0001u64, 0xB800_0000_0000_0000u64),
+            (UcodeKind::GfxF3dex, 0xB900_0002_0000_0001, 0xB800_0000_0000_0000),
+            (UcodeKind::GfxF3dex2, 0xE200_1E01_0000_0001, 0xDF00_0000_0000_0000),
+        ] {
+            let mut bus = MockBus::new();
+            bus.write_u64(0x1000, change);
+            bus.write_u64(0x1008, end);
+            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+            assert!(run(&mut st, kind, &task, &mut bus, &mut counts));
+            assert_eq!(bus.rdp_cmds, [[0xEF08_0CFF_0000_0001]], "{kind:?}");
+        }
     }
 
     #[test]
