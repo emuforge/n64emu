@@ -515,8 +515,6 @@ impl Vr4300 {
         if at >= stop {
             return 2;
         }
-        // Commit CPU dirty RDRAM pages before any MMIO access that could trigger DMA or RDP/RSP/VI!
-        bus.fastmem_commit_dirty(dirty_pages);
         self.scratch.used_at = at;
 
         let size = match op {

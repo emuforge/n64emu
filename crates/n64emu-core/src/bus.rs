@@ -671,6 +671,24 @@ impl<P: Parts> Bus<P> {
         self.rcp.memory.fastmem_prepare_rdp_range(phys, len, write);
     }
 
+    /// A number that is another one after each change of what the RDP will still write.
+    #[inline]
+    pub(crate) fn fastmem_rdp_changes(&self) -> u64 {
+        self.rcp.memory.rdp_changes
+    }
+
+    /// Whether the RDP will still write to any of these bytes.
+    pub(crate) fn fastmem_rdp_writes(&self, phys: u32, len: u32) -> bool {
+        self.rcp.memory.fastmem_rdp_writes(phys, len)
+    }
+
+    /// The MI's registers, and reads of the PI's, use no memory. **While the RSP is idle,** it is not run for them either ([`Bus::arrive`]).
+    #[inline]
+    pub(crate) fn fastmem_is_apart(&self, phys: u32, write: bool) -> bool {
+        let apart = matches!((phys >> 20, write), (0x043, _) | (0x046, false));
+        apart && self.rsp_idle && self.skips_idle_rsp
+    }
+
     /// Marks the 4 KiB RDRAM pages set in `dirty_pages` as CPU-written for RDP coherence and clears `dirty_pages`.
     #[inline]
     pub(crate) fn fastmem_commit_dirty(&mut self, dirty_pages: &mut [u64; 32]) {

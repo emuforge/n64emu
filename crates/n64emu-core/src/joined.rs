@@ -589,6 +589,15 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
     fn fastmem_prepare_rdp_range(&mut self, phys: u32, len: u32, write: bool) {
         Self::fastmem_prepare_rdp_range(self, phys, len, write);
     }
+    fn fastmem_rdp_changes(&self) -> u64 {
+        Self::fastmem_rdp_changes(self)
+    }
+    fn fastmem_rdp_writes(&self, phys: u32, len: u32) -> bool {
+        Self::fastmem_rdp_writes(self, phys, len)
+    }
+    fn fastmem_is_apart(&self, phys: u32, write: bool) -> bool {
+        Self::fastmem_is_apart(self, phys, write)
+    }
     fn fastmem_commit_dirty(&mut self, dirty_pages: &mut [u64; 32]) {
         Self::fastmem_commit_dirty(self, dirty_pages);
     }
