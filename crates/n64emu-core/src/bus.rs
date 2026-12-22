@@ -14,6 +14,9 @@ use crate::{
     },
 };
 
+/// The MI's registers that an idle loop uses when it turns interrupts off and on.
+pub(crate) const MI_INTERRUPT: u32 = 0x0430_0008;
+pub(crate) const MI_MASK: u32 = 0x0430_000C;
 /// Nothing answers a read, so the processor waits until the console is turned off.
 pub(crate) const NO_ANSWER: u32 = u32::MAX;
 /// How many of its cycles the RSP leads at the most, before it is looked at again.
@@ -642,6 +645,19 @@ impl<P: Parts> Bus<P> {
     /// The interrupt pins, with Int0 in bit 0: the MI's, and the reset button's warning on Int2.
     pub(crate) fn interrupts(&self) -> u8 {
         u8::from(self.rcp.devices.mi.line()) | u8::from(self.rcp.pif.warns_of_reset()) << 2
+    }
+
+    /// Whether a loop that waits may repeat an access to this address ([`n64_vr4300::Bus::repeats`]): it is MI_INTERRUPT or MI_MASK. These always take the same
+    /// time. Reads change nothing, and a write only changes the mask. What developers count or note needs each access.
+    pub(crate) fn repeats(&self, address: u32) -> bool {
+        matches!(address, MI_INTERRUPT | MI_MASK)
+            && self.probe.is_none()
+            && self.rcp.trace.is_none()
+    }
+
+    /// What the interrupt pins depend on that others than the processor change: the MI's interrupts, and the reset button's warning in bit 8.
+    pub(crate) fn raised(&self) -> u32 {
+        u32::from(self.rcp.devices.mi.interrupts()) | u32::from(self.rcp.pif.warns_of_reset()) << 8
     }
 
     /// Exposes a direct pointer to straight plain RDRAM for fast HLE mode.

@@ -468,6 +468,49 @@ pub fn rsp_waits_for_dpc(delay: u32) -> Vec<u32> {
 /// and the handler keeps Count of the first 16 at 3000h of the memory, counts them at 2000h, and clears the interrupt. The processor waits in
 /// a loop that uses nothing, so a console that parks it has to see each interrupt at its time, however often the RSP stops it.
 pub fn rsp_runs_vi_interrupts() -> Vec<u32> {
+    rsp_runs_vi_interrupts_while(&[beq(ZERO, ZERO, -1), NOP])
+}
+
+/// The same, with a loop that turns the MI's interrupts off and on again in each round and counts the rounds, as one that goes through an operating
+/// system does.
+pub fn vi_interrupts_while_masks_change() -> Vec<u32> {
+    let round = [
+        lw(S2, 0xC, S0),
+        // Without the VI's interrupt, and with it
+        sw(S3, 0xC, S0),
+        addiu(S1, S1, 1),
+        sw(S4, 0xC, S0),
+        lw(S2, 8, S0),
+    ];
+    let mut idle = set(S0, 0xA430_0000).to_vec();
+    idle.extend([addiu(S3, ZERO, 0x40), addiu(S4, ZERO, 0x80)]);
+    idle.extend(round);
+    idle.extend([NOP; 18]);
+    idle.extend([beq(ZERO, ZERO, -1 - 18 - round.len() as i32), NOP]);
+    rsp_runs_vi_interrupts_while(&idle)
+}
+
+/// The same, with a loop that waits for Count again and again.
+pub fn vi_interrupts_while_time_passes() -> Vec<u32> {
+    // SUBU and SLTU
+    let register =
+        |function: u32, rs: u32, rt: u32, rd: u32| rs << 21 | rt << 16 | rd << 11 | function;
+    let idle = [
+        ori(S3, ZERO, 0x7000),
+        mfc0(S0, 9),
+        mfc0(S1, 9),
+        addiu(S4, S4, 1),
+        register(0x23, S1, S0, S2),
+        register(0x2B, S2, S3, S2),
+        bne(S2, ZERO, -5),
+        NOP,
+        beq(ZERO, ZERO, -8),
+        NOP,
+    ];
+    rsp_runs_vi_interrupts_while(&idle)
+}
+
+fn rsp_runs_vi_interrupts_while(idle: &[u32]) -> Vec<u32> {
     let rsp = [addiu(T0, T0, 1), beq(ZERO, ZERO, -2), NOP];
     // The handler, at the vector for interrupts in the memory
     let mut p = Program::new();
@@ -494,7 +537,7 @@ pub fn rsp_runs_vi_interrupts() -> Vec<u32> {
     main.extend(store(0xBFC0_07FC, 8));
     // IE and IM2, without BEV and ERL
     main.extend([ori(T0, ZERO, 0x401), mtc0(T0, 12), NOP, NOP]);
-    main.extend([beq(ZERO, ZERO, -1), NOP]);
+    main.extend(idle);
 
     let mut boot = set_up_memory();
     boot.extend([mfc0(T0, 16), ori(T0, T0, 3), mtc0(T0, 16)]);

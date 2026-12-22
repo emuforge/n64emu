@@ -254,11 +254,11 @@ impl<P: Parts> Processor<P> for Script {
         Some(self.next().map_or(u64::MAX, |(at, _)| at))
     }
 
-    fn run_held(&mut self, bus: &mut Bus<P>, pins: u8, stop: u64) {
+    fn run_held(&mut self, bus: &mut Bus<P>, seen: u32, stop: u64) {
         let until = <Self as Processor<P>>::waits_until(self);
         assert!(stop <= bus.stop_at() && until.is_some_and(|until| stop < until));
         self.held += 1;
-        self.run_as(bus, Some((pins, stop)));
+        self.run_as(bus, Some((seen as u8, stop)));
     }
 
     fn freeze(&mut self) {

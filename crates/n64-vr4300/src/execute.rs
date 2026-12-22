@@ -501,9 +501,13 @@ impl Vr4300 {
         if let Some(exception) = self.raises_early() {
             return raise(exception);
         }
-        if i.rs() & !1 == 0 && matches!(i.rd(), register::COUNT | register::RANDOM) {
-            // They change with time, so a loop that reads them is no wait ([`crate::wait`]).
-            self.scratch.effects += 1;
+        if i.rs() & !1 == 0 {
+            // They change with time, so a loop that reads them is not the same each time ([`crate::wait`])
+            match i.rd() {
+                register::COUNT => self.scratch.watch.read_count(),
+                register::RANDOM => self.scratch.effects += 1,
+                _ => {}
+            }
         }
         match i.rs() {
             0 => self.set_loaded(i.rt(), alu::word(self.system(i.rd()))),

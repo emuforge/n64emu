@@ -365,6 +365,9 @@ pub struct Scratch {
     pub effects: u64,
     /// The last branch back, to find loops that wait.
     pub watch: Watch,
+    /// [`Bus::kept`] and [`Bus::raised`] after the last access that a loop may repeat.
+    pub bus_kept: u32,
+    pub bus_raised: u32,
 }
 
 impl PartialEq for Scratch {
@@ -404,6 +407,8 @@ impl Default for Scratch {
             used_at: 0,
             effects: 0,
             watch: Watch::new(true),
+            bus_kept: 0,
+            bus_raised: 0,
         }
     }
 }
@@ -496,6 +501,7 @@ impl Vr4300 {
 
     /// Goes to an address. Nothing that was fetched is used. It is for starting a program, and takes no time.
     pub const fn set_pc(&mut self, address: u64) {
+        self.scratch.effects += 1;
         self.go_to(address, 0);
     }
 
@@ -650,6 +656,7 @@ impl Vr4300 {
 
     /// What both resets do.
     fn restart(&mut self) {
+        self.scratch.effects += 1;
         self.buffer = Buffer::default();
         self.is_stopped = false;
         self.has_nmi = false;
@@ -666,7 +673,6 @@ impl Vr4300 {
 
     /// Starts again at an address after some cycles, with nothing in the pipeline.
     const fn go_to(&mut self, address: u64, cycles: u64) {
-        self.scratch.effects += 1;
         self.now += cycles;
         self.pipe.pc = address;
         self.pipe.next = address.wrapping_add(4);
@@ -798,8 +804,13 @@ impl Vr4300 {
                 }
             }
             let pins = u32::from(bus.interrupts() & 0x1F) << 10;
-            // Effects for a loop that waits ([`crate::wait`])
-            if pins != self.cop0.pins || self.now >= self.cop0.timer_at {
+            // Effects for a loop that waits ([`crate::wait`]). One that turns interrupts off and on changes the pins by itself
+            let is_other = if self.scratch.watch.uses_bus {
+                bus.raised() != self.scratch.bus_raised
+            } else {
+                pins != self.cop0.pins
+            };
+            if is_other || self.now >= self.cop0.timer_at {
                 self.scratch.effects += 1;
             }
             self.cop0.pins = pins;
@@ -820,8 +831,14 @@ impl Vr4300 {
                 self.interrupt(bus);
                 continue;
             }
-            let must_look =
-                self.scratch.careful || self.cop0.is_waiting() || self.pipe.fault != Fault::None;
+            let follows = self.scratch.watch.steps.is_some();
+            if follows {
+                self.follow();
+            }
+            let must_look = self.scratch.careful
+                || follows
+                || self.cop0.is_waiting()
+                || self.pipe.fault != Fault::None;
             self.scratch.limit =
                 if must_look { 0 } else { stop.min(self.cop0.timer_at).min(self.buffer.due()) };
             return true;
@@ -922,7 +939,10 @@ impl Vr4300 {
     /// Takes an exception of the current instruction (figures 6-14 and 6-15).
     #[cold]
     pub(crate) fn raise(&mut self, exception: Exception) {
-        self.scratch.effects += 1;
+        if let Some(steps) = &mut self.scratch.watch.steps {
+            // What an exception changes is not followed
+            steps.fail();
+        }
         self.land_all();
         let (address, resumed_at) = (self.scratch.bad_address, self.resumed_at());
         let cop0 = &mut self.cop0;
@@ -1118,10 +1138,7 @@ impl Vr4300 {
     pub(crate) fn end(&mut self, halt: Halt) {
         match halt {
             Halt::Raised(exception) => self.raise(exception),
-            Halt::Paused => {
-                self.scratch.effects += 1;
-                self.scratch.limit = 0;
-            }
+            Halt::Paused => self.scratch.limit = 0,
             Halt::Returned => {
                 let address = self.scratch.target;
                 self.instructions += 1;

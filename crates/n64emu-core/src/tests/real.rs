@@ -500,6 +500,40 @@ fn a_lead_that_reads_the_rdp_s_registers_ahead_does_the_same_as_one_that_stops_b
 }
 
 #[test]
+fn loops_that_mask_interrupts_or_wait_for_a_time_are_passed_and_parked_as_each_step_would() {
+    use crate::programs::{vi_interrupts_while_masks_change, vi_interrupts_while_time_passes};
+    let programs = [vi_interrupts_while_masks_change(), vi_interrupts_while_time_passes()];
+    for (number, program) in programs.iter().enumerate() {
+        let mut exact = console(program);
+        exact.processor.processor.pass_waits(false);
+        let mut others = [(true, true), (true, false), (false, true)].map(|(parks, leads)| {
+            let mut other = console(program);
+            (other.bus.parks, other.bus.leads) = (parks, leads);
+            other
+        });
+        for frame in 0..5 {
+            exact.run_frame(NO_PADS, true).unwrap();
+            let state = exact.save_state().unwrap();
+            for (which, other) in others.iter_mut().enumerate() {
+                other.run_frame(NO_PADS, true).unwrap();
+                assert!(other.save_state().unwrap() == state, "{number} {which} {frame}");
+                assert_eq!(other.sound(), exact.sound());
+            }
+        }
+        // The interrupts came
+        assert!(sums(&mut exact).1 > 3);
+        assert_eq!(exact.processor.processor.wait_counts().rounds_passed, 0);
+        for other in &others {
+            let counts = other.processor.processor.wait_counts();
+            let passed = if number == 0 { counts.cycles_with_bus } else { counts.cycles_moving };
+            assert!(passed > 4_000_000, "{number} {counts:?}");
+        }
+        let parked: u64 = others[0].stops()[1..].iter().map(|stop| stop.parked).sum();
+        assert!(parked > 10, "{number} {parked}");
+    }
+}
+
+#[test]
 fn how_long_a_dpc_register_stays_the_same_is_not_answered_from_a_later_state() {
     use crate::{parts::RspBus, time::of_rcp};
     let mut console = console(&rsp_rounds());

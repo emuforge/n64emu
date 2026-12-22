@@ -219,8 +219,9 @@ They count only; build `37666c4`, the same 900 frames as above, per frame:
 ### 1. A waiting processor stays parked across every event that it cannot see
 
 **What it rests on:** a loop that waits uses nothing of the bus (`n64-vr4300`'s `wait.rs`: no access around the caches, no miss, no write
-that leaves the buffer, no CACHE or TLB instruction, no read of Count or Random). So until `Processor::waits_until`, it sees only its
-interrupt pins (the MI's line after its mask, and the reset button's warning), the PIF's NMI and freeze, and nothing else. **An event that
+that leaves the buffer, no CACHE or TLB instruction, no read of Random), but for MI_INTERRUPT and MI_MASK. So until `Processor::waits_until`, it sees only its
+interrupt pins (the MI's line after its mask, and the reset button's warning), the PIF's NMI and freeze, and nothing else. For a loop that writes the mask,
+the MI's interrupts take the place of the pins (`Processor::seen`). **An event that
 leaves these as they were cannot change what it does,** so it can happen while the processor stays behind, as the RSP's stops already
 do (`Machine::parked`).
 
