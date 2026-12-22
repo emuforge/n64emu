@@ -10,6 +10,7 @@
 pub mod audio;
 pub mod compare;
 pub mod gfx;
+mod highlight;
 pub mod probe;
 mod s2dex;
 mod sprite2d;
@@ -188,6 +189,8 @@ pub enum UcodeKind {
     GfxF3dex2NoN,
     /// Graphics F3DEX2.Rej / F3DLX2.Rej (GBI 2 rejection microcodes).
     GfxF3dex2Rej,
+    /// Graphics F3DFLX.Rej (GBI 2): F3DLX.Rej with a highlight from a table.
+    GfxF3dflx2Rej,
     /// Graphics S2DEX (backgrounds and sprites; 1.0x with GBI 1, 2.0x with GBI 2).
     GfxS2dex(S2dexRev),
     /// Graphics L3DEX 1.x (F3DEX for lines). A list that draws is left to the LLE RSP.
@@ -553,13 +556,16 @@ fn classify_ucode(
                 || banner.contains("F3DZEX")
                 || banner.contains("F3DLX2")
                 || ((banner.contains("F3DEX")
+                    || banner.contains("F3DFLX.Rej")
                     || banner.contains("F3DLX")
                     || banner.contains("F3DLP"))
                     && (banner.contains("fifo 2.")
                         || banner.contains("xbus 2.")
                         || banner.contains(" 2.")))
             {
-                if banner.contains(".Rej") {
+                if banner.contains("F3DFLX.Rej") {
+                    UcodeKind::GfxF3dflx2Rej
+                } else if banner.contains(".Rej") {
                     UcodeKind::GfxF3dex2Rej
                 } else if banner.contains(".NoN") {
                     UcodeKind::GfxF3dex2NoN

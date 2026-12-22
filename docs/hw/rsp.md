@@ -209,6 +209,10 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   `w = 0` is a guess.
 - **Writing the combined matrix (`G_MW_MATRIX`, GBI 2):** a word counts when the matrix has been made, that is after a vertex load, and until a
   matrix command. In F3DEX 2.04H `0xD5` makes it at once; in 2.08 `0xD5` does not. A task of any other version with a `0xD5` goes to the LLE.
+- **`F3DFLX.Rej` (`highlight.rs`):** `F3DLX.Rej` with another use of `G_TEXTURE_GEN`. `G_DMA_IO` loads a table of 256 bytes, and the alpha of a
+  lit vertex is the entry at 128 plus the dot product of its normal with a 16-bit vector in the place of the second `LookAt` light. Fog, when it is
+  on, comes before it. A list that uses the table before it loads one goes to the LLE. Vectors shorter than about 1/16 are not made one long by the
+  microcode, which the HLE does not follow.
 - **S2DEX (`s2dex.rs`):** backgrounds in copy mode and scaled backgrounds, rectangles, rectangles moved by the matrix, sprites, texture loads
   with their status, and the render mode. Command numbers and structures were guesses from general knowledge, and each was confirmed by
   what the exact RSP makes of display lists of ours (`n64emu-dev --gfx-probe`); the arithmetic was fitted to such recordings. Compared on

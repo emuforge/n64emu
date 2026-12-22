@@ -4,6 +4,7 @@
 //! lighting, fog, texture coordinate generation, 6-plane frustum clipping, and triangle setup
 //! natively in Rust, then emits standard 64-bit RDP commands directly to `RealRdp`.
 
+use crate::highlight::{self, Highlight};
 use crate::s2dex::{self, S2dex, Step};
 use crate::sprite2d::Sprite2d;
 use crate::{
@@ -238,6 +239,7 @@ pub struct GfxState {
     pending_full_sync: bool,
     /// The state of S2DEX, while the task's microcode is that one.
     s2dex: Option<S2dex>,
+    highlight: Option<Highlight>,
     /// The scissor as the RDP command has it, for a microcode that is loaded after it was set.
     scissor: Option<(u32, u32)>,
     /// The microcodes that display lists loaded, by the addresses of their code and data.
@@ -263,12 +265,14 @@ struct Variant {
     lines: bool,
     /// F3DEX 2.04H: `G_SPECIAL_1` makes the combined matrix.
     makes_matrix: bool,
+    /// F3DFLX.Rej: the alpha of a vertex can come from a table.
+    highlight: bool,
 }
 
 impl Variant {
     fn new(gbi: Gbi, no_near_clip: bool, reject_mode: bool, no_subpixel: bool) -> Self {
         let opts = DlOpts { no_near_clip, reject_mode, no_subpixel };
-        Self { gbi, opts, s2dex: None, lines: false, makes_matrix: false }
+        Self { gbi, opts, s2dex: None, lines: false, makes_matrix: false, highlight: false }
     }
 
     fn of(kind: UcodeKind) -> Option<Self> {
@@ -287,6 +291,9 @@ impl Variant {
             }
             UcodeKind::GfxF3dex2NoN => Self::new(Gbi::F3dex2, true, false, false),
             UcodeKind::GfxF3dex2Rej => Self::new(Gbi::F3dex2, true, true, false),
+            UcodeKind::GfxF3dflx2Rej => {
+                Self { highlight: true, ..Self::new(Gbi::F3dex2, true, true, false) }
+            }
             UcodeKind::GfxL3dex => {
                 Self { lines: true, ..Self::new(Gbi::F3dex, false, false, false) }
             }
@@ -341,6 +348,7 @@ impl Default for GfxState {
             pending_lens: Vec::with_capacity(1024),
             pending_full_sync: false,
             s2dex: None,
+            highlight: None,
             scissor: None,
             loaded: Vec::new(),
         }
@@ -515,6 +523,9 @@ impl GfxState {
             y *= inv;
             z *= inv;
         }
+        if is_y && let Some(highlight) = &mut self.highlight {
+            highlight.load_vector(&raw);
+        }
         if is_y {
             self.lookat_y = [x, y, z];
         } else {
@@ -607,6 +618,8 @@ impl GfxState {
         let amb = self.lights[self.num_lights.min(self.lights.len() - 1)];
         let fog_mul = self.fog_mul;
         let fog_off = self.fog_off;
+        let highlight = self.highlight.as_ref().filter(|_| texgen);
+        let highlight = highlight.map(|h| (h, self.mv.transform_light_dir(h.vector)));
 
         for i in 0..n {
             let o = i * 16;
@@ -641,7 +654,7 @@ impl GfxState {
                     cb += l.b * dot;
                 }
 
-                if texgen {
+                if texgen && highlight.is_none() {
                     let tx = nx * self.lookat_x_model[0]
                         + ny * self.lookat_x_model[1]
                         + nz * self.lookat_x_model[2];
@@ -665,7 +678,10 @@ impl GfxState {
                     cr.clamp(0.0, 255.0),
                     cg.clamp(0.0, 255.0),
                     cb.clamp(0.0, 255.0),
-                    f32::from(raw[o + 15]),
+                    highlight.map_or(f32::from(raw[o + 15]), |(highlight, vector)| {
+                        let normal = std::array::from_fn(|i| raw[o + 12 + i] as i8);
+                        f32::from(highlight.alpha(vector, normal))
+                    }),
                 )
             } else {
                 (
@@ -1203,6 +1219,7 @@ impl GfxState {
             (self.other_mode_h, self.other_mode_l) = (FIRST_OTHER_MODES, 0);
         }
         self.vtx = [ClipVert::default(); 64];
+        self.highlight = variant.highlight.then(Highlight::new);
         self.s2dex = variant.s2dex.map(|rev| {
             let mut s2dex = S2dex::new(rev);
             if let Some((w0, w1)) = self.scissor {
@@ -1234,12 +1251,13 @@ impl GfxState {
     fn run_dl_walk<B: HleBus>(
         &mut self,
         task: &OsTask,
-        Variant { mut gbi, mut opts, s2dex, mut lines, mut makes_matrix }: Variant,
+        Variant { mut gbi, mut opts, s2dex, mut lines, mut makes_matrix, highlight }: Variant,
         bus: &mut B,
         counts: &mut HleCounts,
     ) -> bool {
         self.reset_task(gbi, opts);
         self.s2dex = s2dex.map(S2dex::new);
+        self.highlight = highlight.then(Highlight::new);
         self.scissor = None;
 
         let mut pc = task.data_ptr & 0x00FF_FFFF;
@@ -1639,6 +1657,12 @@ impl GfxState {
                         let end = ((w0 & 0xFF) >> 1) as usize;
                         let v0 = end.saturating_sub(n);
                         let addr = self.seg_addr(w1);
+                        let lit = F3D_LIGHTING | F3D_TEXTURE_GEN;
+                        if self.highlight.as_ref().is_some_and(|h| h.table.is_none())
+                            && self.geometry_mode & (lit | F3D_FOG) == lit
+                        {
+                            return self.give_up();
+                        }
                         self.cmd_vtx(v0, n, addr, bus);
                     }
                     0x02 => {
@@ -1747,6 +1771,13 @@ impl GfxState {
                         // G_LOAD_UCODE (0xDD):
                         // discard buffered RDP commands and fall back cleanly to LLE RSP.
                         return self.give_up();
+                    }
+                    0xD6 if w0 == highlight::LOAD_TABLE && self.highlight.is_some() => {
+                        let mut table = [0; 256];
+                        bus.rdram_read(self.seg_addr(w1), &mut table);
+                        if let Some(highlight) = &mut self.highlight {
+                            highlight.table = Some(table);
+                        }
                     }
                     0xD7 => {
                         // G_TEXTURE
@@ -2542,6 +2573,38 @@ mod tests {
         assert_eq!(x(hal, &[MODEL, MAKE, WORD, MODEL, VERTEX]), Some(10.0));
         assert_eq!(x(plain, &[MODEL, VERTEX, WORD, VERTEX]), Some(30.0));
         assert_eq!(x(plain, &[MODEL, MAKE, VERTEX]), None);
+    }
+
+    #[test]
+    fn a_table_gives_the_alpha_of_a_lit_vertex_in_f3dflx_rej() {
+        let alpha = |loads_table: bool| {
+            let mut bus = MockBus::new();
+            for i in 0..4 {
+                bus.write_bytes(0x2000 + i * 10, &1u16.to_be_bytes());
+            }
+            bus.write_bytes(0x2100 + 12, &[100, 0, 0, 255]); // normal and alpha
+            bus.write_bytes(0x2200 + 8, &0x4000i16.to_be_bytes()); // the vector, along x
+            bus.write_bytes(0x3000 + 128 + 99, &[77]);
+            for (i, word) in [
+                0xDA38_0003_0000_2000u64,
+                0xDC08_030A_0000_2200,
+                0xD900_0000_0006_0000, // lighting and G_TEXTURE_GEN
+                if loads_table { 0xD622_C0FF_0000_3000 } else { 0 },
+                0x0100_1002_0000_2100,
+                0xDF00_0000_0000_0000,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                bus.write_u64(0x1000 + i as u32 * 8, word);
+            }
+            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+            run(&mut st, UcodeKind::GfxF3dflx2Rej, &task, &mut bus, &mut counts)
+                .then_some(st.vtx[0].a)
+        };
+        assert_eq!(alpha(true), Some(77.0));
+        assert_eq!(alpha(false), None);
     }
 
     #[test]
