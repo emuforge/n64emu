@@ -579,7 +579,7 @@ impl S2dex {
         let shown = texels(x1 - x0, 0);
         let per_word = 16 >> bg.siz;
         let needed = (texels(bg.frame[2], 0) + 31) >> 5;
-        let whole = div_up(size[0], per_word);
+        let whole = div_up(bg.size[0], per_word * 4);
         let line = div_up(needed + bilerp, per_word).min(whole) + 1;
         let tmem_rows = if bg.fmt == 2 { 255 } else { 511 } / line;
         let advance = tmem_rows - bilerp;
@@ -610,7 +610,8 @@ impl S2dex {
         let stride = (size[0] << bg.siz) >> 1 & !7;
         let s = if bg.flip { -(shown + inside) } else { inside };
         let words = stride >> 3;
-        let split = u + shown + if bg.siz == 3 { bilerp * 8 } else { 0 } > size[0] * 32;
+        // The limit is measured: 12/32 of a texel before the image's edge, at every size.
+        let split = u + shown + 12 > bg.size[0] * 8;
         let load = |env: &mut Env<B>, row: i32, rows: i32, tmem: Option<i32>, word: i32, n: i32| {
             if let Some(tmem) = tmem {
                 env.push(&[set_tile(7, 0, 2, line as u64, tmem as u64 & 0x1FF, 0, 0)]);
@@ -965,6 +966,32 @@ mod tests {
                 rect(0x244F_F0A7_0000_0090),
             ]
         );
+    }
+
+    #[test]
+    fn a_background_that_ends_near_its_images_edge_loads_the_edge_apart() {
+        // 32.25 and 32.5 texels wide, 32 of them shown.
+        let loads = |width: u16| {
+            let object =
+                [0, width, 0, 128, 0, 33, 0, 32, 0x10, 0, 0x33, 2, 0, 0, 1024, 1024, 0, 0, 0, 0];
+            run(
+                Rev::V2,
+                &[(OBJECT, &object)],
+                &[(0xED00_0000, 0x50_03C0), (0x0B00_0000, 8), (0x0900_0000, OBJECT as u32)],
+                &[0x34],
+            )
+            .concat()
+        };
+        assert_eq!(
+            loads(129),
+            [
+                0x3400_0000_0709_0007,
+                0x3400_0000_0701_0007,
+                0x3400_0000_0707_0007,
+                0x3400_0000_0709_001B,
+            ]
+        );
+        assert_eq!(loads(130), [0x3400_0000_0709_0007, 0x3400_0000_0709_001F]);
     }
 
     #[test]
