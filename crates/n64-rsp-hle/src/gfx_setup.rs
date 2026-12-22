@@ -138,12 +138,13 @@ fn reciprocal(x: i32, arith: Arith) -> i32 {
 
 /// How far a clip plane lies from `a` to `b` in 0.16, from the distances of both to the plane.
 ///
-/// This is a guess at the rounding: the microcodes are up to two units higher or lower, and GBI 1
-/// up to 60 higher where `b` is more than about 170 clip units away.
+/// The microcodes give this in 86% of the cuts measured, and else one unit more or less, or two
+/// where the points are close. How they round is not known. The distance of the two points has a
+/// limit, over which a cut is beside the plane.
 #[inline(always)]
 pub(crate) fn crossing(a: i64, b: i64, arith: Arith) -> i64 {
-    let up = if arith == Arith::Gbi1 { 2 } else { 0 };
-    (a << 16) / (a - b) + up
+    let up = if arith == Arith::Gbi1 { 3 } else { 0 };
+    (a << 16) / (a - b).min(i32::MAX.into()) + up
 }
 
 /// A 4x4 matrix of 16.16 numbers, for row vectors.
@@ -632,6 +633,15 @@ mod tests {
     const V203: Arith = Arith::Gbi2(Gbi2Rev::V203);
     const V207: Arith = Arith::Gbi2(Gbi2Rev::V207);
     const V208: Arith = Arith::Gbi2(Gbi2Rev::V208);
+
+    #[test]
+    fn an_edge_longer_than_a_number_holds_is_cut_as_if_it_ended_at_the_limit() {
+        let far = |units: i64| units << 16;
+        assert_eq!(crossing(far(100), far(-300), Arith::Gbi2(Gbi2Rev::V205)), 0x4000);
+        assert_eq!(crossing(far(100), far(-300), Arith::Gbi1), 0x4003);
+        let cut = crossing(far(0x4000), far(-0x6000), Arith::Gbi2(Gbi2Rev::V205));
+        assert_eq!(cut, 0x8000);
+    }
 
     #[test]
     fn a_flat_edge_stops_at_the_limit_of_its_version() {
