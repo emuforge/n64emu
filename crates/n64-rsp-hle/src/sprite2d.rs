@@ -132,7 +132,13 @@ mod tests {
         ram.0[13] = 70;
         ram.0[15] = 2;
         let (mut words, mut lens) = (Vec::new(), Vec::new());
-        let mut env = Env { segments: &[0; 16], bus: &mut ram, words: &mut words, lens: &mut lens };
+        let mut env = Env {
+            segments: &[0; 16],
+            copies: false,
+            bus: &mut ram,
+            words: &mut words,
+            lens: &mut lens,
+        };
         let mut sprite = Sprite2d::new(0, &mut env);
         sprite.scale_flip(0xBE00_0000 | flip, scale);
         let step = sprite.draw(40 << 16 | 40, &mut 0, 0, &mut env);

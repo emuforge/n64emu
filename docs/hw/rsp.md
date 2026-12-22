@@ -344,6 +344,8 @@ RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, an
     1.06 and 2.06. Of the pixels that sprites cover, 0.1% (1.06, 2.06) and 0.6% (1.03) differ, along their edges.
   - Left to the exact RSP: the command that chooses another list (`0xB0`, `0x04`), turned sprites smaller than what the mode takes off them,
     and in 1.03 those with mode bit `0x02`, which moves edges in a way that is not known.
+  When the RDP copies or fills (cycle type 2 or 3), a sprite's rectangle ends 4 quarter pixels earlier on both axes and its S step
+  is four times as large. Backgrounds and turned sprites are the same in every cycle type. Measured in 1.03, 1.06, 2.06 and 2.08.
 - **Sprites of Fast3D 2.0H (`sprite2d.rs`, commands `0x09`, `0xBE` and `0xBD`):** learnt and confirmed in the same way. Unscaled sprites on whole lines are the
   same as the exact RSP's in every random case, other than bits that the RDP does not use. Scaled ones, and ones that start inside a line, are left to
   the exact RSP.

@@ -1146,7 +1146,9 @@ impl GfxState {
                 self.scissor = Some((w0, w1));
             }
             if let Some(s2dex) = &mut self.s2dex {
+                let copies = self.other_mode_h & 1 << 21 != 0;
                 let mut env = s2dex::Env {
+                    copies,
                     segments: &self.segments,
                     bus: &mut *bus,
                     words: &mut self.pending_words,
@@ -1165,7 +1167,9 @@ impl GfxState {
             }
             // From the first sprite on, two numbers of Fast3D mean the commands for sprites.
             if gbi == Gbi::Fast3D && (op == 0x09 || sprite.is_some() && matches!(op, 0xBD | 0xBE)) {
+                let copies = self.other_mode_h & 1 << 21 != 0;
                 let mut env = s2dex::Env {
+                    copies,
                     segments: &self.segments,
                     bus: &mut *bus,
                     words: &mut self.pending_words,
@@ -2496,6 +2500,29 @@ mod tests {
             l.command(0xEF12_3456_89AB_CDE0);
             l.command(if gbi2 { 0xE200_1E01 } else { 0xB900_0002 } << 32 | 1);
             assert_eq!(l.run_as(kind), [[0xEF12_3456_89AB_CDE0], [expected]], "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_sprite_that_the_rdp_copies_has_its_last_pixel_inside_and_steps_four_texels() {
+        // Measured on the exact RSP with S2DEX 1.03, 1.06, 2.06 and 2.08.
+        let object = [101u16, 1024, 2048, 0, 50, 700, 965, 0, 4, 3, 0x0201, 0x0510];
+        let object: Vec<u8> = object.iter().flat_map(|half| half.to_be_bytes()).collect();
+        let one = [0x2416_40E0_0006_4030, 0x0000_03C4_0400_FD44];
+        let copied = [0x2416_00DC_0006_4030, 0x0000_03C4_1000_FD44];
+        for (rev, gbi2) in
+            [(s2dex::Rev::V1_03, false), (s2dex::Rev::V1_06, false), (s2dex::Rev::V2, true)]
+        {
+            for (cycle, expected) in [(0, one), (1, one), (2, copied), (3, copied)] {
+                let mut l = List::new(gbi2);
+                let at = l.put(&object);
+                l.command(0xED00_0000_0050_03C0);
+                l.command(if gbi2 { 0xE300_0A01 } else { 0xBA00_1402 } << 32 | cycle << 20);
+                l.command(if gbi2 { 0x0100_0017 } else { 0x0300_0017 } << 32 | at);
+                let sent = l.run_as(UcodeKind::GfxS2dex(rev));
+                let rectangle = sent.iter().find(|c| c[0] >> 56 == 0x24);
+                assert_eq!(rectangle.unwrap(), &expected, "{rev:?} cycle type {cycle}");
+            }
         }
     }
 

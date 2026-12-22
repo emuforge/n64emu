@@ -30,6 +30,8 @@ pub(crate) struct Env<'a, B: HleBus> {
     pub bus: &'a mut B,
     pub words: &'a mut Vec<u64>,
     pub lens: &'a mut Vec<u8>,
+    /// The RDP copies or fills: its cycle type is 2 or 3.
+    pub copies: bool,
 }
 
 impl<B: HleBus> Env<'_, B> {
@@ -443,11 +445,16 @@ impl S2dex {
                 }
             }
         }
-        let slope = |i: usize| (if flip[i] && !repeats { -scale[i] } else { scale[i] }) as u16;
+        // Copying takes four texels at a time, and draws the last pixel and line too.
+        let (last, texels) = if env.copies { (4, [4, 1]) } else { (0, [1, 1]) };
+        let slope = |i: usize| {
+            let way = if flip[i] && !repeats { -1 } else { 1 };
+            (way * scale[i] * texels[i]) as u16
+        };
         setup.iter().for_each(|&w| env.push(&[w]));
         env.push(&rectangle(
             tile,
-            [near[0], near[1], far[0], far[1]],
+            [near[0], near[1], far[0] - last, far[1] - last],
             [st[0], st[1]],
             [slope(0), slope(1)],
         ));
@@ -901,8 +908,13 @@ mod tests {
         let (mut words, mut lens) = (Vec::new(), Vec::new());
         let mut s2dex = S2dex::new(rev);
         for &(w0, w1) in commands {
-            let mut env =
-                Env { segments: &[0; 16], bus: &mut ram, words: &mut words, lens: &mut lens };
+            let mut env = Env {
+                segments: &[0; 16],
+                copies: false,
+                bus: &mut ram,
+                words: &mut words,
+                lens: &mut lens,
+            };
             assert!(!matches!(s2dex.exec(w0, w1, &mut env), Step::Unsupported));
         }
         let mut words = words.into_iter();
@@ -1031,7 +1043,7 @@ mod tests {
                 ram.0[OBJECT + i * 2..][..2].copy_from_slice(&u16::to_be_bytes(*half));
             }
             let (words, lens) = (&mut Vec::new(), &mut Vec::new());
-            let mut env = Env { segments: &[0; 16], bus: &mut ram, words, lens };
+            let mut env = Env { segments: &[0; 16], copies: false, bus: &mut ram, words, lens };
             S2dex::new(Rev::V2).exec(0x0900_0027, OBJECT as u32, &mut env)
         };
         assert_eq!(step(12), Step::Unsupported);
@@ -1046,7 +1058,7 @@ mod tests {
                 ram.0[OBJECT + i * 2..][..2].copy_from_slice(&half.to_be_bytes());
             }
             let (words, lens) = (&mut Vec::new(), &mut Vec::new());
-            let mut env = Env { segments: &[0; 16], bus: &mut ram, words, lens };
+            let mut env = Env { segments: &[0; 16], copies: false, bus: &mut ram, words, lens };
             let mut s2dex = S2dex::new(rev);
             s2dex.exec(0xB100_0000, mode, &mut env);
             s2dex.exec(0x0400_0017, OBJECT as u32, &mut env)
