@@ -165,6 +165,8 @@ pub enum UcodeKind {
     AudioEadEarly,
     /// Star Fox 64's: the commands of the early one, with the resampler and the envelopes of the later ones.
     AudioEadMiddle,
+    /// 1080 Snowboarding's: the later one, with a filter that takes its taps as they are.
+    AudioEad1080,
     /// Later Nintendo EAD Audio ABI (`F-Zero X`, `Ocarina of Time`, `Majora's Mask`, `Yoshi's Story`, `Pokemon Stadium 2`).
     AudioEad,
     /// Graphics Fast3D (GBI 0: SM64, MK64, Pilotwings).
@@ -308,6 +310,7 @@ impl RspHle {
             | UcodeKind::AudioAbi2
             | UcodeKind::AudioAbi2Surround
             | UcodeKind::AudioEadMiddle
+            | UcodeKind::AudioEad1080
             | UcodeKind::AudioEadEarly
             | UcodeKind::AudioEad => audio::run(kind, &mut self.audio, task, bus),
             UcodeKind::Unknown => false,
@@ -595,9 +598,8 @@ fn classify_ucode(
             (0xf445_f9aa, _) => UcodeKind::AudioAbi1Linear,
             // Verified classic `aspMain` ABI 1 microcodes (2 KiB prefix avoids trailing linker data).
             (0x2c96_f03d | 0x820f_a656, _) | (_, 0x2c96_f03d | 0xa46e_9c86) => UcodeKind::AudioAbi1,
-            // Custom audio variant (Indy Racing 2000) shares a 2 KiB prefix with `n_aspMain`
-            // but uses incompatible opcodes/buffers; fall back cleanly to LLE RSP.
-            (0x4b82_e499, _) => UcodeKind::Unknown,
+            // 1080 Snowboarding.
+            (0x5d55_7125, _) => UcodeKind::AudioEad1080,
             // Verified `n_aspMain` (N-Audio `n_abi.h`) microcodes (184-sample fixed frame ABI).
             (_, 0x4826_369b | 0xabcd_6c51 | 0x43ed_f0a1) => UcodeKind::AudioAbi2,
             (_, 0x0fad_3060 | 0x04c0_f88c | 0x29bf_893c) => UcodeKind::AudioAbi2Surround,
@@ -1121,8 +1123,10 @@ mod tests {
     }
 
     #[test]
-    fn custom_audio_ucode_4b82e499_falls_back_to_lle() {
-        assert_eq!(classify_ucode(2, "", 0, 0x4b82_e499, 0x4826_369b), UcodeKind::Unknown);
+    fn audio_microcodes_go_by_their_code_before_the_banner() {
+        // Indy Racing 2000 and 1080 Snowboarding
+        assert_eq!(classify_ucode(2, "", 0, 0x4b82_e499, 0x4826_369b), UcodeKind::AudioAbi2);
+        assert_eq!(classify_ucode(2, "", 0, 0x5d55_7125, 0), UcodeKind::AudioEad1080);
         assert_eq!(
             classify_ucode(2, "RSP SW Version: 2.0D, 04-01-96", 0, 0xf445_f9aa, 0),
             UcodeKind::AudioAbi1Linear
