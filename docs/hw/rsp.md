@@ -234,7 +234,7 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   | `.Rej` | a triangle with a corner outside the clip box is not drawn, and none is cut. In F3DEX2 the clip ratio (2) widens the box in depth too, on both sides; in F3DEX only the far plane counts |
   | `.Rej`, F3DEX2 | the first triangle of a pair is drawn first, and slopes have no limit |
   | F3DLX.Rej 2.08 and 1.23, F3DLP.Rej 1.23 | slopes are the width times 65536 / lines, without a fraction |
-  | F3DLX.Rej and F3DLP.Rej 1.23 | shades have no change per line, all attributes start from whole numbers, and one over the area is taken straight from the RSP's table. F3DLX.Rej weighs texture coordinates as F3DEX2 does |
+  | F3DLX.Rej and F3DLP.Rej 1.23 | shades are sent even without `G_SHADE` and have no change per line, all attributes start from whole numbers, and one over the area is taken straight from the RSP's table. F3DLX.Rej weighs texture coordinates as F3DEX2 does |
   | F3DLP.Rej 1.23 | textures have no perspective (`w` is `0x7FFF`), and `s` and `t` no change per line |
   | F3DFLX.Rej 2.03F (F-Zero X) | `G_DMA_IO` loads a table of 256 bytes to `0x8B0` in DMEM. Texture generation leaves `s` and `t` alone and takes the alpha of the corner from the table, at 128 plus the cosine between the normal and the vector at byte 8 of the vertical look-at slot (three halves of 16 bits, 256 is a length of 1, longer ones are shortened). Lights have finer directions |
   | F3DEXBG.NoN 2.08 and a second microcode with the banner of F3DEX.NoN 2.08, known by the hash of its code (both Conker's Bad Fur Day) | `0x10` to `0x1F` draw four triangles, with twelve numbers of 5 bits. Lights have positions, below |

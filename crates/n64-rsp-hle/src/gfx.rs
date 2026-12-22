@@ -725,7 +725,8 @@ impl GfxState {
 
         let style = TriStyle {
             arith: self.arith,
-            shade: (gm & F3D_SHADE) != 0,
+            // The `.Rej` microcodes of GBI 1 send shades even without `G_SHADE`.
+            shade: (gm & F3D_SHADE) != 0 || opts.reject_mode && gbi != Gbi::F3dex2,
             texture: self.tex_on,
             depth: (gm & F3D_ZBUFFER) != 0,
             tile_bits: ((self.tex_level & 7) << 3) | (self.tex_tile & 7),
@@ -2778,6 +2779,26 @@ mod tests {
             assert_eq!(cmd[14], 0);
             // Texture coordinates lie at half of theirs, as in F3DEX2.
             assert_eq!(cmd[12], 0x000F_000F_3FFF_0000);
+        }
+    }
+
+    #[test]
+    fn rej_sends_shades_without_g_shade_in_gbi_1_only() {
+        for (kind, gbi2, op) in [
+            (UcodeKind::GfxF3dexRej, false, 0xCC),
+            (UcodeKind::GfxF3dlpRej, false, 0xCC),
+            (UcodeKind::GfxF3dex, false, 0xC8),
+            (UcodeKind::GfxF3dex2Rej(Gbi2Rev::V208), true, 0xC8),
+        ] {
+            let mut l = List::flat(gbi2);
+            l.geometry_mode(0);
+            l.vertices(&[
+                ([0, 0, 0], [0, 0], [9; 4]),
+                ([0, 40, 0], [0, 0], [9; 4]),
+                ([40, 0, 0], [0, 0], [9; 4]),
+            ]);
+            l.triangle([0, 1, 2]);
+            assert_eq!(l.run_as(kind)[0][0] >> 56, op, "{kind:?}");
         }
     }
 
