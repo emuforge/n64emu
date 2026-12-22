@@ -16,7 +16,7 @@ time and draws nothing (`NoRdp`), so that they need no GPU.
 | `crates/n64-vr4300-jit` | optional fast HLE x86-64 dynarec for the processor (direct RDRAM, inline SSE2 FPU, 4 KB dirty page tracking), used when `CPU mode` is `Fast (HLE)` on x86-64 Unix hosts | `n64-vr4300` and a contiguous RDRAM pointer on the bus |
 | `crates/n64-rsp` | the RSP with its memories, registers and DMA. **Its inside is a port** | RDRAM, the RDP's registers and its interrupt |
 | `crates/n64-rsp-jit` | the RSP's recompiler: one unit of machine code for each microcode. It is written by the RSP's port, from `n64-rsp`'s rules | `n64-jit`, and `n64-rsp` for every step that uses the rest of the console |
-| `crates/n64-rsp-hle` | optional clean-room RSP high-level emulation (`#![forbid(unsafe_code)]`) for audio (ABI 1, N-Audio, EAD) and Fast3D/F3DEX/F3DEX2 graphics microcodes, used when `RSP mode` is `Fast (HLE)` | RDRAM read/write and a sink for 64-bit RDP commands |
+| `crates/n64-rsp-hle` | optional clean-room RSP high-level emulation (`#![forbid(unsafe_code)]`) for audio (ABI 1, N-Audio, EAD) and Fast3D/F3DEX/F3DEX2/S2DEX graphics microcodes, used when `RSP mode` is `Fast (HLE)` | RDRAM read/write and a sink for 64-bit RDP commands |
 | `crates/n64-jit` | the Cranelift recompiler framework used by `n64-rsp-jit`: the code heap, the dispatcher, the code cache, the list of hot code, and calls back into Rust | a front end, which says what to compile and how its exits are found |
 | `crates/n64-rdp` | the RDP and the VI's filters, on Vulkan. **Its inside is a port** | commands, RDRAM and the VI's registers |
 | `crates/n64-cart` | cartridges: file formats, and ROM, SRAM and FlashRAM on the parallel bus | the game's file |

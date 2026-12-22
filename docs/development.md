@@ -120,6 +120,7 @@ the core's own test programs, and `-` reads the game from standard input. The op
 | `--region`, `--memory`, `--save`, `--cic`, `--own_start` | the core's settings for developers, by the ids of their values |
 | `--no-rsp-jit`, `--rsp-jit-lockstep` | the RSP's interpreter alone, or each block of its recompiler compared with the interpreter. Only the speed may differ |
 | `--cpu-hle`, `--rsp-hle`, `--hle`, `--cpu-hle-lockstep` | optional fast HLE CPU dynarec (`n64-vr4300-jit`) and RSP microcode HLE (`n64-rsp-hle`), plus block-by-block CPU HLE lockstep verification against the LLE VR4300 interpreter ([verifying HLE](#verifying-hle-against-lle)) |
+| `--gfx-probe FILE` | gives a game's own graphics microcode display lists of ours, and prints the RDP commands that the exact RSP makes of them beside those of the HLE. The format is in `crates/n64-rsp-hle/src/probe.rs`. The file holds only values that its writer chose, so nothing of the game is shown |
 | `--exact-waits`, `--each-rsp-step`, `--no-lead` | the exact way, without passing the processor's waits, without the RSP's lead, or with a stop at each of the RSP's steps. Only the speed may differ, and a check compares them |
 | `--quantum N` | **inexact:** longer pieces for the RSP, to measure what they could give |
 | `--calls`, `--rsp-counts`, `--rsp-spins`, `--rdp-waits`, `--gpu-times`, `--frame-times` | counters and per-frame timings for speed work ([the scheduler](hw/scheduler.md)). They change nothing that comes out |
