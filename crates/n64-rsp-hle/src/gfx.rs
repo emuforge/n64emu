@@ -64,6 +64,8 @@ struct DlOpts {
     makes_matrix: bool,
     /// Perfect Dark's Fast3D: a vertex has 12 bytes, and its colour stands in a table.
     colour_table: bool,
+    /// F3DLP: textures have no perspective.
+    low_precision: bool,
     /// Diddy Kong Racing's microcode, which has `diddy.rs`.
     diddy: bool,
     /// Jet Force Gemini's, which is made from it.
@@ -198,6 +200,9 @@ impl Variant {
             UcodeKind::GfxF3dlx => gbi1(Gbi::F3dex, lines),
             UcodeKind::GfxF3dlxNoN => gbi1(Gbi::F3dex, DlOpts { no_near_clip: true, ..lines }),
             UcodeKind::GfxF3dexRej => gbi1(Gbi::F3dex, DlOpts { no_subpixel: true, ..rej }),
+            UcodeKind::GfxF3dlpRej => {
+                gbi1(Gbi::F3dex, DlOpts { no_subpixel: true, low_precision: true, ..rej })
+            }
             UcodeKind::GfxF3dex2(rev) => gbi2(rev, plain),
             UcodeKind::GfxF3dex2V204H => {
                 gbi2(Gbi2Rev::V203, DlOpts { makes_matrix: true, ..plain })
@@ -739,7 +744,8 @@ impl GfxState {
 
         let style = TriStyle {
             arith: self.arith,
-            shade: (gm & F3D_SHADE) != 0,
+            // The `.Rej` microcodes of GBI 1 send shades even without `G_SHADE`.
+            shade: (gm & F3D_SHADE) != 0 || opts.reject_mode && gbi != Gbi::F3dex2,
             texture: self.tex_on,
             depth: (gm & F3D_ZBUFFER) != 0,
             tile_bits: ((self.tex_level & 7) << 3) | (self.tex_tile & 7),
@@ -748,7 +754,7 @@ impl GfxState {
             cull_back,
             whole_lines: opts.no_subpixel,
             reject: opts.reject_mode,
-            low_precision: opts.reject_mode && opts.no_subpixel && self.arith == Arith::Gbi1,
+            low_precision: opts.low_precision,
         };
         let f3dex = gbi == Gbi::F3dex;
 
@@ -1346,21 +1352,21 @@ impl GfxState {
                         sp -= 1;
                         (pc, left) = stack[sp];
                     }
-                    0xB9 => {
-                        // G_SETOTHERMODE_L: real N64 RSP clears `mask` then ORs full `w1`.
-                        let shift = (w0 >> 8) & 0xFF;
-                        let len = w0 & 0xFF;
-                        let mask = other_mode_mask(shift, len);
-                        self.other_mode_l = (self.other_mode_l & !mask) | w1;
-                        self.emit_other_mode();
-                    }
-                    0xBA => {
-                        // G_SETOTHERMODE_H: real N64 RSP clears `mask` then ORs full `w1`.
-                        let shift = (w0 >> 8) & 0xFF;
-                        let len = w0 & 0xFF;
-                        let mask = other_mode_mask(shift, len);
-                        self.other_mode_h = (self.other_mode_h & !mask) | w1;
-                        self.emit_other_mode();
+                    0xB9 | 0xBA => {
+                        // G_SETOTHERMODE_L and G_SETOTHERMODE_H: the RSP clears the part and ORs
+                        // all of `w1` in.
+                        let mask = other_mode_mask((w0 >> 8) & 0xFF, w0 & 0xFF);
+                        let half = if op == 0xB9 {
+                            &mut self.other_mode_l
+                        } else {
+                            &mut self.other_mode_h
+                        };
+                        *half = (*half & !mask) | w1;
+                        // S2DEX sends only the last of several that follow each other.
+                        let more = |next: u64| matches!(next >> 56, 0xB9 | 0xBA);
+                        if self.s2dex.is_none() || !more(bus.read_u64(pc)) {
+                            self.emit_other_mode();
+                        }
                     }
                     0xBB => {
                         // G_TEXTURE
@@ -2483,6 +2489,22 @@ mod tests {
     }
 
     #[test]
+    fn s2dex_sends_only_the_last_of_the_other_modes_that_follow_each_other() {
+        let sent = |kind| {
+            let mut l = List::new(false);
+            l.command(0xB900_0002 << 32 | 2);
+            l.command(0xBA00_0002 << 32 | 1);
+            l.command(0xE700_0000 << 32);
+            l.command(0xB900_0002 << 32 | 1);
+            l.run_as(kind).concat()
+        };
+        let (pair, last) = (0xEF08_0CFD_0000_0002, 0xEF08_0CFD_0000_0001);
+        assert_eq!(sent(UcodeKind::GfxS2dex(s2dex::Rev::V1_03)), [pair, 0xE700_0000 << 32, last]);
+        let first = 0xEF08_0CFF_0000_0002;
+        assert_eq!(sent(UcodeKind::GfxF3dex), [first, pair, 0xE700_0000 << 32, last]);
+    }
+
+    #[test]
     fn gbi_1_rounds_the_sum_of_the_lights_by_half_of_a_65536th() {
         let mut l = List::flat(false);
         l.geometry_mode(F3D_LIGHTING);
@@ -2711,6 +2733,7 @@ mod tests {
         normal_table: false,
         makes_matrix: false,
         colour_table: false,
+        low_precision: false,
         diddy: false,
         jet: false,
     };
@@ -2768,13 +2791,46 @@ mod tests {
 
     #[test]
     fn f3dlp_draws_textures_without_perspective_and_nothing_per_line() {
-        let cmds = pair_of_triangles(UcodeKind::GfxF3dexRej, false);
+        let cmds = pair_of_triangles(UcodeKind::GfxF3dlpRej, false);
         assert_eq!(cmds.len(), 2);
         for cmd in cmds {
             // The upper halves of the changes per line, for shades and for `s`, `t` and `w`.
             assert_eq!([cmd[9], cmd[11], cmd[17], cmd[19]], [0; 4]);
             assert_eq!(cmd[12] & 0xFFFF_0000, 0x7FFF_0000);
             assert_eq!((cmd[12] >> 48, cmd[14] >> 48), (31, 0));
+        }
+    }
+
+    #[test]
+    fn f3dlx_rej_draws_textures_with_perspective_from_whole_numbers() {
+        let cmds = pair_of_triangles(UcodeKind::GfxF3dexRej, false);
+        assert_eq!(cmds.len(), 2);
+        for cmd in cmds {
+            // The changes of the shades per line, then `s`, `t` and `w` at the start.
+            assert_eq!([cmd[9], cmd[11]], [0; 2]);
+            assert_eq!(cmd[14], 0);
+            // Texture coordinates lie at half of theirs, as in F3DEX2.
+            assert_eq!(cmd[12], 0x000F_000F_3FFF_0000);
+        }
+    }
+
+    #[test]
+    fn rej_sends_shades_without_g_shade_in_gbi_1_only() {
+        for (kind, gbi2, op) in [
+            (UcodeKind::GfxF3dexRej, false, 0xCC),
+            (UcodeKind::GfxF3dlpRej, false, 0xCC),
+            (UcodeKind::GfxF3dex, false, 0xC8),
+            (UcodeKind::GfxF3dex2Rej(Gbi2Rev::V208), true, 0xC8),
+        ] {
+            let mut l = List::flat(gbi2);
+            l.geometry_mode(0);
+            l.vertices(&[
+                ([0, 0, 0], [0, 0], [9; 4]),
+                ([0, 40, 0], [0, 0], [9; 4]),
+                ([40, 0, 0], [0, 0], [9; 4]),
+            ]);
+            l.triangle([0, 1, 2]);
+            assert_eq!(l.run_as(kind)[0][0] >> 56, op, "{kind:?}");
         }
     }
 
@@ -2786,7 +2842,7 @@ mod tests {
         let at = l.put(&bytes);
         l.command((0x0400_0000 | 154 << 16 | 3 << 10 | 47) << 32 | at);
         l.triangle([77, 78, 79]);
-        assert_eq!(l.run_as(UcodeKind::GfxF3dexRej).len(), 1);
+        assert_eq!(l.run_as(UcodeKind::GfxF3dlpRej).len(), 1);
     }
 
     #[test]

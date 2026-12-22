@@ -196,8 +196,10 @@ pub enum UcodeKind {
     GfxF3dlx,
     /// Graphics F3DLX.NoN (GBI 1 non-subpixel microcodes with near-plane clipping disabled).
     GfxF3dlxNoN,
-    /// Graphics F3DLX.Rej / F3DLP.Rej (GBI 1 rejection microcodes: reject box, no near clip, `G_CULL_FRONT` ignored).
+    /// Graphics F3DLX.Rej of GBI 1: triangles are rejected, not clipped, and `G_CULL_FRONT` is ignored.
     GfxF3dexRej,
+    /// Graphics F3DLP.Rej of GBI 1: as F3DLX.Rej, with textures without perspective.
+    GfxF3dlpRej,
     /// Graphics F3DEX2 (GBI 2: Ocarina of Time, Majora's Mask, Paper Mario, Smash Bros).
     GfxF3dex2(Gbi2Rev),
     /// F3DEX 2.04H, whose `G_SPECIAL_1` makes the combined matrix.
@@ -633,7 +635,9 @@ fn classify_ucode(
                 || banner.contains("F3DLX")
                 || banner.contains("F3DLP")
             {
-                if banner.contains(".Rej") {
+                if banner.contains("F3DLP.Rej") {
+                    UcodeKind::GfxF3dlpRej
+                } else if banner.contains(".Rej") {
                     UcodeKind::GfxF3dexRej
                 } else if banner.contains("F3DLX") || banner.contains("F3DLP") {
                     if banner.contains(".NoN") {

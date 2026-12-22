@@ -110,13 +110,17 @@ fn parse_stream(words: &[u64], lens: &[u8], stop_after_syncs: Option<usize>) -> 
             }
         } else if !matches!(op, 0x00 | 0x26 | 0x27 | 0x28) {
             // Skip NoOp and Sync* commands; normalize benign hardware-ignored bits:
+            // - the two bits above the number of every command
             // - SetOtherMode (0x2F): low 8 bits of upper word (dither/reserved defaults)
             // - SetTimg/SetZimg/SetCimg (0x3D..=0x3F): bits 24..31 of RDRAM address (RDP is 24-bit)
-            let mut w0 = cmd[0];
+            // - LoadTlut, SetTileSize, LoadBlock, LoadTile and SetTile: bits 27..31, above the tile
+            let mut w0 = cmd[0] & !(0xC0 << 56);
             if op == 0x2F {
                 w0 &= !0x0000_00FF_0000_0000;
             } else if (0x3D..=0x3F).contains(&op) {
                 w0 &= !0x0000_0000_FF00_0000;
+            } else if matches!(op, 0x30 | 0x32..=0x35) {
+                w0 &= !0x0000_0000_F800_0000;
             }
             let w1 = if cmd.len() > 1 { cmd[1] } else { 0 };
             state.push((op, w0, w1));
@@ -528,5 +532,17 @@ mod tests {
         stats.record_gfx_task(UcodeKind::GfxFast3D, &lle_w, &lle_l, &hle_w, &hle_l);
         assert_eq!(stats.state_diffs, 0);
         assert_eq!(stats.gfx_aligned_tasks, 1);
+    }
+
+    #[test]
+    fn bits_that_the_rdp_does_not_use_are_no_difference() {
+        let mut stats = CompareStats::default();
+        let lle = [0xF510_5400_2700_0000u64, 0xE47F_F00F_0000_0000, 0];
+        let hle = [0x3510_5400_0700_0000u64, 0x247F_F00F_0000_0000, 0];
+        stats.record_gfx_task(UcodeKind::GfxFast3D, &lle, &[1, 2], &hle, &[1, 2]);
+        assert_eq!(stats.state_diffs, 0);
+        let other_tile = [0x3510_5400_0600_0000u64, hle[1], 0];
+        stats.record_gfx_task(UcodeKind::GfxFast3D, &lle, &[1, 2], &other_tile, &[1, 2]);
+        assert_eq!(stats.state_diffs, 1);
     }
 }
