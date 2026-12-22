@@ -218,7 +218,7 @@ It takes 1.2% more instructions in all in the first two, as the interpreter runs
 ## High-level emulation (`n64-rsp-hle`)
 
 **Off by default** (`RSP mode = Accurate`). Selecting `RSP mode = Fast (HLE)` in settings (or `--rsp-hle` / `--hle` in `n64emu-dev`) enables
-clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, and can be toggled live while a game runs.
+RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, and can be toggled live while a game runs.
 
 - **Task interception and transparent fallback:** when the processor clears `SP_STATUS` halt with no SP DMA in flight, `KeptRsp` reads the
   64-byte `OSTask` header from `DMEM[0xFC0..0x1000]` and classifies the microcode by its `ucode_data` banner, full 4 KiB code hash, and

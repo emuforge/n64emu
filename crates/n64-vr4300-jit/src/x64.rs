@@ -1,4 +1,4 @@
-//! **Clean-room x86_64 machine-code assembler** for the 1-pass VR4300 baseline JIT.
+//! **An x86_64 machine-code assembler** for the 1-pass VR4300 baseline JIT.
 //!
 //! Emits compact native code directly into `forge_jit_memory::CodeMemory` with zero SSA/regalloc overhead (~200-400 host
 //! instructions per guest instruction to compile).

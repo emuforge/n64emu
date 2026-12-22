@@ -1,4 +1,4 @@
-//! **Clean-room N64 Graphics Display List HLE (Fast3D / F3DEX / F3DEX2) feeding `RealRdp`.**
+//! **N64 Graphics Display List HLE (Fast3D / F3DEX / F3DEX2) feeding `RealRdp`.**
 //!
 //! Walks standard libultra GBI display lists in RDRAM, performs 3D matrix transformation,
 //! lighting, fog, texture coordinate generation, 6-plane frustum clipping, and triangle setup

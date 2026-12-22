@@ -23,7 +23,7 @@ the NEC VR4300 user manual, and our own console measurements, with three ported 
 - **The CIC-6105 challenge algorithm (`crates/n64-cic-6105`)**: a port of X-Scale's BSD-2-Clause
   algorithm derived from challenge/response pairs recorded by Azimer and Tooie.
 
-Everything else (VR4300 CPU and FPU, optional fast HLE CPU dynarec and clean-room RSP HLE, RDRAM
+Everything else (VR4300 CPU and FPU, optional fast HLE CPU dynarec and RSP HLE, RDRAM
 and bus timing, MI/PI/SI/AI/VI/DPC, cartridge saves, PIF, controllers, and boot setup) is ours.
 We also thank the contributors to [n64brew.dev](https://n64brew.dev), NEC, Giovanni Bajo and
 thekovic (libdragon's Unlicense IPL3 documentation), the SummerCart64 makers, and Aaron Wilcott

@@ -1,4 +1,4 @@
-//! **Clean-room N64 Audio ABI HLE (`aspMain` ABI 1 & ABI 2).**
+//! **N64 Audio ABI HLE (`aspMain` ABI 1 & ABI 2).**
 //!
 //! Executes standard libultra audio command lists natively in Rust directly against RDRAM,
 //! matching the public N64 Audio ABI specification (ADPCM decode, pitch resample, envelope

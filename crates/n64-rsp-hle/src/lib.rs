@@ -1,4 +1,4 @@
-//! **Clean-room N64 RSP High-Level Emulation (`n64-rsp-hle`).**
+//! **N64 RSP High-Level Emulation (`n64-rsp-hle`).**
 //!
 //! Intercepts standard libultra `OSTask` submissions (`DMEM[0xFC0..0x1000]`) when the VR4300 unhalts
 //! the RSP, runs recognized audio (ABI1/ABI2) and graphics (Fast3D/F3DEX/F3DEX2) microcodes natively
