@@ -632,6 +632,10 @@ fn classify_ucode(
             } else if code_hash == 0x6e5d_65f0 {
                 // Star Wars: Shadows of the Empire custom Fast3D variant; fall back cleanly to LLE.
                 UcodeKind::Unknown
+            } else if code_hash == 0x1213_8898 {
+                // The second Fast3D of Blast Corps leaves its RDP commands in memory for the CPU
+                // to send. What is written there is only known from LLE.
+                UcodeKind::Unknown
             } else if banner.contains("RSP SW Version: 2.0") || banner.contains("Fast3D") {
                 UcodeKind::GfxFast3D
             } else {
@@ -1187,9 +1191,11 @@ mod tests {
             classify_ucode(2, "RSP SW Version: 2.0D, 04-01-96", 0, 0xf445_f9aa, 0),
             UcodeKind::AudioAbi1Linear
         );
-        assert_eq!(
-            classify_ucode(1, "RSP SW Version: 2.0D, 04-01-96", 0, 0x6e5d_65f0, 0),
-            UcodeKind::Unknown
-        );
+        for code_hash in [0x6e5d_65f0, 0x1213_8898] {
+            assert_eq!(
+                classify_ucode(1, "RSP SW Version: 2.0D, 04-01-96", 0, code_hash, 0),
+                UcodeKind::Unknown
+            );
+        }
     }
 }

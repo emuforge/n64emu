@@ -923,8 +923,8 @@ impl GfxState {
             }
             0xEF => {
                 // G_RDPSETOTHERMODE
-                // In GBI 0 and 1 the commands that set a part do not build on it.
-                if self.arith != Arith::Gbi1 {
+                // In GBI 0 and 1 the commands that set a part do not build on it; in S2DEX they do.
+                if self.arith != Arith::Gbi1 || self.s2dex.is_some() {
                     self.other_mode_h = w0 & 0x00FF_FFFF;
                     self.other_mode_l = w1;
                 }
@@ -2435,16 +2435,19 @@ mod tests {
     }
 
     #[test]
-    fn only_gbi_2_changes_parts_of_other_modes_that_were_sent_whole() {
-        for (gbi2, part, expected) in [
-            (false, 0xB900_0002u64, 0xEF08_0CFF_0000_0001u64),
-            (true, 0xE200_1E01, 0xEF12_3456_89AB_CDE1),
+    fn only_gbi_2_and_s2dex_change_parts_of_other_modes_that_were_sent_whole() {
+        let (kept, start) = (0xEF12_3456_89AB_CDE1u64, 0xEF08_0CFF_0000_0001u64);
+        for (kind, gbi2, expected) in [
+            (UcodeKind::GfxFast3D, false, start),
+            (UcodeKind::GfxF3dex, false, start),
+            (UcodeKind::GfxS2dex(s2dex::Rev::V1_03), false, kept),
+            (UcodeKind::GfxS2dex(s2dex::Rev::V1_06), false, kept),
+            (UcodeKind::GfxF3dex2(Gbi2Rev::V208), true, kept),
         ] {
             let mut l = List::new(gbi2);
             l.command(0xEF12_3456_89AB_CDE0);
-            l.command(part << 32 | 1);
-            let cmds = l.run(if gbi2 { Arith::Gbi2(Gbi2Rev::V208) } else { Arith::Gbi1 });
-            assert_eq!(cmds, [[0xEF12_3456_89AB_CDE0], [expected]]);
+            l.command(if gbi2 { 0xE200_1E01 } else { 0xB900_0002 } << 32 | 1);
+            assert_eq!(l.run_as(kind), [[0xEF12_3456_89AB_CDE0], [expected]], "{kind:?}");
         }
     }
 
