@@ -1619,6 +1619,8 @@ version = "0.1.2"
 dependencies = [
  "forge-app",
  "forge-state",
+ "n64-rsp",
+ "n64-rsp-hle",
  "n64emu-core",
 ]
 

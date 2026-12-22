@@ -18,8 +18,8 @@
 //
 // What emuforge changed is under MPL-2.0 (COPYING): how the code is made, kept and run is our own.
 //! **The vector unit's common loads and stores in compiled code,** with the same results as `n64-rsp`'s `transfer` (the interpreter's,
-//! which is the reference). Where the address is a multiple of the size, DMEM is read or written at once, and the element field (known
-//! when compiling) picks the register's bytes with one shuffle. Elsewhere the interpreter does the instruction
+//! which is the reference). DMEM is read or written at once, but where an access goes on at its start, and the element field (known
+//! when compiling) picks the register's bytes with one shuffle. LPV and LUV at an address that is no multiple of 8 are the interpreter's
 //! ([`crate::calls::EXECUTE`]). The lockstep tests compare both ways with the interpreter.
 
 use std::mem::offset_of;
@@ -69,8 +69,17 @@ impl Gen<'_, '_> {
         }
         // Loads of bytes from the address on are compiled in one way for any address.
         if matches!(op, Op::Lbv | Op::Lsv | Op::Llv | Op::Ldv | Op::Lqv | Op::Lrv) {
-            let old = self.vget(rt);
-            let value = self.load_anywhere(op, old, address, 1 << shift, e);
+            let value = match op {
+                Op::Lqv if e == 0 => self.load_quad(rt, address),
+                Op::Lqv | Op::Lrv => {
+                    let old = self.vget(rt);
+                    self.load_quad_anywhere(op, old, address, e)
+                }
+                _ => {
+                    let old = self.vget(rt);
+                    self.load_small(old, address, 1 << shift, e)
+                }
+            };
             self.vset(rt, value);
             return true;
         }
@@ -82,6 +91,14 @@ impl Gen<'_, '_> {
                 let byte = self.b().ins().extractlane(bytes, (e ^ 1) as u8);
                 let index = self.index(address);
                 self.e.store_region(DMEM, index, byte);
+                return true;
+            }
+            if size <= 8 {
+                let mask = core::array::from_fn(|n| ((e + n as u32) & 15 ^ 1) as u8);
+                let bytes =
+                    self.shuffle(value, value, mask, [I16X8, I32X4, I64X2][shift as usize - 1]);
+                let bytes = self.b().ins().extractlane(bytes, 0);
+                self.store_dmem(address, bytes);
                 return true;
             }
             let low = self.b().ins().band_imm(address, i64::from(size - 1));
@@ -102,23 +119,11 @@ impl Gen<'_, '_> {
             let rot = self.shuffle(value, value, mask, I8X16);
             self.b().ins().brif(low, slow, &[], fast, &[]);
             self.b().switch_to_block(fast);
-            self.store_aligned_bytes(rot, address, size);
+            let index = self.index(address);
+            self.e.store_region(DMEM, index, rot);
             self.b().ins().jump(join, &[]);
             self.b().switch_to_block(slow);
-            if op == Op::Sqv {
-                self.store_unaligned_quad_rot(op, rot, address, low);
-            } else {
-                for n in 0..size {
-                    let byte = self.b().ins().extractlane(rot, n as u8);
-                    let at = if n == 0 {
-                        address
-                    } else {
-                        self.b().ins().iadd_imm(address, i64::from(n))
-                    };
-                    let index = self.index(at);
-                    self.e.store_region(DMEM, index, byte);
-                }
-            }
+            self.store_unaligned_quad_rot(op, rot, address, low);
             self.b().ins().jump(join, &[]);
             self.b().switch_to_block(join);
             return true;
@@ -161,91 +166,94 @@ impl Gen<'_, '_> {
         self.b().ins().ishl_imm(lanes, shift)
     }
 
-    /// **LBV, LSV, LLV, LDV, LQV and LRV at any address,** from the 16 bytes of DMEM that the address is in, and the next 16 (after which
-    /// DMEM wraps) for those of 2 to 8 bytes: the bytes are picked directly into register byte order (`q = p ^ 1`) with the address's
-    /// lowest four bits, known only when running. A byte whose index is 16 or more is 0 in a swizzle.
-    fn load_anywhere(&mut self, op: Op, old: Value, address: Value, size: u32, e: u32) -> Value {
+    /// **LBV, LSV, LLV and LDV at any address:** `size` bytes of DMEM into the register's bytes from `e` on, up to its last one.
+    fn load_small(&mut self, old: Value, address: Value, size: u32, e: u32) -> Value {
+        let ty = [I8, I16, I32, I64][size.ilog2() as usize];
+        let bytes = self.load_dmem(ty, address);
+        if size == 1 {
+            let old = self.cast(I8X16, old);
+            let merged = self.b().ins().insertlane(old, bytes, (e ^ 1) as u8);
+            return self.cast(I16X8, merged);
+        }
+        // The register's lanes have their upper byte second, so that its byte `p` is byte `p ^ 1` of the vector.
+        if size == 2 && e & 1 == 0 {
+            let lane = self.b().ins().bswap(bytes);
+            return self.b().ins().insertlane(old, lane, (e / 2) as u8);
+        }
+        let vector = match size {
+            2 => I16X8,
+            4 => I32X4,
+            _ => I64X2,
+        };
+        let loaded = self.b().ins().scalar_to_vector(vector, bytes);
+        let picked = core::array::from_fn(|q| {
+            let p = (q as u32) ^ 1;
+            if (e..(e + size).min(16)).contains(&p) { (16 + p - e) as u8 } else { q as u8 }
+        });
+        self.shuffle(old, loaded, picked, I16X8)
+    }
+
+    /// **LQV of element 0:** the whole register, where the address is a multiple of 16, and otherwise as [`Gen::load_quad_anywhere`].
+    fn load_quad(&mut self, rt: u32, address: Value) -> Value {
+        let low = self.b().ins().band_imm(address, 15);
+        let (fast, slow, join) =
+            (self.b().create_block(), self.b().create_block(), self.b().create_block());
+        self.b().set_cold_block(slow);
+        let merged = self.b().append_block_param(join, I16X8);
+        let held = self.held(rt);
+        self.b().ins().brif(low, slow, &[], fast, &[]);
+
+        self.b().switch_to_block(fast);
+        let index = self.index(address);
+        let block = self.e.load_region(DMEM, I8X16, index);
+        let value = self.shuffle(block, block, core::array::from_fn(|q| (q ^ 1) as u8), I16X8);
+        self.b().ins().jump(join, &[value.into()]);
+
+        self.b().switch_to_block(slow);
+        let old = match held {
+            Some(old) => old,
+            None => self.vreload(rt),
+        };
+        let value = self.load_quad_anywhere(Op::Lqv, old, address, 0);
+        self.b().ins().jump(join, &[value.into()]);
+
+        self.b().switch_to_block(join);
+        merged
+    }
+
+    /// **LQV and LRV at any address,** from the 16 bytes of DMEM that the address is in: the bytes are picked directly into register byte
+    /// order (`q = p ^ 1`) with the address's lowest four bits, known only when running. A byte whose index is 16 or more is 0 in a
+    /// swizzle. LQV ends before the next multiple of 16, and LRV starts at it.
+    fn load_quad_anywhere(&mut self, op: Op, old: Value, address: Value, e: u32) -> Value {
         let index = self.index(address);
         let block = self.e.load_region(DMEM, I8X16, index);
         let low = self.b().ins().band_imm(address, 15);
         let low = self.b().ins().ireduce(I8, low);
         let low = self.b().ins().splat(I8X16, low);
-        // Byte `q` of the register (memory byte `p = q ^ 1`) comes from byte `low + base[q]` of the 16 bytes that the address is in,
-        // where that is below 16 (and for 2 to 8 bytes, from the next 16 where it is 16 or more).
-        let end = (e + size).min(16);
-        let base: [u8; 16] = core::array::from_fn(|q| {
+        // Byte `q` of the register (memory byte `p = q ^ 1`) comes from byte `low + base[q]` of the 16 bytes, where that is below 16.
+        let base = self.bytes(core::array::from_fn(|q| {
             let p = (q as u32) ^ 1;
             match op {
-                // Bytes e to e + size (up to 16) of the register; 0x80 never comes below 16 or 32.
-                Op::Lqv | Op::Lrv if p < e => 0x80,
+                // 0x80 never comes below 16.
+                _ if p < e => 0x80,
                 Op::Lqv => (p - e) as u8,
                 // The bytes before the address, which are 16 before those of LQV.
-                Op::Lrv => (p - e).wrapping_sub(16) as u8,
-                _ if (e..end).contains(&p) => (p - e) as u8,
-                _ => 0x80,
+                _ => (p - e).wrapping_sub(16) as u8,
             }
-        });
-        let base = self.bytes(base);
+        }));
         let at = self.b().ins().iadd(low, base);
-        if size <= 8 {
-            let loaded = if size == 1 {
-                // A single byte never crosses the 16-byte block boundary.
-                self.b().ins().swizzle(block, at)
-            } else {
-                let first = self.b().ins().swizzle(block, at);
-                let next = self.b().ins().iadd_imm(address, 16);
-                let next = self.index(next);
-                let next = self.e.load_region(DMEM, I8X16, next);
-                let back = self.bytes([0xf0; 16]);
-                let at = self.b().ins().iadd(at, back);
-                let second = self.b().ins().swizzle(next, at);
-                self.b().ins().bor(first, second)
-            };
-            // `loaded` is already in register byte order and 0 outside `(e..end)`.
-            let keep: [u8; 16] = core::array::from_fn(|q| {
-                let p = (q as u32) ^ 1;
-                if (e..end).contains(&p) { 0x00 } else { 0xff }
-            });
-            let keep = self.bytes(keep);
-            let old_bytes = self.cast(I8X16, old);
-            let kept = self.b().ins().band(old_bytes, keep);
-            let merged = self.b().ins().bor(kept, loaded);
-            self.cast(I16X8, merged)
-        } else {
-            // LQV ends before the next multiple of 16, and LRV starts at it; `loaded` is already in register byte order.
-            let loaded = self.b().ins().swizzle(block, at);
-            let sixteen = self.bytes([16; 16]);
-            let from_memory =
-                self.b().ins().icmp(n64_jit::ir::IntCC::UnsignedLessThan, at, sixteen);
-            let old_bytes = self.cast(I8X16, old);
-            let merged = self.b().ins().bitselect(from_memory, loaded, old_bytes);
-            self.cast(I16X8, merged)
-        }
+        let loaded = self.b().ins().swizzle(block, at);
+        let sixteen = self.bytes([16; 16]);
+        let from_memory = self.b().ins().icmp(IntCC::UnsignedLessThan, at, sixteen);
+        let old = self.cast(I8X16, old);
+        let merged = self.b().ins().bitselect(from_memory, loaded, old);
+        self.cast(I16X8, merged)
     }
 
     /// Sixteen bytes as a constant.
     fn bytes(&mut self, bytes: [u8; 16]) -> Value {
         let constant = self.b().func.dfg.constants.insert(bytes.to_vec().into());
         self.b().ins().vconst(I8X16, constant)
-    }
-
-    /// Stores `size` bytes (2, 4, 8, or 16) from the start of `rot` (already rotated into memory byte order)
-    /// to an address that is a multiple of `size`.
-    fn store_aligned_bytes(&mut self, rot: Value, address: Value, size: u32) {
-        let index = self.index(address);
-        let value = match size {
-            16 => rot,
-            _ => {
-                let vector = match size {
-                    2 => I16X8,
-                    4 => I32X4,
-                    _ => I64X2,
-                };
-                let lanes = self.cast(vector, rot);
-                self.b().ins().extractlane(lanes, 0)
-            }
-        };
-        self.e.store_region(DMEM, index, value);
     }
 
     /// Stores unaligned SQV/SRV from register `value` rotated by `e` into the 16-byte DMEM block containing `address`.

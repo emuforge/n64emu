@@ -1,4 +1,4 @@
-//! **Clean-room N64 Graphics Display List HLE (Fast3D / F3DEX / F3DEX2) feeding `RealRdp`.**
+//! **N64 Graphics Display List HLE (Fast3D / F3DEX / F3DEX2) feeding `RealRdp`.**
 //!
 //! Walks standard libultra GBI display lists in RDRAM, performs 3D matrix transformation,
 //! lighting, fog, texture coordinate generation, 6-plane frustum clipping, and triangle setup
@@ -39,8 +39,8 @@ const CONKER_LIGHT_NORMALS: u32 = 0x0040_0000;
 /// Vertices that a list can hold: F3DLP.Rej has the most.
 const VERTICES: usize = 80;
 
-/// The other modes that a task starts with: perspective, a filter, and the bits of the dither and
-/// those below.
+/// High half of the other modes that a task starts with: perspective, bilinear filter and no
+/// dither (watched on Fast3D and on F3DEX, F3DLX and S2DEX of both GBIs).
 const OTHER_MODE_H: u32 = 0x0008_0CFF;
 
 /// Where F3DFLX has its table of alphas in DMEM: F-Zero X loads it there.
@@ -60,6 +60,8 @@ struct DlOpts {
     conker: bool,
     /// The one of the two that has normals.
     normal_table: bool,
+    /// F3DEX 2.04H: `G_SPECIAL_1` makes the combined matrix.
+    makes_matrix: bool,
     /// Perfect Dark's Fast3D: a vertex has 12 bytes, and its colour stands in a table.
     colour_table: bool,
     /// F3DLP: textures have no perspective.
@@ -107,7 +109,7 @@ pub struct GfxState {
     lookat_x_model: [i32; 3],
     /// Red and green of the vertical look-at vector: GBI 0 and 1 weigh `s` and `t` with them.
     lookat_y_rg: [u8; 2],
-    /// F3DFLX: the vector in the place of the vertical look-at, and the table that `G_DMA_IO` loads.
+    /// F3DFLX: the vector in the place of the vertical look-at, and the table that the command `0xD6` loads.
     alpha_table: Option<Box<[u8; 256]>>,
     /// The lights of Conker's microcodes.
     point_lights: Option<Box<PointLights>>,
@@ -202,6 +204,9 @@ impl Variant {
                 gbi1(Gbi::F3dex, DlOpts { no_subpixel: true, low_precision: true, ..rej })
             }
             UcodeKind::GfxF3dex2(rev) => gbi2(rev, plain),
+            UcodeKind::GfxF3dex2V204H => {
+                gbi2(Gbi2Rev::V203, DlOpts { makes_matrix: true, ..plain })
+            }
             UcodeKind::GfxF3dex2NoN(rev) => gbi2(rev, non),
             UcodeKind::GfxF3dex2Rej(rev) => gbi2(rev, rej),
             UcodeKind::GfxF3dlx2Rej(rev) => gbi2(rev, DlOpts { no_subpixel: true, ..rej }),
@@ -396,6 +401,20 @@ impl GfxState {
         if self.mvp_dirty {
             self.mvp = self.mv.mul(&self.proj);
             self.mvp_dirty = false;
+        }
+    }
+
+    /// Writes one word of the combined matrix: two whole parts, or two fractions. It is lost when
+    /// that matrix has yet to be made (watched on F3DEX 2.04H).
+    fn write_mvp(&mut self, offset: usize, word: u32) {
+        if self.mvp_dirty {
+            return;
+        }
+        let cells = self.mvp.0.as_flattened_mut();
+        for (cell, half) in cells[offset / 2 % 16..].iter_mut().zip([word >> 16, word & 0xFFFF]) {
+            let old = *cell as u32;
+            *cell =
+                if offset < 32 { half << 16 | old & 0xFFFF } else { old & !0xFFFF | half } as i32;
         }
     }
 
@@ -1524,13 +1543,20 @@ impl GfxState {
                             self.draw_tri(tri, 0, gbi, opts);
                         }
                     }
+                    // G_SPECIAL_1: the combined matrix is made now from the two current ones, so
+                    // that words of it can be written (watched, with any parameter).
+                    0xD5 if opts.makes_matrix && w1 == 0 => {
+                        self.mvp_dirty = true;
+                        self.ensure_mvp();
+                    }
                     0x09 | 0xD5 | 0xDD => {
-                        // Unsupported Sprite2D (0x09), G_SPECIAL_1 (0xD5), or G_LOAD_UCODE (0xDD):
+                        // Unsupported Sprite2D (0x09), G_SPECIAL_1 (0xD5) with an address, or
+                        // G_LOAD_UCODE (0xDD):
                         // discard buffered RDP commands and fall back cleanly to LLE RSP.
                         return self.give_up();
                     }
                     0xD6 if opts.alpha_table => {
-                        // G_DMA_IO: bits 13..=22 are the address in DMEM in units of 8 bytes.
+                        // 0xD6: bits 13..=22 are the address in DMEM in units of 8 bytes.
                         let (to_ram, at) = (w0 >> 23 & 1 != 0, (w0 >> 13 & 0x3FF) as usize * 8);
                         let len = (w0 & 0xFFF) as usize + 1;
                         let slot = at.checked_sub(ALPHA_TABLE_AT).map(|at| at..at + len);
@@ -1570,6 +1596,11 @@ impl GfxState {
                         let index = ((w0 >> 16) & 0xFF) as u8;
                         let offset = (w0 & 0xFFFF) as u16;
                         match index {
+                            // G_MW_MATRIX
+                            0x00 if offset <= 60 && offset.is_multiple_of(4) => {
+                                self.write_mvp(usize::from(offset), w1);
+                            }
+                            0x00 => return self.give_up(),
                             0x02 => {
                                 // G_MW_NUMLIGHT: F3DEX2 stores `num_lights * 24`
                                 if let Some(lights) = &mut self.point_lights
@@ -2763,6 +2794,7 @@ mod tests {
         alpha_table: false,
         conker: false,
         normal_table: false,
+        makes_matrix: false,
         colour_table: false,
         low_precision: false,
         diddy: false,
@@ -3059,6 +3091,54 @@ mod tests {
         };
         assert!(behind(-64));
         assert!(!behind(64));
+    }
+
+    #[test]
+    fn a_word_of_the_combined_matrix_counts_only_once_that_matrix_is_made() {
+        const MODEL: u64 = 0xDA38_0003_0000_2000;
+        const WORD: u64 = 0xDB00_0000_0003_0000; // m00 = 3, m01 = 0
+        const FRACTION: u64 = 0xDB00_0020_8000_0000;
+        const MAKE: u64 = 0xD500_0001_0000_0000;
+        const VERTEX: u64 = 0x0100_1002_0000_2100;
+        let x = |kind, list: &[u64]| {
+            let mut bus = MockBus::new();
+            for i in 0..4 {
+                bus.write_bytes(0x2000 + i * 10, &1u16.to_be_bytes());
+            }
+            bus.write_bytes(0x2100, &10i16.to_be_bytes());
+            for (i, word) in list.iter().chain(&[0xDF00_0000_0000_0000]).enumerate() {
+                bus.write_u64(0x1000 + i as u32 * 8, *word);
+            }
+            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+            run(&mut st, kind, &task, &mut bus, &mut counts).then_some(st.vtx[0].clip[0])
+        };
+        let (hal, plain) = (UcodeKind::GfxF3dex2V204H, UcodeKind::GfxF3dex2(Gbi2Rev::V208));
+        assert_eq!(x(hal, &[MODEL, WORD, VERTEX]), Some(10 << 16));
+        assert_eq!(x(hal, &[MODEL, MAKE, WORD, VERTEX]), Some(30 << 16));
+        assert_eq!(x(hal, &[MODEL, MAKE, WORD, FRACTION, VERTEX]), Some(35 << 16));
+        assert_eq!(x(hal, &[MODEL, MAKE, WORD, MAKE, VERTEX]), Some(10 << 16));
+        assert_eq!(x(hal, &[MODEL, MAKE, WORD, MODEL, VERTEX]), Some(10 << 16));
+        assert_eq!(x(plain, &[MODEL, VERTEX, WORD, VERTEX]), Some(30 << 16));
+        assert_eq!(x(plain, &[MODEL, MAKE, VERTEX]), None);
+    }
+
+    #[test]
+    fn a_task_starts_without_dither() {
+        // Each list changes one bit of the low half, which shows the high half.
+        for (kind, change, end) in [
+            (UcodeKind::GfxFast3D, 0xB900_0002_0000_0001u64, 0xB800_0000_0000_0000u64),
+            (UcodeKind::GfxF3dex, 0xB900_0002_0000_0001, 0xB800_0000_0000_0000),
+            (UcodeKind::GfxF3dex2(Gbi2Rev::V208), 0xE200_1E01_0000_0001, 0xDF00_0000_0000_0000),
+        ] {
+            let mut bus = MockBus::new();
+            bus.write_u64(0x1000, change);
+            bus.write_u64(0x1008, end);
+            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
+            assert!(run(&mut st, kind, &task, &mut bus, &mut counts));
+            assert_eq!(bus.rdp_cmds, [[0xEF08_0CFF_0000_0001]], "{kind:?}");
+        }
     }
 
     #[test]

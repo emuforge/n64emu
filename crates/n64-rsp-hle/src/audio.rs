@@ -1,23 +1,28 @@
-//! **Clean-room N64 Audio ABI HLE (`aspMain` ABI 1 & ABI 2).**
+//! **N64 Audio ABI HLE (`aspMain` ABI 1 & ABI 2).**
 //!
 //! Executes standard libultra audio command lists natively in Rust directly against RDRAM,
 //! matching the public N64 Audio ABI specification (ADPCM decode, pitch resample, envelope
 //! mixer, wet/dry mixer, stereo interleave, and 1-pole filter).
 
-use crate::{HleBus, OsTask};
+use crate::{HleBus, OsTask, UcodeKind};
 
 // Standard N64 Audio ABI flags (public `libultra` `abi.h` constants).
 const A_INIT: u8 = 0x01;
 const A_LOOP: u8 = 0x02;
+/// `A_RESAMPLE`: the state has input that was left over.
+const A_RESAMPLE_LEFT: u8 = 0x02;
 const A_LEFT: u8 = 0x02;
 const A_VOL: u8 = 0x04;
 const A_AUX: u8 = 0x08;
 
+/// The bytes of [`AudioState::buf`].
+const DMEM: usize = 0x10000 + 32;
+
 /// Persistent audio HLE scratchpad and register state across audio tasks.
 #[derive(Debug)]
 pub struct AudioState {
-    /// Virtual DMEM audio scratchpad (64 KiB to avoid wrap/clip issues across ABI variants).
-    buf: Box<[u8; 0x10000]>,
+    /// What the commands' DMEM addresses lead to: all that 16 bits can name, and a little more for what starts at the end.
+    buf: Box<[u8; DMEM]>,
     /// 16 RDRAM segment base addresses set by `A_SEGMENT`.
     segments: [u32; 16],
     /// Loaded VADPCM codebook coefficients (up to 16 predictors * 16 taps = 256 `i16`s).
@@ -46,7 +51,9 @@ pub struct AudioState {
     vol_dry: i16,
     vol_wet: i16,
     /// Nintendo EAD `A_ENVSETUP1`/`A_ENVSETUP2` envelope parameters.
-    ead_env_reverb: u8,
+    /// The wet gain, with 8 bits below the point, and what each eight samples add to it.
+    ead_env_reverb: u16,
+    ead_env_ramp_reverb: i16,
     ead_env_ramp_l: i16,
     ead_env_ramp_r: i16,
     ead_env_vol_l: u16,
@@ -57,7 +64,12 @@ pub struct AudioState {
     /// Reusable scratch buffer for audio command lists (avoids per-task heap allocations).
     cmd_scratch: Vec<u8>,
     /// Reusable scratch buffer for `A_RESAMPLE` input samples (avoids per-voice heap allocations).
-    resample_scratch: Vec<i32>,
+    /// The resampler's filter, from the microcode's data.
+    filter: [[i32; 4]; 64],
+    /// The same as it is there.
+    filter_raw: Box<[u8; 512]>,
+    /// Whose data it was found in, and where.
+    filter_at: Option<(u32, u32)>,
     /// Reusable scratch buffer for `A_INTERLEAVE` (avoids per-task heap allocations).
     interleave_scratch: Vec<i16>,
 }
@@ -65,7 +77,7 @@ pub struct AudioState {
 impl Default for AudioState {
     fn default() -> Self {
         Self {
-            buf: vec![0u8; 0x10000].into_boxed_slice().try_into().unwrap(),
+            buf: vec![0u8; DMEM].into_boxed_slice().try_into().unwrap(),
             segments: [0; 16],
             adpcm_table: [0; 256],
             loop_addr: 0,
@@ -84,6 +96,7 @@ impl Default for AudioState {
             vol_dry: 0,
             vol_wet: 0,
             ead_env_reverb: 0,
+            ead_env_ramp_reverb: 0,
             ead_env_ramp_l: 0,
             ead_env_ramp_r: 0,
             ead_env_vol_l: 0,
@@ -91,9 +104,37 @@ impl Default for AudioState {
             ead_filter_count: 0,
             ead_filter_taps: [0; 8],
             cmd_scratch: Vec::with_capacity(2048),
-            resample_scratch: Vec::with_capacity(512),
+            filter: [[0; 4]; 64],
+            filter_raw: Box::new([0; 512]),
+            filter_at: None,
             interleave_scratch: Vec::with_capacity(512),
         }
+    }
+}
+
+/// Eight samples from DMEM.
+#[inline(always)]
+fn get8(buf: &[u8; DMEM], at: usize) -> Eight {
+    let at = at & 0xFFFE;
+    let bytes: &[u8; 16] = buf[at..at + 16].try_into().unwrap_or(&[0; 16]);
+    std::array::from_fn(|k| i32::from(i16::from_be_bytes([bytes[k * 2], bytes[k * 2 + 1]])))
+}
+
+/// Four samples from DMEM.
+#[inline(always)]
+fn four(buf: &[u8; DMEM], at: usize) -> [i32; 4] {
+    let at = at & 0xFFFE;
+    let bytes = u64::from_be_bytes(buf[at..at + 8].try_into().unwrap_or([0; 8]));
+    [48, 32, 16, 0].map(|shift| i32::from((bytes >> shift) as i16))
+}
+
+/// Eight samples into DMEM, clamped to 16 bits.
+#[inline(always)]
+fn put8(buf: &mut [u8; DMEM], at: usize, eight: Eight) {
+    let at = at & 0xFFFE;
+    let bytes = &mut buf[at..at + 16];
+    for k in 0..8 {
+        bytes[k * 2..k * 2 + 2].copy_from_slice(&clamp_i16(eight[k]).to_be_bytes());
     }
 }
 
@@ -102,54 +143,133 @@ fn clamp_i16(v: i32) -> i16 {
     v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
 
-/// 64-phase 4-tap Kaiser-windowed sinc (`cutoff = 0.85`, `beta = 4.0`) Q15 polyphase resampler table.
-/// Suppresses ultrasonic spectral imaging when upsampling low-rate N64 voices (8-16 kHz -> 32 kHz).
-fn resample_lut() -> &'static [[i32; 4]; 64] {
-    use std::sync::OnceLock;
-    static LUT: OnceLock<[[i32; 4]; 64]> = OnceLock::new();
-    LUT.get_or_init(|| {
-        fn bessel_i0(x: f64) -> f64 {
-            let mut sum = 1.0;
-            let mut term = 1.0;
-            let mut k = 1.0;
-            while k <= 24.0 {
-                term *= (x * x) / (4.0 * k * k);
-                sum += term;
-                k += 1.0;
-            }
-            sum
+/// Eight samples: what the microcode does at once.
+type Eight = [i32; 8];
+
+/// `VMULF`: the product of two numbers of 1.15 bits, rounded.
+#[inline(always)]
+fn mulf(a: i32, b: i32) -> i32 {
+    ((a * b + 0x4000) >> 15).min(32767)
+}
+
+/// `VMULF` with 0x7FFF and `VMACF`: adds the product to `to`, rounded once. The microcode mixes so, and a loud sample loses 1 each time.
+#[inline(always)]
+fn mix(to: i32, a: i32, b: i32) -> i32 {
+    ((to * 0x7FFF + a * b + 0x4000) >> 15).clamp(-32768, 32767)
+}
+
+/// How a microcode's `A_ENVMIXER` goes on with the volumes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Envelope {
+    /// The rate is a factor for eight samples.
+    Factor,
+    /// The rate is added for eight samples.
+    Step,
+    /// The same in N-Audio, which also has the target as the highest volume when the rate's upper half is 0, and always mixes into the
+    /// wet buffers.
+    StepNAudio,
+    /// As in N-Audio. Bit 0 of the dry gain turns the left side over, and bit 0 of the wet gain the right one.
+    StepSurround,
+}
+
+/// Eight samples of ADPCM: from the two before them with the predictor's two rows, and from the residuals. The second row is also what a
+/// residual adds to the samples after its own.
+#[inline(always)]
+fn predict(table: &[i16], l1: i32, l2: i32, x: &Eight) -> Eight {
+    let mut sums: [i64; 8] = std::array::from_fn(|j| {
+        i64::from(i32::from(table[j]) * l1)
+            + i64::from(i32::from(table[8 + j]) * l2)
+            + (i64::from(x[j]) << 11)
+    });
+    for k in 0..7 {
+        for j in k + 1..8 {
+            sums[j] += i64::from(i32::from(table[8 + j - 1 - k]) * x[k]);
         }
-        fn sinc(x: f64) -> f64 {
-            if x.abs() < 1e-12 {
-                1.0
-            } else {
-                (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+    }
+    sums.map(|sum| (sum >> 11).clamp(-32768, 32767) as i32)
+}
+
+/// The volume of eight samples in 16.16, and how it goes on.
+#[derive(Clone, Copy)]
+struct Ramp {
+    lanes: Eight,
+    target: i32,
+    /// 16.16.
+    rate: u32,
+    envelope: Envelope,
+}
+
+impl Ramp {
+    /// The first eight samples go from `volume` in eighths of the first step. The last one is 0xFFFF/0x10000 of it.
+    fn start(volume: i16, target: i16, rate: u32, envelope: Envelope) -> Self {
+        let from = i64::from(volume) << 16;
+        let step = if envelope == Envelope::Factor {
+            ((from * i64::from(rate as i32)) >> 16) - from
+        } else {
+            i64::from(rate as i32)
+        };
+        let mut ramp = Self { lanes: [0; 8], target: i32::from(target), rate, envelope };
+        for (k, lane) in ramp.lanes.iter_mut().enumerate() {
+            let part = if k == 7 { 0xFFFF } else { 0x2000 * (k as i64 + 1) };
+            *lane = saturate(from + ((step * part) >> 16));
+        }
+        ramp.hold();
+        ramp
+    }
+
+    /// Each sample's volume goes on by itself.
+    fn next(&mut self) {
+        let rate = self.rate as i32;
+        if self.envelope != Envelope::Factor {
+            for lane in &mut self.lanes {
+                let sum = i64::from(*lane) + i64::from(rate);
+                // The halves are added one after the other, and only the upper one saturates
+                *lane = (saturate(sum) & !0xFFFF) | (sum as i32 & 0xFFFF);
+            }
+        } else if rate != 0x1_0000 {
+            for lane in &mut self.lanes {
+                *lane = saturate((i64::from(*lane) * i64::from(rate)) >> 16);
             }
         }
-        let beta = 4.0;
-        let cutoff = 0.85;
-        let inv_i0 = 1.0 / bessel_i0(beta);
-        let mut table = [[0i32; 4]; 64];
-        for (p, row) in table.iter_mut().enumerate() {
-            let frac = (p as f64) / 64.0;
-            let mut taps = [0.0f64; 4];
-            let mut sum = 0.0;
-            for (k, slot) in taps.iter_mut().enumerate() {
-                let t = (k as f64 - 1.0) - frac;
-                let u = t * 0.5;
-                let w = bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) * inv_i0;
-                let v = sinc(t * cutoff) * w;
-                *slot = v;
-                sum += v;
-            }
-            let mut qsum = 0i32;
-            for k in 0..4 {
-                row[k] = ((taps[k] / sum) * 32768.0).round() as i32;
-                qsum += row[k];
-            }
-            row[1] += 32768 - qsum;
+        self.hold();
+    }
+
+    /// Stops the upper half at the target. The lower half stays as it is. On the way up, only N-Audio compares them with their signs.
+    fn hold(&mut self) {
+        let signed = matches!(self.envelope, Envelope::StepNAudio | Envelope::StepSurround);
+        let up = (self.rate as i32 >> 16) >= i32::from(!signed);
+        for lane in &mut self.lanes {
+            let whole = *lane >> 16;
+            let whole = match (up, signed) {
+                (true, true) => whole.min(self.target),
+                (true, false) => (whole & 0xFFFF).min(self.target & 0xFFFF),
+                (false, _) => whole.max(self.target),
+            };
+            *lane = (whole << 16) | (*lane & 0xFFFF);
         }
-        table
+    }
+
+    /// The volumes times a gain.
+    #[inline(always)]
+    fn times(&self, gain: i32) -> Eight {
+        self.lanes.map(|lane| mulf(lane >> 16, gain))
+    }
+}
+
+fn saturate(v: i64) -> i32 {
+    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Where the resampler's filter is in the microcode's data: 64 rows of 4 numbers, the last rows the first ones backwards.
+fn find_filter(data: &[u8]) -> Option<usize> {
+    let at = |i: usize| i16::from_be_bytes([data[i], data[i + 1]]);
+    (0..=data.len().checked_sub(512)?).step_by(8).find(|&start| {
+        at(start + 2) > 0x4000
+            && (0..128).all(|i| at(start + i * 2) == at(start + 510 - i * 2))
+            && (0..64).all(|row| {
+                let sum: i32 = (0..4).map(|k| i32::from(at(start + row * 8 + k * 2))).sum();
+                (0x7D00..=0x8300).contains(&sum)
+            })
     })
 }
 
@@ -174,41 +294,42 @@ impl AudioState {
         self.buf[o + 1] = b[1];
     }
 
+    /// Whole times 16 bytes, as the microcode does it.
     fn cmd_clearbuff(&mut self, w0: u32, w1: u32) {
         let addr = (w0 & 0xFFFF) as usize;
-        let count = (w1 & 0xFFFF) as usize;
-        let end = addr.saturating_add(count).min(self.buf.len());
+        let count = ((w1 & 0xFFFF) as usize).next_multiple_of(16);
+        let end = (addr + count).min(self.buf.len());
         self.buf[addr..end].fill(0);
     }
 
+    /// 16 bytes after the other, so that a move to a little higher up repeats what it read.
     fn cmd_dmemmove(&mut self, w0: u32, w1: u32) {
-        let src = (w0 & 0xFFFF) as usize;
-        let dst = ((w1 >> 16) & 0xFFFF) as usize;
-        let count = (w1 & 0xFFFF) as usize;
-        if count == 0 || src + count > self.buf.len() || dst + count > self.buf.len() {
-            return;
+        let mut src = (w0 & 0xFFFF) as usize;
+        let mut dst = ((w1 >> 16) & 0xFFFF) as usize;
+        for _ in 0..((w1 & 0xFFFF) as usize).div_ceil(16) {
+            if src.max(dst) + 16 > self.buf.len() {
+                return;
+            }
+            self.buf.copy_within(src..src + 16, dst);
+            src += 16;
+            dst += 16;
         }
-        self.buf.copy_within(src..src + count, dst);
     }
 
-    fn cmd_loadbuff<B: HleBus>(&mut self, w1: u32, bus: &mut B) {
-        let count = usize::from(self.count);
-        let dst = usize::from(self.in_buf);
-        if count == 0 || dst + count > self.buf.len() {
-            return;
+    /// A DMA of the RSP into DMEM: whole times 8 bytes, from and to addresses that are.
+    fn dma_read<B: HleBus>(&mut self, dmem: usize, dram: u32, count: usize, bus: &mut B) {
+        let (dst, count) = (dmem & 0xFFF8, count.next_multiple_of(8));
+        if count > 0 && dst + count <= self.buf.len() {
+            bus.rdram_read(dram & !7, &mut self.buf[dst..dst + count]);
         }
-        let dram = self.seg_addr(w1);
-        bus.rdram_read(dram, &mut self.buf[dst..dst + count]);
     }
 
-    fn cmd_savebuff<B: HleBus>(&mut self, w1: u32, bus: &mut B) {
-        let count = usize::from(self.count);
-        let src = usize::from(self.out_buf);
-        if count == 0 || src + count > self.buf.len() {
-            return;
+    /// The same, from DMEM.
+    fn dma_write<B: HleBus>(&mut self, dmem: usize, dram: u32, count: usize, bus: &mut B) {
+        let (src, count) = (dmem & 0xFFF8, count.next_multiple_of(8));
+        if count > 0 && src + count <= self.buf.len() {
+            bus.rdram_write(dram & !7, &self.buf[src..src + count]);
         }
-        let dram = self.seg_addr(w1);
-        bus.rdram_write(dram, &self.buf[src..src + count]);
     }
 
     fn cmd_loadadpcm<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
@@ -221,206 +342,134 @@ impl AudioState {
         }
     }
 
-    fn cmd_adpcm<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
-        let flags = ((w0 >> 16) & 0xFF) as u8;
-        let state_addr = self.seg_addr(w1);
-        let mut out = [0i16; 16];
-
+    /// `A_ADPCM`: frames of 16 samples, each with a header (a shift and the number of a predictor) and residuals of 4 bits, or of 2 with
+    /// flag 4 of later EAD microcodes (`two_bits`). The 16 samples before the first frame are put before the new ones.
+    fn cmd_adpcm<B: HleBus>(&mut self, flags: u8, state_addr: u32, bus: &mut B, two_bits: bool) {
+        let mut state = [0u8; 32];
         if (flags & A_INIT) == 0 {
-            let load_addr = if (flags & A_LOOP) != 0 { self.loop_addr } else { state_addr };
-            let mut raw = [0u8; 32];
-            bus.rdram_read(load_addr, &mut raw);
-            for i in 0..16 {
-                out[i] = i16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]);
-            }
+            let from = if (flags & A_LOOP) != 0 { self.loop_addr } else { state_addr };
+            bus.rdram_read(from, &mut state);
         }
+        let last = |at: usize| i32::from(i16::from_be_bytes([state[at], state[at + 1]]));
+        let (mut l1, mut l2) = (last(28), last(30));
 
-        let mut in_pos = usize::from(self.in_buf);
-        let mut out_pos = usize::from(self.out_buf);
-        let mut rem = usize::from(self.count);
-
-        // Standard N64 `aspMain` ABI 1 writes the 16-sample (32-byte) history at `out_buf..out_buf+32`
-        // BEFORE the newly decoded frames (`out_buf+32..out_buf+32+count`), so `A_RESAMPLE` can index
-        // back into the previous frame's tail cleanly.
-        for &s in &out {
-            self.write_i16(out_pos, s);
-            out_pos += 2;
-        }
-
-        while rem > 0 {
-            let header = self.buf[in_pos & 0xFFFF];
-            in_pos += 1;
-            let shift = (header >> 4) & 0x0F;
-            let pred = usize::from(header & 0x0F);
-            let table_base = (pred * 16).min(self.adpcm_table.len().saturating_sub(16));
-            let mut p0 = [0i32; 8];
-            let mut p1 = [0i32; 8];
-            for j in 0..8 {
-                p0[j] = i32::from(self.adpcm_table[table_base + j]);
-                p1[j] = i32::from(self.adpcm_table[table_base + 8 + j]);
-            }
-
-            // Unpack 8 bytes into 16 signed 4-bit residuals scaled by `1 << shift` (shift > 12 -> 0).
-            let mut x = [0i32; 16];
-            if shift <= 12 {
-                let sh = u32::from(shift);
-                let in_off = in_pos & 0xFFFF;
-                if in_off + 8 <= self.buf.len() {
-                    let bytes = &self.buf[in_off..in_off + 8];
-                    for i in 0..8 {
-                        let b = bytes[i];
-                        let hi = (i32::from(b >> 4) << 28) >> 28;
-                        let lo = (i32::from(b & 0x0F) << 28) >> 28;
-                        x[i * 2] = hi << sh;
-                        x[i * 2 + 1] = lo << sh;
-                    }
-                } else {
-                    for i in 0..8 {
-                        let b = self.buf[(in_pos + i) & 0xFFFF];
-                        let hi = (i32::from(b >> 4) << 28) >> 28;
-                        let lo = (i32::from(b & 0x0F) << 28) >> 28;
-                        x[i * 2] = hi << sh;
-                        x[i * 2 + 1] = lo << sh;
-                    }
-                }
-            }
-            in_pos += 8;
-
-            // Decode two 8-sample sub-frames using N64 order-2 VADPCM matrix.
-            let mut l1 = i32::from(out[14]);
-            let mut l2 = i32::from(out[15]);
-            for j in 0..8 {
-                let mut acc = p0[j] * l1 + p1[j] * l2 + (x[j] << 11);
-                for k in 0..j {
-                    acc += p1[j - 1 - k] * x[k];
-                }
-                out[j] = clamp_i16(acc >> 11);
-            }
-            l1 = i32::from(out[6]);
-            l2 = i32::from(out[7]);
-            for j in 0..8 {
-                let mut acc = p0[j] * l1 + p1[j] * l2 + (x[8 + j] << 11);
-                for k in 0..j {
-                    acc += p1[j - 1 - k] * x[8 + k];
-                }
-                out[8 + j] = clamp_i16(acc >> 11);
-            }
-
-            let out_off = out_pos & 0xFFFE;
-            if out_off + 32 <= self.buf.len() {
-                let dst = &mut self.buf[out_off..out_off + 32];
-                for (i, &s) in out.iter().enumerate() {
-                    let b = s.to_be_bytes();
-                    dst[i * 2] = b[0];
-                    dst[i * 2 + 1] = b[1];
-                }
-                out_pos += 32;
+        let mut from = usize::from(self.in_buf);
+        let mut to = usize::from(self.out_buf) & 0xFFFE;
+        self.buf[to..to + 32].copy_from_slice(&state);
+        for _ in 0..usize::from(self.count).div_ceil(32) {
+            to += 32;
+            let header = usize::from(self.buf[from & 0xFFFF]);
+            let table = &self.adpcm_table[(header & 0x0F) * 16..][..16];
+            let residuals: [i32; 16] = if two_bits {
+                let shift = (header >> 4).min(14);
+                std::array::from_fn(|i| {
+                    let byte = self.buf[(from + 1 + i / 4) & 0xFFFF];
+                    i32::from((byte << (i % 4 * 2)) as i8 >> 6) << shift
+                })
             } else {
-                for &s in &out {
-                    self.write_i16(out_pos, s);
-                    out_pos += 2;
-                }
+                let shift = (header >> 4).min(12);
+                std::array::from_fn(|i| {
+                    let byte = self.buf[(from + 1 + i / 2) & 0xFFFF];
+                    i32::from((byte << (i % 2 * 4)) as i8 >> 4) << shift
+                })
+            };
+            from += if two_bits { 5 } else { 9 };
+            for (half, x) in residuals.as_chunks::<8>().0.iter().enumerate() {
+                let y = predict(table, l1, l2, x);
+                put8(&mut self.buf, to + half * 16, y);
+                (l1, l2) = (y[6], y[7]);
             }
-            rem = rem.saturating_sub(32);
         }
-
-        let mut save = [0u8; 32];
-        for i in 0..16 {
-            let b = out[i].to_be_bytes();
-            save[i * 2] = b[0];
-            save[i * 2 + 1] = b[1];
-        }
-        bus.rdram_write(state_addr, &save);
+        let end = to & 0xFFFE;
+        state.copy_from_slice(&self.buf[end..end + 32]);
+        bus.rdram_write(state_addr, &state);
     }
 
-    fn cmd_resample<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
+    /// Reads the resampler's filter from the microcode's data, which is the game's. `false` when there is none.
+    fn read_filter<B: HleBus>(&mut self, task: &OsTask, bus: &mut B) -> bool {
+        let data = task.ucode_data & 0x00FF_FFFF;
+        let mut raw = [0u8; 512];
+        if let Some((of, at)) = self.filter_at
+            && of == data
+        {
+            bus.rdram_read(data + at, &mut raw);
+            if raw == *self.filter_raw {
+                return true;
+            }
+        }
+        let mut all = [0u8; 4096];
+        // Some sizes are a byte short of what the DMA takes
+        let all = &mut all[..(task.ucode_data_size as usize).min(4088).next_multiple_of(8)];
+        bus.rdram_read(data, all);
+        self.filter_at = find_filter(all).map(|at| (data, at as u32));
+        let Some((_, at)) = self.filter_at else { return false };
+        self.filter_raw.copy_from_slice(&all[at as usize..at as usize + 512]);
+        for (row, raw) in self.filter.iter_mut().zip(self.filter_raw.as_chunks::<8>().0) {
+            for (tap, b) in row.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *tap = i32::from(i16::from_be_bytes(*b));
+            }
+        }
+        true
+    }
+
+    /// `A_RESAMPLE`: each sample is made of four, with the filter's row for the position's upper 6 bits below the point. The products are
+    /// rounded one by one.
+    ///
+    /// The state has the last 4 samples before the position, the position's lower 16 bits, and what was left of the 16 bytes of input that
+    /// it stopped in, counted from `in_buf`: how many bytes, and these 16 bytes. With flag 2, they come before the input. All that comes
+    /// before the input is put there in DMEM. In N-Audio and later EAD microcodes, the state is
+    /// `short`: it has no input that was left, and any flag starts anew.
+    fn cmd_resample<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B, short: bool) {
         let flags = ((w0 >> 16) & 0xFF) as u8;
-        let pitch = (w0 & 0xFFFF) << 1; // 16.16 step (0x8000 in w0 -> 0x10000 = 1.0x)
+        let pitch = (w0 & 0xFFFF) << 1;
         let state_addr = self.seg_addr(w1);
-
-        let mut hist = [0i16; 4];
-        let mut accum: u32 = 0;
-        if (flags & A_INIT) == 0 {
-            let mut raw = [0u8; 16];
-            bus.rdram_read(state_addr, &mut raw);
-            for i in 0..4 {
-                hist[i] = i16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]);
-            }
-            accum = u32::from(u16::from_be_bytes([raw[8], raw[9]]));
+        // Some words of the state are not used: two, or the last three of the short one. After `A_INIT`, the RSP leaves there what its scratch had.
+        let mut state = [0u8; 32];
+        if (flags & A_INIT) == 0 && !(short && flags != 0) {
+            bus.rdram_read(state_addr, &mut state);
         }
-
-        let samples = usize::from(self.count) / 2;
-        let in_base = usize::from(self.in_buf);
-        let out_base = usize::from(self.out_buf);
-
-        // Pre-copy needed input samples into reusable scratch in case in_buf == out_buf.
-        let max_src = (((samples as u64 * u64::from(pitch) + u64::from(accum)) >> 16) as usize) + 6;
-        self.resample_scratch.clear();
-        self.resample_scratch.reserve(max_src);
-        for &h in &hist {
-            self.resample_scratch.push(i32::from(h));
+        let input = usize::from(self.in_buf) & 0xFFFE;
+        let mut left = 0;
+        if (flags & A_RESAMPLE_LEFT) != 0 && !short {
+            left = usize::from(state[11] & 0x0E);
+            let at = input.wrapping_sub(16) & 0xFFFE;
+            self.buf[at..at + 16].copy_from_slice(&state[16..]);
         }
-        let body_n = max_src.saturating_sub(4);
-        if (in_base & 1) == 0 && in_base + body_n * 2 <= self.buf.len() {
-            let slice = &self.buf[in_base..in_base + body_n * 2];
-            for chunk in slice.as_chunks::<2>().0 {
-                self.resample_scratch.push(i32::from(i16::from_be_bytes(*chunk)));
-            }
-        } else {
-            for idx in 0..body_n {
-                let o = (in_base + idx * 2) & 0xFFFE;
-                self.resample_scratch
-                    .push(i32::from(i16::from_be_bytes([self.buf[o], self.buf[o + 1]])));
-            }
-        }
+        let start = input.wrapping_sub(left + 8);
+        let at = start & 0xFFFE;
+        self.buf[at..at + 8].copy_from_slice(&state[..8]);
 
-        let lut = resample_lut();
-        let src = &self.resample_scratch;
-        let out_off = out_base & 0xFFFE;
-        if out_off + samples * 2 <= self.buf.len() {
-            let dst = &mut self.buf[out_off..out_off + samples * 2];
-            for chunk in dst.as_chunks_mut::<2>().0 {
-                let idx = (accum >> 16) as usize;
-                let phase = ((accum >> 10) & 0x3F) as usize;
-                let taps = &lut[phase];
-                let interp = (src[idx] * taps[0]
-                    + src[idx + 1] * taps[1]
-                    + src[idx + 2] * taps[2]
-                    + src[idx + 3] * taps[3])
-                    >> 15;
-                *chunk = clamp_i16(interp).to_be_bytes();
+        // The upper half counts samples from `start`, the lower one is the place between two of them
+        let mut accum = u32::from(u16::from_be_bytes([state[8], state[9]]));
+        let mut out = usize::from(self.out_buf);
+        for _ in 0..usize::from(self.count).div_ceil(16) {
+            let mut eight = [0; 8];
+            for to in &mut eight {
+                let from = four(&self.buf, start.wrapping_add((accum >> 16) as usize * 2));
+                let taps = &self.filter[((accum >> 10) & 0x3F) as usize];
+                *to = mulf(from[0], taps[0])
+                    + mulf(from[1], taps[1])
+                    + mulf(from[2], taps[2])
+                    + mulf(from[3], taps[3]);
                 accum = accum.wrapping_add(pitch);
             }
-        } else {
-            for i in 0..samples {
-                let idx = (accum >> 16) as usize;
-                let phase = ((accum >> 10) & 0x3F) as usize;
-                let taps = &lut[phase];
-                let interp = (src[idx] * taps[0]
-                    + src[idx + 1] * taps[1]
-                    + src[idx + 2] * taps[2]
-                    + src[idx + 3] * taps[3])
-                    >> 15;
-                let o = (out_base + i * 2) & 0xFFFE;
-                let b = clamp_i16(interp).to_be_bytes();
-                self.buf[o] = b[0];
-                self.buf[o + 1] = b[1];
-                accum = accum.wrapping_add(pitch);
-            }
+            put8(&mut self.buf, out, eight);
+            out += 16;
         }
 
-        let end_idx = (accum >> 16) as usize;
-        let mut save = [0u8; 16];
-        for i in 0..4 {
-            let s = self.resample_scratch.get(end_idx + i).copied().unwrap_or(0) as i16;
-            let b = s.to_be_bytes();
-            save[i * 2] = b[0];
-            save[i * 2 + 1] = b[1];
+        let at = start.wrapping_add((accum >> 16) as usize * 2);
+        let now = at & 0xFFFE;
+        state[..8].copy_from_slice(&self.buf[now..now + 8]);
+        state[8..10].copy_from_slice(&(accum as u16).to_be_bytes());
+        if short {
+            bus.rdram_write(state_addr, &state[..16]);
+            return;
         }
-        let frac_bytes = ((accum & 0xFFFF) as u16).to_be_bytes();
-        save[8] = frac_bytes[0];
-        save[9] = frac_bytes[1];
-        bus.rdram_write(state_addr, &save);
+        let within = at.wrapping_add(8).wrapping_sub(input) & 0x0F;
+        state[10..12].copy_from_slice(&(((16 - within) & 0x0F) as u16).to_be_bytes());
+        let block = at.wrapping_add(8).wrapping_sub(within) & 0xFFFE;
+        state[16..].copy_from_slice(&self.buf[block..block + 16]);
+        bus.rdram_write(state_addr, &state);
     }
 
     fn cmd_setvol(&mut self, w0: u32, w1: u32) {
@@ -443,184 +492,105 @@ impl AudioState {
         }
     }
 
-    fn cmd_envmixer<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B, linear_env: bool) {
-        let flags = ((w0 >> 16) & 0xFF) as u8;
-        let state_addr = self.seg_addr(w1);
-        let aux = (flags & A_AUX) != 0;
-
-        // Standard N64 `aspMain` ABI 1 `ENVMIX_STATE` (80 bytes):
-        //   [ 0..16] : 8-lane current left volume integer (`i16[8]`)
-        //   [16..32] : 8-lane current left volume fraction (`u16[8]`)
-        //   [32..48] : 8-lane current right volume integer (`i16[8]`)
-        //   [48..64] : 8-lane current right volume fraction (`u16[8]`)
-        //   [64..66] : `vol_tgt_left` (`i16`)
-        //   [66..70] : `vol_rate_left` (`u32` exponential multiplier or `i32` linear step per 8 samples)
-        //   [70..72] : `vol_tgt_right` (`i16`)
-        //   [72..76] : `vol_rate_right` (`u32` exponential multiplier or `i32` linear step per 8 samples)
-        //   [76..78] : `vol_dry` (`i16`)
-        //   [78..80] : `vol_wet` (`i16`)
-        let (mut cur_l, mut cur_r, tgt_l, tgt_r, rate_l, rate_r, dry, wet) = if (flags & A_INIT)
-            != 0
-        {
-            (
-                f64::from(self.vol_left),
-                f64::from(self.vol_right),
-                f64::from(self.vol_tgt_left),
-                f64::from(self.vol_tgt_right),
-                self.vol_rate_left,
-                self.vol_rate_right,
-                i32::from(self.vol_dry),
-                i32::from(self.vol_wet),
-            )
+    /// `A_ENVMIXER`: mixes `in_buf` into the dry buffers, and with flag 8 (always in N-Audio) into the wet ones, with volumes that go
+    /// toward a target every eight samples. Each volume is multiplied with the dry or wet gain first, and that with the sample.
+    ///
+    /// The state has 80 bytes: the left volume of the last eight samples (upper halves, lower halves), the right one's, the left target
+    /// (16 bits) and rate (32 bits), the right ones, and the dry and wet gains.
+    fn cmd_envmixer<B: HleBus>(
+        &mut self,
+        flags: u8,
+        state_addr: u32,
+        bus: &mut B,
+        envelope: Envelope,
+    ) {
+        let aux = (flags & A_AUX) != 0
+            || matches!(envelope, Envelope::StepNAudio | Envelope::StepSurround);
+        let turn =
+            |gain: i16| if envelope == Envelope::StepSurround { -(i32::from(gain) & 1) } else { 0 };
+        let mut raw = [0u8; 80];
+        let (mut left, mut right, dry, wet);
+        let fresh = (flags & A_INIT) != 0;
+        if fresh {
+            left = Ramp::start(self.vol_left, self.vol_tgt_left, self.vol_rate_left, envelope);
+            right = Ramp::start(self.vol_right, self.vol_tgt_right, self.vol_rate_right, envelope);
+            (dry, wet) = (self.vol_dry, self.vol_wet);
         } else {
-            let mut raw = [0u8; 80];
             bus.rdram_read(state_addr, &mut raw);
-            let r_i16 = |o: usize| i16::from_be_bytes([raw[o], raw[o + 1]]);
-            let r_u16 = |o: usize| u16::from_be_bytes([raw[o], raw[o + 1]]);
-            let r_u32 = |o: usize| u32::from_be_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
-            let cl = f64::from(r_i16(14)) + f64::from(r_u16(30)) * (1.0 / 65536.0);
-            let cr = f64::from(r_i16(46)) + f64::from(r_u16(62)) * (1.0 / 65536.0);
-            (
-                cl,
-                cr,
-                f64::from(r_i16(64)),
-                f64::from(r_i16(70)),
-                r_u32(66),
-                r_u32(72),
-                i32::from(r_i16(76)),
-                i32::from(r_i16(78)),
-            )
-        };
-
-        let samples = usize::from(self.count) / 2;
-        let in_b = usize::from(self.in_buf);
-        let dl_b = usize::from(self.out_buf);
-        let dr_b = usize::from(self.dry_right);
-        let wl_b = usize::from(self.wet_left);
-        let wr_b = usize::from(self.wet_right);
-
-        // Standard ABI 1 (`aspMain`) uses unsigned 16.16 exponential multipliers per 8-sample block,
-        // while early/Rare ABI 1 (`f445f9aa`, Blast Corps & Diddy Kong Racing) uses signed 16.16
-        // linear deltas per 8-sample block.
-        let step_l = if linear_env {
-            f64::from(rate_l as i32) * (1.0 / 65536.0)
-        } else if rate_l == 0 {
-            1.0
-        } else {
-            f64::from(rate_l) * (1.0 / 65536.0)
-        };
-        let step_r = if linear_env {
-            f64::from(rate_r as i32) * (1.0 / 65536.0)
-        } else if rate_r == 0 {
-            1.0
-        } else {
-            f64::from(rate_r) * (1.0 / 65536.0)
-        };
-
-        let advance = |cur: f64, tgt: f64, param: f64| -> f64 {
-            if linear_env {
-                let next = cur + param;
-                if param >= 0.0 { next.min(tgt) } else { next.max(tgt) }
-            } else {
-                let base = if cur == 0.0 && param > 1.0 && tgt > 0.0 { 1.0 } else { cur };
-                let next = base * param;
-                if param >= 1.0 { next.min(tgt) } else { next.max(tgt) }
-            }
-        };
-
-        let mut last_l = [cur_l; 8];
-        let mut last_r = [cur_r; 8];
-        let mut i = 0usize;
-        while i < samples {
-            let next_l = advance(cur_l, tgt_l, step_l);
-            let next_r = advance(cur_r, tgt_r, step_r);
-            let chunk = (samples - i).min(8);
-            if next_l == cur_l && next_r == cur_r {
-                let gl = (cur_l.floor() as i32).clamp(-32768, 32767);
-                let gr = (cur_r.floor() as i32).clamp(-32768, 32767);
-                for k in 0..chunk {
-                    last_l[k] = cur_l;
-                    last_r[k] = cur_r;
-                    let off = (i + k) * 2;
-                    let s = i32::from(self.read_i16(in_b + off));
-                    let l = (s * gl) >> 15;
-                    let r = (s * gr) >> 15;
-
-                    let dl = i32::from(self.read_i16(dl_b + off)) + ((l * dry) >> 15);
-                    let dr = i32::from(self.read_i16(dr_b + off)) + ((r * dry) >> 15);
-                    self.write_i16(dl_b + off, clamp_i16(dl));
-                    self.write_i16(dr_b + off, clamp_i16(dr));
-
-                    if aux {
-                        let wl = i32::from(self.read_i16(wl_b + off)) + ((l * wet) >> 15);
-                        let wr = i32::from(self.read_i16(wr_b + off)) + ((r * wet) >> 15);
-                        self.write_i16(wl_b + off, clamp_i16(wl));
-                        self.write_i16(wr_b + off, clamp_i16(wr));
-                    }
-                }
-            } else {
-                let dl_step = (next_l - cur_l) * 0.125;
-                let dr_step = (next_r - cur_r) * 0.125;
-                for k in 0..chunk {
-                    let vl = cur_l + dl_step * ((k + 1) as f64);
-                    let vr = cur_r + dr_step * ((k + 1) as f64);
-                    last_l[k] = vl;
-                    last_r[k] = vr;
-                    let gl = (vl.floor() as i32).clamp(-32768, 32767);
-                    let gr = (vr.floor() as i32).clamp(-32768, 32767);
-                    let off = (i + k) * 2;
-                    let s = i32::from(self.read_i16(in_b + off));
-                    let l = (s * gl) >> 15;
-                    let r = (s * gr) >> 15;
-
-                    let dl = i32::from(self.read_i16(dl_b + off)) + ((l * dry) >> 15);
-                    let dr = i32::from(self.read_i16(dr_b + off)) + ((r * dry) >> 15);
-                    self.write_i16(dl_b + off, clamp_i16(dl));
-                    self.write_i16(dr_b + off, clamp_i16(dr));
-
-                    if aux {
-                        let wl = i32::from(self.read_i16(wl_b + off)) + ((l * wet) >> 15);
-                        let wr = i32::from(self.read_i16(wr_b + off)) + ((r * wet) >> 15);
-                        self.write_i16(wl_b + off, clamp_i16(wl));
-                        self.write_i16(wr_b + off, clamp_i16(wr));
-                    }
-                }
-            }
-            cur_l = next_l;
-            cur_r = next_r;
-            i += 8;
+            let half = |at: usize| i16::from_be_bytes([raw[at], raw[at + 1]]);
+            let ramp = |lanes: usize, rest: usize| Ramp {
+                lanes: std::array::from_fn(|k| {
+                    (i32::from(half(lanes + k * 2)) << 16)
+                        | i32::from(half(lanes + 16 + k * 2) as u16)
+                }),
+                target: i32::from(half(rest)),
+                rate: (u32::from(half(rest + 2) as u16) << 16) | u32::from(half(rest + 4) as u16),
+                envelope,
+            };
+            left = ramp(0, 64);
+            right = ramp(32, 70);
+            (dry, wet) = (half(76), half(78));
         }
 
-        let mut save = [0u8; 80];
-        for lane in 0..8 {
-            let l_fp =
-                (last_l[lane] * 65536.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-            let r_fp =
-                (last_r[lane] * 65536.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-            save[lane * 2..lane * 2 + 2].copy_from_slice(&((l_fp >> 16) as i16).to_be_bytes());
-            save[16 + lane * 2..16 + lane * 2 + 2].copy_from_slice(&(l_fp as u16).to_be_bytes());
-            save[32 + lane * 2..32 + lane * 2 + 2]
-                .copy_from_slice(&((r_fp >> 16) as i16).to_be_bytes());
-            save[48 + lane * 2..48 + lane * 2 + 2].copy_from_slice(&(r_fp as u16).to_be_bytes());
+        // At least two times eight samples are done
+        let groups = usize::from(self.count).div_ceil(16).max(2);
+        let mut at = 0;
+        let [in_b, dry_l, dry_r, wet_l, wet_r] =
+            [self.in_buf, self.out_buf, self.dry_right, self.wet_left, self.wet_right]
+                .map(|b| usize::from(b) & 0xFFFE);
+        for group in 0..groups {
+            if group > 0 || !fresh {
+                left.next();
+                right.next();
+            }
+            let from = get8(&self.buf, in_b + at);
+            let mut into = |to: usize, gains: Eight, turn: i32| {
+                let mut now = get8(&self.buf, to + at);
+                for k in 0..8 {
+                    now[k] = mix(now[k], from[k] ^ turn, gains[k]);
+                }
+                put8(&mut self.buf, to + at, now);
+            };
+            into(dry_l, left.times(i32::from(dry)), turn(dry));
+            into(dry_r, right.times(i32::from(dry)), turn(wet));
+            if aux {
+                into(wet_l, left.times(i32::from(wet)), turn(dry));
+                into(wet_r, right.times(i32::from(wet)), turn(wet));
+            }
+            at += 16;
         }
-        save[64..66].copy_from_slice(&(tgt_l as i16).to_be_bytes());
-        save[66..70].copy_from_slice(&rate_l.to_be_bytes());
-        save[70..72].copy_from_slice(&(tgt_r as i16).to_be_bytes());
-        save[72..76].copy_from_slice(&rate_r.to_be_bytes());
-        save[76..78].copy_from_slice(&(dry as i16).to_be_bytes());
-        save[78..80].copy_from_slice(&(wet as i16).to_be_bytes());
-        bus.rdram_write(state_addr, &save);
+
+        let mut save = |at: usize, v: i32| {
+            raw[at..at + 2].copy_from_slice(&(v as i16).to_be_bytes());
+        };
+        for (ramp, lanes, rest) in [(&left, 0, 64), (&right, 32, 70)] {
+            for (k, lane) in ramp.lanes.iter().enumerate() {
+                save(lanes + k * 2, lane >> 16);
+                save(lanes + 16 + k * 2, *lane);
+            }
+            save(rest, ramp.target);
+            save(rest + 2, (ramp.rate >> 16) as i32);
+            save(rest + 4, ramp.rate as i32);
+        }
+        save(76, i32::from(dry));
+        save(78, i32::from(wet));
+        bus.rdram_write(state_addr, &raw);
     }
 
-    fn cmd_mixer(&mut self, w0: u32, w1: u32) {
+    /// `A_MIXER`: adds a buffer times a gain to another one.
+    fn cmd_mixer(&mut self, w0: u32, w1: u32, bytes: usize) {
         let gain = i32::from((w0 & 0xFFFF) as i16);
-        let in_b = ((w1 >> 16) & 0xFFFF) as usize;
-        let out_b = (w1 & 0xFFFF) as usize;
-        let samples = usize::from(self.count) / 2;
-        for i in 0..samples {
-            let s_in = i32::from(self.read_i16(in_b + i * 2));
-            let s_out = i32::from(self.read_i16(out_b + i * 2));
-            self.write_i16(out_b + i * 2, clamp_i16(s_out + ((s_in * gain) >> 15)));
+        let mut from = ((w1 >> 16) & 0xFFFE) as usize;
+        let mut to = (w1 & 0xFFFE) as usize;
+        for _ in 0..bytes.div_ceil(16) {
+            let a = get8(&self.buf, from);
+            let mut b = get8(&self.buf, to);
+            for k in 0..8 {
+                b[k] = mix(b[k], a[k], gain);
+            }
+            put8(&mut self.buf, to, b);
+            from += 16;
+            to += 16;
         }
     }
 
@@ -628,7 +598,7 @@ impl AudioState {
         let left_b = ((w1 >> 16) & 0xFFFF) as usize;
         let right_b = (w1 & 0xFFFF) as usize;
         let out_b = usize::from(self.out_buf);
-        let samples = usize::from(self.count) / 2;
+        let samples = usize::from(self.count).next_multiple_of(16) / 2;
         // Copy left/right to reusable scratch in case out_buf overlaps either source.
         self.interleave_scratch.clear();
         self.interleave_scratch.reserve(samples * 2);
@@ -650,394 +620,119 @@ impl AudioState {
         }
     }
 
-    /// Order-1/2 IIR pole filter (`A_POLEF` in ABI 1) using the 16-entry Q14 coefficient table
-    /// (`p0[0..8]`, `p1[0..8]`) loaded by `A_LOADADPCM` and an 8-byte (`[i16; 4]`) `POLEF_STATE`
-    /// buffer (`l1 = state[2]`, `l2 = state[3]`).
+    /// `A_POLEF`: a filter with two poles, eight samples at once, with the first two rows of the table that `A_LOADADPCM` loaded. The second
+    /// row times the gain is what the samples before one in the eight add to it. The state is the last 4 samples.
     fn cmd_polef<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
         let flags = ((w0 >> 16) & 0xFF) as u8;
-        let gain = (w0 & 0xFFFF) as u16;
+        let gain = i64::from((w0 & 0xFFFF) as i16);
+        // Four times the gain is what goes with the table, and only its lower 16 bits
+        let part = i64::from((w0 << 2) & 0xFFFF);
         let state_addr = self.seg_addr(w1);
-        let mut last = [0i16; 4];
+        let mut state = [0u8; 8];
         if (flags & A_INIT) == 0 {
-            let mut raw = [0u8; 8];
-            bus.rdram_read(state_addr, &mut raw);
-            for (j, slot) in last.iter_mut().enumerate() {
-                *slot = i16::from_be_bytes([raw[j * 2], raw[j * 2 + 1]]);
-            }
+            bus.rdram_read(state_addr, &mut state);
         }
-        let samples = usize::from(self.count) / 2;
-        let in_b = usize::from(self.in_buf);
-        let out_b = usize::from(self.out_buf);
-        let g = i64::from(gain);
-        let mut p0 = [0i64; 8];
-        let mut p1 = [0i64; 8];
-        for j in 0..8 {
-            p0[j] = i64::from(self.adpcm_table[j]);
-            p1[j] = i64::from(self.adpcm_table[8 + j]);
-        }
-
-        let mut i = 0usize;
-        while i < samples {
-            let chunk = (samples - i).min(8);
-            let mut x = [0i64; 8];
-            for (j, slot) in x.iter_mut().enumerate().take(chunk) {
-                let s = i64::from(self.read_i16(in_b + (i + j) * 2));
-                *slot = s * g; // Q14 scaled input sample (`s * gain`)
-            }
-            let l1 = i64::from(last[2]);
-            let l2 = i64::from(last[3]);
-            let mut y = [0i16; 8];
-            for j in 0..chunk {
-                let mut acc = p0[j] * l1 + p1[j] * l2 + x[j];
+        let last = |at: usize| i64::from(i16::from_be_bytes([state[at], state[at + 1]]));
+        let (mut l1, mut l2) = (last(4), last(6));
+        let first: [i64; 8] = std::array::from_fn(|j| i64::from(self.adpcm_table[j]));
+        let second: [i64; 8] = std::array::from_fn(|j| i64::from(self.adpcm_table[8 + j]));
+        let scaled = second.map(|tap| (tap * part) >> 16);
+        let (mut from, mut to) = (usize::from(self.in_buf), usize::from(self.out_buf));
+        for _ in 0..usize::from(self.count).div_ceil(16).max(1) {
+            let x = get8(&self.buf, from).map(i64::from);
+            let y: Eight = std::array::from_fn(|j| {
+                let mut sum = first[j] * l1 + second[j] * l2 + gain * x[j];
                 for k in 0..j {
-                    acc += (p1[j - 1 - k] * x[k]) >> 14;
+                    sum += scaled[j - 1 - k] * x[k];
                 }
-                y[j] = clamp_i16((acc >> 14) as i32);
-                self.write_i16(out_b + (i + j) * 2, y[j]);
+                (sum >> 14).clamp(-32768, 32767) as i32
+            });
+            put8(&mut self.buf, to, y);
+            (l1, l2) = (i64::from(y[6]), i64::from(y[7]));
+            for (raw, v) in state.as_chunks_mut::<2>().0.iter_mut().zip(&y[4..]) {
+                *raw = (*v as i16).to_be_bytes();
             }
-            if chunk >= 4 {
-                last.copy_from_slice(&y[chunk - 4..chunk]);
-            } else if chunk > 0 {
-                last.rotate_left(chunk);
-                last[4 - chunk..].copy_from_slice(&y[..chunk]);
-            }
-            i += 8;
+            from += 16;
+            to += 16;
         }
-
-        let mut save = [0u8; 8];
-        for (j, &s) in last.iter().enumerate() {
-            save[j * 2..j * 2 + 2].copy_from_slice(&s.to_be_bytes());
-        }
-        bus.rdram_write(state_addr, &save);
+        bus.rdram_write(state_addr, &state);
     }
 
-    /// N-Audio (`n_aspMain`) envelope mixer: linear signed 16.16 ramp per 8-sample block,
-    /// mixing `in_buf` into `out_buf`/`dry_right` and `wet_left`/`wet_right`.
-    fn cmd_envmixer_n<B: HleBus>(&mut self, flags: u8, state_addr: u32, bus: &mut B) {
-        // Standard N-Audio (`n_aspMain`) `ENVMIX_STATE` (80 bytes, identical layout to ABI 1,
-        // except `vol_rate_left/right` are signed 16.16 linear steps per 8-sample block).
-        let (mut cur_l, mut cur_r, tgt_l, tgt_r, rate_l, rate_r, dry, wet) = if (flags & A_INIT)
-            != 0
-        {
-            (
-                f64::from(self.vol_left),
-                f64::from(self.vol_right),
-                f64::from(self.vol_tgt_left),
-                f64::from(self.vol_tgt_right),
-                self.vol_rate_left as i32,
-                self.vol_rate_right as i32,
-                i32::from(self.vol_dry),
-                i32::from(self.vol_wet),
-            )
-        } else {
-            let mut raw = [0u8; 80];
-            bus.rdram_read(state_addr, &mut raw);
-            let r_i16 = |o: usize| i16::from_be_bytes([raw[o], raw[o + 1]]);
-            let r_u16 = |o: usize| u16::from_be_bytes([raw[o], raw[o + 1]]);
-            let r_i32 = |o: usize| i32::from_be_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
-            let cl = f64::from(r_i16(14)) + f64::from(r_u16(30)) * (1.0 / 65536.0);
-            let cr = f64::from(r_i16(46)) + f64::from(r_u16(62)) * (1.0 / 65536.0);
-            (
-                cl,
-                cr,
-                f64::from(r_i16(64)),
-                f64::from(r_i16(70)),
-                r_i32(66),
-                r_i32(72),
-                i32::from(r_i16(76)),
-                i32::from(r_i16(78)),
-            )
-        };
-
-        let samples = usize::from(self.count) / 2;
-        let in_b = usize::from(self.in_buf);
-        let dl_b = usize::from(self.out_buf);
-        let dr_b = usize::from(self.dry_right);
-        let wl_b = usize::from(self.wet_left);
-        let wr_b = usize::from(self.wet_right);
-        let step_l = f64::from(rate_l) * (1.0 / 65536.0);
-        let step_r = f64::from(rate_r) * (1.0 / 65536.0);
-
-        let step_lin = |cur: f64, tgt: f64, step: f64| -> f64 {
-            let next = cur + step;
-            if step >= 0.0 { next.min(tgt) } else { next.max(tgt) }
-        };
-
-        let mut last_l = [cur_l; 8];
-        let mut last_r = [cur_r; 8];
-        let mut i = 0usize;
-        while i < samples {
-            let next_l = step_lin(cur_l, tgt_l, step_l);
-            let next_r = step_lin(cur_r, tgt_r, step_r);
-            let chunk = (samples - i).min(8);
-            if next_l == cur_l && next_r == cur_r {
-                let gl = (cur_l.floor() as i32).clamp(-32768, 32767);
-                let gr = (cur_r.floor() as i32).clamp(-32768, 32767);
-                for k in 0..chunk {
-                    last_l[k] = cur_l;
-                    last_r[k] = cur_r;
-                    let off = (i + k) * 2;
-                    let s = i32::from(self.read_i16(in_b + off));
-                    let l = (s * gl) >> 15;
-                    let r = (s * gr) >> 15;
-
-                    let dl = i32::from(self.read_i16(dl_b + off)) + ((l * dry) >> 15);
-                    let dr = i32::from(self.read_i16(dr_b + off)) + ((r * dry) >> 15);
-                    self.write_i16(dl_b + off, clamp_i16(dl));
-                    self.write_i16(dr_b + off, clamp_i16(dr));
-
-                    if wet != 0 {
-                        let wl = i32::from(self.read_i16(wl_b + off)) + ((l * wet) >> 15);
-                        let wr = i32::from(self.read_i16(wr_b + off)) + ((r * wet) >> 15);
-                        self.write_i16(wl_b + off, clamp_i16(wl));
-                        self.write_i16(wr_b + off, clamp_i16(wr));
-                    }
-                }
-            } else {
-                let dl_step = (next_l - cur_l) * 0.125;
-                let dr_step = (next_r - cur_r) * 0.125;
-                for k in 0..chunk {
-                    let vl = cur_l + dl_step * ((k + 1) as f64);
-                    let vr = cur_r + dr_step * ((k + 1) as f64);
-                    last_l[k] = vl;
-                    last_r[k] = vr;
-                    let gl = (vl.floor() as i32).clamp(-32768, 32767);
-                    let gr = (vr.floor() as i32).clamp(-32768, 32767);
-                    let off = (i + k) * 2;
-                    let s = i32::from(self.read_i16(in_b + off));
-                    let l = (s * gl) >> 15;
-                    let r = (s * gr) >> 15;
-
-                    let dl = i32::from(self.read_i16(dl_b + off)) + ((l * dry) >> 15);
-                    let dr = i32::from(self.read_i16(dr_b + off)) + ((r * dry) >> 15);
-                    self.write_i16(dl_b + off, clamp_i16(dl));
-                    self.write_i16(dr_b + off, clamp_i16(dr));
-
-                    if wet != 0 {
-                        let wl = i32::from(self.read_i16(wl_b + off)) + ((l * wet) >> 15);
-                        let wr = i32::from(self.read_i16(wr_b + off)) + ((r * wet) >> 15);
-                        self.write_i16(wl_b + off, clamp_i16(wl));
-                        self.write_i16(wr_b + off, clamp_i16(wr));
-                    }
-                }
-            }
-            cur_l = next_l;
-            cur_r = next_r;
-            i += 8;
-        }
-
-        let mut save = [0u8; 80];
-        for lane in 0..8 {
-            let l_fp =
-                (last_l[lane] * 65536.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-            let r_fp =
-                (last_r[lane] * 65536.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-            save[lane * 2..lane * 2 + 2].copy_from_slice(&((l_fp >> 16) as i16).to_be_bytes());
-            save[16 + lane * 2..16 + lane * 2 + 2].copy_from_slice(&(l_fp as u16).to_be_bytes());
-            save[32 + lane * 2..32 + lane * 2 + 2]
-                .copy_from_slice(&((r_fp >> 16) as i16).to_be_bytes());
-            save[48 + lane * 2..48 + lane * 2 + 2].copy_from_slice(&(r_fp as u16).to_be_bytes());
-        }
-        save[64..66].copy_from_slice(&(tgt_l as i16).to_be_bytes());
-        save[66..70].copy_from_slice(&rate_l.to_be_bytes());
-        save[70..72].copy_from_slice(&(tgt_r as i16).to_be_bytes());
-        save[72..76].copy_from_slice(&rate_r.to_be_bytes());
-        save[76..78].copy_from_slice(&(dry as i16).to_be_bytes());
-        save[78..80].copy_from_slice(&(wet as i16).to_be_bytes());
-        bus.rdram_write(state_addr, &save);
-    }
-
-    /// 2-bit EAD VADPCM decoder (`A_ADPCM` with `flags & 0x04 != 0`, 5 bytes -> 16 samples).
-    fn cmd_adpcm2<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
-        let flags = ((w0 >> 16) & 0xFF) as u8;
-        let state_addr = self.seg_addr(w1);
-        let mut out = [0i16; 16];
-
-        if (flags & A_INIT) == 0 {
-            let load_addr = if (flags & A_LOOP) != 0 { self.loop_addr } else { state_addr };
-            let mut raw = [0u8; 32];
-            bus.rdram_read(load_addr, &mut raw);
-            for i in 0..16 {
-                out[i] = i16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]);
-            }
-        }
-
-        let mut in_pos = usize::from(self.in_buf);
-        let mut out_pos = usize::from(self.out_buf);
-        let mut rem = usize::from(self.count);
-
-        for &s in &out {
-            self.write_i16(out_pos, s);
-            out_pos += 2;
-        }
-
-        while rem > 0 {
-            let header = self.buf[in_pos & 0xFFFF];
-            in_pos += 1;
-            let shift = (header >> 4) & 0x0F;
-            let pred = usize::from(header & 0x0F);
-            let table_base = (pred * 16).min(self.adpcm_table.len().saturating_sub(16));
-            let mut p0 = [0i32; 8];
-            let mut p1 = [0i32; 8];
-            for j in 0..8 {
-                p0[j] = i32::from(self.adpcm_table[table_base + j]);
-                p1[j] = i32::from(self.adpcm_table[table_base + 8 + j]);
-            }
-
-            // Unpack 4 bytes into 16 signed 2-bit residuals scaled by `1 << shift` (shift > 14 -> 0).
-            let mut x = [0i32; 16];
-            if shift <= 14 {
-                let sh = u32::from(shift);
-                for i in 0..4 {
-                    let b = self.buf[(in_pos + i) & 0xFFFF];
-                    for k in 0..4 {
-                        let bits = (b >> (6 - k * 2)) & 0x03;
-                        let s2 = (i32::from(bits) << 30) >> 30;
-                        x[i * 4 + k] = s2 << sh;
-                    }
-                }
-            }
-            in_pos += 4;
-
-            let mut l1 = i32::from(out[14]);
-            let mut l2 = i32::from(out[15]);
-            for j in 0..8 {
-                let mut acc = p0[j] * l1 + p1[j] * l2 + (x[j] << 11);
-                for k in 0..j {
-                    acc += p1[j - 1 - k] * x[k];
-                }
-                out[j] = clamp_i16(acc >> 11);
-            }
-            l1 = i32::from(out[6]);
-            l2 = i32::from(out[7]);
-            for j in 0..8 {
-                let mut acc = p0[j] * l1 + p1[j] * l2 + (x[8 + j] << 11);
-                for k in 0..j {
-                    acc += p1[j - 1 - k] * x[8 + k];
-                }
-                out[8 + j] = clamp_i16(acc >> 11);
-            }
-
-            let out_off = out_pos & 0xFFFE;
-            if out_off + 32 <= self.buf.len() {
-                let dst = &mut self.buf[out_off..out_off + 32];
-                for (i, &s) in out.iter().enumerate() {
-                    let b = s.to_be_bytes();
-                    dst[i * 2] = b[0];
-                    dst[i * 2 + 1] = b[1];
-                }
-                out_pos += 32;
-            } else {
-                for &s in &out {
-                    self.write_i16(out_pos, s);
-                    out_pos += 2;
-                }
-            }
-            rem = rem.saturating_sub(32);
-        }
-
-        let mut save = [0u8; 32];
-        for i in 0..16 {
-            let b = out[i].to_be_bytes();
-            save[i * 2] = b[0];
-            save[i * 2 + 1] = b[1];
-        }
-        bus.rdram_write(state_addr, &save);
-    }
-
-    /// EAD `A_ADDMIXER` (`0x04`): saturating 1:1 addition of `in_b` into `out_b`.
+    /// EAD `A_ADDMIXER` (`0x04`): adds a buffer to another one, 32 samples at once.
     fn cmd_addmixer(&mut self, w0: u32, w1: u32) {
         let count = (((w0 >> 16) & 0xFF) as usize) << 4;
-        let in_b = ((w1 >> 16) & 0xFFFF) as usize;
-        let out_b = (w1 & 0xFFFF) as usize;
-        let samples = count / 2;
-        for i in 0..samples {
-            let s_in = i32::from(self.read_i16(in_b + i * 2));
-            let s_out = i32::from(self.read_i16(out_b + i * 2));
-            self.write_i16(out_b + i * 2, clamp_i16(s_out + s_in));
+        let mut from = ((w1 >> 16) & 0xFFFE) as usize;
+        let mut to = (w1 & 0xFFFE) as usize;
+        for _ in 0..count.next_multiple_of(64) / 16 {
+            let (a, b) = (get8(&self.buf, from), get8(&self.buf, to));
+            put8(&mut self.buf, to, std::array::from_fn(|k| a[k] + b[k]));
+            from += 16;
+            to += 16;
         }
     }
 
-    /// EAD `A_RESAMPLE_ZOH` (`0x06`): zero-order-hold pitch resampler.
+    /// EAD `A_RESAMPLE_ZOH` (`0x06`): takes the sample at or before each position. The position that it starts at has 17 bits below the
+    /// point, of which the command gives the upper 16.
     fn cmd_resample_zoh(&mut self, w0: u32, w1: u32) {
         let pitch = (w0 & 0xFFFF) << 1;
-        let mut accum = w1 & 0xFFFF;
-        let samples = usize::from(self.count) / 2;
-        let in_base = usize::from(self.in_buf);
-        let out_base = usize::from(self.out_buf);
-        let max_src = (((samples as u64 * u64::from(pitch) + u64::from(accum)) >> 16) as usize) + 2;
-        self.resample_scratch.clear();
-        self.resample_scratch.reserve(max_src);
-        for idx in 0..max_src {
-            self.resample_scratch.push(i32::from(self.read_i16(in_base + idx * 2)));
-        }
-        for i in 0..samples {
-            let idx = (accum >> 16) as usize;
-            let s = self.resample_scratch.get(idx).copied().unwrap_or(0) as i16;
-            self.write_i16(out_base + i * 2, s);
-            accum = accum.wrapping_add(pitch);
+        let mut accum = (w1 & 0xFFFF) >> 1;
+        let from = usize::from(self.in_buf);
+        let mut to = usize::from(self.out_buf);
+        for _ in 0..usize::from(self.count).div_ceil(16) {
+            let eight = std::array::from_fn(|_| {
+                let sample = self.read_i16(from + (accum >> 16) as usize * 2);
+                accum = accum.wrapping_add(pitch);
+                i32::from(sample)
+            });
+            put8(&mut self.buf, to, eight);
+            to += 16;
         }
     }
 
-    /// EAD `A_FILTER` (`0x07` in later EAD microcodes): 8-tap Q15 FIR low-pass filter.
-    fn cmd_filter<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
+    /// EAD `A_FILTER` (`0x07` in later EAD microcodes): eight taps, each the mean of the command's and of the last run's. The state has the
+    /// last 8 samples of the input, and the taps. In 1080 Snowboarding's (`plain`), the taps are the command's, and the state has none.
+    fn cmd_filter<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B, plain: bool) {
         let flags = ((w0 >> 16) & 0xFF) as u8;
         let addr = self.seg_addr(w1);
         if flags == 2 {
             self.ead_filter_count = (w0 & 0xFFFF) as u16;
             let mut raw = [0u8; 16];
             bus.rdram_read(addr, &mut raw);
-            for i in 0..8 {
-                self.ead_filter_taps[i] = i16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            for (tap, raw) in self.ead_filter_taps.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *tap = i16::from_be_bytes(*raw);
             }
             return;
         }
-        let dmem = (w0 & 0xFFFF) as usize;
-        let samples = usize::from(self.ead_filter_count) / 2;
-        if samples == 0 {
-            return;
-        }
-        let mut hist = [0i16; 8];
+        let mut state = [0u8; 32];
         if (flags & A_INIT) == 0 {
-            let mut raw = [0u8; 16];
-            bus.rdram_read(addr, &mut raw);
-            for i in 0..8 {
-                hist[i] = i16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]);
-            }
+            bus.rdram_read(addr, &mut state);
         }
-
-        // Copy history (8 samples) + input samples into reusable scratch before in-place write.
-        self.resample_scratch.clear();
-        self.resample_scratch.reserve(samples + 8);
-        for &h in &hist {
-            self.resample_scratch.push(i32::from(h));
+        let mut at = (w0 & 0xFFFF) as usize;
+        let sample = |b: &[u8; 2]| i32::from(i16::from_be_bytes(*b));
+        // The eight samples before the ones that are filtered, and those
+        let mut window = [0i32; 16];
+        for (to, raw) in window.iter_mut().zip(state[..16].as_chunks::<2>().0) {
+            *to = sample(raw);
         }
-        for i in 0..samples {
-            self.resample_scratch.push(i32::from(self.read_i16(dmem + i * 2)));
+        let taps: Eight = std::array::from_fn(|k| {
+            let now = i32::from(self.ead_filter_taps[k]);
+            if plain { now } else { (sample(&state.as_chunks::<2>().0[8 + k]) + now + 1) >> 1 }
+        });
+        for _ in 0..usize::from(self.ead_filter_count).div_ceil(16) {
+            window[8..].copy_from_slice(&get8(&self.buf, at));
+            let eight = std::array::from_fn(|i| {
+                let sum: i64 = (0..8).map(|k| i64::from(window[8 + i - k] * taps[k])).sum();
+                ((sum + 0x4000) >> 15).clamp(-32768, 32767) as i32
+            });
+            put8(&mut self.buf, at, eight);
+            window.copy_within(8.., 0);
+            at += 16;
         }
-
-        let mut taps = [0i64; 8];
-        for k in 0..8 {
-            taps[k] = i64::from(self.ead_filter_taps[k]);
+        for (raw, v) in state.as_chunks_mut::<2>().0.iter_mut().zip(window[..8].iter().chain(&taps))
+        {
+            *raw = (*v as i16).to_be_bytes();
         }
-        let src = &self.resample_scratch;
-        for i in 0..samples {
-            let mut acc = 0x4000i64;
-            for k in 0..8 {
-                acc += i64::from(src[i + 8 - k]) * taps[k];
-            }
-            let o = (dmem + i * 2) & 0xFFFE;
-            let b = clamp_i16((acc >> 15) as i32).to_be_bytes();
-            self.buf[o] = b[0];
-            self.buf[o + 1] = b[1];
-        }
-
-        let mut save = [0u8; 16];
-        for i in 0..8 {
-            let s = src[samples + i] as i16;
-            save[i * 2..i * 2 + 2].copy_from_slice(&s.to_be_bytes());
-        }
-        bus.rdram_write(addr, &save);
+        bus.rdram_write(addr, &state[..if plain { 16 } else { 32 }]);
     }
 
     /// EAD `A_DUPLICATE` (`0x09`): repeats a 128-byte DMEM block `count` times.
@@ -1059,21 +754,20 @@ impl AudioState {
         }
     }
 
-    /// EAD `A_HILOGAIN` (`0x0E`): scales a DMEM buffer by `gain / 16` (`gain = 0x10` is 1.0x).
+    /// EAD `A_HILOGAIN` (`0x0E`): scales a buffer by `gain / 16` (`gain = 0x10` is 1.0x), 16 samples at once.
     fn cmd_hilogain(&mut self, w0: u32, w1: u32) {
         let gain = i32::from(((w0 >> 16) & 0xFF) as u8);
-        let count = (w0 & 0xFFFF) as usize;
-        let dmem = ((w1 >> 16) & 0xFFFF) as usize;
-        let samples = count / 2;
-        for i in 0..samples {
-            let s = i32::from(self.read_i16(dmem + i * 2));
-            self.write_i16(dmem + i * 2, clamp_i16((s * gain) >> 4));
+        let mut at = ((w1 >> 16) & 0xFFFF) as usize;
+        for _ in 0..((w0 & 0xFFFF) as usize).next_multiple_of(32) / 16 {
+            let eight = get8(&self.buf, at).map(|s| (s * gain) >> 4);
+            put8(&mut self.buf, at, eight);
+            at += 16;
         }
     }
 
     /// EAD `A_INTERL` (`0x11`): takes every second `i16` sample (2:1 de-interleave / decimation).
     fn cmd_interl(&mut self, w0: u32, w1: u32) {
-        let samples = (w0 & 0xFFFF) as usize;
+        let samples = ((w0 & 0xFFFF) as usize).next_multiple_of(8);
         let in_b = ((w1 >> 16) & 0xFFFF) as usize;
         let out_b = (w1 & 0xFFFF) as usize;
         self.interleave_scratch.clear();
@@ -1095,196 +789,183 @@ impl AudioState {
         }
     }
 
-    /// EAD `A_ENVMIXER` (`0x13`): linear per-8-sample volume ramp into dry L/R and wet L/R buffers.
-    fn cmd_ead_envmixer(&mut self, w0: u32, w1: u32) {
-        let in_b = (((w0 >> 16) & 0xFF) as usize) << 4;
+    /// EAD `A_ENVMIXER` (`0x13`): mixes a buffer into the two dry ones, and that times the reverb's gain into the two wet ones. The volumes
+    /// and the reverb's gain step every eight samples, and `at_once` samples are done at once. Flags 2 and 1 turn the left and the right one over, and flag 0x10 swaps
+    /// the wet ones.
+    fn cmd_ead_envmixer(&mut self, w0: u32, w1: u32, at_once: usize) {
+        let from = (((w0 >> 16) & 0xFF) as usize) << 4;
         let samples = ((w0 >> 8) & 0xFF) as usize;
-        let flags = (w0 & 0xFF) as u8;
-        let swap_reverb = (flags & 0x01) != 0;
-        let swap_lr = (flags & 0x02) != 0;
-        let neg_left = (flags & 0x10) != 0;
-        let neg_right = (flags & 0x20) != 0;
-
-        let dl_b = (((w1 >> 24) & 0xFF) as usize) << 4;
-        let dr_b = (((w1 >> 16) & 0xFF) as usize) << 4;
-        let wl_b = (((w1 >> 8) & 0xFF) as usize) << 4;
-        let wr_b = ((w1 & 0xFF) as usize) << 4;
-
-        let mut vol_l = i32::from(self.ead_env_vol_l);
-        let mut vol_r = i32::from(self.ead_env_vol_r);
-        let ramp_l = i32::from(self.ead_env_ramp_l);
-        let ramp_r = i32::from(self.ead_env_ramp_r);
-        let wet = i32::from(self.ead_env_reverb);
-
-        let mut i = 0usize;
-        while i < samples {
-            let chunk = (samples - i).min(8);
-            let gl = i64::from(vol_l);
-            let gr = i64::from(vol_r);
-            for k in 0..chunk {
-                let off = (i + k) * 2;
-                let s = i64::from(self.read_i16(in_b + off));
-                let mut l = ((s * gl) >> 16) as i32;
-                let mut r = ((s * gr) >> 16) as i32;
-                if neg_left {
-                    l = -l;
+        let [mut dry_l, mut dry_r, mut wet_l, mut wet_r] =
+            w1.to_be_bytes().map(|at| usize::from(at) << 4);
+        if (w0 & 0x10) != 0 {
+            (wet_l, wet_r) = (wet_r, wet_l);
+        }
+        let turn = |flag: u32| if (w0 & flag) == 0 { 0 } else { -1 };
+        let (mut vol_l, mut vol_r) = (self.ead_env_vol_l, self.ead_env_vol_r);
+        let mut wet = self.ead_env_reverb;
+        for group in 0..samples.next_multiple_of(at_once) / 8 {
+            let x = get8(&self.buf, from + group * 16);
+            for (vol, turn, dry, wet_to) in
+                [(vol_l, turn(2), &mut dry_l, &mut wet_l), (vol_r, turn(1), &mut dry_r, &mut wet_r)]
+            {
+                let mut now = get8(&self.buf, *dry);
+                let mut side = [0; 8];
+                for k in 0..8 {
+                    side[k] = ((i64::from(x[k]) * i64::from(vol)) >> 16) as i32 ^ turn;
+                    now[k] += side[k];
                 }
-                if neg_right {
-                    r = -r;
+                put8(&mut self.buf, *dry, now);
+                let mut now = get8(&self.buf, *wet_to);
+                for k in 0..8 {
+                    now[k] += ((i64::from(side[k]) * i64::from(wet)) >> 16) as i32;
                 }
-                let (dl_s, dr_s) = if swap_lr { (r, l) } else { (l, r) };
-                let dl = i32::from(self.read_i16(dl_b + off)) + dl_s;
-                let dr = i32::from(self.read_i16(dr_b + off)) + dr_s;
-                self.write_i16(dl_b + off, clamp_i16(dl));
-                self.write_i16(dr_b + off, clamp_i16(dr));
-
-                if wet != 0 {
-                    let wl_in = if swap_reverb { dr_s } else { dl_s };
-                    let wr_in = if swap_reverb { dl_s } else { dr_s };
-                    let wl = i32::from(self.read_i16(wl_b + off)) + ((wl_in * wet) >> 8);
-                    let wr = i32::from(self.read_i16(wr_b + off)) + ((wr_in * wet) >> 8);
-                    self.write_i16(wl_b + off, clamp_i16(wl));
-                    self.write_i16(wr_b + off, clamp_i16(wr));
-                }
+                put8(&mut self.buf, *wet_to, now);
+                *dry += 16;
+                *wet_to += 16;
             }
-            vol_l = (vol_l + ramp_l).clamp(0, 0xFFFF);
-            vol_r = (vol_r + ramp_r).clamp(0, 0xFFFF);
-            i += 8;
+            vol_l = vol_l.wrapping_add_signed(self.ead_env_ramp_l);
+            vol_r = vol_r.wrapping_add_signed(self.ead_env_ramp_r);
+            wet = wet.wrapping_add_signed(self.ead_env_ramp_reverb);
         }
     }
 }
 
-/// Executes an ABI 1 (`aspMain`) audio command list (`OSTask.type == 2`). Returns `true` if handled.
-pub fn run_abi1<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -> bool {
-    run_abi1_with_env_mode(state, task, bus, false)
+/// Whether each microcode of this kind has the command.
+fn known(kind: UcodeKind, op: u8) -> bool {
+    match kind {
+        UcodeKind::AudioAbi1 | UcodeKind::AudioAbi1Linear => op <= 0x0F,
+        UcodeKind::AudioAbi2 | UcodeKind::AudioAbi2Surround => {
+            op <= 0x0F && op != 0x07 && op != 0x08
+        }
+        UcodeKind::AudioEad
+        | UcodeKind::AudioEad1080
+        | UcodeKind::AudioEadMiddle
+        | UcodeKind::AudioEadEarly => op <= 0x16 && op != 0x03 && op != 0x10,
+        _ => false,
+    }
 }
 
-/// Executes an ABI 1 (`aspMain`) audio command list whose `A_ENVMIXER` uses signed 16.16 linear
-/// envelope ramps (`f445f9aa`, used by Blast Corps and Diddy Kong Racing).
-pub fn run_abi1_linear<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -> bool {
-    run_abi1_with_env_mode(state, task, bus, true)
-}
-
-fn run_abi1_with_env_mode<B: HleBus>(
-    state: &mut AudioState,
-    task: &OsTask,
-    bus: &mut B,
-    linear_env: bool,
-) -> bool {
+/// Executes the command list of an audio task (`OSTask.type == 2`). Returns `false`, with nothing changed, for a list that has a command
+/// which this kind of microcode is not known to have.
+pub fn run<B: HleBus>(kind: UcodeKind, state: &mut AudioState, task: &OsTask, bus: &mut B) -> bool {
     let list_addr = task.data_ptr & 0x00FF_FFFF;
     let cmd_count = (task.data_size / 8) as usize;
     if cmd_count == 0 || cmd_count > 4096 {
         return false;
     }
+    let mut list = std::mem::take(&mut state.cmd_scratch);
+    list.resize(cmd_count * 8, 0);
+    bus.rdram_read(list_addr, &mut list);
+    let handled =
+        state.read_filter(task, bus) && list.as_chunks::<8>().0.iter().all(|c| known(kind, c[0]));
+    if handled {
+        state.segments = [0; 16];
+        for c in list.as_chunks::<8>().0 {
+            state.step(kind, u64::from_be_bytes(*c), bus);
+        }
+    }
+    state.cmd_scratch = list;
+    handled
+}
 
-    state.cmd_scratch.resize(cmd_count * 8, 0);
-    bus.rdram_read(list_addr, &mut state.cmd_scratch);
+impl AudioState {
+    /// What the commands' DMEM addresses lead to.
+    #[must_use]
+    pub fn scratch(&self) -> &[u8] {
+        &self.buf[..]
+    }
 
-    // Pre-validate that every opcode in this command list is a recognized ABI 1 opcode (`0x00..=0x0F`).
-    for i in 0..cmd_count {
-        if state.cmd_scratch[i * 8] > 0x0F {
-            return false;
+    /// The same, for tools that give it a content.
+    pub fn scratch_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[..]
+    }
+
+    /// Takes what the commands need from the microcode's data. `false` when it does not have it.
+    pub fn prepare<B: HleBus>(&mut self, task: &OsTask, bus: &mut B) -> bool {
+        self.read_filter(task, bus)
+    }
+
+    /// Does one command of a list, for a microcode of this kind.
+    pub fn step<B: HleBus>(&mut self, kind: UcodeKind, command: u64, bus: &mut B) {
+        let (w0, w1) = ((command >> 32) as u32, command as u32);
+        match kind {
+            UcodeKind::AudioAbi1 => self.step_abi1(w0, w1, bus, Envelope::Factor),
+            UcodeKind::AudioAbi1Linear => self.step_abi1(w0, w1, bus, Envelope::Step),
+            UcodeKind::AudioAbi2 => self.step_abi2(w0, w1, bus, Envelope::StepNAudio),
+            UcodeKind::AudioAbi2Surround => self.step_abi2(w0, w1, bus, Envelope::StepSurround),
+            UcodeKind::AudioEad
+            | UcodeKind::AudioEad1080
+            | UcodeKind::AudioEadMiddle
+            | UcodeKind::AudioEadEarly => {
+                self.step_ead(kind, w0, w1, bus);
+            }
+            _ => {}
         }
     }
 
-    state.segments = [0; 16];
-
-    for i in 0..cmd_count {
-        let off = i * 8;
-        let w0 = u32::from_be_bytes([
-            state.cmd_scratch[off],
-            state.cmd_scratch[off + 1],
-            state.cmd_scratch[off + 2],
-            state.cmd_scratch[off + 3],
-        ]);
-        let w1 = u32::from_be_bytes([
-            state.cmd_scratch[off + 4],
-            state.cmd_scratch[off + 5],
-            state.cmd_scratch[off + 6],
-            state.cmd_scratch[off + 7],
-        ]);
+    /// ABI 1 (`aspMain`). Its `A_ENVMIXER` has rates that are factors, or that are added (`f445f9aa`: Blast Corps, Diddy Kong Racing).
+    fn step_abi1<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B, envelope: Envelope) {
         match (w0 >> 24) as u8 {
             0x00 => {} // A_SPNOOP
-            0x01 => state.cmd_adpcm(w0, w1, bus),
-            0x02 => state.cmd_clearbuff(w0, w1),
-            0x03 => state.cmd_envmixer(w0, w1, bus, linear_env),
-            0x04 => state.cmd_loadbuff(w1, bus),
-            0x05 => state.cmd_resample(w0, w1, bus),
-            0x06 => state.cmd_savebuff(w1, bus),
+            0x01 => self.cmd_adpcm((w0 >> 16) as u8, self.seg_addr(w1), bus, false),
+            0x02 => self.cmd_clearbuff(w0, w1),
+            0x03 => {
+                let flags = ((w0 >> 16) & 0xFF) as u8;
+                self.cmd_envmixer(flags, self.seg_addr(w1), bus, envelope);
+            }
+            0x04 => self.dma_read(
+                usize::from(self.in_buf),
+                self.seg_addr(w1),
+                usize::from(self.count),
+                bus,
+            ),
+            0x05 => self.cmd_resample(w0, w1, bus, false),
+            0x06 => self.dma_write(
+                usize::from(self.out_buf),
+                self.seg_addr(w1),
+                usize::from(self.count),
+                bus,
+            ),
             0x07 => {
                 let seg = ((w1 >> 24) & 0x0F) as usize;
-                state.segments[seg] = w1 & 0x00FF_FFFF;
+                self.segments[seg] = w1 & 0x00FF_FFFF;
             }
             0x08 => {
                 let flags = ((w0 >> 16) & 0xFF) as u8;
                 if (flags & A_AUX) != 0 {
-                    state.dry_right = (w0 & 0xFFFF) as u16;
-                    state.wet_left = ((w1 >> 16) & 0xFFFF) as u16;
-                    state.wet_right = (w1 & 0xFFFF) as u16;
+                    self.dry_right = (w0 & 0xFFFF) as u16;
+                    self.wet_left = ((w1 >> 16) & 0xFFFF) as u16;
+                    self.wet_right = (w1 & 0xFFFF) as u16;
                 } else {
-                    state.in_buf = (w0 & 0xFFFF) as u16;
-                    state.out_buf = ((w1 >> 16) & 0xFFFF) as u16;
-                    state.count = (w1 & 0xFFFF) as u16;
+                    self.in_buf = (w0 & 0xFFFF) as u16;
+                    self.out_buf = ((w1 >> 16) & 0xFFFF) as u16;
+                    self.count = (w1 & 0xFFFF) as u16;
                 }
             }
-            0x09 => state.cmd_setvol(w0, w1),
-            0x0A => state.cmd_dmemmove(w0, w1),
-            0x0B => state.cmd_loadadpcm(w0, w1, bus),
-            0x0C => state.cmd_mixer(w0, w1),
-            0x0D => state.cmd_interleave(w1),
-            0x0E => state.cmd_polef(w0, w1, bus),
-            0x0F => state.loop_addr = state.seg_addr(w1),
-            _ => unreachable!(),
-        }
-    }
-    true
-}
-
-/// Executes an ABI 2 (`n_aspMain` / N-Audio `n_abi.h`) audio command list (`OSTask.type == 2`).
-///
-/// N-Audio processes fixed 184-sample (`0x170`-byte) mono buffers with fixed DMEM slots
-/// (`N_AL_DECODER_IN = 0x0000`, `N_AL_MAIN_L = 0x04e0`, `N_AL_MAIN_R = 0x0650`,
-/// `N_AL_AUX_L = 0x07c0`, `N_AL_AUX_R = 0x0930`), eliminating `A_SETBUFF` and `A_SEGMENT`.
-pub fn run_abi2<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -> bool {
-    const N_FRAME_BYTES: u16 = 0x0170; // 184 mono 16-bit samples
-    const N_MAIN_L: u16 = 0x04E0;
-    const N_MAIN_R: u16 = 0x0650;
-    const N_AUX_L: u16 = 0x07C0;
-    const N_AUX_R: u16 = 0x0930;
-
-    let list_addr = task.data_ptr & 0x00FF_FFFF;
-    let cmd_count = (task.data_size / 8) as usize;
-    if cmd_count == 0 || cmd_count > 4096 {
-        return false;
-    }
-
-    state.cmd_scratch.resize(cmd_count * 8, 0);
-    bus.rdram_read(list_addr, &mut state.cmd_scratch);
-
-    // Pre-validate that every opcode is a recognized N-Audio (`0x00..=0x0F`, excluding 0x07/0x08).
-    for i in 0..cmd_count {
-        let op = state.cmd_scratch[i * 8];
-        if op > 0x0F || op == 0x07 || op == 0x08 {
-            return false;
+            0x09 => self.cmd_setvol(w0, w1),
+            0x0A => self.cmd_dmemmove(w0, w1),
+            0x0B => self.cmd_loadadpcm(w0, w1, bus),
+            // 16 samples at once
+            0x0C => self.cmd_mixer(w0, w1, usize::from(self.count).next_multiple_of(32)),
+            0x0D => self.cmd_interleave(w1),
+            0x0E => self.cmd_polef(w0, w1, bus),
+            0x0F => self.loop_addr = self.seg_addr(w1),
+            _ => {}
         }
     }
 
-    state.segments = [0; 16];
+    /// ABI 2 (`n_aspMain` / N-Audio `n_abi.h`).
+    ///
+    /// N-Audio processes fixed 184-sample (`0x170`-byte) mono buffers with fixed DMEM slots (`N_AL_DECODER_IN = 0x0000`,
+    /// `N_AL_MAIN_L = 0x04e0`, `N_AL_MAIN_R = 0x0650`, `N_AL_AUX_L = 0x07c0`, `N_AL_AUX_R = 0x0930`), and has no `A_SETBUFF` and
+    /// `A_SEGMENT`.
+    fn step_abi2<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B, envelope: Envelope) {
+        const N_FRAME_BYTES: u16 = 0x0170; // 184 mono 16-bit samples
+        const N_MAIN_L: u16 = 0x04E0;
+        const N_MAIN_R: u16 = 0x0650;
+        const N_AUX_L: u16 = 0x07C0;
+        const N_AUX_R: u16 = 0x0930;
 
-    for i in 0..cmd_count {
-        let off = i * 8;
-        let w0 = u32::from_be_bytes([
-            state.cmd_scratch[off],
-            state.cmd_scratch[off + 1],
-            state.cmd_scratch[off + 2],
-            state.cmd_scratch[off + 3],
-        ]);
-        let w1 = u32::from_be_bytes([
-            state.cmd_scratch[off + 4],
-            state.cmd_scratch[off + 5],
-            state.cmd_scratch[off + 6],
-            state.cmd_scratch[off + 7],
-        ]);
         match (w0 >> 24) as u8 {
             0x00 => {} // A_SPNOOP
             0x01 => {
@@ -1294,34 +975,32 @@ pub fn run_abi2<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -
                 let in_off = ((w1 >> 12) & 0x000F) as u16;
                 let out_dmem = (w1 & 0x0FFF) as u16;
                 let state_addr = w0 & 0x00FF_FFFF;
-                state.in_buf = in_off;
-                state.out_buf = out_dmem;
-                state.count = count;
-                state.cmd_adpcm(u32::from(flags) << 16, state_addr, bus);
+                self.in_buf = in_off;
+                self.out_buf = out_dmem;
+                self.count = count;
+                self.cmd_adpcm(flags, state_addr, bus, false);
             }
-            0x02 => state.cmd_clearbuff(w0, w1),
+            0x02 => self.cmd_clearbuff(w0, w1),
             0x03 => {
                 // n_aEnvMixer: linear per-8-sample volume ramp into MAIN_L/R + AUX_L/R (184 samples).
                 let flags = ((w0 >> 16) & 0xFF) as u8;
                 let state_addr = w1 & 0x00FF_FFFF;
-                state.in_buf = 0x0000;
-                state.out_buf = N_MAIN_L;
-                state.dry_right = N_MAIN_R;
-                state.wet_left = N_AUX_L;
-                state.wet_right = N_AUX_R;
-                state.count = N_FRAME_BYTES;
+                self.in_buf = 0x0000;
+                self.out_buf = N_MAIN_L;
+                self.dry_right = N_MAIN_R;
+                self.wet_left = N_AUX_L;
+                self.wet_right = N_AUX_R;
+                self.count = N_FRAME_BYTES;
                 if (flags & A_INIT) != 0 {
-                    state.vol_right = (w0 & 0xFFFF) as i16;
+                    self.vol_right = (w0 & 0xFFFF) as i16;
                 }
-                state.cmd_envmixer_n(flags, state_addr, bus);
+                self.cmd_envmixer(flags, state_addr, bus, envelope);
             }
             0x04 => {
                 // n_aLoadBuffer: w0 = (op<<24) | (count<<12) | dmem; w1 = dram
                 let count = ((w0 >> 12) & 0x0FFF) as usize;
                 let dst = (w0 & 0x0FFF) as usize;
-                if count > 0 && dst + count <= state.buf.len() {
-                    bus.rdram_read(w1 & 0x00FF_FFFF, &mut state.buf[dst..dst + count]);
-                }
+                self.dma_read(dst, w1 & 0x00FF_FFFF, count, bus);
             }
             0x05 => {
                 // n_aResample: w0 = (op<<24) | state_addr; w1 = (flags<<30) | (pitch<<14) | (in_dmem<<2) | out_sel
@@ -1332,18 +1011,16 @@ pub fn run_abi2<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -
                 let pitch = (w1 >> 14) & 0xFFFF;
                 let in_dmem = ((w1 & 0x3FFF) >> 2) as usize;
                 let out_dmem = if (w1 & 1) != 0 { 0x0170u16 } else { 0x0000u16 };
-                state.in_buf = in_dmem as u16;
-                state.out_buf = out_dmem;
-                state.count = N_FRAME_BYTES;
-                state.cmd_resample((u32::from(flags) << 16) | pitch, state_addr, bus);
+                self.in_buf = in_dmem as u16;
+                self.out_buf = out_dmem;
+                self.count = N_FRAME_BYTES;
+                self.cmd_resample((u32::from(flags) << 16) | pitch, state_addr, bus, true);
             }
             0x06 => {
                 // n_aSaveBuffer: w0 = (op<<24) | (count<<12) | dmem; w1 = dram
                 let count = ((w0 >> 12) & 0x0FFF) as usize;
                 let src = (w0 & 0x0FFF) as usize;
-                if count > 0 && src + count <= state.buf.len() {
-                    bus.rdram_write(w1 & 0x00FF_FFFF, &state.buf[src..src + count]);
-                }
+                self.dma_write(src, w1 & 0x00FF_FFFF, count, bus);
             }
             0x09 => {
                 // n_aSetVolume:
@@ -1353,161 +1030,133 @@ pub fn run_abi2<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B) -
                 let flags = ((w0 >> 16) & 0xFF) as u8;
                 match flags {
                     0x00 => {
-                        state.vol_tgt_left = (w0 & 0xFFFF) as i16;
-                        state.vol_rate_left = w1;
+                        self.vol_tgt_left = (w0 & 0xFFFF) as i16;
+                        self.vol_rate_left = w1;
                     }
                     0x04 => {
-                        state.vol_tgt_right = (w0 & 0xFFFF) as i16;
-                        state.vol_rate_right = w1;
+                        self.vol_tgt_right = (w0 & 0xFFFF) as i16;
+                        self.vol_rate_right = w1;
                     }
                     0x06 => {
-                        state.vol_left = (w0 & 0xFFFF) as i16;
-                        state.vol_dry = ((w1 >> 16) & 0xFFFF) as i16;
-                        state.vol_wet = (w1 & 0xFFFF) as i16;
+                        self.vol_left = (w0 & 0xFFFF) as i16;
+                        self.vol_dry = ((w1 >> 16) & 0xFFFF) as i16;
+                        self.vol_wet = (w1 & 0xFFFF) as i16;
                     }
-                    _ => state.cmd_setvol(w0, w1),
+                    _ => self.cmd_setvol(w0, w1),
                 }
             }
-            0x0A => state.cmd_dmemmove(w0, w1),
-            0x0B => state.cmd_loadadpcm(w0, w1, bus),
+            0x0A => self.cmd_dmemmove(w0, w1),
+            0x0B => self.cmd_loadadpcm(w0, w1, bus),
             0x0C => {
                 // n_aMix: fixed 184-sample block unless count byte (w0[23..16]) is non-zero.
                 let cnt_hi = ((w0 >> 16) & 0xFF) as u16;
-                state.count = if cnt_hi == 0 { N_FRAME_BYTES } else { cnt_hi << 4 };
-                state.cmd_mixer(w0, w1);
+                self.count = if cnt_hi == 0 { N_FRAME_BYTES } else { cnt_hi << 4 };
+                self.cmd_mixer(w0, w1, usize::from(self.count));
             }
             0x0D => {
                 // n_aInterleave: interleaves MAIN_L (0x04e0) and MAIN_R (0x0650) into 0x0000.
-                state.out_buf = 0x0000;
-                state.count = N_FRAME_BYTES;
-                state.cmd_interleave((u32::from(N_MAIN_L) << 16) | u32::from(N_MAIN_R));
+                self.out_buf = 0x0000;
+                self.count = N_FRAME_BYTES;
+                self.cmd_interleave((u32::from(N_MAIN_L) << 16) | u32::from(N_MAIN_R));
             }
             0x0E => {
                 // n_aPoleFilter is a no-op in standard retail `n_aspMain` (verified against LLE
                 // RDRAM across Banjo-Kazooie, Army Men, BattleTanx, and Sesame Street).
             }
-            0x0F => state.loop_addr = w1 & 0x00FF_FFFF,
-            _ => unreachable!(),
-        }
-    }
-    true
-}
-
-/// Executes a Nintendo EAD Audio ABI command list (`OSTask.type == 2`).
-///
-/// Covers both early EAD microcodes (`early = true`: Mario Kart 64, Star Fox 64, where `0x07` is
-/// `A_SEGMENT` and `0x0D` reads its output/count from `A_SETBUFF`) and later EAD microcodes
-/// (`early = false`: F-Zero X, Ocarina of Time, Majora's Mask, Yoshi's Story, Pokemon Stadium 2,
-/// where `0x07` is `A_FILTER` and `0x0D` encodes output/count inline).
-pub fn run_ead<B: HleBus>(state: &mut AudioState, task: &OsTask, bus: &mut B, early: bool) -> bool {
-    let list_addr = task.data_ptr & 0x00FF_FFFF;
-    let cmd_count = (task.data_size / 8) as usize;
-    if cmd_count == 0 || cmd_count > 4096 {
-        return false;
-    }
-
-    state.cmd_scratch.resize(cmd_count * 8, 0);
-    bus.rdram_read(list_addr, &mut state.cmd_scratch);
-
-    // Pre-validate that every opcode is a recognized EAD Audio ABI opcode (`0x00..=0x16`,
-    // excluding unused slots `0x03` and `0x10`).
-    for i in 0..cmd_count {
-        let op = state.cmd_scratch[i * 8];
-        if op > 0x16 || op == 0x03 || op == 0x10 {
-            return false;
+            0x0F => self.loop_addr = w1 & 0x00FF_FFFF,
+            _ => {}
         }
     }
 
-    state.segments = [0; 16];
-
-    for i in 0..cmd_count {
-        let off = i * 8;
-        let w0 = u32::from_be_bytes([
-            state.cmd_scratch[off],
-            state.cmd_scratch[off + 1],
-            state.cmd_scratch[off + 2],
-            state.cmd_scratch[off + 3],
-        ]);
-        let w1 = u32::from_be_bytes([
-            state.cmd_scratch[off + 4],
-            state.cmd_scratch[off + 5],
-            state.cmd_scratch[off + 6],
-            state.cmd_scratch[off + 7],
-        ]);
+    /// Nintendo EAD's audio ABI. In the early ones (Mario Kart 64, Star Fox 64), `0x07` is `A_SEGMENT` and `0x0D` takes its output and count
+    /// from `A_SETBUFF`. In the later ones (1080 Snowboarding, F-Zero X, Ocarina of Time, Majora's Mask, Yoshi's Story, Pokemon Stadium 2), `0x07` is `A_FILTER`
+    /// and `0x0D` has them itself.
+    fn step_ead<B: HleBus>(&mut self, kind: UcodeKind, w0: u32, w1: u32, bus: &mut B) {
+        let early = !matches!(kind, UcodeKind::AudioEad | UcodeKind::AudioEad1080);
+        // Mario Kart 64's alone has the longer state of the resampler, and envelopes of 8 samples at once
+        let first = kind == UcodeKind::AudioEadEarly;
         match (w0 >> 24) as u8 {
             0x00 => {} // A_SPNOOP
             0x01 => {
                 let flags = ((w0 >> 16) & 0xFF) as u8;
-                if (flags & 0x04) != 0 {
-                    state.cmd_adpcm2(w0, w1, bus);
-                } else {
-                    state.cmd_adpcm(w0, w1, bus);
-                }
+                let two_bits = !early && (flags & 0x04) != 0;
+                self.cmd_adpcm(flags, self.seg_addr(w1), bus, two_bits);
             }
-            0x02 => state.cmd_clearbuff(w0, w1),
-            0x04 => state.cmd_addmixer(w0, w1),
-            0x05 => state.cmd_resample(w0, w1, bus),
-            0x06 => state.cmd_resample_zoh(w0, w1),
+            0x02 => self.cmd_clearbuff(w0, w1),
+            0x04 => self.cmd_addmixer(w0, w1),
+            0x05 => self.cmd_resample(w0, w1, bus, !first),
+            0x06 => self.cmd_resample_zoh(w0, w1),
             0x07 => {
                 if early {
                     let seg = ((w1 >> 24) & 0x0F) as usize;
-                    state.segments[seg] = w1 & 0x00FF_FFFF;
+                    self.segments[seg] = w1 & 0x00FF_FFFF;
                 } else {
-                    state.cmd_filter(w0, w1, bus);
+                    self.cmd_filter(w0, w1, bus, kind == UcodeKind::AudioEad1080);
                 }
             }
             0x08 => {
-                state.in_buf = (w0 & 0xFFFF) as u16;
-                state.out_buf = ((w1 >> 16) & 0xFFFF) as u16;
-                state.count = (w1 & 0xFFFF) as u16;
+                self.in_buf = (w0 & 0xFFFF) as u16;
+                self.out_buf = ((w1 >> 16) & 0xFFFF) as u16;
+                self.count = (w1 & 0xFFFF) as u16;
             }
-            0x09 => state.cmd_duplicate(w0, w1),
-            0x0A => state.cmd_dmemmove(w0, w1),
-            0x0B => state.cmd_loadadpcm(w0, w1, bus),
+            0x09 => self.cmd_duplicate(w0, w1),
+            0x0A => self.cmd_dmemmove(w0, w1),
+            0x0B => self.cmd_loadadpcm(w0, w1, bus),
             0x0C => {
-                state.count = (((w0 >> 16) & 0xFF) as u16) << 4;
-                state.cmd_mixer(w0, w1);
+                self.count = (((w0 >> 16) & 0xFF) as u16) << 4;
+                self.cmd_mixer(w0, w1, usize::from(self.count).next_multiple_of(32));
             }
             0x0D => {
                 if !early {
-                    state.count = (((w0 >> 16) & 0xFF) as u16) << 4;
-                    state.out_buf = (w0 & 0xFFFF) as u16;
+                    self.count = (((w0 >> 16) & 0xFF) as u16) << 4;
+                    self.out_buf = (w0 & 0xFFFF) as u16;
                 }
-                state.cmd_interleave(w1);
+                self.cmd_interleave(w1);
             }
-            0x0E => state.cmd_hilogain(w0, w1),
-            0x0F => state.loop_addr = state.seg_addr(w1),
-            0x11 => state.cmd_interl(w0, w1),
+            0x0E => self.cmd_hilogain(w0, w1),
+            0x0F => self.loop_addr = self.seg_addr(w1),
+            0x11 => self.cmd_interl(w0, w1),
             0x12 => {
-                state.ead_env_reverb = ((w0 >> 16) & 0xFF) as u8;
-                state.ead_env_ramp_l = ((w1 >> 16) & 0xFFFF) as i16;
-                state.ead_env_ramp_r = (w1 & 0xFFFF) as i16;
+                self.ead_env_reverb = ((w0 >> 8) & 0xFF00) as u16;
+                self.ead_env_ramp_reverb = if first { 0 } else { (w0 & 0xFFFF) as i16 };
+                self.ead_env_ramp_l = ((w1 >> 16) & 0xFFFF) as i16;
+                self.ead_env_ramp_r = (w1 & 0xFFFF) as i16;
             }
-            0x13 => state.cmd_ead_envmixer(w0, w1),
+            // The early ones know no swap
+            0x13 => self.cmd_ead_envmixer(
+                if early { w0 & !0x10 } else { w0 },
+                w1,
+                if first { 8 } else { 16 },
+            ),
             0x14 => {
                 let count = (((w0 >> 16) & 0xFF) as usize) << 4;
                 let dst = (w0 & 0xFFFF) as usize;
-                if count > 0 && dst + count <= state.buf.len() {
-                    let dram = state.seg_addr(w1);
-                    bus.rdram_read(dram, &mut state.buf[dst..dst + count]);
-                }
+                self.dma_read(dst, self.seg_addr(w1), count, bus);
             }
             0x15 => {
                 let count = (((w0 >> 16) & 0xFF) as usize) << 4;
                 let src = (w0 & 0xFFFF) as usize;
-                if count > 0 && src + count <= state.buf.len() {
-                    let dram = state.seg_addr(w1);
-                    bus.rdram_write(dram, &state.buf[src..src + count]);
-                }
+                self.dma_write(src, self.seg_addr(w1), count, bus);
             }
             0x16 => {
-                state.ead_env_vol_l = ((w1 >> 16) & 0xFFFF) as u16;
-                state.ead_env_vol_r = (w1 & 0xFFFF) as u16;
+                self.ead_env_vol_l = ((w1 >> 16) & 0xFFFF) as u16;
+                self.ead_env_vol_r = (w1 & 0xFFFF) as u16;
             }
-            _ => unreachable!(),
+            _ => {}
         }
     }
-    true
+}
+
+/// A filter of our own in the shape of a microcode's: a straight line between the second and the third sample.
+#[cfg(test)]
+pub(crate) fn straight_filter() -> [u8; 512] {
+    let mut raw = [0u8; 512];
+    for row in 0..64u16 {
+        let at = usize::from(row) * 8;
+        raw[at + 2..at + 4].copy_from_slice(&((63 - row) * 520).to_be_bytes());
+        raw[at + 4..at + 6].copy_from_slice(&(row * 520).to_be_bytes());
+    }
+    raw
 }
 
 #[cfg(test)]
@@ -1520,7 +1169,24 @@ mod tests {
 
     impl MockAudioBus {
         fn new() -> Self {
-            Self { ram: vec![0; 0x10000] }
+            let mut ram = vec![0; 0x10000];
+            ram[0x8000..0x8200].copy_from_slice(&straight_filter());
+            Self { ram }
+        }
+        /// Runs a list of commands from 0x1000.
+        fn run(&mut self, kind: UcodeKind, list: &[u64]) {
+            for (i, command) in list.iter().enumerate() {
+                self.write_u64(0x1000 + i * 8, *command);
+            }
+            assert!(run(kind, &mut AudioState::default(), &task(list.len()), self));
+        }
+        fn put(&mut self, addr: usize, values: &[i16]) {
+            for (i, v) in values.iter().enumerate() {
+                self.write_i16(addr + i * 2, *v);
+            }
+        }
+        fn get<const N: usize>(&self, addr: usize) -> [i16; N] {
+            std::array::from_fn(|i| self.read_i16(addr + i * 2))
         }
         fn write_u64(&mut self, addr: usize, v: u64) {
             self.ram[addr..addr + 8].copy_from_slice(&v.to_be_bytes());
@@ -1530,6 +1196,17 @@ mod tests {
         }
         fn read_i16(&self, addr: usize) -> i16 {
             i16::from_be_bytes([self.ram[addr], self.ram[addr + 1]])
+        }
+    }
+
+    fn task(commands: usize) -> OsTask {
+        OsTask {
+            task_type: 2,
+            data_ptr: 0x1000,
+            data_size: commands as u32 * 8,
+            ucode_data: 0x8000,
+            ucode_data_size: 0x200,
+            ..OsTask::default()
         }
     }
 
@@ -1591,9 +1268,9 @@ mod tests {
         bus.write_u64(0x1030, 0x0800_0000_0300_0010); // A_SETBUFF out=0x300, count=16
         bus.write_u64(0x1038, 0x0600_0000_0000_4100); // A_SAVEBUFF -> 0x4100 (dry_r)
 
-        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 64, ..OsTask::default() };
+        let task = task(8);
         let mut st = AudioState::default();
-        assert!(run_abi1(&mut st, &task, &mut bus));
+        assert!(run(UcodeKind::AudioAbi1, &mut st, &task, &mut bus));
 
         let dry_l = bus.read_i16(0x4000);
         let dry_r = bus.read_i16(0x4100);
@@ -1628,9 +1305,9 @@ mod tests {
         bus.write_u64(0x1018, 0x0E00_2000_0000_2200); // A_POLEF flags=0, gain=0x2000, state=0x2200
         bus.write_u64(0x1020, 0x0600_0000_0000_3000); // A_SAVEBUFF -> 0x3000
 
-        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 40, ..OsTask::default() };
+        let task = task(5);
         let mut st = AudioState::default();
-        assert!(run_abi1(&mut st, &task, &mut bus));
+        assert!(run(UcodeKind::AudioAbi1, &mut st, &task, &mut bus));
 
         for j in 0..8 {
             let y = bus.read_i16(0x3000 + j * 2);
@@ -1663,13 +1340,12 @@ mod tests {
         bus.write_u64(0x1010, 0x0808_0300_0400_0500);
         bus.write_u64(0x1018, 0x0300_0000_0000_3000);
 
-        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 32, ..OsTask::default() };
+        let task = task(4);
         let mut st = AudioState::default();
-        assert!(run_abi1_linear(&mut st, &task, &mut bus));
+        assert!(run(UcodeKind::AudioAbi1Linear, &mut st, &task, &mut bus));
 
-        // Linear ramp must step from 10640 down to ~10618 over 8 samples, NOT collapse to 0.
-        let end_l = bus.read_i16(0x300E);
-        assert!((end_l - 10618).abs() <= 2, "expected linear ramp end ~10618, got {end_l}");
+        // At least 16 samples are done: twice 22 less, and not down to 0
+        assert_eq!(bus.read_i16(0x300E), 10596);
     }
 
     #[test]
@@ -1697,9 +1373,9 @@ mod tests {
         bus.write_u64(0x1030, 0x1504_03c0_0000_3000);
         bus.write_u64(0x1038, 0x1502_0c80_0000_3100);
 
-        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 64, ..OsTask::default() };
+        let task = task(8);
         let mut st = AudioState::default();
-        assert!(run_ead(&mut st, &task, &mut bus, false));
+        assert!(run(UcodeKind::AudioEad, &mut st, &task, &mut bus));
 
         // Block 0 (samples 0..8): left = 16000 * 0x4000 >> 16 = 4000, right = 8000.
         assert_eq!(bus.read_i16(0x3000), 4000);
@@ -1728,9 +1404,9 @@ mod tests {
         bus.write_u64(0x1018, 0x0105_0000_0000_2200); // A_ADPCM flags=A_INIT|2BIT, state=0x2200
         bus.write_u64(0x1020, 0x1502_0120_0000_3000); // A_SAVEBUFF 32 decoded bytes -> 0x3000
 
-        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 40, ..OsTask::default() };
+        let task = task(5);
         let mut st = AudioState::default();
-        assert!(run_ead(&mut st, &task, &mut bus, false));
+        assert!(run(UcodeKind::AudioEad, &mut st, &task, &mut bus));
 
         assert_eq!(bus.read_i16(0x3000), 256);
         assert_eq!(bus.read_i16(0x3002), 256);
@@ -1748,8 +1424,7 @@ mod tests {
         for i in 0..8 {
             bus.write_i16(0x2100 + i * 2, 1000);
         }
-        // First pass (flags=1 init): hist=[0;8], so sample 0 = 500, samples 1..8 = 1000.
-        // Second pass (flags=0 cont): hist=[1000;8], so all samples = 1000.
+        // The taps go halfway to the new ones each time: 0x2000, then 0x3000. The first pass has nothing before its first sample.
         bus.write_u64(0x1000, 0x1401_0500_0000_2100); // A_LOADBUFF 16 bytes -> 0x0500
         bus.write_u64(0x1008, 0x0702_0010_0000_2000); // A_FILTER load taps, count=16
         bus.write_u64(0x1010, 0x0701_0500_0000_2200); // A_FILTER init on 0x0500, state=0x2200
@@ -1758,14 +1433,34 @@ mod tests {
         bus.write_u64(0x1028, 0x0700_0500_0000_2200); // A_FILTER continuation
         bus.write_u64(0x1030, 0x1501_0500_0000_3100); // A_SAVEBUFF -> 0x3100
 
-        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 56, ..OsTask::default() };
+        let task = task(7);
         let mut st = AudioState::default();
-        assert!(run_ead(&mut st, &task, &mut bus, false));
+        assert!(run(UcodeKind::AudioEad, &mut st, &task, &mut bus));
 
-        assert_eq!(bus.read_i16(0x3000), 500);
-        assert_eq!(bus.read_i16(0x3002), 1000);
-        assert_eq!(bus.read_i16(0x3100), 1000);
+        assert_eq!(bus.read_i16(0x3000), 250);
+        assert_eq!(bus.read_i16(0x3002), 500);
+        assert_eq!(bus.read_i16(0x3100), 750);
         assert_eq!(bus.read_i16(0x220E), 1000);
+    }
+
+    #[test]
+    fn the_filter_of_1080_takes_its_taps_as_they_are() {
+        let mut bus = MockAudioBus::new();
+        bus.put(0x2000, &[0x4000, 0x4000]);
+        bus.put(0x2100, &[1000; 8]);
+        bus.put(0x2210, &[0x1234; 8]);
+        bus.run(
+            UcodeKind::AudioEad1080,
+            &[
+                0x1401_0500_0000_2100,
+                0x0702_0010_0000_2000,
+                0x0701_0500_0000_2200,
+                0x1501_0500_0000_3000,
+            ],
+        );
+        assert_eq!(bus.get(0x3000), [500, 1000, 1000, 1000]);
+        assert_eq!(bus.get(0x2200), [1000; 8]);
+        assert_eq!(bus.get(0x2210), [0x1234; 8]);
     }
 
     #[test]
@@ -1779,13 +1474,225 @@ mod tests {
         bus.write_u64(0x1008, 0x1100_0004_0400_0400);
         bus.write_u64(0x1010, 0x1501_0400_0000_3000);
 
-        let task = OsTask { task_type: 2, data_ptr: 0x1000, data_size: 24, ..OsTask::default() };
+        let task = task(3);
         let mut st = AudioState::default();
-        assert!(run_ead(&mut st, &task, &mut bus, true));
+        assert!(run(UcodeKind::AudioEadEarly, &mut st, &task, &mut bus));
 
         assert_eq!(bus.read_i16(0x3000), 100);
         assert_eq!(bus.read_i16(0x3002), 300);
         assert_eq!(bus.read_i16(0x3004), 500);
         assert_eq!(bus.read_i16(0x3006), 700);
+    }
+
+    #[test]
+    fn a_microcode_without_a_filter_is_left_to_the_rsp() {
+        let mut bus = MockAudioBus::new();
+        bus.ram[0x8000] = 1;
+        assert!(!run(UcodeKind::AudioAbi1, &mut AudioState::default(), &task(1), &mut bus));
+    }
+
+    #[test]
+    fn the_filter_is_found_past_other_data_when_the_size_is_a_byte_short() {
+        let mut data = vec![0u8; 0xE0];
+        data.extend(straight_filter());
+        assert_eq!(find_filter(&data), Some(0xE0));
+        let mut bus = MockAudioBus::new();
+        bus.ram[0x8000..0x82E0].copy_from_slice(&data);
+        let task = OsTask { ucode_data_size: 0x2DF, ..task(1) };
+        assert!(run(UcodeKind::AudioEad, &mut AudioState::default(), &task, &mut bus));
+    }
+
+    #[test]
+    fn resample_rounds_each_product() {
+        let mut bus = MockAudioBus::new();
+        // Four of history come first, so the first two samples are between these
+        bus.put(0x3000, &[0, 1, 2, 0, 0x8000u16 as i16]);
+        bus.run(
+            UcodeKind::AudioAbi1,
+            &[0x0800_0100_0200_0010, 0x0500_0000_0000_3000, 0x0600_0000_0000_4000],
+        );
+        // Row 32: 1 * 16120 rounds to 0 and 2 * 16640 to 1, where their sum would to 2
+        assert_eq!(bus.get(0x4000), [1i16; 8]);
+    }
+
+    #[test]
+    fn resample_goes_on_with_the_input_that_was_left() {
+        let mut bus = MockAudioBus::new();
+        let input: [i16; 56] = std::array::from_fn(|i| (i * 7919 % 5000) as i16);
+        bus.put(0x2000, &input);
+        // At 1.25, 16 samples end 8 bytes before the end of the 16 bytes of input that they are in, which is at 0x30
+        let list = |flags: u64, count: u64, dram: u64, to: u64| {
+            [
+                0x0800_0100_0200_0070,
+                0x0400_0000_0000_0000 | dram,
+                0x0800_0100_0200_0000 | count,
+                0x0500_A000_0000_3000 | flags << 48,
+                0x0600_0000_0000_0000 | to,
+            ]
+        };
+        bus.run(UcodeKind::AudioAbi1, &list(1, 0x40, 0x2000, 0x4100));
+        bus.run(UcodeKind::AudioAbi1, &list(1, 0x20, 0x2000, 0x4000));
+        assert_eq!(bus.read_i16(0x300A), 8);
+        assert_eq!(bus.get::<8>(0x3010), input[16..24]);
+        bus.run(UcodeKind::AudioAbi1, &list(2, 0x20, 0x2030, 0x4020));
+        assert_eq!(bus.get::<32>(0x4000), bus.get::<32>(0x4100));
+    }
+
+    #[test]
+    fn later_resamplers_keep_16_bytes_of_state() {
+        for (kind, words) in [
+            (UcodeKind::AudioEadEarly, 0),
+            (UcodeKind::AudioEadMiddle, 8),
+            (UcodeKind::AudioEad, 8),
+        ] {
+            let mut bus = MockAudioBus::new();
+            bus.put(0x3010, &[0x1234; 8]);
+            bus.run(kind, &[0x0800_0500_0600_0020, 0x0501_4000_0000_3000]);
+            let kept = bus.get::<8>(0x3010).iter().filter(|v| **v == 0x1234).count();
+            assert_eq!(kept, words, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn mixer_scales_what_was_there_too() {
+        let mut bus = MockAudioBus::new();
+        bus.put(0x2000, &[32767, -32768, 1000, 3, 0, 0, 0, 0]);
+        // Into 0x100, with a gain of nothing
+        bus.run(
+            UcodeKind::AudioAbi1,
+            &[
+                0x0800_0100_0100_0020,
+                0x0400_0000_0000_2000,
+                0x0C00_0000_0200_0100,
+                0x0600_0000_0000_3000,
+            ],
+        );
+        assert_eq!(bus.get(0x3000), [32766, -32767, 1000, 3]);
+    }
+
+    #[test]
+    fn envelopes_start_in_eighths_of_a_step() {
+        let start = |rate: u32, envelope| {
+            Ramp::start(0x1000, 0x4000, rate, envelope).lanes.map(|lane| lane >> 16)
+        };
+        // Twice the volume each eight samples, and 0x100 more each
+        assert_eq!(
+            start(0x2_0000, Envelope::Factor),
+            [0x1200, 0x1400, 0x1600, 0x1800, 0x1A00, 0x1C00, 0x1E00, 0x1FFF]
+        );
+        assert_eq!(
+            start(0x100_0000, Envelope::Step),
+            [0x1020, 0x1040, 0x1060, 0x1080, 0x10A0, 0x10C0, 0x10E0, 0x10FF]
+        );
+    }
+
+    #[test]
+    fn the_lowest_bits_of_the_gains_turn_a_side_over_in_later_n_audio() {
+        let sides = |kind, dry: u64, wet: u64| {
+            let mut bus = MockAudioBus::new();
+            bus.put(0x2000, &[0x4000; 184]);
+            bus.run(
+                kind,
+                &[
+                    0x0417_0000_0000_2000,
+                    0x0200_04E0_0000_05C0,
+                    0x0906_4000_0000_0000 | dry << 16 | wet,
+                    0x0904_4000_0000_0000,
+                    0x0900_4000_0000_0000,
+                    0x0301_4000_0000_3000,
+                    0x0601_04E0_0000_4000,
+                    0x0601_0650_0000_4100,
+                ],
+            );
+            (bus.read_i16(0x4000).signum(), bus.read_i16(0x4100).signum())
+        };
+        assert_eq!(sides(UcodeKind::AudioAbi2, 0x4001, 0x4001), (1, 1));
+        assert_eq!(sides(UcodeKind::AudioAbi2Surround, 0x4000, 0x4000), (1, 1));
+        assert_eq!(sides(UcodeKind::AudioAbi2Surround, 0x4001, 0x4000), (-1, 1));
+        assert_eq!(sides(UcodeKind::AudioAbi2Surround, 0x4000, 0x4001), (1, -1));
+    }
+
+    #[test]
+    fn envelopes_stop_at_their_target() {
+        let stop = |volume: i32, target, rate: u32, envelope| {
+            let mut ramp = Ramp { lanes: [volume << 16; 8], target, rate, envelope };
+            ramp.next();
+            ramp.lanes[0] >> 16
+        };
+        assert_eq!(stop(0x3000, 0x4000, 0x2_0000, Envelope::Factor), 0x4000);
+        assert_eq!(stop(0x3000, 0x2000, 0x8000, Envelope::Factor), 0x2000);
+        assert_eq!(stop(0x3F80, 0x4000, 0x100_0000, Envelope::Step), 0x4000);
+        // Below nothing, only N-Audio compares with signs on the way up
+        assert_eq!(stop(0x1000, -0x7000, 0x100_0000, Envelope::Step), 0x1100);
+        assert_eq!(stop(0x1000, -0x7000, 0x100_0000, Envelope::StepNAudio), -0x7000);
+    }
+
+    #[test]
+    fn ead_reverb_gain_has_a_ramp_but_not_in_the_first() {
+        for (kind, second) in [(UcodeKind::AudioEad, 6000), (UcodeKind::AudioEadEarly, 4000)] {
+            let mut bus = MockAudioBus::new();
+            bus.put(0x2000, &[16000; 16]);
+            bus.run(
+                kind,
+                &[
+                    0x0200_0500_0000_0400,
+                    0x1402_0480_0000_2000,
+                    0x1280_4000_0000_0000,
+                    0x1600_0000_8000_8000,
+                    0x1348_1000_5060_7080,
+                    0x1502_0700_0000_3000,
+                ],
+            );
+            assert_eq!((bus.read_i16(0x3000), bus.read_i16(0x3010)), (4000, second), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn ead_envelopes_do_8_samples_at_once_in_the_first_and_16_later() {
+        for (kind, ninth) in [(UcodeKind::AudioEadEarly, 0), (UcodeKind::AudioEad, 8000)] {
+            let mut bus = MockAudioBus::new();
+            bus.put(0x2000, &[16000; 16]);
+            bus.run(
+                kind,
+                &[
+                    0x0200_0500_0000_0400,
+                    0x1402_0480_0000_2000,
+                    0x1600_0000_8000_8000,
+                    0x1348_0800_5060_7080,
+                    0x1502_0500_0000_3000,
+                ],
+            );
+            assert_eq!((bus.read_i16(0x3000), bus.read_i16(0x3010)), (8000, ninth), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn adpcm_shifts_by_12_at_most() {
+        let mut bus = MockAudioBus::new();
+        // A header with a shift of 15, and residuals of 1
+        bus.ram[0x2100] = 0xF0;
+        bus.ram[0x2101..0x2109].fill(0x11);
+        bus.run(
+            UcodeKind::AudioAbi1,
+            &[
+                0x0800_0400_0100_0020,
+                0x0400_0000_0000_2100,
+                0x0101_0000_0000_2200,
+                0x0800_0000_0120_0020,
+                0x0600_0000_0000_3000,
+            ],
+        );
+        assert_eq!(bus.get(0x3000), [4096; 16]);
+    }
+
+    #[test]
+    fn dma_ignores_the_low_three_bits() {
+        let mut bus = MockAudioBus::new();
+        bus.put(0x2000, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        bus.run(
+            UcodeKind::AudioAbi1,
+            &[0x0800_0102_0104_000A, 0x0400_0000_0000_2006, 0x0600_0000_0000_3002],
+        );
+        assert_eq!(bus.get(0x3000), [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }

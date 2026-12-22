@@ -101,7 +101,7 @@ pub mod transfer;
 pub mod vector;
 mod wait;
 
-pub use count::{Accesses, Counts};
+pub use count::{Accesses, Calls, Counts};
 pub use dma::{Direction, Dma, Transfer, row_cycles};
 pub use registers::Status;
 pub use rsp::{Rsp, Scalar};

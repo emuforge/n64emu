@@ -44,6 +44,26 @@ else the CPU's device. The core reads no environment variable. These are for who
   `VK_KHR_external_semaphore_fd` there and `GL_EXT_memory_object_fd` and `GL_EXT_semaphore_fd` in OpenGL ([the RDP](hw/rdp.md)). llvmpipe
   cannot share, and macOS's window draws with Metal, so there and under Xvfb the picture is read back once.
 
+### Vulkan's validation layers
+
+They need the package `vulkan-validationlayers` (Debian's name). These lines go in a file `vk_layer_settings.txt`; without the last one, a missing barrier between
+shaders is not reported:
+
+```
+khronos_validation.validate_sync = true
+khronos_validation.syncval_submit_time_validation = true
+khronos_validation.syncval_shader_accesses_heuristic = true
+```
+
+```
+export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+export VK_LAYER_SETTINGS_PATH=/path/to/vk_layer_settings.txt
+MESA_SHADER_CACHE_DIR=$PWD/target/shader-cache cargo test --release -p n64-rdp -- --nocapture
+n64emu-dev --gpu NAME --frames 90 --scale 4 --scaled-pictures GAME
+```
+
+Look for `VUID-` and `SYNC-` in the output, as the tests pass even when there are messages.
+
 ## The app
 
 ```
@@ -110,6 +130,7 @@ the core's own test programs, and `-` reads the game from standard input. The op
 | `--registers`, `--accesses N`, `--exceptions`, `--chips`, `--unknown-*`, and the options for RDRAM's guesses | finding what a boot code needs, by addresses, times and hashes only |
 | `--compare`, `--compare-frames`, `--own-start-wait`, `--own-start-try` | [comparing two starts](#comparing-two-starts) |
 | `--isviewer` | IS-Viewer 64, for our test programs only, never for games |
+| `--press FRAME:BUTTON`, `--hold FROM-TO[/EVERY]:BUTTONS\|X,Y`, `--inputs FILE` | controller 1's buttons and stick by frames, on the command line or from a file |
 | `--state FILE`, `--save-state FRAME:PATH` | start from a savestate (an app slot's `.state` file, or one that `--save-state` wrote), and write the core's state after a frame: to get to a hang in seconds |
 | `--rcp-status` | at the end, the status bits of the RSP, the RDP and the MI, which show whether a task is stuck; never game data |
 
@@ -151,10 +172,8 @@ Because `n64emu-dev` contains both the LLE VR4300 interpreter / LLE RSP and the 
 
    Lockstep applies four targeted architectural tolerances where fastmem intentionally differs from a cycle-exact cache/FPU pipeline: `FCR31` IEEE sticky flags (`0x0003_F07C`) when a block executes `CFC1 $31` (inline SSE2 does not update sticky flags), `CACHE 0x0D` (`Create_Dirty_Exclusive_D`, which allocates an uninitialized dirty D-cache line), cached write-allocate refills past RDRAM end (`>= rdram_size`), and 4 KiB pages written asynchronously mid-block by RCP/DMA (for example, RSP `lead()` DMA triggered inside an MMIO read). When a game passes `--cpu-hle-lockstep` cleanly yet hangs in `--cpu-hle`, use `--compare cpu_hle=on --compare-frames N` to inspect whether it relies on D-cache coherency or cycle-exact timing.
 
-2. **Library sweeps (`Accurate` vs `--cpu-hle` vs `--rsp-hle`):** because HLE intentionally changes CPU/RSP cycle timing, raw end-of-run RDRAM hashes differ even on working games. Instead, sweep a library in parallel (8 to 10 workers run cleanly on a discrete Vulkan GPU) over an intro/title window (for example 450 frames) and compare:
-   - Liveness counters (`rdp_full_syncs`, `rsp_tasks`, `pi_dmas`, `si_reads_of_64_bytes`, `bad_addresses`) and wall-clock time.
-   - Sliding-window screenshot MAE/PSNR (`--screenshot` across a small frame window such as `[-30..+20]` around the target frame in `Accurate`, matched against the single target frame in `--cpu-hle` / `--rsp-hle` to tolerate small timing offsets without hiding real visual bugs).
-   - End-of-run `cpu_hle`, `rsp_hle`, and `rsp_hle_ucode` diagnostic lines (which group microcode banners, hashes, fallback counts, and unknown GBI opcodes across the library so fixes can be ranked by game impact).
+2. **Many games in each mode:** HLE changes the CPU's and the RSP's timing on purpose, so the hashes of the memory differ even in games that
+   run well. [`tools/hle-compare.py`](#comparing-modes-and-builds) compares what they do instead.
 
 3. **Investigating a gameplay savestate (`--state`, LLE vs HLE):** fixed-frame intro sweeps cannot reach mid-game effects (camera/HUD readbacks, boss shaders, late microcode switches). When a player reports a gameplay bug and provides a `.state` file (never modify or copy the player's ROM or savestate files), isolate the subsystem in four short runs from the same `--state`:
 
@@ -176,6 +195,78 @@ Because `n64emu-dev` contains both the LLE VR4300 interpreter / LLE RSP and the 
    n64emu-dev --gpu Arc --frames 600 --rsp-hle-compare GAME.z64
    n64emu-dev --gpu Arc --state mid.state --frames 60 --rsp-hle-compare GAME.z64
    ```
+
+### Comparing modes and builds
+
+`tools/hle-compare.py` runs a list of games in several modes of `n64emu-dev`, or in several builds of it, and says where they differ. It needs
+Python with NumPy and Pillow, and `perf` for the costs. It only reads the games. **Its results have pictures of the games, so `--out` is outside
+the repository.**
+
+```sh
+tools/hle-compare.py titles GAMES > games.txt                                        # the newest USA release of each title
+tools/hle-compare.py run --out OUT --games GAMES --list games.txt --build target/release/n64emu-dev
+tools/hle-compare.py run --out OUT --games GAMES --list games.txt --build old=PATH --build new=PATH --modes rsp,hle
+tools/hle-compare.py report --out OUT                                                # short lists, and OUT/runs.tsv with each run
+tools/hle-compare.py sheet --out OUT --to sheet.png GAME...                          # where the pictures are the furthest apart
+tools/hle-compare.py sheet --out OUT --last rsp --to last.png GAME...                # the last pictures, and their difference
+```
+
+**While working on a part, `quick` runs one of the short sets** in `tools/compare-sets.txt`, in a minute or two with two runs at once: `cpu-hle-stops`,
+`cpu-hle-speed`, `gfx-f3d`, `gfx-other`, `audio` or `accurate`. Each has the games in which a comparison over the USA titles found something. With
+`--against` it compares the same modes of two builds, else the set's modes with Accurate:
+
+```sh
+tools/hle-compare.py quick gfx-f3d --out OUT --games GAMES --build target/release/n64emu-dev
+tools/hle-compare.py quick gfx-f3d --out OUT2 --games GAMES --build target/release/n64emu-dev --against PATH
+```
+
+`run` starts no new run after `--budget` seconds (55), exits with 3 when something is left, and goes on from there the next time. The modes are
+`acc` (Accurate), `cpu`, `rsp` and `hle` (both). The first variant is what the others are compared with, or the one that `--base` names. With two
+builds, `report --by-mode` compares each mode of the second with the same mode of the first. That finds what changed for a player; whether
+Accurate is still the same in every frame is for `--hashes` to say.
+
+A result is kept until the build, the frames or the options change; then that run is made again. Each game is started once more at first to
+learn its security chip, which every run is then given with `--cic`. Without that, trying out the chips before the first frame is a part of what
+is measured, and for a 6106 game it is several times the cost of the run itself.
+
+What the lists say, and what they do not:
+
+- **What stops or draws less** goes by the result, the RDP's full syncs, the pictures that show something, and when the picture last moved.
+  Fewer syncs can also be a game that loads for longer. The same list the other way round shows where the base is the one that stops.
+- **Costs** are user instructions and cycles. On a busy computer only the instructions can be trusted.
+- **Pictures** are taken every 10 frames, and each is compared with the nearest one of the base within `--window` frames (100), at 160x120, so a
+  shift in time counts little. A moving scene is still a little apart, so look at the sheet before calling it a fault.
+- **Sound** is compared by its level, by its loudness over time, and by its spectrum. No recording is kept.
+- **Microcodes that fall back** to the RSP are listed by the hashes that `n64-rsp-hle` prints and the games that had them.
+
+Intros show little of a game. `tools/play-inputs.txt` has buttons and frames that take some games into play, and `states` plays them with
+Accurate and keeps a savestate of each there. `run` then compares the modes from those, with the inputs that follow:
+
+```sh
+tools/hle-compare.py states --out STATES --games GAMES --build target/release/n64emu-dev
+tools/hle-compare.py run --out OUT --games GAMES --states STATES --shots-from 10 --frames 300 --build target/release/n64emu-dev
+```
+
+An input is `FROM-TO[/EVERY]:WHAT`, as `--hold` of `n64emu-dev` takes it: `10-900/40:start` presses Start every 40 frames, and `1-200:0,80` holds
+the stick forward. **A state is only right with the file that `games.tsv` beside the states names for it:** `n64emu-dev` does not notice another revision of the game,
+which then crashes or stops. The inputs go by frames, so a change to Accurate's timing can make one miss: look at the pictures beside the savestates.
+
+## The audio lab
+
+`audio_lab` learns what an audio microcode's commands do, from inputs and outputs alone. It runs a game to a frame, finds the audio tasks in
+RDRAM, and gives lists of commands to an RSP of its own, which runs the game's microcode. After each command it compares DMEM and RDRAM with
+`n64-rsp-hle`'s.
+
+```sh
+cargo build --release -p n64emu-dev --example audio_lab
+target/release/examples/audio_lab tasks GAME 500,600   # the tasks, and how many there are of each command
+target/release/examples/audio_lab eachv GAME 500,600   # each command of the game's own lists
+target/release/examples/audio_lab madev GAME 500       # 4,000 random commands with random data
+```
+
+`eachv` is what counts for a game. `madev` finds what no list in these frames has, and also reports commands that a microcode does not have.
+Tasks are taken from RDRAM as it is at the end of a frame, so some of the sound data can have changed since they ran; `--rsp-hle-compare`
+compares each task when it runs.
 
 ## The lab
 
@@ -280,7 +371,7 @@ It is in no state. The others are not built yet.
    `n64emu-dev` otherwise never does, so it is only for test programs and never for games in a sweep.
 2. **emux,** later: an interface for emulators that lets a test print, ask for full speed, and end the run with
    its own result. Its description is a page of n64brew that has not been saved yet.
-3. **Buttons by frame,** such as `--press FRAME:A`, so that snapper64 can start.
+3. **Buttons by frame,** so that snapper64 can start: `--press FRAME:a` is built.
 4. **SummerCart64's registers** (optional): the unlock sequence, its identifier, its 8 KiB buffer and its USB
    command, printed like IS-Viewer text, so that a measurement program takes the same path as on the console.
    Without them, our programs fall back to IS-Viewer.
@@ -321,7 +412,7 @@ documents that were read speak of 6102 only.
 screen. On the computer, `sc64deployer debug` prints it, or:
 
 ```
-tools/console/receive.py --device /dev/ttyUSB0 --out m1-console.txt   # stops at a complete record
+tools/console/receive.py --device /dev/ttyUSB0 --out m1-console.txt   # stops when a complete record comes twice in a row
 tools/console/decode.py m1-console.txt                                # names and values
 ```
 
@@ -374,6 +465,49 @@ a time limit:
 | 8 | One SD and one LD on VI_X_SCALE and VI_Y_SCALE | 64-bit accesses to RCP registers are not described |
 
 The screen shows the record 16 lines at a time, and the next 16 every four seconds.
+
+**Program 3 (`m3`)** measures how long loops of cache misses and writes take, and how long the RDP takes. **It has not run on a console yet.** It
+needs no input and no Expansion Pak, measures for about a second, and then sends and shows its record as program 2 does:
+
+```
+tools/console/build.sh m3
+tools/console/receive.py --device /dev/ttyUSB0 --out m3-console.txt
+tools/console/decode.py m3-console.txt | grep derived
+target/release/n64emu-dev target/console/m3.z64 --isviewer --frames 900 | sed -n 's/^isviewer //p' | tools/console/decode.py   # the same from n64emu
+```
+
+The VI is off and the RSP halted. Each time is the least of 16. `decode.py` fits a line to each kind and says how far the worst time is from it, so a wrong
+form of the model shows as well as a wrong value. In n64emu the refresh alone moves a time by up to about 20 cycles.
+
+| Group | What |
+|---|---|
+| 0 | PRId, MI_VERSION and libdragon's boot flags |
+| 1 | Loops of 32, 128, 256 and 512 loads, stores, 64-bit writes without the cache, and write-backs: in one row and in another row each time, with a data cache that is empty, or full of changed lines of the same bank or of another |
+| 2 | 256 writes without the cache, with 0 to 48 NOPs after each |
+| 3 | The RDP from the write of DPC_END to the full sync's interrupt: 0 to 1024 commands that draw nothing, rectangles of six sizes in seven modes, and 1 to 128 small ones |
+| 4 | Loops of 512 loads and writes while the RDP draws, and how long the RDP takes meanwhile |
+
+**What each result would mean,** in cycles of the RCP. The first column of numbers is what n64emu gives for its own values, and it gives back other values when those are
+changed (`WRITE_REQUEST` and `WRITE_REST`, `COMMAND_LINE`, `FILLED_DOTS` and `RDP_WAIT` were tried).
+
+| `derived` | n64emu | Another result would mean |
+|---|---|---|
+| `load_miss` | 24.4 each | a control, as `READ_ANSWER` is fitted to single loads: something else counts when they follow each other |
+| `sd_uncached`, `write_back` | 12.2, 14.2 each | the sum of `WRITE_REQUEST` and `WRITE_REST` is another. **Their split cannot be seen:** 6 and 3, and 3 and 6, give the same. If only one of the two differs, a line's four words take another time than here |
+| `sd_N_nops` | the same up to 12 NOPs, then the NOPs' time | when each NOP adds its time from the first one on, the write buffer does not let the processor go on as it does here |
+| `sd_uncached_other_rows` | 8.0 more than in one row | `MISS_DIRTY`, or that a row stays open, is wrong for this console |
+| `load_miss_other_rows` | 6.0 more than in one row | the same for `MISS_CLEAN` |
+| `load_miss_puts_out_...` | 48.6 for the same bank, 34.6 for another | the line goes out in another order, or without waiting for the read's end, when the two are the same |
+| `fill_16`, `fill_32` | 0.25 a dot, both | `FILLED_DOTS` is another, or, when `fill_32` takes twice `fill_16`, it is a number of bytes and not of dots |
+| each mode's time a line | 3.8 to 4.0 | `COMMAND_LINE` is another. When the modes differ, one number is not enough |
+| each mode's `worst` | under 7 | well above that, the time does not grow with the dots and the lines alone |
+| `one_cycle_reads`, `one_cycle_depth` | 1.0 a dot, as `one_cycle` | when they take longer, the memory limits the RDP, which the model does not have |
+| `commands` | 1.2 each, 99 once | `COMMAND_WORD`, and `SYNC_FULL` with the way to the interrupt |
+| `loads while ...`, `sds while ...` | 8.1 more each | `RDP_WAIT` is another. When it depends on the mode, it follows from how much memory the RDP uses |
+| `the RDP takes ... times as long` | 1.000 | above that, the processor's accesses delay the RDP's drawing, which the model does not have |
+
+A value is changed only to what makes n64emu give the console's result here, and not to what a game needs. A result that the model's form cannot give is written down as that,
+and no value is bent to it.
 
 ### The reset dump and the entry dump
 

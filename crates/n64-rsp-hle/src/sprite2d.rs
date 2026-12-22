@@ -1,4 +1,4 @@
-//! The sprites of Fast3D 2.0H (`G_SPRITE2D_BASE`, `G_SPRITE2D_SCALEFLIP`, `G_SPRITE2D_DRAW`).
+//! The sprites of Fast3D 2.0H (commands `0x09`, `0xBE` and `0xBD`).
 //!
 //! The command numbers and the structure were a guess from general knowledge, and were confirmed by
 //! giving the microcode of a game our own display lists (`n64emu-dev --gfx-probe`). No code of a
@@ -22,18 +22,18 @@ pub(crate) struct Sprite2d {
 }
 
 impl Sprite2d {
-    /// `G_SPRITE2D_BASE`.
+    /// `0x09`: the sprite's structure.
     pub fn new<B: HleBus>(address: u32, env: &mut Env<B>) -> Self {
         Self { sprite: env.read(address), scale: 0x0400_0400, flip: [false; 2] }
     }
 
-    /// `G_SPRITE2D_SCALEFLIP`.
+    /// `0xBE`: its scale, and whether it is mirrored.
     pub fn scale_flip(&mut self, w0: u32, w1: u32) {
         self.scale = w1;
         self.flip = [w0 & 0xFF00 != 0, w0 & 0xFF != 0];
     }
 
-    /// `G_SPRITE2D_DRAW`: as many rows at a time as fit into TMEM. `mode` is the high word of the
+    /// `0xBD` draws it: as many rows at a time as fit into TMEM. `mode` is the high word of the
     /// other modes, which gets the kind of palette.
     pub fn draw<B: HleBus>(&self, w1: u32, mode: &mut u32, low: u32, env: &mut Env<B>) -> Step {
         let s = &self.sprite;

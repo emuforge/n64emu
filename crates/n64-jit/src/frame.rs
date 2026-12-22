@@ -62,7 +62,7 @@ pub struct Exit {
 /// **Only this crate's constructors make one** ([`RawRegion::of`] and the like, from a slice that is borrowed for as long as the unit runs),
 /// so that a front end cannot give compiled code memory that it does not own: its fields are private.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawRegion {
     /// Where its first byte is.
     pub(crate) base: *mut u8,
@@ -104,6 +104,19 @@ impl RawRegion {
     pub const fn bytes(&self) -> u64 {
         if self.base.is_null() { 0 } else { self.mask + 1 }
     }
+}
+
+/// **Refuses regions that are not of these sizes** ([`FrontEnd::FIXED`](crate::FrontEnd::FIXED)): units have them in their code.
+///
+/// # Panics
+/// When there are fewer sizes than regions, or one of the first `count` regions has another size.
+#[inline(always)]
+pub(crate) fn check_fixed(regions: &[RawRegion; REGIONS], sizes: &[u32], count: usize) {
+    let same = sizes.len() >= count
+        && regions.iter().zip(sizes).take(count).all(|(region, &size)| {
+            !region.base.is_null() && region.mask.wrapping_add(1) == u64::from(size)
+        });
+    assert!(same, "a region that is not of its fixed size");
 }
 
 /// The most regions that a front end can give.

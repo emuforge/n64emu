@@ -12,8 +12,6 @@ pub const IMPLEMENTATION: u32 = 0x0A00;
 
 /// The bits of FCR31 that exist (figure 7-2).
 const CONTROL: u32 = 0x0183_FFFF;
-/// Its Cause field.
-const CAUSE: u32 = 0x3F000;
 /// Its condition bit.
 const CONDITION: u32 = 1 << 23;
 /// Its FS bit.
@@ -31,6 +29,9 @@ pub struct Cop1 {
 }
 
 impl Cop1 {
+    /// FCR31's Cause field.
+    pub(crate) const CAUSE: u32 = 0x3F000;
+
     /// Which exceptions are enabled.
     const fn enabled(&self) -> Flags {
         Flags((self.control >> 7 & 0x1F) as u8)
@@ -45,7 +46,7 @@ impl Cop1 {
     }
 
     /// What arithmetic depends on.
-    const fn mode(&self) -> Mode {
+    pub(crate) const fn mode(&self) -> Mode {
         Mode {
             rounding: self.rounding(),
             flush: self.control & FLUSH != 0,
@@ -129,7 +130,7 @@ impl Vr4300 {
         let Answer { bits, flags } = answer;
         let control = self.cop1.control;
         let f = u32::from(flags.0);
-        let next = (control & !CAUSE) | (f << 12);
+        let next = (control & !Cop1::CAUSE) | (f << 12);
         if f & ((control >> 7 & 0x1F) | u32::from(Flags::UNIMPLEMENTED.0)) != 0 {
             self.cop1.control = next;
             return Err(Halt::Raised(Exception::Float));

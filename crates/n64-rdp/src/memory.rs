@@ -38,14 +38,24 @@ const HIGH_BIT_IS_FIRST: bool = true;
 
 /// Four pairs as the GPU has them, as one byte of [`Memory::ninth`].
 pub(crate) fn pack_ninth(pairs: [u8; 4]) -> u8 {
-    let pair = |v: u8| if HIGH_BIT_IS_FIRST { v & 3 } else { (v & 1) << 1 | v >> 1 & 1 };
-    pairs.iter().fold(0, |byte, v| byte << 2 | pair(*v))
+    // Two pairs at a time and then all four, so that a compiler can do many of them side by side.
+    let v = u32::from_le_bytes(pairs);
+    let v = if HIGH_BIT_IS_FIRST {
+        v & 0x0303_0303
+    } else {
+        (v & 0x0101_0101) << 1 | v >> 1 & 0x0101_0101
+    };
+    let v = (v << 2 | v >> 8) & 0x000F_000F;
+    (v << 4 | v >> 16) as u8
 }
 
 /// The other way round.
 pub(crate) fn unpack_ninth(byte: u8) -> [u8; 4] {
-    let pair = |v: u8| if HIGH_BIT_IS_FIRST { v & 3 } else { (v & 1) << 1 | v >> 1 & 1 };
-    [6, 4, 2, 0].map(|shift| pair(byte >> shift))
+    let v = u32::from(byte);
+    let v = v >> 4 | (v & 0xF) << 16;
+    let v = v >> 2 & 0x0003_0003 | (v & 0x0003_0003) << 8;
+    let v = if HIGH_BIT_IS_FIRST { v } else { (v & 0x0101_0101) << 1 | v >> 1 & 0x0101_0101 };
+    v.to_le_bytes()
 }
 
 /// Which pages were changed: one bit for each.
@@ -71,7 +81,20 @@ impl Pages {
         }
     }
 
+    /// Adds the marked pages of `set` to `out`, in order. They are not marked any more.
+    pub(crate) fn take_all(&mut self, set: &PageSet, out: &mut Vec<usize>) {
+        for (i, (marked, wanted)) in self.0.iter_mut().zip(&set.0).enumerate() {
+            let mut bits = *marked & wanted;
+            *marked &= !wanted;
+            while bits != 0 {
+                out.push(i * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+    }
+
     /// Whether this page was marked since the last time that this was asked for it. It is not marked any more.
+    #[cfg(test)]
     pub(crate) fn take(&mut self, page: usize) -> bool {
         let Some(word) = self.0.get_mut(page / 64) else { return false };
         let bit = 1 << (page % 64);
@@ -82,7 +105,7 @@ impl Pages {
 }
 
 /// A set of pages of RDRAM, one bit for each. Adding to it and listing it need no sorting, and it is never made larger.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PageSet(Vec<u64>);
 
 impl PageSet {
@@ -307,6 +330,22 @@ mod tests {
     }
 
     #[test]
+    fn four_pairs_at_once_are_packed_as_one_after_another() {
+        let pair = |v: u8| if HIGH_BIT_IS_FIRST { v & 3 } else { (v & 1) << 1 | v >> 1 & 1 };
+        for byte in 0..=255u8 {
+            assert_eq!(unpack_ninth(byte), [6, 4, 2, 0].map(|shift| pair(byte >> shift)));
+            for at in 0..4 {
+                for others in [0, 0x55, 0xAA, 0xFF] {
+                    let mut pairs = [others; 4];
+                    pairs[at] = byte;
+                    let plain = pairs.iter().fold(0, |byte, v| byte << 2 | pair(*v));
+                    assert_eq!(pack_ninth(pairs), plain, "{pairs:x?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_write_marks_each_page_that_it_touches_and_no_other() {
         let mut memory = clean();
         for (range, pages) in [
@@ -372,6 +411,21 @@ mod tests {
                 assert_eq!(pages, expected, "{all:x?}");
             }
         }
+    }
+
+    #[test]
+    fn taking_the_changed_pages_of_a_set_takes_those_and_leaves_the_rest_marked() {
+        let mut memory = clean();
+        for page in [0, 5, 63, 64, 200, 4095] {
+            memory.write(page * PAGE..page * PAGE + 1).fill(1);
+        }
+        let mut set = PageSet::new(SIZE);
+        set.add(&(5 * PAGE..65 * PAGE), SIZE);
+        set.add(&(SIZE - 1..SIZE), SIZE);
+        let mut taken = vec![7];
+        memory.changed.take_all(&set, &mut taken);
+        assert_eq!(taken, [7, 5, 63, 64, 4095]);
+        assert_eq!(marked(&mut memory.changed), [0, 200]);
     }
 
     #[test]

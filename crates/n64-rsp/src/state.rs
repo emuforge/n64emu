@@ -97,6 +97,7 @@ impl Stateful for Rsp {
                 mark: _,
                 recompiler: _,
                 accesses: _,
+                calls: _,
             } = self;
             clock.state(io);
             status.state(io);

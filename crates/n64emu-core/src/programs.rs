@@ -464,10 +464,86 @@ pub fn rsp_waits_for_dpc(delay: u32) -> Vec<u32> {
     boot
 }
 
+/// **The RSP gives the RDP commands for ever and adds up what it reads of DPC_CURRENT and DPC_STATUS meanwhile, and the processor reads
+/// SP_STATUS** after waits of different lengths. The sum keeps what each of these reads gives, also when the processor's
+/// access comes while the RSP is ahead of it.
+pub fn rsp_sums_dpc_while_the_processor_looks() -> Vec<u32> {
+    // COP0's registers 8 to 11 are DPC_START, DPC_END, DPC_CURRENT and DPC_STATUS
+    let addu = |rd: u32, rs: u32, rt: u32| rs << 21 | rt << 16 | rd << 11 | 0x21;
+    let andi = |rt: u32, rs: u32, value: u32| 0x0C << 26 | rs << 21 | rt << 16 | value;
+    let bgtz = |rs: u32| 0x07 << 26 | rs << 21;
+    let mut rsp =
+        vec![lui(T3, 0x10), mtc0(T3, 8), addiu(T4, T3, 0x400), mtc0(T4, 9), addiu(T5, ZERO, 60)];
+    let round = [mfc0(T0, 10), mfc0(T1, 11), addu(T2, T2, T0), addu(T2, T2, T1), addiu(T5, T5, -1)];
+    rsp.extend(round);
+    rsp.extend([bne(T5, ZERO, -1 - round.len() as i32), NOP]);
+    rsp.extend([beq(ZERO, ZERO, -1 - rsp.len() as i32), NOP]);
+    let mut main = Program::new();
+    main.add(store(SP_PC, 0));
+    main.add(store(SP_STATUS, 0x1));
+    main.add(set(S0, SP_STATUS));
+    main.here("look");
+    main.add([lw(T0, 0, S0), addiu(S1, S1, 7), andi(T3, S1, 0x3F)]);
+    main.here("delay");
+    main.add([addiu(T3, T3, -1)]);
+    main.branch(bgtz(T3), "delay");
+    main.branch(beq(ZERO, ZERO, 0), "look");
+
+    let mut boot = set_up_memory();
+    boot.extend([mfc0(T0, 16), ori(T0, T0, 3), mtc0(T0, 16)]);
+    boot.extend(copy(0xA400_1000, &rsp));
+    boot.extend(copy(0xA000_1000, &main.done()));
+    boot.extend([&set(T0, 0x8000_1000)[..], &[jr(T0), NOP]].concat());
+    boot
+}
+
 /// **The RSP counts for ever, and the processor waits for the VI's interrupts, with nothing else.** The VI interrupts at line 2 of each field,
 /// and the handler keeps Count of the first 16 at 3000h of the memory, counts them at 2000h, and clears the interrupt. The processor waits in
 /// a loop that uses nothing, so a console that parks it has to see each interrupt at its time, however often the RSP stops it.
 pub fn rsp_runs_vi_interrupts() -> Vec<u32> {
+    rsp_runs_vi_interrupts_while(&[beq(ZERO, ZERO, -1), NOP])
+}
+
+/// The same, with a loop that turns the MI's interrupts off and on again in each round and counts the rounds, as one that goes through an operating
+/// system does.
+pub fn vi_interrupts_while_masks_change() -> Vec<u32> {
+    let round = [
+        lw(S2, 0xC, S0),
+        // Without the VI's interrupt, and with it
+        sw(S3, 0xC, S0),
+        addiu(S1, S1, 1),
+        sw(S4, 0xC, S0),
+        lw(S2, 8, S0),
+    ];
+    let mut idle = set(S0, 0xA430_0000).to_vec();
+    idle.extend([addiu(S3, ZERO, 0x40), addiu(S4, ZERO, 0x80)]);
+    idle.extend(round);
+    idle.extend([NOP; 18]);
+    idle.extend([beq(ZERO, ZERO, -1 - 18 - round.len() as i32), NOP]);
+    rsp_runs_vi_interrupts_while(&idle)
+}
+
+/// The same, with a loop that waits for Count again and again.
+pub fn vi_interrupts_while_time_passes() -> Vec<u32> {
+    // SUBU and SLTU
+    let register =
+        |function: u32, rs: u32, rt: u32, rd: u32| rs << 21 | rt << 16 | rd << 11 | function;
+    let idle = [
+        ori(S3, ZERO, 0x7000),
+        mfc0(S0, 9),
+        mfc0(S1, 9),
+        addiu(S4, S4, 1),
+        register(0x23, S1, S0, S2),
+        register(0x2B, S2, S3, S2),
+        bne(S2, ZERO, -5),
+        NOP,
+        beq(ZERO, ZERO, -8),
+        NOP,
+    ];
+    rsp_runs_vi_interrupts_while(&idle)
+}
+
+fn rsp_runs_vi_interrupts_while(idle: &[u32]) -> Vec<u32> {
     let rsp = [addiu(T0, T0, 1), beq(ZERO, ZERO, -2), NOP];
     // The handler, at the vector for interrupts in the memory
     let mut p = Program::new();
@@ -494,7 +570,7 @@ pub fn rsp_runs_vi_interrupts() -> Vec<u32> {
     main.extend(store(0xBFC0_07FC, 8));
     // IE and IM2, without BEV and ERL
     main.extend([ori(T0, ZERO, 0x401), mtc0(T0, 12), NOP, NOP]);
-    main.extend([beq(ZERO, ZERO, -1), NOP]);
+    main.extend(idle);
 
     let mut boot = set_up_memory();
     boot.extend([mfc0(T0, 16), ori(T0, T0, 3), mtc0(T0, 16)]);

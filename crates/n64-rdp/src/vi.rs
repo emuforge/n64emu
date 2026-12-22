@@ -28,10 +28,9 @@
 
 use std::sync::Arc;
 
-use crate::batch::wrapped;
 use crate::compile::Shader;
-use crate::memory::Rdram;
-use crate::renderer::{Renderer, pages};
+use crate::memory::{PageSet, Rdram};
+use crate::renderer::{Renderer, Upload};
 use crate::vulkan::{Buffer, Groups, Part, Pipeline, Semaphore};
 use crate::{Error, Gpu, Parity, Picture, ViRegisters, shaders};
 
@@ -347,6 +346,7 @@ impl Vi {
     fn gamma(
         &mut self,
         renderer: &mut Renderer,
+        memory: &Rdram,
         recorder: &mut crate::vulkan::Recorder,
     ) -> Result<Arc<Buffer>, Error> {
         if let Some(there) = &self.gamma {
@@ -358,7 +358,7 @@ impl Vi {
             buf
         } else {
             let buf = renderer.gpu().buffer(GAMMA_TABLE.len(), false)?;
-            renderer.copy_up(recorder, &crate::renderer::Upload::default(), &GAMMA_TABLE, &buf)?;
+            renderer.copy_up(recorder, (&Upload::default(), memory), &GAMMA_TABLE, &buf)?;
             buf
         };
         Ok(self.gamma.insert(made).clone())
@@ -471,19 +471,19 @@ impl Vi {
             }
         };
 
-        let needed: Vec<_> = wrapped(&frame.reads(renderer.size()), renderer.size()).collect();
-        let needed = pages(&needed, renderer.size());
+        let mut needed = PageSet::new(renderer.size());
+        needed.add(&frame.reads(renderer.size()), renderer.size());
         let upload = renderer.changed(memory, &needed, &needed, written);
         let mut recorder = renderer.recorder()?;
         recorder.mark("between");
         if let Out::Shared(shared) = &out {
             recorder.acquire(shared.buffer, shared.released)?;
         }
-        let gamma = self.gamma(renderer, &mut recorder)?;
+        let gamma = self.gamma(renderer, memory, &mut recorder)?;
         let lines = if unified && renderer.poison.is_none() {
             let lines = self.lines_host(renderer)?;
             lines.with(0..ROWS * 32, fill_lines)?;
-            renderer.copy_upload(&mut recorder, &upload)?;
+            renderer.copy_upload(&mut recorder, (&upload, memory))?;
             lines
         } else {
             let mut data = vec![0u8; ROWS * 32];
@@ -498,9 +498,10 @@ impl Vi {
                 }
                 recorder.barrier();
             }
-            renderer.copy_up(&mut recorder, &upload, &data, &lines)?;
+            renderer.copy_up(&mut recorder, (&upload, memory), &data, &lines)?;
             lines
         };
+        renderer.keep_upload(upload);
         if let Some(up) = &up
             && renderer.sync_scaled(&mut recorder, up, &[frame.reads(renderer.size())], 0)?
         {

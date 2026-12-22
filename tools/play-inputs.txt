@@ -1,0 +1,169 @@
+# Buttons and frames that take games into play in Accurate, for tools/hle-compare.py (docs/development.md, "Comparing modes and builds").
+# [TITLE] FRAME: the title as No-Intro's file names have it, for its newest USA release, and the frame at which it is in play and the savestate
+# is made. Then controller 1's inputs until there, as `n64emu-dev --hold` takes them (FROM-TO[/EVERY]:BUTTONS, or :X,Y for the stick), and
+# after a line `then` those from the savestate on, counted from it. They were found by trying, on a console with no Controller Pak.
+
+[Super Mario 64] 3800
+100-3400/60:start
+130-3740/60:a
+then
+1-250:0,80
+260-300/20:a
+
+[Mario Kart 64] 1750
+100-1000/60:start
+130-1200/60:a
+then
+1-600:a
+120-150:30,0
+
+[Star Fox 64] 5450
+100-1700/60:start
+130-1750/60:a
+then
+1-600/12:a
+60-120:40,30
+
+[GoldenEye 007] 1800
+100-1200/60:start
+130-1300/60:a
+then
+1-150:0,80
+160-200:60,0
+210-300/20:z
+
+[Super Smash Bros.] 1150
+100-350/60:start
+130-380/60:a
+420-436:20,70
+480-485:a
+520-640/60:start
+then
+1-60:80,0
+70-300/20:a
+
+[F-Zero X] 1650
+100-1000/60:start
+130-1000/60:a
+then
+1-600:a
+100-140:-40,0
+
+[Wave Race 64 - Kawasaki Jet Ski] 2250
+100-1550/60:start
+130-1550/60:a
+then
+1-600:a
+120-180:40,0
+
+[Quake II] 2300
+100-1500/60:start
+130-1500/60:a
+then
+1-120:0,80
+130-300/20:z
+
+[WWF No Mercy] 1850
+100-1250/60:start
+130-1250/60:a
+then
+1-60:60,0
+70-300/30:a
+
+[Doom 64] 1300
+100-900/60:start
+130-950/60:a
+then
+1-120:up
+130-300/20:z
+
+[Kirby 64 - The Crystal Shards] 1650
+100-300/60:start
+130-420/60:a
+680-685:a
+820-826:left
+860-865:a
+1000-1500/60:a
+1030-1300/60:start
+then
+1-250:80,0
+60-250/60:a
+
+[Diddy Kong Racing] 5850
+100-1950/60:start
+130-1950/60:a
+then
+1-300:a
+60-120:-40,0
+
+[Turok 2 - Seeds of Evil] 9500
+100-5000/60:start
+130-6100/60:a
+then
+1-120:c_up
+130-160:40,0
+170-300/20:z
+
+[Yoshi's Story] 2200
+100-1950/60:start
+130-1950/60:a
+then
+1-250:80,0
+60-250/60:a
+
+[World Driver Championship] 1650
+200-204:0,-80
+240-245:a
+300-520/60:start
+330-600/60:a
+760-765:a
+960-964:0,-80
+990-994:0,-80
+1020-1024:0,-80
+1060-1300/60:a
+then
+1-600:a
+
+[Legend of Zelda, The - Ocarina of Time] 13700
+100-580/60:start
+130-13600/60:a
+760-900/60:start
+then
+1-5:a
+60-260:0,80
+
+[Paper Mario] 4650
+100-1500/60:start
+130-4600/60:a
+then
+1-250:80,0
+60-250/60:a
+
+[Resident Evil 2] 2050
+100-820/60:start
+130-820/60:a
+900-905:down
+940-945:a
+1000-1005:start
+1060-1900/60:a
+1090-1900/60:start
+then
+1-150:0,80
+160-200:r
+170-200/15:a
+
+[Star Wars - Rogue Squadron] 12000
+100-2000/60:start
+130-11000/60:a
+then
+1-300/12:a
+60-150:40,20
+
+[Banjo-Kazooie] 15400
+100-1900/60:start
+130-14900/60:a
+145-14900/60:b
+1950-12000/90:l+r+b
+then
+1-250:0,80
+60-250/60:a

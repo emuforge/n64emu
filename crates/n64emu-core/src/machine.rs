@@ -148,7 +148,7 @@ impl<P: Parts> Machine<P> {
         self.run_processor();
         // A wait holds only for the pins that the processor saw. They can have changed after it returned, as at an event that came at its
         // stop, and it may have returned again without running, at a stop that is not later. Then it is not parked, and sees them next.
-        let seen = self.processor.sees_pins(self.bus.interrupts());
+        let seen = self.processor.saw(self.processor.seen(&self.bus));
         if let Some(until) = self.processor.waits_until().filter(|_| seen) {
             self.bus.note_wait();
             if self.bus.parks {
@@ -161,8 +161,8 @@ impl<P: Parts> Machine<P> {
     }
 
     /// **The processor waits, and is not run for the events that it cannot see** while nothing that it sees changes: they happen in their
-    /// order, and the RSP's stops only bring the RSP up to their time. A loop that waits uses nothing of the bus (`n64_vr4300`'s `wait.rs`),
-    /// so it sees only its interrupt pins, and the PIF's NMI and freeze. When the pins change, or the PIF does something, or the frame ends,
+    /// order, and the RSP's stops only bring the RSP up to their time. A loop that waits uses nothing of the bus but the MI's interrupts and mask
+    /// (`n64_vr4300`'s `wait.rs`), so it sees only its interrupt pins, and the PIF's NMI and freeze. When the pins change, or the PIF does something, or the frame ends,
     /// or its own wait ends ([`Processor::waits_until`]), it catches up to that time with the pins as they were, as it would have, and then
     /// goes on as usual. Without [`Bus::parks_at_events`](crate::bus::Bus), it is parked only for the RSP's stops. `until` is
     /// [`Processor::waits_until`].
@@ -173,7 +173,7 @@ impl<P: Parts> Machine<P> {
             if to_processor(next) >= until || first != Event::Rsp && !self.bus.parks_at_events {
                 break;
             }
-            let pins = self.bus.interrupts();
+            let seen = self.processor.seen(&self.bus);
             // Up to the next other event, or the processor's own time, and not at them: there, the processor has to be there too
             let other = self.bus.rcp.events.after_rsp();
             let at = if first != Event::Rsp || other <= next || self.bus.counts_rsp() {
@@ -183,17 +183,20 @@ impl<P: Parts> Machine<P> {
                 let bound = (other - 1).min((until - 1) * PROCESSOR);
                 self.bus.run_rsp_to_signal(bound)
             };
-            last = Some((pins, at));
+            last = Some((seen, at));
             let rcp = &self.bus.rcp;
-            if self.bus.interrupts() != pins || !rcp.for_processor.is_empty() || rcp.frame_ended {
+            if self.processor.seen(&self.bus) != seen
+                || !rcp.for_processor.is_empty()
+                || rcp.frame_ended
+            {
                 break;
             }
             self.bus.stops[first as usize].parked += 1;
         }
         match last {
-            Some((pins, at)) => {
+            Some((seen, at)) => {
                 let before = self.processor.now();
-                self.processor.run_held(&mut self.bus, pins, to_processor(at));
+                self.processor.run_held(&mut self.bus, seen, to_processor(at));
                 if let Some(calls) = &mut self.bus.rcp.calls {
                     calls.add(Part::ProcessorHeld, self.processor.now().saturating_sub(before));
                 }

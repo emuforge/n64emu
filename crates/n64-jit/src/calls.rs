@@ -9,6 +9,8 @@
 //! A call is slow next to compiled code (an indirect call, and the regions made again), so a unit should call out only where the console
 //! has to be seen, and never for ordinary instructions.
 
+use std::marker::PhantomData;
+
 use crate::FrontEnd;
 use crate::frame::{RawFrame, Slot};
 use crate::jit::OnHost;
@@ -61,30 +63,59 @@ impl<F: FrontEnd, H: ?Sized> Call<'_, F, H> {
     }
 }
 
-/// **The table of calls for a host of type `H`:** what the frame points to while a unit runs on such a host.
-pub(crate) fn slots<F: OnHost<H>, H: ?Sized>() -> Box<[Slot]> {
-    (0..F::CALL_COUNT).map(|number| slot::<F, H>(F::call(number))).collect()
+/// The most calls into Rust that a front end can have.
+pub const MOST_CALLS: usize = 16;
+
+/// **The table of calls for a host of type `H`:** what the frame points to while a unit runs on such a host. Its places from
+/// [`FrontEnd::CALL_COUNT`] on are empty, and no unit has a call of them.
+///
+/// A caller that runs often on one type of host keeps one ([`Jit::run_with`](crate::Jit::run_with)). Whether a table is for a host is in
+/// its type, and not found by comparing functions: one can have several addresses, one in each part of the program that it is
+/// compiled into.
+pub struct Slots<F, H: ?Sized>([Slot; MOST_CALLS], PhantomData<fn(&mut F, &mut H)>);
+
+impl<F: OnHost<H>, H: ?Sized> Default for Slots<F, H> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-/// Whether a table is the one for a host of type `H`, entry by entry. Then it can be used for it, whatever host it was made for.
-#[inline]
-pub(crate) fn are_slots<F: OnHost<H>, H: ?Sized>(slots: &[Slot]) -> bool {
-    slots.len() == F::CALL_COUNT
-        && slots.iter().enumerate().all(|(number, have)| *have == slot::<F, H>(F::call(number)))
+impl<F: OnHost<H>, H: ?Sized> Slots<F, H> {
+    /// The table for `F` on `H`.
+    #[must_use]
+    #[inline(always)]
+    pub fn new() -> Self {
+        const { assert!(F::CALL_COUNT <= MOST_CALLS, "too many calls into Rust") };
+        Self(
+            std::array::from_fn(|number| {
+                if number < F::CALL_COUNT {
+                    let function = F::call(number);
+                    Slot {
+                        trampoline: trampoline::<F, H> as *const u8,
+                        function: function as *const u8,
+                    }
+                } else {
+                    Slot { trampoline: std::ptr::null(), function: std::ptr::null() }
+                }
+            }),
+            PhantomData,
+        )
+    }
+
+    /// Where it starts, for the frame.
+    pub(crate) const fn as_ptr(&self) -> *const Slot {
+        self.0.as_ptr()
+    }
 }
 
-fn slot<F: OnHost<H>, H: ?Sized>(function: CallFn<F, H>) -> Slot {
-    Slot { trampoline: trampoline::<F, H> as *const u8, function: function as *const u8 }
-}
-
-/// What compiled code calls for a slot of a table of [`slots`] for `F` and `H`.
+/// What compiled code calls for a slot of [`Slots`] for `F` and `H`.
 ///
 /// # Safety
 /// `frame` is the frame that the engine made for a run with a front end of type `F` on a host of type `H`, with a pointer from its
 /// `&mut F::State` and one to a `&mut H` on its stack (a host can be unsized, so the frame points to the reference), which it does not use
 /// while compiled code runs. Compiled code does not touch memory while this runs, so
-/// the references made here are the only ones. `slot` is one of a table that [`slots`] made for `F` and `H` (or that [`are_slots`] found to
-/// be equal to one), whose `function` is a [`CallFn<F, H>`].
+/// the references made here are the only ones. `slot` is one that [`Slots::new`] made for `F` and `H`, whose `function` is a
+/// [`CallFn<F, H>`].
 unsafe extern "C" fn trampoline<F: OnHost<H>, H: ?Sized>(
     frame: *mut RawFrame,
     slot: *const Slot,
@@ -102,6 +133,15 @@ unsafe extern "C" fn trampoline<F: OnHost<H>, H: ?Sized>(
         unsafe { (&mut *frame.state.cast::<F::State>(), &mut **frame.host.cast::<&mut H>()) };
     let result =
         function(&mut Call { state: &mut *state, host: &mut *host, frame: &mut *frame }, a, b);
-    frame.regions = F::regions(state, host);
+    let regions = F::regions(state, host);
+    if F::FIXED.is_some() {
+        // The unit goes on with the addresses that it read at its start
+        assert!(
+            regions[..F::REGIONS] == frame.regions[..F::REGIONS],
+            "a call moved a fixed region"
+        );
+    } else {
+        frame.regions = regions;
+    }
     result
 }

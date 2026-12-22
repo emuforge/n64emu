@@ -117,7 +117,11 @@ that uses the rest of the console, and is the reference. It is our own; what eac
 - **Nodes:** the steps from a place up to a branch and its delay slot, timed and paired when compiling by the interpreter's own rules
   (`n64_rsp::recompile::plan_step`). A node runs only whole: if a step of it would start at or after the limit, the interpreter runs those steps. The scalar
   registers are Cranelift values within a node and are written back at its end; the vector unit is `i16x8` SIMD for its common calculations, and the
-  interpreter's own functions for the others. A jump to an address in a register goes on through a table of the unit's nodes.
+  interpreter's own functions for the others. A jump to an address in a register goes on through a table of the unit's nodes. DMEM is at a fixed
+  place while a unit runs, and an access at any address that does not pass its end is one load or store. SP_STATUS, SP_DMA_FULL and SP_DMA_BUSY are
+  read, and the DMA's two addresses written, in place.
+- **A unit that leaves for a key of another unit is followed by that one at once** (`FrontEnd::EXIT_IS_KEY`), without going back to the dispatcher's
+  loop: 99% of the leaves in Super Mario 64, Banjo-Kazooie and Star Wars: Rogue Squadron (USA). In lockstep each node comes back.
 - **It never calls the console.** It leaves before each step that would (MFC0 from and MTC0 to the RDP's registers, MTC0 that can start a DMA, set the
   interrupt or halt, and BREAK), and `n64-rsp` runs that step with the console, so `run_to`, `run_to_call`, `run_to_signal`, `mark` and `rewind` keep
   the interpreter's protocol. After a branch back it does the interpreter's check for loops that wait; after a round that read the RDP's registers it leaves
@@ -173,13 +177,48 @@ MTC2 of whole lanes; a key that is a place inside a node no longer gets a piece 
 16 contents of IMEM. In Super Mario 64 (USA), 1200 frames of `n64emu-dev --gpu Arc --pictures` (Ryzen 9 5950X), 228 units are compiled in play
 against 1,762, and the whole run takes 103.6G instructions against 151.5G at build `079fc30` (about 8.9 s against
 12.2 s), with the same hashes of memory, sound, state and picture in every frame, and in 900 frames each of F-Zero X, The Legend of Zelda: Ocarina
-of Time and GoldenEye 007 (USA). **What limits it now is the dispatcher:** units still leave about 17.5 million times in those frames, mostly at
-targets of JR that are not in the unit and at branches into another piece.
+of Time and GoldenEye 007 (USA). Units leave about 17 million times in those frames, mostly at targets of JR that are not in the unit and at
+branches into another piece.
+
+**What the RSP takes, 600 frames from power-on** (`n64emu-dev --gpu Arc --frames 600`, instructions in user mode, sampled by function with `perf`, the mean of
+three runs, 2026-12-22; runs differ by up to 0.23G in the RSP's side and 0.04G in the whole program). The RSP's side is compiled code, Cranelift and the functions of `n64-rsp`, `n64-rsp-jit` and `n64-jit`. The hashes of all 600
+frames are the same in both builds, in these and in eight more games:
+
+| | release 0.1.2 (`8d2f74b`): RSP's side, whole program | with units that follow each other, and shorter nodes |
+|---|---|---|
+| Super Mario 64 (USA) | 7.86G of 30.14G | 6.24G of 28.45G |
+| Star Wars: Rogue Squadron (USA) | 6.75G of 30.78G | 5.02G of 29.13G |
+
+**On a first run, compiling is the largest part after compiled code itself:** 1.4G and 2.1G of the 6.24G in Super Mario 64.
+
+**Code loaded in two places can need a microcode of its own.** A program that loads its parts separately has IMEM in many combinations. One microcode
+can know the part in the first place and have old code in the second, and another the reverse. Where a key's code is not what the chosen
+microcode has there, the run goes on in the directory of one that fits, and that one is chosen first from then on; when two send runs to each
+other, IMEM as it is now becomes a new one (`Front::family_for`, counted as `misfits`). Star Wars: Rogue Squadron (USA) (Rev 1), 900 frames in play from
+a savestate, instructions of the whole program, two runs each: 142.8G and 140.1G when such keys were left to the interpreter, and 127.4G and 127.3G
+now, with about 440 units compiled in place of 1,400. From power-on, 4,800 frames of the first revision compile 481 units in place of 1,316.
+
+**Another thread makes the machine code during play** (`Jit::set_compile_in_background`, `n64-jit`'s `worker.rs`). The emulation thread makes a unit's IR,
+and copies its code to the heap between runs when it is there; until then the interpreter runs its keys, and no other key of that microcode is
+asked about. So what comes out is the same, and only when a unit is entered depends on the host. Lockstep and the hot list at the start wait
+for each unit. 1,200 frames from power-on without a hot list, three runs of each in turn on a Ryzen 9 5950X with other work on it (2026-12-22):
+
+| | the game waits for each unit | another thread compiles |
+|---|---|---|
+| The game's time in compiling, Super Mario 64 (USA) | 185 to 211 ms | 22 to 28 ms, 1.1 ms at most for one unit |
+| The slowest frame | 45 to 55 ms | 28 to 38 ms |
+| Conker's Bad Fur Day (USA) | 231 to 337 ms | 21 to 29 ms, 1.2 ms at most for one unit |
+| The slowest frame | 101 to 158 ms | 33 to 44 ms |
+
+Star Wars: Rogue Squadron (USA), 1,300 frames, six runs of each in turn: the slowest frame is 60 to 66 ms when the game waits, always one of the
+same few, and 22 to 36 ms with the thread.
+
+It takes 1.2% more instructions in all in the first two, as the interpreter runs more. The table before this one was measured without it.
 
 ## High-level emulation (`n64-rsp-hle`)
 
 **Off by default** (`RSP mode = Accurate`). Selecting `RSP mode = Fast (HLE)` in settings (or `--rsp-hle` / `--hle` in `n64emu-dev`) enables
-clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, and can be toggled live while a game runs.
+RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, and can be toggled live while a game runs.
 
 - **Task interception and transparent fallback:** when the processor clears `SP_STATUS` halt with no SP DMA in flight, `KeptRsp` reads the
   64-byte `OSTask` header from `DMEM[0xFC0..0x1000]` and classifies the microcode by its `ucode_data` banner, full 4 KiB code hash, and
@@ -191,7 +230,7 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   `G_MW_FORCEMTX`, `G_MODIFYVTX` `RGBA`/`ST`/`XYSCREEN`/`ZSCREEN`, directional lighting, spherical and linear `G_TEXTURE_GEN`, fog, frustum
   clipping with optional `.NoN` / `.Rej` near-plane bypass, and triangle setup) and buffers RDP commands atomically per task before emitting
   authentic 64-bit commands directly to `n64-rdp`, preserving full RDP accuracy and upscaling. Tasks encountering a `G_LOAD_UCODE` of an unknown microcode,
-  `G_SPRITE2D_BASE` (`0x09`) outside Fast3D, `G_SPECIAL_1` (`0xD5`), or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
+  `G_SPRITE2D_BASE` (`0x09`) outside Fast3D, `0xD5` in all but F3DEX 2.04H, or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
   buffered commands and fall back cleanly to LLE `n64-rsp`.
 - **Graphics arithmetic (`gfx_setup.rs`):** vertices and triangles are computed in the fixed point of the RSP, with its reciprocal and
   reciprocal square root tables. The formulas were found by running synthetic display lists on the LLE RSP with the microcode of a game as a
@@ -238,7 +277,7 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   | F3DLX.Rej 2.08 and 1.23, F3DLP.Rej 1.23 | slopes are the width times 65536 / lines, without a fraction |
   | F3DLX.Rej and F3DLP.Rej 1.23 | shades are sent even without `G_SHADE` and have no change per line, all attributes start from whole numbers, and one over the area is taken straight from the RSP's table. F3DLX.Rej weighs texture coordinates as F3DEX2 does |
   | F3DLP.Rej 1.23 | textures have no perspective (`w` is `0x7FFF`), and `s` and `t` no change per line |
-  | F3DFLX.Rej 2.03F (F-Zero X) | `G_DMA_IO` loads a table of 256 bytes to `0x8B0` in DMEM. Texture generation leaves `s` and `t` alone and takes the alpha of the corner from the table, at 128 plus the cosine between the normal and the vector at byte 8 of the vertical look-at slot (three halves of 16 bits, 256 is a length of 1, longer ones are shortened). Lights have finer directions |
+  | F3DFLX.Rej 2.03F (F-Zero X) | The command `0xD6` loads a table of 256 bytes to `0x8B0` in DMEM. Texture generation leaves `s` and `t` alone and takes the alpha of the corner from the table, at 128 plus the cosine between the normal and the vector at byte 8 of the vertical look-at slot (three halves of 16 bits, 256 is a length of 1, longer ones are shortened). Lights have finer directions |
   | F3DEXBG.NoN 2.08 and a second microcode with the banner of F3DEX.NoN 2.08, known by the hash of its code (both Conker's Bad Fur Day) | `0x10` to `0x1F` draw four triangles, with twelve numbers of 5 bits. Lights have positions, below |
 
   **Rare's microcodes for Diddy Kong Racing and Jet Force Gemini (`diddy.rs`; Mickey's Speedway USA has the second)** are Fast3D with other
@@ -267,26 +306,48 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   the edge ends more than about 170 clip units outside; linear texture coordinates can be one unit off, and so can a colour under
   many of Conker's lights. F3DEX2 up to 2.06 with a near plane loses a
   corner when an edge that it clips spans less than 1.0 in clip space; this is not imitated.
+- **Audio HLE:** runs a task's command list with the RSP's own integer arithmetic, so that it writes the samples that LLE writes. The
+  arithmetic is learnt with `audio_lab` ([development](../development.md#the-audio-lab)), which gives commands to the game's microcode on an
+  RSP of its own and compares what comes out. Three families are known, each in more than one form:
+  - `aspMain` (`AudioAbi1`): the envelopes' rate multiplies the volume. In `AudioAbi1Linear` (Blast Corps, Diddy Kong Racing, GoldenEye 007) it
+    is added. GoldenEye's first 2 KiB of code are those of the multiplying form, and it is told apart by what follows them.
+  - `n_aspMain` (`AudioAbi2`), 184 samples at a time. In `AudioAbi2Surround`, which Rare had from Donkey Kong 64 on, bit 0 of the dry gain
+    turns the left side over, and bit 0 of the wet gain the right one.
+  - Nintendo EAD's: Mario Kart 64's (`AudioEadEarly`), Star Fox 64's (`AudioEadMiddle`), 1080 Snowboarding's (`AudioEad1080`) and the later
+    ones' (`AudioEad`).
+
+  The resampler's filter (64 rows of 4) is read from the microcode's data in RDRAM, where it is found by its shape: the last rows are the first
+  ones backwards. A microcode without one falls back to LLE, as do unknown ones. What a command does with counts and addresses that games do not
+  send (a count of 0, buffers of the mixers off a multiple of 16) is not reproduced. After the start of a voice, the resampler's state has
+  unused words that differ from the RSP's, which leaves its scratch there.
 - **Switching microcodes (`G_LOAD_UCODE`, `0xDD` / `0xAF`):** the display list goes on with the microcode at the given address when it is one
   that the HLE knows. Watched with our own display lists on F3DZEX and S2DEX 2.08: segments, matrices and their stack, the viewport, the
   perspective scale, other modes and the scissor stay; geometry mode, texture state, lights, fog and vertices do not. GBI 1 also takes other
   modes back to their start, seen with F3DLX 1.21 and F3DEX 1.23. That the rest is the same in GBI 1 is a guess.
+- **What a task starts with:** the high half of the other modes is `0x080CFF` in every microcode watched (Fast3D, and F3DEX, F3DLX and S2DEX
+  of both GBIs): perspective, bilinear filter, and both dithers off.
+- **Texture rectangles in GBI 2:** `G_TEXRECT` keeps the rectangle, and each `G_RDPHALF_2` draws it. Without one nothing is drawn.
+- **`G_CULLDL`:** a corner on a plane counts as outside. GBI 2 `.NoN` leaves the near plane out and culls a volume behind the eye; the limit at
+  `w = 0` is a guess.
+- **Writing the combined matrix (`G_MW_MATRIX`, GBI 2):** a word counts when the matrix has been made, that is after a vertex load, and until a
+  matrix command. In F3DEX 2.04H `0xD5` makes it at once; in 2.08 `0xD5` does not. A task of any other version with a `0xD5` goes to the LLE.
 - **S2DEX (`s2dex.rs`):** backgrounds in copy mode and scaled backgrounds, rectangles, rectangles moved by the matrix, sprites, texture loads
   with their status, and the render mode. Command numbers and structures were guesses from general knowledge, and each was confirmed by
   what the exact RSP makes of display lists of ours (`n64emu-dev --gfx-probe`); the arithmetic was fitted to such recordings. Compared on
-  1.03, 1.06 and 2.06: copied backgrounds are the same in every random case, rectangles in 98 to 99%, those moved by the matrix in about 93% (1.06, 2.06), and scaled
-  backgrounds in 97%, where the rest is a quarter of a pixel or a row of a load off. A sprite's corners are the same in 95%, with its texture
-  mostly less than a quarter of a texel off. `G_SELECT_DL` is not done and leaves the task to the exact RSP.
-- **Sprites of Fast3D 2.0H (`sprite2d.rs`, `G_SPRITE2D_BASE`):** learnt and confirmed in the same way. Unscaled sprites on whole lines are the
+  1.03, 1.06 and 2.06 with random cases that the fit had not seen:
+  - Copied backgrounds are the same in 298 of 300 cases, also when the words of the structure do not fit each other: the microcode takes the
+    length of a row, and the bytes of a load, as they are given, and does not look at the image's width.
+  - A row of a scaled background is as long as the whole texels of the image's width, down to whole 8-byte words. That held at each of 748 widths. With
+    less than one word the microcode loads something else or stops, and the task goes to the exact RSP.
+  - Rectangles are the same in 97% (175 of 180), and those moved by the matrix in 91% (163 of 180). The rest is a quarter of a pixel off.
+  - Turned sprites are two triangles. The first has the highest corner and its neighbours. The corners are at most a quarter of a pixel off in
+    1.06 and 2.06. Of the pixels that sprites cover, 0.1% (1.06, 2.06) and 0.6% (1.03) differ, along their edges.
+  - Left to the exact RSP: the command that chooses another list (`0xB0`, `0x04`), turned sprites smaller than what the mode takes off them,
+    and in 1.03 those with mode bit `0x02`, which moves edges in a way that is not known.
+- **Sprites of Fast3D 2.0H (`sprite2d.rs`, commands `0x09`, `0xBE` and `0xBD`):** learnt and confirmed in the same way. Unscaled sprites on whole lines are the
   same as the exact RSP's in every random case, other than bits that the RDP does not use. Scaled ones, and ones that start inside a line, are left to
   the exact RSP.
 - **L3DEX:** lists that only set state are handled as F3DEX. One that draws a line or a triangle is left to the exact RSP.
-- **Audio HLE (`AudioAbi1` & `AudioAbi2`):** executes classic `aspMain` ABI 1 (VADPCM decode with 32-byte history prefix, 64-phase 4-tap
-  Kaiser-windowed sinc polyphase resampling, exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) and
-  `n_aspMain` N-Audio ABI 2 (fixed 184-sample frames, packed `n_aResample` `(flags<<30)|(pitch<<14)|(in_dmem<<2)|out_sel` where bit 0
-  routes reverb taps to `0x0170`, linear signed 16.16 envelope ramping with fractional persistence, and Q15 order-1 `n_aPoleFilter`)
-  directly against RDRAM, covering 249 of 267 audio-active USA titles (~93%) verified against LLE PCM output. Proprietary DSPs (Factor 5
-  MusyX) and custom EAD audio microcodes fall back cleanly to LLE.
 - **Timing and `DPC_FREEZE` pacing:** handled tasks complete natively and schedule `SP_INTR` and `DP_INTR` independently so `osSpTaskStartGo`
   and OS schedulers observe authentic completion ordering. Audio tasks complete in `2,000` RCP cycles. Graphics tasks mirror real
   `F3DEX`/`F3DEX2` FIFO microcode: they clear `DPC_XBUS` (leaving `DPC_FREEZE` untouched), and if the processor had set `DPC_FREEZE` (as

@@ -59,7 +59,7 @@ Built and attested by CI (see [Releasing](releasing.md) for exact filenames and 
   wait-loop skipping and real-console-measured FPU/RDRAM/bus behavior, plus optional live
   `CPU mode = Fast (HLE)` (`n64-vr4300-jit`) direct-RDRAM dynarec on x86-64 Unix.
 - **RSP (`crates/n64-rsp`, `n64-rsp-jit`, `n64-rsp-hle`):** ares-derived LLE RSP with Cranelift
-  JIT and lookahead scheduling by default, plus optional live `RSP mode = Fast (HLE)` clean-room
+  JIT and lookahead scheduling by default, plus optional live `RSP mode = Fast (HLE)`
   Audio ABI 1 and Fast3D/F3DEX/F3DEX2 microcode HLE with automatic LLE fallback.
 - **RDP and VI (`crates/n64-rdp`):** paraLLEl-RDP Rust port on Vulkan 1.1 (including MoltenVK on
   macOS/iOS) with `1x`/`2x`/`4x` side-by-side upscaling, zero-copy OpenGL sharing where supported,

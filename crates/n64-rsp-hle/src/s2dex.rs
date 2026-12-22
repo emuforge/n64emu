@@ -7,7 +7,7 @@
 //! fitted to such recordings with random values. No code of a microcode was read.
 //!
 //! Known differences from the exact RSP. From scales that are not a power of two, an edge can
-//! be a quarter of a pixel off, and a strip of a scaled background can load a row more or less.
+//! be a quarter of a pixel off, the lower corners of a turned sprite in 1.03 too, and a strip of a scaled background can load a row more or less.
 //! 2.05 and 2.08 also send their scissor again before a texture rectangle, the whole screen of
 //! 320 by 240 when the list set none.
 
@@ -69,15 +69,20 @@ impl<const N: usize> Raw<N> {
     }
 }
 
-/// Bits of `G_OBJ_RENDERMODE`.
+/// Bits of the command that sets how sprites are drawn. The names say what each was seen to do.
 mod mode {
     /// 1.03: the texture repeats.
-    pub const NO_CLAMP: u8 = 0x01;
+    pub const REPEAT: u8 = 0x01;
+    /// 1.03: moves the edges of a turned sprite, in a way that is not known.
+    pub const MOVE_EDGES: u8 = 0x02;
     /// 1.03: sizes go up to whole pixels, not down.
-    pub const SIZE_UP: u8 = 0x04;
-    pub const BILERP: u8 = 0x08;
-    pub const SHRINK_1: u8 = 0x10;
-    pub const WIDEN: u8 = 0x40;
+    pub const ROUND_UP: u8 = 0x04;
+    /// The texture is meant to be filtered.
+    pub const FILTER: u8 = 0x08;
+    /// Half a pixel is not taken off the position.
+    pub const NO_HALF_PIXEL: u8 = 0x10;
+    /// The sprite is drawn 12/32 of a texel larger.
+    pub const LARGER: u8 = 0x40;
 }
 
 pub(crate) const LOAD_SYNC: u64 = 0xE6 << 56;
@@ -123,7 +128,7 @@ pub(crate) struct S2dex {
     /// X and Y, in quarter pixels.
     offset: [i32; 2],
     base_scale: [i32; 2],
-    /// What was loaded last under each `sid`.
+    /// What was loaded last in each of its four slots.
     status: [u32; 4],
     /// Objects draw with tiles 0 and 2 in turn.
     second_tile: bool,
@@ -147,8 +152,8 @@ impl Default for S2dex {
 /// The commands of S2DEX, whose numbers differ between GBI 1 and GBI 2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
-    Bg1Cyc,
-    BgCopy,
+    ScaledBackground,
+    CopiedBackground,
     MoveMem,
     RenderMode,
     MoveWord,
@@ -176,13 +181,15 @@ fn decode(rev: Rev, op: u8) -> Op {
     let object = |load, draw| Op::Object { load, draw };
     match (rev == Rev::V2, op) {
         (_, 0xED) => Op::Scissor,
-        (false, 0x01) | (true, 0x09) => Op::Bg1Cyc,
-        (false, 0x02) | (true, 0x0A) => Op::BgCopy,
+        (false, 0x01) | (true, 0x09) => Op::ScaledBackground,
+        (false, 0x02) | (true, 0x0A) => Op::CopiedBackground,
         (false, 0x03) | (true, 0x01) => object(false, Some(Draw::Rect)),
         (false, 0x04) | (true, 0x02) => object(false, Some(Draw::Sprite)),
         (false, 0xB2) | (true, 0xDA) => object(false, Some(Draw::RectMatrix)),
         (false, 0xC1) | (true, 0x05) => object(true, None),
         (false, 0xC2) | (true, 0x06) => object(true, Some(Draw::Sprite)),
+        // 1.03 moves the rectangle by the matrix when a load comes with it.
+        (false, 0xC3) if rev == Rev::V1_03 => object(true, Some(Draw::RectMatrix)),
         (false, 0xC3) | (true, 0x07) => object(true, Some(Draw::Rect)),
         (false, 0xC4) | (true, 0x08) => object(true, Some(Draw::RectMatrix)),
         (false, 0x05) | (true, 0xDC) => Op::MoveMem,
@@ -228,8 +235,8 @@ impl S2dex {
                 }
                 _ => return Step::Shared,
             },
-            Op::Bg1Cyc => return self.background_scaled(w1, env),
-            Op::BgCopy => return self.background_copy(w1, env),
+            Op::ScaledBackground => return self.background_scaled(w1, env),
+            Op::CopiedBackground => return self.background_copy(w1, env),
             Op::Object { load, draw } => {
                 let mut sprite = w1;
                 if load {
@@ -293,20 +300,28 @@ impl S2dex {
         if scale.contains(&0) || (draw == Draw::RectMatrix && self.base_scale.contains(&0)) {
             return Step::Unsupported;
         }
-        let bilerp = self.mode & mode::BILERP != 0;
+        let old = self.rev == Rev::V1_03;
+        if old && draw == Draw::Sprite && self.mode & mode::MOVE_EDGES != 0 {
+            return Step::Unsupported;
+        }
+        let filter = self.mode & mode::FILTER != 0;
         // The first bit of the shrink also takes the half pixel away.
-        let half_pixel = if self.mode & mode::SHRINK_1 != 0 { 0 } else { 2 };
+        let half_pixel = if self.mode & mode::NO_HALF_PIXEL != 0 { 0 } else { 2 };
         let shrink = i32::from(self.mode >> 4 & 3) * 16;
-        let widen = if self.mode & mode::WIDEN != 0 { 12 } else { 0 };
-        let shown = size.map(|s| (s - 2 * shrink + widen) & 0xFFFF);
+        let larger = if self.mode & mode::LARGER != 0 { 12 } else { 0 };
+        let shown = size.map(|s| (s - 2 * shrink + larger) & 0xFFFF);
+        // What the microcode makes of a turned sprite with nothing left of it is not known.
+        if draw == Draw::Sprite && size.iter().any(|&s| s + larger < 2 * shrink) {
+            return Step::Unsupported;
+        }
         // Texture coordinates where the object starts, in 1/32 texels.
         let start: [i32; 2] = std::array::from_fn(|i| {
-            shrink + if flip[i] { shown[i] - 1 } else { 0 } - if bilerp { 16 } else { 0 }
+            shrink + if flip[i] { shown[i] - 1 } else { 0 } - if filter { 16 } else { 0 }
         });
         // Without the filter, objects are put on whole pixels.
-        let round = |v: i32| if bilerp { v } else { (v + 1) & !3 };
+        let round = |v: i32| if filter { v } else { (v + 1) & !3 };
         let tile = if self.second_tile { 2 } else { 0 };
-        let repeats = self.rev == Rev::V1_03 && self.mode & mode::NO_CLAMP != 0;
+        let repeats = old && self.mode & mode::REPEAT != 0;
         let setup = [
             TILE_SYNC,
             set_tile(
@@ -365,7 +380,11 @@ impl S2dex {
             }
             setup.iter().for_each(|&w| env.push(&[w]));
             env.push(&[PIPE_SYNC]);
-            for t in [[c[0], c[1], c[2]], [c[1], c[2], c[3]]] {
+            // The first triangle has the highest corner and its neighbours. Of two that are level
+            // it is the one that comes first in the texture.
+            let top = usize::from(m[2] < 0) | (usize::from(m[3] < 0) << 1);
+            let c = |i: usize| c[top ^ i];
+            for t in [[c(0), c(1), c(2)], [c(1), c(2), c(3)]] {
                 if let Some(words) = triangle(tile, t) {
                     env.push(&words);
                 }
@@ -375,7 +394,7 @@ impl S2dex {
         }
 
         // Positions are kept in 16.16 quarter pixels, so that both edges round the same way.
-        let place = |v: i32| if bilerp { v - half_pixel } else { round(v) };
+        let place = |v: i32| if filter { v - half_pixel } else { round(v) };
         let mut near = [0i32; 2];
         let mut far = [0i32; 2];
         let mut st = start;
@@ -394,7 +413,7 @@ impl S2dex {
             let mut extent = extent(shown[i], scale[i]);
             if self.rev == Rev::V1_03 {
                 // The place and the size are cut on their own.
-                let (cut, up) = match (bilerp, self.mode & mode::SIZE_UP != 0) {
+                let (cut, up) = match (filter, self.mode & mode::ROUND_UP != 0) {
                     (true, _) => (0xFFFF, 0),
                     (false, up) => (0x3_FFFF, if up { 3 << 16 } else { 0 }),
                 };
@@ -412,7 +431,7 @@ impl S2dex {
             }
         }
         // The RDP starts a rectangle at whole lines, and the filter shows it.
-        if bilerp {
+        if filter {
             let part = (near[1] & 3) * scale[1];
             st[1] -= if flip[1] { -part >> 7 } else { part >> 7 };
         }
@@ -420,7 +439,7 @@ impl S2dex {
             // Mirrored tiles are read backwards from the other side of 0.
             for i in 0..2 {
                 if flip[i] {
-                    st[i] = -st[i] - if bilerp { 32 } else { 0 };
+                    st[i] = -st[i] - if filter { 32 } else { 0 };
                 }
             }
         }
@@ -436,7 +455,7 @@ impl S2dex {
         Step::Done
     }
 
-    /// `G_BG_COPY`: the image in the RDP's copy mode, as many rows at a time as fit into TMEM.
+    /// A background as it is: the image in the RDP's copy mode, as many rows at a time as fit into TMEM.
     fn background_copy<B: HleBus>(&mut self, a: u32, env: &mut Env<B>) -> Step {
         let gbi2 = self.rev == Rev::V2;
         let bg: Background = Background::read(a, env);
@@ -444,6 +463,8 @@ impl S2dex {
         let (line, full_rows) = (raw.u16(0x1C), raw.u16(0x1E) >> 2);
         let (full_lrs, full_lrt) = (raw.u16(0x20) as u64, raw.u16(0x22) as u64);
         let width = raw.u16(0x24);
+        // The bytes of a full load. They need not fit the rows' length.
+        let full_bytes = raw.u16(0x26);
         let (scissor, frame) = (self.scissor, bg.frame);
         let x0 = frame[0].max(scissor[0]);
         let x1 = (frame[0] + frame[2]).min(scissor[2]);
@@ -476,13 +497,19 @@ impl S2dex {
             env.push(&[PIPE_SYNC]);
             env.push(&rectangle(0, [x0, y, x1 - 1, end - 1], [s, 0], [0x1000, 0x400]));
         };
-        let load = |env: &mut Env<B>, row: i32, lines: i32| {
+        let bytes_of = |rows: i32| full_bytes - (full_rows - rows) * stride;
+        let load = |env: &mut Env<B>, address: i32, lines: i32| {
             let full = lines >= full_rows * 4;
             env.push(&[LOAD_SYNC]);
-            env.push(&[set_image(width * 2, bg.image + row * stride + word * 8)]);
+            env.push(&[set_image(width * 2, address)]);
             env.push(&[if block {
-                let lrs = if full { full_lrs } else { (lines * line - 1) as u64 };
-                0x33 << 56 | 7 << 24 | (lrs & 0xFFF) << 12 | full_lrt & 0xFFF
+                // An odd number of bytes runs over into the field below.
+                let size = if full {
+                    full_lrs << 12
+                } else {
+                    ((bytes_of(lines >> 2) << 11) - 0x1000) as u64
+                };
+                0x33 << 56 | 7 << 24 | ((size & 0xFF_FFFF) + (full_lrt & 0xFFF))
             } else {
                 let lrs = ((((inside + x1 - x0) << bg.siz) >> 2 & !3) - i32::from(gbi2)) as u64;
                 let lrt = if full { full_lrt } else { (lines - 1) as u64 };
@@ -494,6 +521,7 @@ impl S2dex {
         let split = bytes >= 4;
         let mut wrapped = false;
         let mut y = y0;
+        let mut address = bg.image + row * stride + word * 8;
         while y < y1 {
             let lines = (full_rows * 4).min(y1 - y);
             let left = match (wrapped, split) {
@@ -502,17 +530,18 @@ impl S2dex {
                 (false, false) => (height - row) * 4,
             };
             if lines <= left {
-                load(env, row, lines);
+                load(env, address, lines);
                 rect(env, y, y + lines);
                 y += lines;
-                row += lines >> 2;
+                row += full_rows;
+                address += full_bytes;
                 continue;
             }
             if left > 0 {
-                load(env, row, left);
+                load(env, address, left);
                 rect(env, y, y + left);
                 y += left;
-                row += left >> 2;
+                address += bytes_of(left >> 2);
             }
             if split && y < y1 {
                 let first = (stride >> 3) - word;
@@ -521,7 +550,7 @@ impl S2dex {
                     0x33 << 56 | u64::from((((words * 4 - 1) << 12) & fits | tile << 24) as u32)
                 };
                 env.push(&[LOAD_SYNC]);
-                env.push(&[set_image(width * 2, bg.image + row * stride + word * 8)]);
+                env.push(&[set_image(width * 2, address)]);
                 // 1.0x takes tile 7 as it is.
                 if gbi2 {
                     env.push(&[set_tile(6, 0, 2, 0, 0, 0, 0)]);
@@ -535,20 +564,22 @@ impl S2dex {
                 rect(env, y, y + 1);
                 y += 4;
             }
-            row = 0;
+            address = bg.image + word * 8;
             wrapped = true;
         }
         Step::Done
     }
 
-    /// `G_BG_1CYC`: the image scaled, in strips of as many rows as fit into TMEM.
+    /// A scaled background: the image, in strips of as many rows as fit into TMEM.
     fn background_scaled<B: HleBus>(&mut self, a: u32, env: &mut Env<B>) -> Step {
         let bg = Background::read(a, env);
         let scale = [bg.raw.u16(0x1C), bg.raw.u16(0x1E)];
         let origin = bg.raw.u32(0x20) as i32;
-        let bilerp = i32::from(self.mode & mode::BILERP != 0);
+        let filter = i32::from(self.mode & mode::FILTER != 0);
         let size = bg.size.map(|s| s >> 2);
-        if scale.contains(&0) || size.contains(&0) {
+        // Rows are whole words. With less than one the microcode loads something else or stops.
+        let stride = (size[0] << bg.siz) >> 1 & !7;
+        if scale.contains(&0) || size.contains(&0) || stride == 0 {
             return Step::Unsupported;
         }
         // The frame is cut to what the image covers.
@@ -579,10 +610,10 @@ impl S2dex {
         let shown = texels(x1 - x0, 0);
         let per_word = 16 >> bg.siz;
         let needed = (texels(bg.frame[2], 0) + 31) >> 5;
-        let whole = div_up(size[0], per_word);
-        let line = div_up(needed + bilerp, per_word).min(whole) + 1;
+        let whole = div_up(bg.size[0], per_word * 4);
+        let line = div_up(needed + filter, per_word).min(whole) + 1;
         let tmem_rows = if bg.fmt == 2 { 255 } else { 511 } / line;
-        let advance = tmem_rows - bilerp;
+        let advance = tmem_rows - filter;
         if advance <= 0 {
             return Step::Unsupported;
         }
@@ -606,11 +637,10 @@ impl S2dex {
         env.push(&[set_tile(0, bg.fmt, bg.siz as u64, line as u64, 0, bg.pal, BG_WRAP)]);
         env.push(&[0x32 << 56]);
 
-        // Rows are whole words.
-        let stride = (size[0] << bg.siz) >> 1 & !7;
         let s = if bg.flip { -(shown + inside) } else { inside };
         let words = stride >> 3;
-        let split = u + shown + if bg.siz == 3 { bilerp * 8 } else { 0 } > size[0] * 32;
+        // The limit is measured: 12/32 of a texel before the image's edge, at every size.
+        let split = u + shown + 12 > bg.size[0] * 8;
         let load = |env: &mut Env<B>, row: i32, rows: i32, tmem: Option<i32>, word: i32, n: i32| {
             if let Some(tmem) = tmem {
                 env.push(&[set_tile(7, 0, 2, line as u64, tmem as u64 & 0x1FF, 0, 0)]);
@@ -630,7 +660,7 @@ impl S2dex {
             let unused = 0.max((all - in_strip - lines) * scale[1] - 1) >> 10;
             let mut rows = tmem_rows - (skipped >> 10) - unused;
             let mut row = (origin >> 5) + strip * advance + (skipped >> 10) + row_below;
-            while row > size[1] - bilerp {
+            while row > size[1] - filter {
                 row -= size[1];
             }
             let left = size[1] - row;
@@ -965,6 +995,124 @@ mod tests {
                 rect(0x244F_F0A7_0000_0090),
             ]
         );
+    }
+
+    #[test]
+    fn a_copied_background_takes_the_bytes_of_a_load_from_its_structure() {
+        // 16 words and 20 rows in a load, rows of 32 quarter words, but 0x500 bytes in a load.
+        let object = [
+            0, 400, 80, 240, 0, 800, 80, 156, 0x10, 0, 0x33, 2, 0, 0, 16, 80, 1279, 128, 32, 0x500,
+        ];
+        let got = run(
+            Rev::V2,
+            &[(OBJECT, &object)],
+            &[(0xED00_0000, 0x50_03C0), (0x0A00_0027, OBJECT as u32)],
+            &[0x33, 0x3D],
+        );
+        assert_eq!(
+            got,
+            [
+                vec![0x3D10_003F_0010_0000],
+                vec![0x3300_0000_074F_F080],
+                vec![0x3D10_003F_0010_0500],
+                vec![0x3300_0000_0723_F080],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_scaled_background_with_less_than_a_word_in_a_row_is_left_to_the_exact_rsp() {
+        let step = |width: u16| {
+            let object = [
+                0, width, 80, 300, 0, 320, 80, 240, 0x10, 0, 0x33, 2, 0, 0, 1024, 1024, 0, 0, 0, 0,
+            ];
+            let mut ram = Ram(vec![0; 0x1000]);
+            for (i, half) in object.iter().enumerate() {
+                ram.0[OBJECT + i * 2..][..2].copy_from_slice(&u16::to_be_bytes(*half));
+            }
+            let (words, lens) = (&mut Vec::new(), &mut Vec::new());
+            let mut env = Env { segments: &[0; 16], bus: &mut ram, words, lens };
+            S2dex::new(Rev::V2).exec(0x0900_0027, OBJECT as u32, &mut env)
+        };
+        assert_eq!(step(12), Step::Unsupported);
+        assert_eq!(step(16), Step::Done);
+    }
+
+    #[test]
+    fn a_turned_sprite_whose_edges_1_03_moves_is_left_to_the_exact_rsp() {
+        let step = |rev, mode| {
+            let mut ram = Ram(vec![0; 0x1000]);
+            for (i, half) in [400u16, 1024, 512, 0, 200, 1024, 512, 0, 4].iter().enumerate() {
+                ram.0[OBJECT + i * 2..][..2].copy_from_slice(&half.to_be_bytes());
+            }
+            let (words, lens) = (&mut Vec::new(), &mut Vec::new());
+            let mut env = Env { segments: &[0; 16], bus: &mut ram, words, lens };
+            let mut s2dex = S2dex::new(rev);
+            s2dex.exec(0xB100_0000, mode, &mut env);
+            s2dex.exec(0x0400_0017, OBJECT as u32, &mut env)
+        };
+        assert_eq!(step(Rev::V1_03, 0x02), Step::Unsupported);
+        assert_eq!(step(Rev::V1_03, 0x04), Step::Done);
+        assert_eq!(step(Rev::V1_06, 0x02), Step::Done);
+    }
+
+    #[test]
+    fn a_turned_sprite_is_cut_beside_its_highest_corner() {
+        // Turned by 45 degrees to the left, so that the upper right corner is the highest.
+        let object = [0, 1024, 512, 0, 0, 1024, 512, 0, 4, 0, 2, 0];
+        let turn = [0, 0xB505, 0, 0xB505, 0xFFFF, 0x4AFB, 0, 0xB505, 400, 400, 1024, 1024];
+        let got = run(
+            Rev::V2,
+            &[(OBJECT, &object), (MATRIX, &turn)],
+            &[(0x0B00_0000, 8), (0xDC17_0000, MATRIX as u32), (0x0200_0017, OBJECT as u32)],
+            &[0x0A],
+        );
+        let ends = |t: &[u64]| [t[0] >> 32 & 0x3FFF, t[0] >> 16 & 0x3FFF, t[0] & 0x3FFF];
+        assert_eq!(got.len(), 2);
+        // Both have the level line through the other two corners as their edge.
+        assert_eq!(ends(&got[0])[0], ends(&got[0])[1]);
+        assert_eq!(ends(&got[1])[1], ends(&got[1])[2]);
+    }
+
+    #[test]
+    fn a_rectangle_that_comes_with_a_load_is_moved_by_the_matrix_in_1_03() {
+        let load = [0, 0x1033, 0x10, 0, 0, 127, 0x200, 0, 0, 1, 0, 1];
+        let object = [300, 1024, 512, 0, 200, 1024, 512, 0, 4, 0, 2, 0];
+        let matrix = [1, 0, 0, 0, 0, 0, 1, 0, 100, 60, 1024, 1024];
+        let rect = |rev| {
+            let data = [(OBJECT, &load[..]), (OBJECT + 24, &object), (MATRIX, &matrix)];
+            let commands =
+                [(0xB100_0000, 8), (0x0517_0000, MATRIX as u32), (0xC300_002F, OBJECT as u32)];
+            run(rev, &data, &commands, &[0x24])[0][0] & 0xFF_FFFF
+        };
+        assert_eq!(rect(Rev::V1_03), 398 << 12 | 258);
+        assert_eq!(rect(Rev::V1_06), 298 << 12 | 198);
+    }
+
+    #[test]
+    fn a_background_that_ends_near_its_images_edge_loads_the_edge_apart() {
+        // 32.25 and 32.5 texels wide, 32 of them shown.
+        let loads = |width: u16| {
+            let object =
+                [0, width, 0, 128, 0, 33, 0, 32, 0x10, 0, 0x33, 2, 0, 0, 1024, 1024, 0, 0, 0, 0];
+            run(
+                Rev::V2,
+                &[(OBJECT, &object)],
+                &[(0xED00_0000, 0x50_03C0), (0x0B00_0000, 8), (0x0900_0000, OBJECT as u32)],
+                &[0x34],
+            )
+            .concat()
+        };
+        assert_eq!(
+            loads(129),
+            [
+                0x3400_0000_0709_0007,
+                0x3400_0000_0701_0007,
+                0x3400_0000_0707_0007,
+                0x3400_0000_0709_001B,
+            ]
+        );
+        assert_eq!(loads(130), [0x3400_0000_0709_0007, 0x3400_0000_0709_001F]);
     }
 
     #[test]
