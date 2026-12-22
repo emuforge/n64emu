@@ -534,6 +534,25 @@ fn loops_that_mask_interrupts_or_wait_for_a_time_are_passed_and_parked_as_each_s
 }
 
 #[test]
+fn a_lead_that_is_taken_back_reads_the_rdp_s_registers_as_it_did_before() {
+    let program = crate::programs::rsp_sums_dpc_while_the_processor_looks();
+    for waits in [true, false] {
+        let mut exact = console(&program);
+        exact.bus.leads = false;
+        let mut leads = console(&program);
+        leads.processor.processor.pass_waits(waits);
+        for frame in 0..4 {
+            exact.run_frame(NO_PADS, true).unwrap();
+            leads.run_frame(NO_PADS, true).unwrap();
+            let same = exact.save_state().unwrap() == leads.save_state().unwrap();
+            assert!(same, "{waits} {frame}");
+        }
+        let [_, undone] = leads.bus.lead_counts;
+        assert!(undone > 100, "{undone} leads were taken back");
+    }
+}
+
+#[test]
 fn how_long_a_dpc_register_stays_the_same_is_not_answered_from_a_later_state() {
     use crate::{parts::RspBus, time::of_rcp};
     let mut console = console(&rsp_rounds());
