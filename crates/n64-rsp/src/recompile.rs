@@ -174,20 +174,16 @@ pub struct Offsets {
     /// The lines of DMEM that a mark has copied, one bit for each 64 bytes (`u64`): before a store to a line whose bit is not set,
     /// [`Rsp::store_follows`] has to be called.
     pub copied: usize,
-    /// What the check for loops that wait keeps of the last branch back ([`Rsp::arrive_compiled`]): whether it is known (`bool`).
-    pub wait_known: usize,
-    /// Its delay slot's address (`u16`).
-    pub wait_pc: usize,
-    /// Its target (`u16`).
-    pub wait_next_pc: usize,
-    /// The count of [`Offsets::unseen`] then (`u32`).
-    pub wait_count: usize,
-    /// Whether the state was copied there (`bool`).
-    pub wait_copied: usize,
-    /// Whether the loop is known to wait (`bool`).
-    pub wait_proven: usize,
-    /// The RDP's registers that were read since the last branch back, one bit for each (`u8`).
-    pub dpc_read: usize,
+    /// **What the check for loops that wait keeps of the last branch back** ([`Rsp::arrive_compiled`]), in 8 bytes: its delay slot's address
+    /// (`u16`), its target (`u16`), and the count of [`Offsets::unseen`] then (`u32`).
+    pub wait_place: usize,
+    /// Four bytes after them: whether it is known (`bool`), whether the state was copied there (`bool`), whether the loop is known to wait
+    /// (`bool`), and the RDP's registers that were read since the last branch back, one bit for each (`u8`).
+    pub wait_flags: usize,
+    /// How often the program read each of COP0's 16 registers, for developers (`u64` each).
+    pub reads: usize,
+    /// The same for writes.
+    pub writes: usize,
 }
 
 impl Rsp {
@@ -237,8 +233,8 @@ impl Rsp {
 
     /// For a recompiler: what the interpreter does after a step with a jump or branch back that was taken, for loops that wait. `limit` is
     /// as for [`Recompiler::run`]. **Where the last branch back was elsewhere** (not known, at another delay slot or target, or with another
-    /// count of [`Offsets::unseen`]), all that it does is clear [`Offsets::dpc_read`] and note this one: known, the delay slot, the target
-    /// and the count, and the two flags cleared. It asks the console nothing and moves no time then, so compiled code may do that itself.
+    /// count of [`Offsets::unseen`]), all that it does is note this one in [`Offsets::wait_place`], and that it is known in
+    /// [`Offsets::wait_flags`], with the other three cleared. It asks the console nothing and moves no time then, so compiled code may do that itself.
     /// The fields have to be as the interpreter's are at that point: the program counter in the delay slot, the time at the end of the step.
     /// It can move the time on, by rounds of the loop that are passed. It asks the console nothing, as [`Rsp::run_to_call`] does not: a
     /// round that read the RDP's registers is then not passed.
@@ -299,13 +295,21 @@ impl Rsp {
         Offsets {
             unseen: wait + offset_of!(Wait, unseen),
             copied: offset_of!(Rsp, mark) + offset_of!(crate::mark::Mark, copied),
-            wait_known: wait + offset_of!(Wait, known),
-            wait_pc: wait + offset_of!(Wait, pc),
-            wait_next_pc: wait + offset_of!(Wait, next_pc),
-            wait_count: wait + offset_of!(Wait, count),
-            wait_copied: wait + offset_of!(Wait, copied),
-            wait_proven: wait + offset_of!(Wait, proven),
-            dpc_read: wait + offset_of!(Wait, dpc_read),
+            wait_place: {
+                let place = offset_of!(Wait, pc);
+                assert!(offset_of!(Wait, next_pc) == place + 2);
+                assert!(offset_of!(Wait, count) == place + 4);
+                wait + place
+            },
+            wait_flags: {
+                let flags = offset_of!(Wait, known);
+                assert!(offset_of!(Wait, copied) == flags + 1);
+                assert!(offset_of!(Wait, proven) == flags + 2);
+                assert!(offset_of!(Wait, dpc_read) == flags + 3);
+                wait + flags
+            },
+            reads: offset_of!(Rsp, accesses) + offset_of!(crate::count::Accesses, reads),
+            writes: offset_of!(Rsp, accesses) + offset_of!(crate::count::Accesses, writes),
         }
     }
 

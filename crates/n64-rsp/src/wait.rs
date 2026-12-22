@@ -42,27 +42,32 @@ pub(crate) fn is_unseen(instruction: &Instruction) -> bool {
 }
 
 /// What is known of the last branch back. It can be forgotten at any time.
+///
+/// Its first fields are in this order for compiled code, which reads and writes them together ([`Offsets`](crate::recompile::Offsets)).
 #[derive(Clone, Default)]
+#[repr(C)]
 pub(crate) struct Wait {
-    /// How many instructions with [`UNSEEN`](crate::decode::UNSEEN) have run. It wraps.
-    pub(crate) unseen: u32,
-    /// Whether the fields below are about the last branch back, and nothing else has changed since.
-    pub(crate) known: bool,
     /// Where the program was after that branch, and where it went.
     pub(crate) pc: u16,
     pub(crate) next_pc: u16,
     /// `unseen` then.
     pub(crate) count: u32,
-    /// When it was there.
-    clock: u64,
+    /// Whether the fields above are about the last branch back, and nothing else has changed since.
+    pub(crate) known: bool,
     /// Whether the state below was copied there.
     pub(crate) copied: bool,
-    scalar: Scalar,
-    pipeline: Pipeline,
-    status: Status,
     /// Whether the last time there was the same as the time before, and nothing changed since. Then the RSP goes around the
     /// same loop until the DMA's row ends or the processor does something.
     pub(crate) proven: bool,
+    /// The RDP's registers that were read since the last branch back.
+    pub(crate) dpc_read: u8,
+    /// How many instructions with [`UNSEEN`](crate::decode::UNSEEN) have run. It wraps.
+    pub(crate) unseen: u32,
+    /// When it was there.
+    clock: u64,
+    scalar: Scalar,
+    pipeline: Pipeline,
+    status: Status,
     /// Each round runs, for comparing.
     pub(crate) exact: bool,
     /// A recompiler left the check after a branch back to the interpreter ([`Rsp::defer_arrive`](crate::Rsp::defer_arrive)).
@@ -70,8 +75,7 @@ pub(crate) struct Wait {
     /// Rounds that were passed, and their cycles, for developers.
     pub(crate) rounds: u64,
     pub(crate) cycles: u64,
-    /// The RDP's registers that were read since the last branch back, and the time of the last read.
-    pub(crate) dpc_read: u8,
+    /// The time of the last read of the RDP's registers.
     dpc_last: u64,
     /// The last answer of [`Bus::dpc_steady_until`](crate::Bus::dpc_steady_until): from the time that it was asked for, the registers in
     /// `dpc_mask` read the same until `dpc_until`. It stays true until [`Wait::forget_dpc`].

@@ -611,6 +611,8 @@ impl FrontEnd for Front {
     type State = Rsp;
     const REGIONS: usize = 1;
     const CALL_COUNT: usize = calls::COUNT;
+    /// DMEM is a box of 4 KB that stays where it is.
+    const FIXED: Option<&'static [u32]> = Some(&[4096]);
     const NAME: [u8; 4] = *b"RSP ";
     /// Exits give keys that [`key::encode`] made, and [`FrontEnd::place`] puts the RSP where [`key::of`] gives them again.
     const EXIT_IS_KEY: bool = true;
