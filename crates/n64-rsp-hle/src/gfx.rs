@@ -318,15 +318,16 @@ impl GfxState {
         self.diddy = opts.diddy.then(|| Box::new(Diddy::new(opts.jet)));
         self.alpha_vector = [0; 3];
         // Fast3D / F3DEX (GBI 0/1) static DMEM defaults place `(1, 0, 0)` in `G_MV_LOOKATY` (0x82),
-        // `(0, 1, 0)` in `G_MV_LOOKATX` (0x84), and `(255, 0, 0)` in `G_MV_L0` (ambient when
-        // `num_lights == 0`). Games that enable `G_TEXTURE_GEN` without calling `gSPLookAt`
+        // and `(0, 1, 0)` in `G_MV_LOOKATX` (0x84), and one light: a black one, with the ambient
+        // light after it red. Games that enable `G_TEXTURE_GEN` without calling `gSPLookAt`
         // (such as Mario Kart 64's spinning Nintendo logo) rely on these defaults.
         match gbi {
             Gbi::Fast3D | Gbi::F3dGoldenEye | Gbi::F3dWrus | Gbi::F3dex => {
                 self.lookat_x = [0, 127, 0];
                 self.lookat_y = [127, 0, 0];
                 self.lookat_y_rg = [0, 128];
-                self.lights[0].rgb[0] = 255;
+                self.num_lights = 1;
+                self.lights[1].rgb[0] = 255;
                 self.clip_ratio = if opts.reject_mode { 2 } else { 1 };
             }
             Gbi::F3dex2 => {
@@ -2509,6 +2510,30 @@ mod tests {
         for count in 0..3 {
             assert_eq!(run_with_lights(f3dflx, count), Some((179, 1)), "{count}");
         }
+    }
+
+    #[test]
+    fn gbi_1_starts_with_one_black_light_and_a_red_ambient_light() {
+        let lit = |count: Option<u32>, slot: Option<u64>| {
+            let mut l = List::flat(false);
+            l.geometry_mode(F3D_LIGHTING);
+            if let Some(slot) = slot {
+                let light = l.put(&[90, 80, 70, 0, 90, 80, 70, 0, 0, 0, 127, 0, 0, 0, 0, 0]);
+                l.command((0x0386_0010 + (slot << 17)) << 32 | light);
+            }
+            if let Some(count) = count {
+                l.move_word(2, 0, 0x8000_0000 + 32 * (count + 1));
+            }
+            l.vertices(&[([0; 3], [0; 2], [0, 0, 127, 255])]);
+            let [r, g, b, _] = l.state(Arith::Gbi1).vtx[0].rgba;
+            [r, g, b]
+        };
+        assert_eq!(lit(None, None), [255, 0, 0]);
+        assert_eq!(lit(Some(1), None), [255, 0, 0]);
+        assert_eq!(lit(Some(0), None), [0, 0, 0]);
+        assert_eq!(lit(None, Some(0)), [255, 78, 68]);
+        assert_eq!(lit(None, Some(1)), [90, 80, 70]);
+        assert_eq!(lit(Some(0), Some(0)), [90, 80, 70]);
     }
 
     #[test]

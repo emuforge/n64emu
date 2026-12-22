@@ -214,6 +214,7 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   - Perfect Dark's Fast3D is GoldenEye's with vertices of 12 bytes: place, the offset of the colour or normal in a table, and texture coordinates. `0x07` loads the table, of up to 64 entries.
   - A corner on a clip plane counts as outside, so what only touches the edge of the screen from outside is not drawn. The `.Rej` microcodes draw it.
   - A task starts with the other modes `0xEF080CFF00000000`. A whole `0xEF` command changes what later partial changes build on in F3DEX2 and S2DEX, and not in Fast3D and F3DEX.
+  - A Fast3D or F3DEX task starts with one light, a black one, and a red ambient light.
   - F3DEX2 never ends a list that has vertices with lighting and no lights, so HLE leaves such a task to LLE. F3DFLX.Rej has one light, whatever `G_MW_NUMLIGHT` says.
   - F3DEX2 multiplies the ambient light, and the alpha of a lit vertex, by `0x7FFF / 0x8000`: 255 becomes 254.
   - Linear texture generation is a cubic, `x * a + x^3 * b`: `a` is 0.340 and `b` 0.182 in Fast3D and F3DEX, 0.269 and 0.231 in F3DEX2. F3DEX2 up
