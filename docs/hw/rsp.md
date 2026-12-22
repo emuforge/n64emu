@@ -280,7 +280,8 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
     is added. GoldenEye's first 2 KiB of code are those of the multiplying form, and it is told apart by what follows them.
   - `n_aspMain` (`AudioAbi2`), 184 samples at a time. In `AudioAbi2Surround`, which Rare had from Donkey Kong 64 on, bit 0 of the dry gain
     turns the left side over, and bit 0 of the wet gain the right one.
-  - Nintendo EAD's: Mario Kart 64's (`AudioEadEarly`), Star Fox 64's (`AudioEadMiddle`) and the later ones' (`AudioEad`).
+  - Nintendo EAD's: Mario Kart 64's (`AudioEadEarly`), Star Fox 64's (`AudioEadMiddle`), 1080 Snowboarding's (`AudioEad1080`) and the later
+    ones' (`AudioEad`).
 
   The resampler's filter (64 rows of 4) is read from the microcode's data in RDRAM, where it is found by its shape: the last rows are the first
   ones backwards. A microcode without one falls back to LLE, as do unknown ones. What a command does with counts and addresses that games do not

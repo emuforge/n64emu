@@ -690,8 +690,8 @@ impl AudioState {
     }
 
     /// EAD `A_FILTER` (`0x07` in later EAD microcodes): eight taps, each the mean of the command's and of the last run's. The state has the
-    /// last 8 samples of the input, and the taps.
-    fn cmd_filter<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B) {
+    /// last 8 samples of the input, and the taps. In 1080 Snowboarding's (`plain`), the taps are the command's, and the state has none.
+    fn cmd_filter<B: HleBus>(&mut self, w0: u32, w1: u32, bus: &mut B, plain: bool) {
         let flags = ((w0 >> 16) & 0xFF) as u8;
         let addr = self.seg_addr(w1);
         if flags == 2 {
@@ -715,7 +715,8 @@ impl AudioState {
             *to = sample(raw);
         }
         let taps: Eight = std::array::from_fn(|k| {
-            (sample(&state.as_chunks::<2>().0[8 + k]) + i32::from(self.ead_filter_taps[k]) + 1) >> 1
+            let now = i32::from(self.ead_filter_taps[k]);
+            if plain { now } else { (sample(&state.as_chunks::<2>().0[8 + k]) + now + 1) >> 1 }
         });
         for _ in 0..usize::from(self.ead_filter_count).div_ceil(16) {
             window[8..].copy_from_slice(&get8(&self.buf, at));
@@ -731,7 +732,7 @@ impl AudioState {
         {
             *raw = (*v as i16).to_be_bytes();
         }
-        bus.rdram_write(addr, &state);
+        bus.rdram_write(addr, &state[..if plain { 16 } else { 32 }]);
     }
 
     /// EAD `A_DUPLICATE` (`0x09`): repeats a 128-byte DMEM block `count` times.
@@ -836,9 +837,10 @@ fn known(kind: UcodeKind, op: u8) -> bool {
         UcodeKind::AudioAbi2 | UcodeKind::AudioAbi2Surround => {
             op <= 0x0F && op != 0x07 && op != 0x08
         }
-        UcodeKind::AudioEad | UcodeKind::AudioEadMiddle | UcodeKind::AudioEadEarly => {
-            op <= 0x16 && op != 0x03 && op != 0x10
-        }
+        UcodeKind::AudioEad
+        | UcodeKind::AudioEad1080
+        | UcodeKind::AudioEadMiddle
+        | UcodeKind::AudioEadEarly => op <= 0x16 && op != 0x03 && op != 0x10,
         _ => false,
     }
 }
@@ -891,7 +893,10 @@ impl AudioState {
             UcodeKind::AudioAbi1Linear => self.step_abi1(w0, w1, bus, Envelope::Step),
             UcodeKind::AudioAbi2 => self.step_abi2(w0, w1, bus, Envelope::StepNAudio),
             UcodeKind::AudioAbi2Surround => self.step_abi2(w0, w1, bus, Envelope::StepSurround),
-            UcodeKind::AudioEad | UcodeKind::AudioEadMiddle | UcodeKind::AudioEadEarly => {
+            UcodeKind::AudioEad
+            | UcodeKind::AudioEad1080
+            | UcodeKind::AudioEadMiddle
+            | UcodeKind::AudioEadEarly => {
                 self.step_ead(kind, w0, w1, bus);
             }
             _ => {}
@@ -1064,10 +1069,10 @@ impl AudioState {
     }
 
     /// Nintendo EAD's audio ABI. In the early ones (Mario Kart 64, Star Fox 64), `0x07` is `A_SEGMENT` and `0x0D` takes its output and count
-    /// from `A_SETBUFF`. In the later ones (F-Zero X, Ocarina of Time, Majora's Mask, Yoshi's Story, Pokemon Stadium 2), `0x07` is `A_FILTER`
+    /// from `A_SETBUFF`. In the later ones (1080 Snowboarding, F-Zero X, Ocarina of Time, Majora's Mask, Yoshi's Story, Pokemon Stadium 2), `0x07` is `A_FILTER`
     /// and `0x0D` has them itself.
     fn step_ead<B: HleBus>(&mut self, kind: UcodeKind, w0: u32, w1: u32, bus: &mut B) {
-        let early = kind != UcodeKind::AudioEad;
+        let early = !matches!(kind, UcodeKind::AudioEad | UcodeKind::AudioEad1080);
         // Mario Kart 64's alone has the longer state of the resampler, and envelopes of 8 samples at once
         let first = kind == UcodeKind::AudioEadEarly;
         match (w0 >> 24) as u8 {
@@ -1086,7 +1091,7 @@ impl AudioState {
                     let seg = ((w1 >> 24) & 0x0F) as usize;
                     self.segments[seg] = w1 & 0x00FF_FFFF;
                 } else {
-                    self.cmd_filter(w0, w1, bus);
+                    self.cmd_filter(w0, w1, bus, kind == UcodeKind::AudioEad1080);
                 }
             }
             0x08 => {
@@ -1436,6 +1441,26 @@ mod tests {
         assert_eq!(bus.read_i16(0x3002), 500);
         assert_eq!(bus.read_i16(0x3100), 750);
         assert_eq!(bus.read_i16(0x220E), 1000);
+    }
+
+    #[test]
+    fn the_filter_of_1080_takes_its_taps_as_they_are() {
+        let mut bus = MockAudioBus::new();
+        bus.put(0x2000, &[0x4000, 0x4000]);
+        bus.put(0x2100, &[1000; 8]);
+        bus.put(0x2210, &[0x1234; 8]);
+        bus.run(
+            UcodeKind::AudioEad1080,
+            &[
+                0x1401_0500_0000_2100,
+                0x0702_0010_0000_2000,
+                0x0701_0500_0000_2200,
+                0x1501_0500_0000_3000,
+            ],
+        );
+        assert_eq!(bus.get(0x3000), [500, 1000, 1000, 1000]);
+        assert_eq!(bus.get(0x2200), [1000; 8]);
+        assert_eq!(bus.get(0x2210), [0x1234; 8]);
     }
 
     #[test]
