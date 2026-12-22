@@ -16,7 +16,7 @@ CIC-6105 edge cases, and additional peripherals remain in progress.
 |---|---|
 | Main CPU (VR4300, `crates/n64-vr4300`, `n64-vr4300-jit`) | Full NEC VR4300 interpreter verified across opcode tables, custom test programs, and randomized splits, with wait-loop skipping. Optional live `CPU mode = Fast (HLE)` direct-RDRAM dynarec (`n64-vr4300-jit`) available on x86-64 Unix hosts ([The processor](hw/cpu.md)). |
 | Floating point unit (`crates/n64-fpu`) | Exact IEEE/VR4300 arithmetic with nine manual corner cases confirmed on a real console; two corner cases remain named guesses ([Floating point arithmetic](hw/fpu.md#what-is-a-guess)). |
-| RSP (`crates/n64-rsp`, `n64-rsp-jit`, `n64-rsp-hle`) | Port of ares's LLE RSP with Cranelift JIT (`n64-rsp-jit`) and lookahead scheduling enabled by default, plus optional live `RSP mode = Fast (HLE)` audio (ABI 1, N-Audio, EAD) and Fast3D/F3DEX/F3DEX2/S2DEX microcode HLE with automatic LLE fallback ([The RSP](hw/rsp.md)). |
+| RSP (`crates/n64-rsp`, `n64-rsp-jit`, `n64-rsp-hle`) | Port of ares's LLE RSP with Cranelift JIT (`n64-rsp-jit`) and lookahead scheduling enabled by default, plus optional live `RSP mode = Fast (HLE)` audio (ABI 1, N-Audio, EAD) and Fast3D/F3DEX/F3DEX2/S2DEX microcode HLE, also of several studios' own versions, with automatic LLE fallback ([The RSP](hw/rsp.md)). |
 | RDP and VI (`crates/n64-rdp`) | Rust port of paraLLEl-RDP on Vulkan 1.1 (Linux, macOS/iOS via MoltenVK, Windows, Android, and CPU `llvmpipe`), with `1x`/`2x`/`4x` side-by-side upscaling, zero-copy OpenGL sharing where supported, and async shader compilation behind a general rasterizer. Mid-field VI register changes are not ported ([The RDP](hw/rdp.md)). |
 | Memory, bus, and RCP (`crates/n64emu-core`) | RDRAM timing, PI/SI/AI/VI/MI/DPC, bus byte lanes, and RDRAM ninth bits fitted to real-console measurements, with remaining guesses documented in [Memory and the bus](hw/memory-and-bus.md). |
 | Cartridges, saves, and PIF (`crates/n64-cart`, `n64-pif`, `n64-cic-6105`) | `.z64`/`.v64`/`.n64` auto byte-order detection, NTSC/PAL/MPAL, 4 MB / 8 MB Expansion Pak, 4/16 Kbit EEPROM, 32 KB SRAM, FlashRAM, joybus RTC, auto-detected CIC-6101/6102/6103/6106 (and 710x PAL), built-in 6105 startup and X-Scale CIC-6105 challenge algorithm, up to four controllers, 1-bank Controller Paks, Rumble Paks, and Reset button (`F9`). |
@@ -50,6 +50,9 @@ Against [the ten commandments](https://github.com/emuforge/harness/blob/main/gui
   checksum-remnant registers unset; at least one CIC-6105 title checks a boot-code word (`0xA5C`)
   against an as-yet-unidentified value. CIC-6105 challenge nibble order (`0x30` onward, high
   nibble first) and instant response timing are documented guesses.
+- **RSP start program of CIC-6105 games:** it reads `DPC_CLOCK` when a task starts, and when bits 0 to 6 are 0 it writes 8 bytes to
+  RDRAM at the clock shifted right by 2. This can damage a running game, in every mode, though `Fast (HLE)` seldom runs that program. A console
+  has to keep it from this, and what does is not known.
 - **CPU, FPU, and bus guesses:** Power-on stack pointer / `t3` values, 32-bit normal-mode MI
   write behavior on the unused half-bus, two FPU edge cases (`hw/fpu.md#what-is-a-guess`), and the
   early-silicon VR4300 multiplication bug are open or named guesses.
