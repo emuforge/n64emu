@@ -54,8 +54,9 @@ pub struct Front {
     active: Vec<usize>,
     /// Dedicated family owning the currently selected per-family directory, if any.
     dir_family: Option<usize>,
-    /// Set when `find_source` needs a different family than `dir_family`, requesting a switch to the scratch directory.
-    need_scratch: bool,
+    /// The key whose code is not the code that `dir_family` has there, set by `find_source`: the run stops before it, and goes on in the
+    /// directory of a family that fits ([`Front::family_for`]).
+    misfit: Option<u64>,
     /// Reusable lazily decoded instruction table for [`Rsp::code_epoch`].
     decoded: plan::Decoded,
     decoded_epoch: Option<u64>,
@@ -87,6 +88,9 @@ struct Family {
     /// **Places inside the nodes of its units,** after their first step: a run that starts there (as the run before it ended there) is
     /// left to the interpreter up to the next node, unless asked repeatedly (hot `JR`/`JALR` target), so cold interior keys never bloat units.
     inside: HashMap<u64, u8>,
+    /// **The families that runs went on in, as this one did not have their code** ([`Front::family_for`]): where one of them fits, it is
+    /// chosen before this one. The last one is first.
+    better: Vec<usize>,
 }
 
 impl Family {
@@ -204,7 +208,7 @@ impl Front {
             epoch_hash: None,
             active: Vec::new(),
             dir_family: None,
-            need_scratch: false,
+            misfit: None,
             decoded: plan::Decoded::default(),
             decoded_epoch: None,
             last_plan: None,
@@ -225,6 +229,7 @@ impl Front {
             asked: HashSet::new(),
             compiled: HashSet::new(),
             inside: HashMap::new(),
+            better: Vec::new(),
         });
         self.by_hash.entry(hash).or_default().push(idx);
         idx
@@ -286,6 +291,14 @@ impl Front {
         } else {
             false
         };
+        if kept && let Some(idx) = self.dir_family.and_then(|idx| self.better_than(idx, &rsp.imem))
+        {
+            self.current = Some((epoch, idx));
+            self.active.clear();
+            self.active.push(idx);
+            self.dir_family = Some(idx);
+            return Some(Some(idx));
+        }
         if kept {
             if let Some((_, cur)) = self.current {
                 let family = &self.families[cur];
@@ -303,6 +316,7 @@ impl Front {
         if !self.lockstep {
             let hash = self.imem_hash(&rsp.imem, epoch);
             if let Some(idx) = self.find_existing_family(&rsp.imem, hash) {
+                let idx = self.better_than(idx, &rsp.imem).unwrap_or(idx);
                 self.current = Some((epoch, idx));
                 self.active.push(idx);
                 self.dir_family = Some(idx);
@@ -310,6 +324,44 @@ impl Front {
             }
         }
         Some(None)
+    }
+
+    /// A family that is chosen before this one for this IMEM ([`Family::better`]).
+    fn better_than(&self, idx: usize, imem: &Memory) -> Option<usize> {
+        self.families[idx].better.iter().copied().find(|&better| self.families[better].fits(imem))
+    }
+
+    /// **The family to go on with at a key whose code is not what the present one has:** one that has it, or a new one. All words of it are
+    /// IMEM's, so its directory is good for this IMEM.
+    fn family_for(&mut self, rsp: &Rsp, key: u64) -> Option<usize> {
+        let epoch = rsp.code_epoch();
+        self.prepare_decoded(epoch);
+        let read = plan::read_from_decoded(&rsp.imem, &mut self.decoded, key)?;
+        let from = self.dir_family;
+        let mut before = vec![];
+        before.extend(from);
+        let mut found = self.find_compatible_family(&rsp.imem, &read, key);
+        // Two families that send runs to each other have each a part of what IMEM has now, so it gets a family of its own.
+        if let (Some(from), Some(to)) = (from, found)
+            && self.families[to].better.contains(&from)
+        {
+            before.push(to);
+            found = None;
+        }
+        let idx = found.unwrap_or_else(|| {
+            let hash = self.imem_hash(&rsp.imem, epoch);
+            self.found(&rsp.imem, hash, read)
+        });
+        for from in before {
+            let better = &mut self.families[from].better;
+            better.retain(|&b| b != idx);
+            better.insert(0, idx);
+        }
+        self.current = Some((epoch, idx));
+        self.active.clear();
+        self.active.push(idx);
+        self.dir_family = Some(idx);
+        Some(idx)
     }
 
     /// A family for each unit of a hot list, with its keys as asked already, so that they are compiled when they come.
@@ -335,6 +387,7 @@ impl Front {
                 asked: keys.iter().copied().collect(),
                 compiled: keys.iter().copied().collect(),
                 inside: HashMap::new(),
+                better: Vec::new(),
             });
             self.by_hash.entry(hash).or_default().push(idx);
         }
@@ -428,10 +481,9 @@ impl Front {
         let chosen = match family {
             Some(idx) if same(&self.families[idx].imem, &state.imem, &read) => idx,
             _ => {
-                // Never insert another family's unit into a dedicated per-family directory: bail out to scratch first.
+                // A family's directory has only its own units.
                 if self.dir_family.is_some() {
-                    self.need_scratch = true;
-                    self.dir_family = None;
+                    self.misfit = Some(key);
                     return None;
                 }
                 if let Some(idx) = self.find_compatible_family(&state.imem, &read, key) {
@@ -753,7 +805,7 @@ impl OnHost<()> for Front {
     }
 
     fn finish_limit(&mut self, state: &mut Rsp, (): &mut (), limit: u64) -> Option<bool> {
-        if self.need_scratch || state.dpc_read_pending() {
+        if self.misfit.is_some() || state.dpc_read_pending() {
             return None;
         }
         let mut refuse = Refuse::default();
@@ -764,7 +816,7 @@ impl OnHost<()> for Front {
     /// One step, if it calls no console: this front end has none (its host is `()`), so the interpreter's steps that call it are
     /// run by `n64-rsp` itself, after the run ([`OnHost::after_step`] ends it).
     fn interpret(&mut self, state: &mut Rsp, (): &mut ()) {
-        if self.need_scratch {
+        if self.misfit.is_some() {
             self.stuck = true;
             return;
         }
@@ -864,6 +916,8 @@ pub struct More {
     pub stopped_in_slot: u64,
     /// Times that IMEM may have changed while a program ran, so that the directory was forgotten.
     pub code_changes: u64,
+    /// Times that a key's code was not what the family that was chosen has there, so that the run went on in another one.
+    pub misfits: u64,
 }
 
 /// **The RSP's recompiler,** which `n64-rsp` runs between the steps that call the console ([`Rsp::set_recompiler`]).
@@ -974,12 +1028,13 @@ impl RspJit {
         );
         let _ = writeln!(
             text,
-            "rsp_jit units_compiled_in_play {} at_start {} pieces {} found_again {} code_changes {} compile_ms {:.1} held_ms {:.1} longest_held_ms {:.1} code_bytes {} compared {}",
+            "rsp_jit units_compiled_in_play {} at_start {} pieces {} found_again {} code_changes {} misfits {} compile_ms {:.1} held_ms {:.1} longest_held_ms {:.1} code_bytes {} compared {}",
             counts.compiled_in_play,
             counts.compiled_at_start,
             counts.pieces,
             counts.found_again,
             more.code_changes,
+            more.misfits,
             counts.compile_nanos as f64 / 1e6,
             counts.held_nanos as f64 / 1e6,
             counts.longest_held_nanos as f64 / 1e6,
@@ -1034,13 +1089,14 @@ impl Recompiler for RspJit {
         let start = rsp.clock;
         loop {
             let end = self.jit.run_with(&self.slots, rsp, &mut (), limit);
-            if self.jit.front.need_scratch {
-                self.jit.front.need_scratch = false;
-                self.jit.front.active.clear();
-                self.jit.front.current = None;
-                self.jit.select_directory(0);
-                self.jit.forget();
-                continue;
+            if let Some(key) = self.jit.front.misfit.take() {
+                // It is not left to the interpreter in the family that it does not fit, which may be chosen again after the next change.
+                self.jit.forget_key(key);
+                self.more.misfits += 1;
+                if let Some(idx) = self.jit.front.family_for(rsp, key) {
+                    self.jit.select_directory(idx + 1);
+                    continue;
+                }
             }
             match end {
                 RunEnd::Limit | RunEnd::Contact => {}
@@ -1115,6 +1171,7 @@ mod tests {
             asked: HashSet::new(),
             compiled: HashSet::new(),
             inside: HashMap::new(),
+            better: Vec::new(),
         };
         assert!(!family.fits(&imem), "nothing was read yet");
         family.reads(&read);
