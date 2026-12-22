@@ -96,10 +96,10 @@ const DATA: usize = 0x8_0000;
 /// After so many batches, or so many primitives, the GPU gets them.
 const MOST_BATCHES: usize = 8;
 const MOST_PRIMITIVES: usize = 256;
-/// The same while nobody waits for the GPU ([`Renderer::hurry`]): each submission costs the host as much as recording a batch or more.
-const MOST_BATCHES_AT_EASE: usize = 16;
-const MOST_PRIMITIVES_AT_EASE: usize = 1024;
-/// For so many full syncs after a wait for the GPU, it gets its work early.
+/// A full sync gives the GPU nothing while there are at most this many pixels to work on, as each submission costs the host as much as recording a
+/// batch or more. **It bounds what a picture waits longer:** more than this is given to the GPU as early as without the rule.
+const MOST_PIXELS_HELD: usize = 160_000;
+/// For so many full syncs after a wait for the GPU, it gets all work at once.
 const HURRY: u32 = 64;
 /// **For developers:** what the host does for the RDP, for [`Profile`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,11 +491,14 @@ pub(crate) struct Renderer {
     recorder: Option<Recorder>,
     batches: usize,
     primitives: usize,
+    /// The pixels of the recorded batches, at their scale: [`Batch::pixels`].
+    pixels: usize,
     /// The room of the last upload, and of the sets of pages that a batch draws to.
     upload: Upload,
     drawn: PageSet,
     /// The full syncs that are left in which the GPU gets its work as soon as it is recorded, as this process waited for it not long ago.
-    /// Without them, work is put together until a picture or a [`Renderer::finish`] needs it. **No result depends on it.**
+    /// Without them, a little work ([`MOST_PIXELS_HELD`]) is held until more comes, or a picture or a [`Renderer::finish`] needs it. **No result
+    /// depends on it.**
     hurry: u32,
     /// What a wait sets `hurry` to: [`HURRY`], or 0 in tests.
     hurry_after_wait: u32,
@@ -595,6 +598,7 @@ impl Renderer {
             recorder: None,
             batches: 0,
             primitives: 0,
+            pixels: 0,
             upload: Upload::default(),
             drawn: PageSet::new(size),
             hurry: HURRY,
@@ -1302,12 +1306,9 @@ impl Renderer {
         self.recorder = Some(recorder);
         self.batches += 1;
         self.primitives += batch.primitives();
-        let (batches, primitives) = if self.hurry == 0 {
-            (MOST_BATCHES_AT_EASE, MOST_PRIMITIVES_AT_EASE)
-        } else {
-            (MOST_BATCHES, MOST_PRIMITIVES)
-        };
-        if self.batches >= batches || self.primitives >= primitives {
+        let scaled = self.upscaled.as_ref().map_or(0, |up| 1 << (2 * up.log2));
+        self.pixels = self.pixels.saturating_add(batch.pixels().saturating_mul(1 + scaled));
+        if self.batches >= MOST_BATCHES || self.primitives >= MOST_PRIMITIVES {
             self.submit()?;
         }
         Ok(())
@@ -1563,13 +1564,12 @@ impl Renderer {
         (self.hurry, self.hurry_after_wait) = (0, 0);
     }
 
-    /// The end of a list of commands. The GPU gets what was recorded now if this process waited for it lately, and otherwise with what comes
-    /// next.
+    /// The end of a list of commands. The GPU gets what was recorded now, unless it is little and this process did not wait for the GPU lately.
     pub(crate) fn full_sync(&mut self) -> Result<(), Error> {
-        if self.hurry == 0 {
+        if self.hurry == 0 && self.pixels <= MOST_PIXELS_HELD {
             return Ok(());
         }
-        self.hurry -= 1;
+        self.hurry = self.hurry.saturating_sub(1);
         self.submit()
     }
 
@@ -1582,7 +1582,7 @@ impl Renderer {
     }
 
     fn submit_untimed(&mut self) -> Result<(), Error> {
-        (self.batches, self.primitives) = (0, 0);
+        (self.batches, self.primitives, self.pixels) = (0, 0, 0);
         if let Some(recorder) = self.recorder.take() {
             self.submitted.push(recorder.submit()?);
         }
@@ -1801,7 +1801,7 @@ impl Renderer {
     /// Drops what was recorded and not submitted, waits for the rest, and sets TMEM. `tmem` has [`TMEM`] bytes.
     pub(crate) fn restart(&mut self, tmem: &[u8]) -> Result<(), Error> {
         self.recorder = None;
-        (self.batches, self.primitives) = (0, 0);
+        (self.batches, self.primitives, self.pixels) = (0, 0, 0);
         self.wait(Why::State)?;
         self.begin()?;
         let mut recorder = self.recorder()?;

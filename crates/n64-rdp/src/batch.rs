@@ -551,6 +551,12 @@ impl Batch {
         self.target.width != 0 && self.height != 0 && !self.span_jobs.is_empty()
     }
 
+    /// About how many pixels the GPU works on for it: those of its lines once, and those of each primitive's squares.
+    pub(crate) fn pixels(&self) -> usize {
+        let lines = self.height.saturating_sub(self.top.unwrap_or(self.height)) as usize;
+        self.target.width as usize * lines + self.squares * TILE * TILE
+    }
+
     /// Whether something in it can write depth.
     pub(crate) fn writes_depth(&self) -> bool {
         self.depth_written
