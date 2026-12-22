@@ -1048,6 +1048,12 @@ impl<P: Parts> Rcp<P> {
             calls.rsp_call(call, at);
         }
         let now = &mut self.devices.now;
+        // Only a question about its last read can come late ([`RspBus::dpc_steady_until`]): all else would be answered from a later state
+        debug_assert!(
+            at >= *now / RCP || call == RspCall::DpcSteadyUntil,
+            "{call:?} of the RSP at {at}, and it is {} already",
+            *now / RCP
+        );
         *now = of_rcp(at).max(*now);
     }
 }
