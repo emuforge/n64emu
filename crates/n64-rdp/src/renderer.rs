@@ -189,7 +189,7 @@ const MOST_SUBMITTED: usize = 16;
 /// Bytes between the N64's order and the order of 32-bit numbers that the GPU has.
 pub(crate) fn swap_words(from: &[u8], to: &mut [u8]) {
     for (from, to) in from.as_chunks::<4>().0.iter().zip(to.as_chunks_mut::<4>().0) {
-        *to = [from[3], from[2], from[1], from[0]];
+        *to = u32::from_ne_bytes(*from).swap_bytes().to_ne_bytes();
     }
 }
 
