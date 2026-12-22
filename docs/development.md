@@ -168,6 +168,15 @@ Because `n64emu-dev` contains both the LLE VR4300 interpreter / LLE RSP and the 
 
    Compare `cpu.png` and `rsp.png` against `acc.png` (amplified pixel diff heatmaps, bounding box of differing pixels, `rdp_commands` counts, and `rsp_hle` / `rsp_hle_ucode` lines), and compare `rsp.pcm` against `acc.pcm` (signed 16-bit LE stereo PCM: RMS amplitude ratio and FFT cross-correlation lag) to verify audio HLE accuracy quantitatively. If `cpu.png` differs while `--cpu-hle-lockstep` reports `error none`, the divergence is a timing, D-cache coherency, or CPU-to-RDP framebuffer synchronization issue rather than a CPU instruction bug; if only `rsp.png` differs, inspect the `rsp_hle` unknown-opcode / RDP command delta and zoomed region crops against `acc.png`.
 
+4. **Task by task (`--rsp-hle-compare`):** the LLE RSP runs the game, and every graphics and audio task also goes through HLE from the same memory, so
+   timing makes no difference. Triangles are paired in their order: `same` have the same bits, `close` differ by at most 2 colour levels, a quarter of a
+   texel and 8 depth units, `off` by more, and `wrong` adds those that only one side drew. The `rsp_hle_compare_worst` lines give the tasks to look at first.
+
+   ```
+   n64emu-dev --gpu Arc --frames 600 --rsp-hle-compare GAME.z64
+   n64emu-dev --gpu Arc --state mid.state --frames 60 --rsp-hle-compare GAME.z64
+   ```
+
 ## The lab
 
 ```
