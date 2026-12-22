@@ -257,6 +257,70 @@ fn code_that_changes_where_the_next_unit_starts_is_not_run_from_the_old_unit() {
     assert!(changes > 1_000 && followed > 1_000, "{changes} changes, {followed} followed");
 }
 
+/// Code of so many instructions that add to registers 1 to 20, and a return to register 31.
+fn adds(random: &mut Random, length: usize) -> Vec<u32> {
+    let mut code: Vec<u32> = (0..length)
+        .map(|n| addiu(1 + random.below(20), 1 + random.below(20), n as i32 + 1))
+        .collect();
+    code.extend([jr(31), NOP]);
+    code
+}
+
+#[test]
+fn code_in_two_places_that_two_microcodes_know_half_of_each_gets_one_that_has_both() {
+    const FIRST: u32 = 0x400;
+    const SECOND: u32 = 0x800;
+    /// Only a return, for a place that is not run.
+    const NOTHING: u32 = 0x200;
+    let mut random = Random::new(19);
+    // A loop that jumps to two places by registers, so that a unit does not have what is there
+    let mut program = vec![NOP; 1024];
+    program[..6].copy_from_slice(&[ori(31, 0, 12), jr(21), NOP, ori(31, 0, 0), jr(22), NOP]);
+    program[NOTHING as usize / 4] = jr(31);
+    let first = [adds(&mut random, 100), adds(&mut random, 100)];
+    let second = [adds(&mut random, 30), adds(&mut random, 30)];
+    let (mut plain, mut console) = start_with(&mut random, &program);
+    plain.write(10, STATUS, 1 << 1, &mut console);
+    plain.write(10, PC, 0, &mut console);
+    let (mut fast, mut other) = (plain.clone(), console.clone());
+    fast.set_recompiler(Some(recompiler(Check::Off)));
+    let mut at = 20;
+    // Loads both places, and runs the loop with these two targets
+    let mut run = |code: [&Vec<u32>; 2], targets: [u32; 2]| {
+        for (rsp, console) in [(&mut plain, &mut console), (&mut fast, &mut other)] {
+            rsp.write(at, STATUS, 1 << 1, console);
+            rsp.write(at, PC, 0, console);
+            for (place, code) in [FIRST, SECOND].into_iter().zip(code) {
+                for (n, &word) in code.iter().enumerate() {
+                    rsp.write(at, IMEM + place + 4 * n as u32, word, console);
+                }
+            }
+            (rsp.scalar.r[21], rsp.scalar.r[22]) = (targets[0], targets[1]);
+            rsp.write(at, STATUS, 1, console);
+            rsp.run_to(at + 400, console);
+        }
+        at += 400;
+        assert!(plain == fast, "at {at}: {:?}", n64_rsp_jit::difference(&plain, &fast));
+        reported(&fast, "not_compiled_steps")
+    };
+    // One microcode that knows the first place, and one that knows the second. What each has in the other place was never run.
+    for _ in 0..100 {
+        run([&first[0], &second[1]], [FIRST, NOTHING]);
+    }
+    for _ in 0..100 {
+        run([&first[1], &second[0]], [NOTHING, SECOND]);
+    }
+    // What both know is loaded, in turn with other code
+    let mut stepped = [0; 2];
+    for half in &mut stepped {
+        for _ in 0..500 {
+            run([&first[0], &second[0]], [FIRST, SECOND]);
+            *half = run([&first[1], &second[1]], [FIRST, SECOND]);
+        }
+    }
+    assert!(stepped[1] - stepped[0] < 1_000, "{stepped:?} steps were left to the interpreter");
+}
+
 /// Whole runs against the interpreter; gives the cycles in compiled code, and how many units were followed by another at once.
 fn whole_runs(in_background: bool) -> (u64, u64) {
     let mut random = Random::new(12);

@@ -464,6 +464,39 @@ pub fn rsp_waits_for_dpc(delay: u32) -> Vec<u32> {
     boot
 }
 
+/// **The RSP gives the RDP commands for ever and adds up what it reads of DPC_CURRENT and DPC_STATUS meanwhile, and the processor reads
+/// SP_STATUS** after waits of different lengths. The sum keeps what each of these reads gives, also when the processor's
+/// access comes while the RSP is ahead of it.
+pub fn rsp_sums_dpc_while_the_processor_looks() -> Vec<u32> {
+    // COP0's registers 8 to 11 are DPC_START, DPC_END, DPC_CURRENT and DPC_STATUS
+    let addu = |rd: u32, rs: u32, rt: u32| rs << 21 | rt << 16 | rd << 11 | 0x21;
+    let andi = |rt: u32, rs: u32, value: u32| 0x0C << 26 | rs << 21 | rt << 16 | value;
+    let bgtz = |rs: u32| 0x07 << 26 | rs << 21;
+    let mut rsp =
+        vec![lui(T3, 0x10), mtc0(T3, 8), addiu(T4, T3, 0x400), mtc0(T4, 9), addiu(T5, ZERO, 60)];
+    let round = [mfc0(T0, 10), mfc0(T1, 11), addu(T2, T2, T0), addu(T2, T2, T1), addiu(T5, T5, -1)];
+    rsp.extend(round);
+    rsp.extend([bne(T5, ZERO, -1 - round.len() as i32), NOP]);
+    rsp.extend([beq(ZERO, ZERO, -1 - rsp.len() as i32), NOP]);
+    let mut main = Program::new();
+    main.add(store(SP_PC, 0));
+    main.add(store(SP_STATUS, 0x1));
+    main.add(set(S0, SP_STATUS));
+    main.here("look");
+    main.add([lw(T0, 0, S0), addiu(S1, S1, 7), andi(T3, S1, 0x3F)]);
+    main.here("delay");
+    main.add([addiu(T3, T3, -1)]);
+    main.branch(bgtz(T3), "delay");
+    main.branch(beq(ZERO, ZERO, 0), "look");
+
+    let mut boot = set_up_memory();
+    boot.extend([mfc0(T0, 16), ori(T0, T0, 3), mtc0(T0, 16)]);
+    boot.extend(copy(0xA400_1000, &rsp));
+    boot.extend(copy(0xA000_1000, &main.done()));
+    boot.extend([&set(T0, 0x8000_1000)[..], &[jr(T0), NOP]].concat());
+    boot
+}
+
 /// **The RSP counts for ever, and the processor waits for the VI's interrupts, with nothing else.** The VI interrupts at line 2 of each field,
 /// and the handler keeps Count of the first 16 at 3000h of the memory, counts them at 2000h, and clears the interrupt. The processor waits in
 /// a loop that uses nothing, so a console that parks it has to see each interrupt at its time, however often the RSP stops it.

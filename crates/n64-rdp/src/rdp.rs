@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use forge_state::{StateIo, Stateful};
 
-use crate::batch::{Batch, Overlaps, Registers, Taken, Target, take};
+use crate::batch::{Batch, Overlaps, Registers, STATIC_STATES, Taken, Target, take};
 use crate::memory::{PageSet, Rdram};
 use crate::renderer::{RasterizerMode, Renderer, TMEM, Work};
 use crate::vi::{Out, Slot, Vi};
@@ -266,6 +266,7 @@ impl Rdp {
         let result =
             self.renderer.run(&batch, first, memory, &self.batch_used, &self.written_bytes);
         self.batch = batch.emptied();
+        self.batch.reserved_states = STATIC_STATES - self.renderer.most_states();
         for range in self.batch_written_bytes.drain(..) {
             add_bytes(&mut self.written_bytes, &range, self.size);
         }

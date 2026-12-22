@@ -310,7 +310,8 @@ impl CompareStats {
         // against LLE's final RDRAM contents rather than stale intermediate writes.
         let mut ranges: Vec<(u32, u32)> = writes
             .iter()
-            .filter(|(_, b)| !b.is_empty())
+            // Sound is written in at least 128 bytes. What is smaller are states, also where many lie side by side.
+            .filter(|(_, b)| b.len() >= 128)
             .map(|(a, b)| {
                 let s = *a & 0x00FF_FFFF;
                 (s, s.saturating_add(b.len() as u32))
@@ -335,8 +336,7 @@ impl CompareStats {
         let mut lle_buf = Vec::new();
         for (r_start, r_end) in merged {
             let len = (r_end - r_start) as usize;
-            // Focus PCM comparison on audio output / delay buffers (>= 128 bytes); skip tiny state saves.
-            if len < 128 || (len & 1) != 0 {
+            if (len & 1) != 0 {
                 continue;
             }
             hle_buf.resize(len, 0);
@@ -491,6 +491,14 @@ mod tests {
         assert_eq!(stats.audio_samples, 128);
         assert_eq!(stats.audio_max_diff, 1000);
         assert_eq!(stats.audio_bad_tasks, 1);
+    }
+
+    #[test]
+    fn compare_audio_leaves_out_states_that_lie_side_by_side() {
+        let mut stats = CompareStats::default();
+        let states: Vec<_> = (0..8).map(|i| (0x1000 + i * 32, vec![1u8; 32])).collect();
+        stats.record_audio_task(&states, |_, to| to.fill(0));
+        assert_eq!((stats.audio_samples, stats.audio_max_diff), (0, 0));
     }
 
     #[test]

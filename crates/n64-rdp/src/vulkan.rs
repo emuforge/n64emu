@@ -382,8 +382,9 @@ struct Inner {
     memory: vk::PhysicalDeviceMemoryProperties,
     /// Whether the device exposes unified (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) memory.
     unified: bool,
-    /// Where a range of a storage buffer can start.
+    /// Where a range of a storage buffer can start, and how many bytes one binding can have.
     alignment: u64,
+    most_bound: usize,
     cache: vk::PipelineCache,
     /// Shared shader modules and layouts kept alive for the device's lifetime so drivers (especially MoltenVK)
     /// retain per-module compilation artifacts across specialization variants.
@@ -549,6 +550,7 @@ impl Gpu {
             memory,
             unified,
             alignment,
+            most_bound: limits.max_storage_buffer_range as usize,
             cache,
             shaders: Mutex::default(),
             owned,
@@ -590,6 +592,11 @@ impl Gpu {
     /// Whether shaders can calculate with 8-bit and 16-bit numbers.
     pub(crate) fn small_types(&self) -> bool {
         self.0.parts.small_types
+    }
+
+    /// How many bytes of a storage buffer one binding can have. Vulkan promises 128 MB.
+    pub(crate) fn most_bound(&self) -> usize {
+        self.0.most_bound
     }
 
     /// Where a range of a storage buffer can start.
@@ -1212,6 +1219,11 @@ struct Used {
     pool: vk::CommandPool,
     fence: vk::Fence,
     descriptors: Vec<vk::DescriptorPool>,
+    /// How many sets the last pool still has room for.
+    sets_left: u32,
+    /// The sets that were made, for each layout, and how many of them this submission has. The next one writes them again: making a set costs the
+    /// driver more than writing it.
+    sets: Vec<(vk::DescriptorSetLayout, Vec<vk::DescriptorSet>, usize)>,
     buffers: Vec<Arc<Buffer>>,
     pipelines: Vec<Arc<Pipeline>>,
     /// The GPU can still be using them.
@@ -1305,10 +1317,6 @@ impl Drop for Used {
 pub(crate) struct Recorder {
     used: Used,
     commands: vk::CommandBuffer,
-    sets_left: u32,
-    /// How many of `used.descriptors` gave sets. The last of them gives them now, and those after it are empty, from an earlier use of
-    /// the same objects.
-    pools_begun: usize,
     /// Whether compute dispatches have been recorded since the last transfer-visible barrier.
     has_compute: bool,
     /// Its own number, which no other recorder of this process has, and never 0. What it keeps is marked with it.
@@ -1338,6 +1346,8 @@ impl Recorder {
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             descriptors: Vec::new(),
+            sets_left: 0,
+            sets: Vec::new(),
             buffers: Vec::new(),
             pipelines: Vec::new(),
             running: false,
@@ -1390,15 +1400,8 @@ impl Recorder {
     /// A recorder whose command buffer was begun.
     fn begun(used: Used, commands: vk::CommandBuffer) -> Recorder {
         let measures = used.gpu.measuring();
-        let mut recorder = Recorder {
-            used,
-            commands,
-            sets_left: 0,
-            pools_begun: 0,
-            has_compute: false,
-            number: next_number(),
-            measures,
-        };
+        let mut recorder =
+            Recorder { used, commands, has_compute: false, number: next_number(), measures };
         recorder.mark("start");
         recorder
     }
@@ -1676,18 +1679,39 @@ impl Recorder {
         }
     }
 
-    /// Allocates descriptor sets matching `layouts` directly into `out` without heap allocation.
+    /// Gives a set for each of `layouts` that nothing uses: it is new, or a finished submission had it. It has to be written before it is bound.
     fn alloc_sets(
         &mut self,
         layouts: &[vk::DescriptorSetLayout],
         out: &mut [vk::DescriptorSet],
     ) -> Result<(), Error> {
         debug_assert_eq!(layouts.len(), out.len());
-        let count = layouts.len() as u32;
-        let d = &self.used.gpu.0.device;
-        if self.sets_left < count {
-            // The next pool: an empty one that is there from an earlier use, or a new one.
-            if self.pools_begun == self.used.descriptors.len() {
+        for (layout, out) in layouts.iter().zip(out) {
+            let sets = &mut self.used.sets;
+            let at = sets.iter().position(|(of, ..)| of == layout).unwrap_or_else(|| {
+                sets.push((*layout, Vec::new(), 0));
+                sets.len() - 1
+            });
+            let (_, made, taken) = &sets[at];
+            *out = match made.get(*taken) {
+                Some(set) => *set,
+                None => {
+                    let set = self.make_set(*layout)?;
+                    self.used.sets[at].1.push(set);
+                    set
+                }
+            };
+            self.used.sets[at].2 += 1;
+        }
+        Ok(())
+    }
+
+    fn make_set(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet, Error> {
+        let used = &mut self.used;
+        let d = &used.gpu.0.device;
+        let pool = match used.descriptors.last() {
+            Some(pool) if used.sets_left > 0 => *pool,
+            _ => {
                 let sizes = [vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(SETS * 16)];
@@ -1696,24 +1720,21 @@ impl Recorder {
                 // SAFETY: `info` lives until the call is over. `used` destroys the pool.
                 let pool = unsafe { d.create_descriptor_pool(&info, None) }
                     .map_err(|e| error("making a descriptor pool", e))?;
-                self.used.descriptors.push(pool);
+                used.descriptors.push(pool);
+                used.sets_left = SETS;
+                pool
             }
-            self.pools_begun += 1;
-            self.sets_left = SETS;
-        }
-        self.sets_left -= count;
-        let Some(pool) =
-            self.pools_begun.checked_sub(1).and_then(|at| self.used.descriptors.get(at)).copied()
-        else {
-            return Err(misuse("there is no descriptor pool"));
         };
+        used.sets_left -= 1;
+        let (layouts, mut set) = ([layout], [vk::DescriptorSet::null()]);
         let info =
-            vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(layouts);
-        // SAFETY: `layouts` stay alive in `Inner::shaders`, `out` has `layouts.len()` elements, and `pool`
-        // is only used here with room for `SETS` sets of up to 16 storage buffers each.
+            vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+        // SAFETY: the layout stays alive in `Inner::shaders`, `set` has room for the one set, and only this recorder uses the pool, which has
+        // room for `SETS` sets of up to 16 storage buffers each.
         let result =
-            unsafe { (d.fp_v1_0().allocate_descriptor_sets)(d.handle(), &info, out.as_mut_ptr()) };
-        result.result().map_err(|e| error("making descriptor sets", e))
+            unsafe { (d.fp_v1_0().allocate_descriptor_sets)(d.handle(), &info, set.as_mut_ptr()) };
+        result.result().map_err(|e| error("making descriptor sets", e))?;
+        Ok(set[0])
     }
 
     /// Validates a buffer binding range and retains the buffer for this submission.
@@ -1786,7 +1807,7 @@ impl Recorder {
             }
         }
         let d = &self.used.gpu.0.device;
-        // SAFETY: the sets are new, so nothing uses them. `infos` outlives `update_descriptor_sets`. All buffers and the pipeline are this
+        // SAFETY: nothing uses the sets, as `alloc_sets` says. `infos` outlives `update_descriptor_sets`. All buffers and the pipeline are this
         // device's and are kept. Their ranges were checked, and each binding is in its layout. Indirect counts come from this crate's shaders.
         unsafe {
             let compute = vk::PipelineBindPoint::COMPUTE;
@@ -1888,7 +1909,7 @@ impl Recorder {
             w += 1;
         }
         let compute = vk::PipelineBindPoint::COMPUTE;
-        // SAFETY: `shared_sets` are newly allocated, `infos` outlives `update_descriptor_sets`, all buffers
+        // SAFETY: nothing uses `shared_sets`, as `alloc_sets` says, `infos` outlives `update_descriptor_sets`, all buffers
         // are kept, and every pipeline in `dispatches` shares `shared_layout` so sets 0 and 2 remain bound.
         unsafe {
             let d = &self.used.gpu.0.device;
@@ -1926,7 +1947,7 @@ impl Recorder {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&info1)];
             let d = &self.used.gpu.0.device;
-            // SAFETY: `set1_ds` is newly allocated, all buffers and `pipeline` are kept for this submission,
+            // SAFETY: nothing uses `set1_ds`, as `alloc_sets` says, all buffers and `pipeline` are kept for this submission,
             // `shared_layout` matches `pipeline.layout`, and sets 0 and 2 were already bound above.
             unsafe {
                 d.update_descriptor_sets(&write1, &[]);
@@ -2023,18 +2044,16 @@ impl Submitted {
         used.signals.clear();
         used.labels.clear();
         (used.dispatches, used.copies) = (0, 0);
+        for (.., taken) in &mut used.sets {
+            *taken = 0;
+        }
         // SAFETY: the GPU is done with all that was recorded (the fence was waited for), so the pools, the fence and the query pool can be
-        // reset or destroyed. Only this process has them. Sets from the descriptor pools are not used after this.
+        // reset or destroyed. Only this process has them.
         let reset = unsafe {
             d.destroy_query_pool(used.queries, None);
             used.queries = vk::QueryPool::null();
-            let mut reset = d.reset_fences(&[used.fence]);
-            reset = reset.and(d.reset_command_pool(used.pool, vk::CommandPoolResetFlags::empty()));
-            for pool in &used.descriptors {
-                reset = reset
-                    .and(d.reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty()));
-            }
-            reset
+            d.reset_fences(&[used.fence])
+                .and(d.reset_command_pool(used.pool, vk::CommandPoolResetFlags::empty()))
         };
         Ok(reset.ok().map(|()| Spare { used, commands }))
     }

@@ -149,10 +149,124 @@ def describe_m2(words):
     return out
 
 
+# Program 3: loops of accesses, and the RDP. A Count tick is two cycles of the processor, 4/3 of the RCP's.
+RCP = 4 / 3
+LOOPS = ["load_hit", "load_miss", "load_miss_other_rows", "load_miss_puts_out_same_bank", "load_miss_puts_out_other_bank",
+         "store_miss_puts_out_same_bank", "write_back", "sd_uncached", "sd_uncached_other_rows"]
+LOOP_COUNTS = [32, 128, 256, 512]
+GAPS = [0, 4, 8, 12, 16, 24, 32, 48]
+GAP_WRITES = 256
+RDP_COMMANDS = [0, 16, 64, 256, 1024]
+RDP_MODES = ["fill_16", "fill_32", "copy_16", "one_cycle", "one_cycle_reads", "one_cycle_depth", "two_cycles"]
+RDP_SIZES = [(16, 16), (16, 64), (64, 16), (64, 64), (256, 16), (256, 64)]
+RDP_MANY = [1, 8, 32, 128]
+TOGETHER = ["fill_16", "one_cycle", "one_cycle_depth"]
+TOGETHER_LOOP = 512
+M3_TITLES = {0: "the console", 1: "loops of accesses", 2: "writes with NOPs between", 3: "the RDP alone",
+             4: "accesses while the RDP draws"}
+
+
+def names_m3_groups():
+    both = ("least", "most")
+    return {
+        0: ["prid", "mi_version", "boot_flags_0", "boot_flags_4", "boot_flags_8", "boot_flags_12", "trials"],
+        1: [f"{kind}_{count}_{w}" for kind in LOOPS for count in LOOP_COUNTS for w in both],
+        2: [f"sd_{gap}_nops_{w}" for gap in GAPS for w in both],
+        3: [f"commands_{n}_{w}" for n in RDP_COMMANDS for w in both]
+           + [f"{mode}_{x}x{y}_{w}" for mode in RDP_MODES for x, y in RDP_SIZES for w in both]
+           + [f"rectangles_{n}_{w}" for n in RDP_MANY for w in both] + ["failures"],
+        4: [name for mode in TOGETHER for name in
+            [f"{mode}_alone_{w}" for w in both]
+            + [f"{mode}_{kind}_{what}" for kind in ("loads", "sds")
+               for what in ("loop_least", "loop_most", "rdp_least", "rdp_most", "still_drawing")]] + ["failures"],
+    }
+
+
+def fit(rows, times):
+    """The least squares fit of times to the columns of rows, and the largest difference from it."""
+    size = len(rows[0])
+    table = [[sum(row[i] * row[j] for row in rows) for j in range(size)]
+             + [sum(row[i] * time for row, time in zip(rows, times))] for i in range(size)]
+    for i in range(size):
+        best = max(range(i, size), key=lambda k: abs(table[k][i]))
+        table[i], table[best] = table[best], table[i]
+        for k in range(size):
+            if k != i:
+                factor = table[k][i] / table[i][i]
+                table[k] = [a - factor * b for a, b in zip(table[k], table[i])]
+    found = [table[i][size] / table[i][i] for i in range(size)]
+    return found, max(abs(sum(a * b for a, b in zip(row, found)) - time) for row, time in zip(rows, times))
+
+
+def derived_m3(group, value):
+    """Fits, in cycles of the RCP (62.5 MHz). `worst` is the largest difference of a time from its fit: when it is more than a few cycles, the
+    time does not grow with the count, or the dots and the lines, alone."""
+    lines = []
+    if group == 1:
+        for kind in LOOPS:
+            times = [value[f"{kind}_{count}_least"] * RCP for count in LOOP_COUNTS]
+            (each, start), worst = fit([(count, 1) for count in LOOP_COUNTS], times)
+            lines.append(f"derived {kind}: {each:.2f} cycles each, {start:.0f} once, worst {worst:.1f}")
+    if group == 2:
+        for gap in GAPS:
+            each = value[f"sd_{gap}_nops_least"] * RCP / GAP_WRITES
+            lines.append(f"derived sd_{gap}_nops: {each:.2f} cycles each, of which the NOPs and the loop take {(gap + 4) * 2 / 3:.2f}")
+    if group == 3:
+        times = [value[f"commands_{n}_least"] * RCP for n in RDP_COMMANDS]
+        (each, start), worst = fit([(n, 1) for n in RDP_COMMANDS], times)
+        lines.append(f"derived commands: {each:.2f} cycles each, {start:.0f} once (with a full sync), worst {worst:.1f}")
+        for mode in RDP_MODES:
+            times = [value[f"{mode}_{x}x{y}_least"] * RCP for x, y in RDP_SIZES]
+            (dot, line, start), worst = fit([(x * y, y, 1) for x, y in RDP_SIZES], times)
+            lines.append(f"derived {mode}: {dot:.3f} cycles a dot, {line:.2f} a line, {start:.0f} once, worst {worst:.1f}")
+        times = [value[f"rectangles_{n}_least"] * RCP for n in RDP_MANY]
+        (each, start), worst = fit([(n, 1) for n in RDP_MANY], times)
+        lines.append(f"derived rectangles of 16x4: {each:.2f} cycles each, {start:.0f} once, worst {worst:.1f}")
+    return lines
+
+
+def together_m3(value):
+    """What each access of group 4 takes more than in group 1's loop of the same length."""
+    lines = []
+    for mode in TOGETHER:
+        for kind, alone in (("loads", "load_miss"), ("sds", "sd_uncached")):
+            more = (value[f"{mode}_{kind}_loop_least"] - value[f"{alone}_{TOGETHER_LOOP}_least"]) * RCP / TOGETHER_LOOP
+            rdp = value[f"{mode}_{kind}_rdp_least"] / value[f"{mode}_alone_least"]
+            lines.append(f"derived {kind} while {mode}: {more:.2f} cycles more each, and the RDP takes {rdp:.3f} times as long "
+                         f"({value[f'{mode}_{kind}_still_drawing']} of {value['trials']} loops ended before it did)")
+    return lines
+
+
+def describe_m3(words):
+    out, value, at, names, seen = [], {}, 1, names_m3_groups(), []
+    while at < len(words):
+        head = words[at]
+        group, count = head >> 16 & 0xFF, head & 0xFFFF
+        if head >> 24 != 0x47 or group not in names or count != len(names[group]) or at + 1 + count > len(words):
+            return out + [f"problem word {at} ({head:08X}) does not start a group of this format"]
+        out.append(f"group {group}: {M3_TITLES[group]}")
+        value.pop("failures", None)
+        for name, word in zip(names[group], words[at + 1:at + 1 + count]):
+            value[name] = word
+            out.append(f"{name} {word:08X} {word}")
+        if value.get("failures"):
+            out.append("note the RDP was not done in time in some trials: their times are left out")
+        try:
+            out += derived_m3(group, value) + (together_m3(value) if group == 4 else [])
+        except ZeroDivisionError:
+            out.append("note a fit has no answer")
+        seen.append(group)
+        at += 1 + count
+    if len(seen) < len(names):
+        out.append(f"note the record stops before group {len(seen)} ({M3_TITLES[len(seen)]})")
+    return out
+
+
 # Formats by the header word: "N6", program, format
 FORMATS = {
     0x4E360101: ("program 1 format 1: versions and one load miss", names_m1()),
-    0x4E360201: ("program 2 format 1: in groups", None),
+    0x4E360201: ("program 2 format 1: in groups", describe_m2),
+    0x4E360301: ("program 3 format 1: in groups", describe_m3),
 }
 
 
@@ -209,9 +323,9 @@ def main(argv) -> int:
     title, names = FORMATS.get(header, (f"unknown format {header:08X}", []))
     print(f"format {title}")
     print(f"copies {len(good)}, of which {sum(copy == words for copy in good)} complete")
-    if names is None:
+    if callable(names):
         print(f"header {header:08X} {header}")
-        for line in describe_m2(words):
+        for line in names(words):
             print(line)
         return 1 if any(problems for _, problems in found) else 0
     for index, word in enumerate(words):

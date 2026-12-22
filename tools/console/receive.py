@@ -12,8 +12,8 @@ text) and `X` (the AUX register). This program prints and keeps the data of `U` 
 Do not run it while `sc64deployer` has the device open. The device can also be a file of bytes that were received
 before (for tests of this program).
 
-It stops when tools/console/decode.py finds a complete record whose checksums match (exit 0), or after --seconds
-(exit 1). Everything received is in --out, which decode.py reads again later.
+It stops when tools/console/decode.py finds the same complete record twice in a row, with checksums that match (exit 0), or after
+--seconds (exit 1). A program sends a longer record after each of its groups, and repeats the last one. Everything received is in --out, which decode.py reads again later.
 """
 
 import argparse
@@ -119,12 +119,12 @@ def main() -> int:
                 sys.stdout.write(text)
                 received += text
             good = [w for w, problems in decode.records(received) if w is not None and not problems]
-            if good:
+            if len(good) > 1 and good[-1] == good[-2]:
                 print(f"receive: a complete record is in {arguments.out}", file=sys.stderr)
                 return 0
     for key, count in sorted(others.items()):
         print(f"receive: {count} other packets {key}", file=sys.stderr)
-    print("receive: no complete record arrived", file=sys.stderr)
+    print("receive: no finished record arrived", file=sys.stderr)
     return 1
 
 

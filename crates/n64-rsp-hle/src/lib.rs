@@ -153,14 +153,20 @@ pub enum TaskOutcome {
 /// Recognized microcode family for an `OSTask`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UcodeKind {
-    /// Audio ABI 1 (`aspMain` classic: SM64, MK64, Wave Race, Star Fox, Pilotwings).
+    /// Audio ABI 1 (`aspMain`: SM64, Wave Race, Pilotwings).
     AudioAbi1,
-    /// Audio ABI 1 with signed 16.16 linear envelope ramps (`f445f9aa`: Blast Corps, Diddy Kong Racing).
+    /// Audio ABI 1 with signed 16.16 linear envelope ramps (Blast Corps, Diddy Kong Racing, GoldenEye 007).
     AudioAbi1Linear,
-    /// Audio ABI 2 (`n_aspMain` / `aspMain` 2.0+: Banjo-Kazooie, DK64, GoldenEye).
+    /// Audio ABI 2 (`n_aspMain`: Banjo-Kazooie, DK64).
     AudioAbi2,
-    /// Early Nintendo EAD Audio ABI (`Mario Kart 64`, `Star Fox 64`).
+    /// Audio ABI 2 as Rare had it later (Donkey Kong 64, Perfect Dark, Banjo-Tooie): the gains' lowest bits turn a side over.
+    AudioAbi2Surround,
+    /// Early Nintendo EAD Audio ABI (`Mario Kart 64`).
     AudioEadEarly,
+    /// Star Fox 64's: the commands of the early one, with the resampler and the envelopes of the later ones.
+    AudioEadMiddle,
+    /// 1080 Snowboarding's: the later one, with a filter that takes its taps as they are.
+    AudioEad1080,
     /// Later Nintendo EAD Audio ABI (`F-Zero X`, `Ocarina of Time`, `Majora's Mask`, `Yoshi's Story`, `Pokemon Stadium 2`).
     AudioEad,
     /// Graphics Fast3D (GBI 0: SM64, MK64, Pilotwings).
@@ -299,11 +305,14 @@ impl RspHle {
 
         let kind = self.identify(task, bus);
         let handled = match kind {
-            UcodeKind::AudioAbi1 => audio::run_abi1(&mut self.audio, task, bus),
-            UcodeKind::AudioAbi1Linear => audio::run_abi1_linear(&mut self.audio, task, bus),
-            UcodeKind::AudioAbi2 => audio::run_abi2(&mut self.audio, task, bus),
-            UcodeKind::AudioEadEarly => audio::run_ead(&mut self.audio, task, bus, true),
-            UcodeKind::AudioEad => audio::run_ead(&mut self.audio, task, bus, false),
+            UcodeKind::AudioAbi1
+            | UcodeKind::AudioAbi1Linear
+            | UcodeKind::AudioAbi2
+            | UcodeKind::AudioAbi2Surround
+            | UcodeKind::AudioEadMiddle
+            | UcodeKind::AudioEad1080
+            | UcodeKind::AudioEadEarly
+            | UcodeKind::AudioEad => audio::run(kind, &mut self.audio, task, bus),
             UcodeKind::Unknown => false,
             _ => gfx::run(&mut self.gfx, kind, task, bus, &mut self.counts),
         };
@@ -363,7 +372,10 @@ impl RspHle {
                     && slot.code_len == code_len as u32
                     && slot.data_addr == data_addr
                 {
-                    if matches!(kind, UcodeKind::AudioEad | UcodeKind::AudioEadEarly) {
+                    if matches!(
+                        kind,
+                        UcodeKind::AudioEad | UcodeKind::AudioEadMiddle | UcodeKind::AudioEadEarly
+                    ) {
                         let sig_2k = quick_ucode_sig(&code_slice[..code_len.min(2048)], data_head);
                         if slot.sig_2k == sig_2k {
                             return kind;
@@ -418,7 +430,15 @@ impl RspHle {
         let data_hash = fnv1a_32(&data_buf[..data_len]);
 
         let banner = extract_banner(&data_buf[..data_len]);
-        let kind = classify_ucode(task.task_type, &banner, data_hash, code_hash, code_hash_2k);
+        let mut kind = classify_ucode(task.task_type, &banner, data_hash, code_hash, code_hash_2k);
+        if kind == UcodeKind::AudioAbi1 && code_hash_2k == 0xa46e_9c86 {
+            // GoldenEye's microcode is the same up to here, and its envelopes add their rate. The code goes on past what the task says.
+            let mut rest = [0u8; 256];
+            bus.rdram_read(code_addr + 0xB00, &mut rest);
+            if fnv1a_32(&rest) == GOLDENEYE_ENVELOPE {
+                kind = UcodeKind::AudioAbi1Linear;
+            }
+        }
 
         self.cache.insert(key, kind);
         if self.seen.len() < 32
@@ -439,6 +459,9 @@ impl RspHle {
         kind
     }
 }
+
+/// The hash of bytes 0xB00 to 0xC00 of GoldenEye's audio microcode.
+const GOLDENEYE_ENVELOPE: u32 = 0xed8c_42b1;
 
 /// Computes a fast 64-bit fingerprint from 8 strided 8-byte words across the microcode plus the
 /// first 8 bytes of `ucode_data`.
@@ -575,16 +598,14 @@ fn classify_ucode(
             (0xf445_f9aa, _) => UcodeKind::AudioAbi1Linear,
             // Verified classic `aspMain` ABI 1 microcodes (2 KiB prefix avoids trailing linker data).
             (0x2c96_f03d | 0x820f_a656, _) | (_, 0x2c96_f03d | 0xa46e_9c86) => UcodeKind::AudioAbi1,
-            // Custom audio variant (Indy Racing 2000) shares a 2 KiB prefix with `n_aspMain`
-            // but uses incompatible opcodes/buffers; fall back cleanly to LLE RSP.
-            (0x4b82_e499, _) => UcodeKind::Unknown,
+            // 1080 Snowboarding.
+            (0x5d55_7125, _) => UcodeKind::AudioEad1080,
             // Verified `n_aspMain` (N-Audio `n_abi.h`) microcodes (184-sample fixed frame ABI).
-            (
-                _,
-                0x4826_369b | 0xabcd_6c51 | 0x0fad_3060 | 0x43ed_f0a1 | 0x04c0_f88c | 0x29bf_893c,
-            ) => UcodeKind::AudioAbi2,
+            (_, 0x4826_369b | 0xabcd_6c51 | 0x43ed_f0a1) => UcodeKind::AudioAbi2,
+            (_, 0x0fad_3060 | 0x04c0_f88c | 0x29bf_893c) => UcodeKind::AudioAbi2Surround,
             // Verified early Nintendo EAD Audio ABI microcodes (Mario Kart 64, Star Fox 64).
-            (_, 0x6dfa_0722 | 0xd80c_cf1c) => UcodeKind::AudioEadEarly,
+            (_, 0x6dfa_0722) => UcodeKind::AudioEadEarly,
+            (_, 0xd80c_cf1c) => UcodeKind::AudioEadMiddle,
             // Verified later Nintendo EAD Audio ABI microcodes (F-Zero X, Ocarina of Time,
             // Majora's Mask, Yoshi's Story, Pokemon Stadium 2).
             (_, 0x276b_1bd5 | 0x6401_3dea | 0xc251_e60d | 0x0a12_0154) => UcodeKind::AudioEad,
@@ -646,6 +667,7 @@ mod tests {
     #[test]
     fn audio_abi1_interleaves_and_mixes_samples() {
         let mut bus = TestBus::new(0x10000);
+        bus.ram[0x8000..0x8200].copy_from_slice(&audio::straight_filter());
         // Place left=[1000, 2000] at 0x1000, right=[-1000, -2000] at 0x1010.
         for (i, s) in [1000i16, 2000].iter().enumerate() {
             bus.ram[0x1000 + i * 2..0x1000 + i * 2 + 2].copy_from_slice(&s.to_be_bytes());
@@ -677,10 +699,12 @@ mod tests {
             task_type: 2,
             data_ptr: 0x2000,
             data_size: (cmds.len() * 8) as u32,
+            ucode_data: 0x8000,
+            ucode_data_size: 0x200,
             ..OsTask::default()
         };
         let mut state = audio::AudioState::default();
-        assert!(audio::run_abi1(&mut state, &task, &mut bus));
+        assert!(audio::run(UcodeKind::AudioAbi1, &mut state, &task, &mut bus));
         let got = [
             i16::from_be_bytes([bus.ram[0x3000], bus.ram[0x3001]]),
             i16::from_be_bytes([bus.ram[0x3002], bus.ram[0x3003]]),
@@ -735,6 +759,7 @@ mod tests {
     #[test]
     fn audio_abi1_adpcm_writes_32_byte_history_before_decoded_samples() {
         let mut bus = TestBus::new(0x10000);
+        bus.ram[0x8000..0x8200].copy_from_slice(&audio::straight_filter());
         // Place a 32-byte non-zero predictor history at 0x1000 (samples 1..=16).
         for i in 0..16i16 {
             let s = (i + 1) * 100;
@@ -764,10 +789,12 @@ mod tests {
             task_type: 2,
             data_ptr: 0x2000,
             data_size: (cmds.len() * 8) as u32,
+            ucode_data: 0x8000,
+            ucode_data_size: 0x200,
             ..OsTask::default()
         };
         let mut state = audio::AudioState::default();
-        assert!(audio::run_abi1(&mut state, &task, &mut bus));
+        assert!(audio::run(UcodeKind::AudioAbi1, &mut state, &task, &mut bus));
         // First 16 samples at 0x3000 must equal the loaded 32-byte history (100..=1600).
         for i in 0..16i16 {
             let got = i16::from_be_bytes([
@@ -1063,6 +1090,7 @@ mod tests {
     #[test]
     fn audio_abi2_interleaves_and_saves_stereo_frame() {
         let mut bus = TestBus::new(0x10000);
+        bus.ram[0x8000..0x8200].copy_from_slice(&audio::straight_filter());
         // Place constant L=0x1000 at 0x1000 and R=0x2000 at 0x1200 (184 samples = 0x170 bytes each).
         for i in 0..184 {
             bus.ram[0x1000 + i * 2..0x1000 + i * 2 + 2].copy_from_slice(&0x1000i16.to_be_bytes());
@@ -1082,10 +1110,12 @@ mod tests {
             task_type: 2,
             data_ptr: 0x2000,
             data_size: (cmds.len() * 8) as u32,
+            ucode_data: 0x8000,
+            ucode_data_size: 0x200,
             ..OsTask::default()
         };
         let mut state = audio::AudioState::default();
-        assert!(audio::run_abi2(&mut state, &task, &mut bus));
+        assert!(audio::run(UcodeKind::AudioAbi2, &mut state, &task, &mut bus));
         assert_eq!(i16::from_be_bytes([bus.ram[0x3000], bus.ram[0x3001]]), 0x1000);
         assert_eq!(i16::from_be_bytes([bus.ram[0x3002], bus.ram[0x3003]]), 0x2000);
         assert_eq!(i16::from_be_bytes([bus.ram[0x32DC], bus.ram[0x32DD]]), 0x1000);
@@ -1093,8 +1123,10 @@ mod tests {
     }
 
     #[test]
-    fn custom_audio_ucode_4b82e499_falls_back_to_lle() {
-        assert_eq!(classify_ucode(2, "", 0, 0x4b82_e499, 0x4826_369b), UcodeKind::Unknown);
+    fn audio_microcodes_go_by_their_code_before_the_banner() {
+        // Indy Racing 2000 and 1080 Snowboarding
+        assert_eq!(classify_ucode(2, "", 0, 0x4b82_e499, 0x4826_369b), UcodeKind::AudioAbi2);
+        assert_eq!(classify_ucode(2, "", 0, 0x5d55_7125, 0), UcodeKind::AudioEad1080);
         assert_eq!(
             classify_ucode(2, "RSP SW Version: 2.0D, 04-01-96", 0, 0xf445_f9aa, 0),
             UcodeKind::AudioAbi1Linear
