@@ -8,14 +8,16 @@
 #   tools/hle-compare.py states --out DIR --games FOLDER --build PATH          (into play, by tools/play-inputs.txt)
 #   tools/hle-compare.py run --out DIR --games FOLDER --states DIR --build PATH
 #   tools/hle-compare.py report --out DIR
+#   tools/hle-compare.py quick SET --out DIR --games FOLDER --build PATH [--against PATH]          (a set of tools/compare-sets.txt)
 #   tools/hle-compare.py sheet --out DIR --to PICTURE.png GAME...
-import argparse, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
 MODES = {"acc": [], "cpu": ["--cpu-hle"], "rsp": ["--rsp-hle"], "hle": ["--hle"]}
 THUMB = (160, 120)
+SETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compare-sets.txt")
 PLAY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "play-inputs.txt")
 LEFT_OUT = re.compile(r"beta|proto|demo|kiosk|debug|sample|unl$|pirate|hack|aftermarket|homebrew|lodgenet|virtual console|gamecube|zelda collection"
                       r"|switch online|test program|limited run|piko interactive|\d{4}-\d\d-", re.I)
@@ -56,6 +58,37 @@ def inputs(path):
             elif line and not line.startswith("#"):
                 found[title][part].append(line)
     return found
+
+
+def sets(path):
+    """tools/compare-sets.txt: for each set, the modes, the frames and the titles."""
+    found = {}
+    with open(path) as file:
+        for line in map(str.strip, file):
+            if m := re.fullmatch(r"\[(\S+)\] (\S+) (\d+)", line):
+                titles_of = found[m.group(1)] = {"modes": m.group(2), "frames": int(m.group(3)), "titles": []}
+            elif line and not line.startswith("#"):
+                titles_of["titles"].append(line)
+    return found
+
+
+def chip(options, build, game):
+    """The option that names the security chip. Without it, each run tries the chips out before the first frame, which can cost more than the run."""
+    if "--cic" in options.option:
+        return []
+    path = os.path.join(options.out, "chips.json")
+    with options.lock:
+        known = json.load(open(path)) if os.path.exists(path) else {}
+    if game not in known:
+        done = subprocess.run([build, "--gpu", options.gpu, "--frames", "0", os.path.join(options.games, game)], capture_output=True, text=True,
+                              errors="replace")
+        m = re.search(r"^cic C(\d{4}) ", done.stdout, re.M)
+        with options.lock:
+            known = json.load(open(path)) if os.path.exists(path) else {}
+            known[game] = m.group(1) if m else None
+            with open(path, "w") as file:
+                json.dump(known, file, indent=0)
+    return ["--cic", known[game]] if known[game] else []
 
 
 def held(lines):
@@ -133,7 +166,7 @@ def one(job, options):
     os.makedirs(folder, exist_ok=True)
     base = os.path.join(folder, variant)
     with tempfile.TemporaryDirectory(prefix="hle-compare-") as scratch:
-        command = [build, "--gpu", options.gpu, "--frames", str(options.frames), "--seconds", str(options.seconds), "--rcp-status", *mode]
+        command = [build, "--gpu", options.gpu, "--frames", str(options.frames), "--seconds", str(options.seconds), "--rcp-status", *mode, *chip(options, build, game)]
         command += ["--audio-pcm", scratch + "/sound.pcm"]
         shots = range(options.shots_from, options.frames + 1, options.shots_step)
         for frame in shots:
@@ -148,7 +181,7 @@ def one(job, options):
         except subprocess.TimeoutExpired as late:
             log, code = (late.stdout or b"").decode(errors="replace") + "\nresult killed\n", -1
         found = numbers(log)
-        found.update(game=game, variant=variant, exit=code)
+        found.update(game=game, variant=variant, exit=code, stamp=stamp(job, options))
         if perf and os.path.exists(scratch + "/perf"):
             for line in open(scratch + "/perf"):
                 for event in ("cycles", "instructions"):
@@ -175,15 +208,37 @@ def one(job, options):
     return found
 
 
+def stamp(job, options):
+    """What a result was made with, so that another build or other options run again."""
+    _, _, build, mode = job
+    with options.lock:
+        if build not in options.builds:
+            with open(build, "rb") as file:
+                options.builds[build] = hashlib.file_digest(file, "sha1").hexdigest()
+    said = [options.builds[build], mode, options.frames, options.shots_from, options.shots_step, options.option, options.states or ""]
+    return hashlib.sha1(json.dumps(said).encode()).hexdigest()
+
+
+def there(job, options):
+    try:
+        with open(os.path.join(options.out, "runs", slug(job[0]), job[1] + ".json")) as file:
+            return json.load(file).get("stamp") == stamp(job, options)
+    except (OSError, ValueError):
+        return False
+
+
 def run(options):
-    """Runs what is not there yet, and stops starting runs when the budget is used up. Exit code 3: there is more to do."""
+    """Runs what is not there yet, and stops starting runs when the budget is used up. Returns how many runs are left."""
+    options.lock, options.builds = threading.Lock(), {}
     builds = [(b.split("=", 1) if "=" in b else ("", b)) for b in options.build]
     if len(builds) > 1 and len({name for name, _ in builds}) != len(builds):
         sys.exit("name each build: --build old=PATH --build new=PATH")
     if options.states:
         options.scripts = inputs(options.inputs)
-        there = [t for t in options.scripts if os.path.exists(os.path.join(options.states, slug(t) + ".state"))]
-        games = [newest(options.games, title) for title in there]
+        made = [t for t in options.scripts if os.path.exists(os.path.join(options.states, slug(t) + ".state"))]
+        games = [newest(options.games, title) for title in made]
+    elif getattr(options, "titles", None):
+        games = [name for title in options.titles if (name := newest(options.games, title)) or print(f"no such game: {title}")]
     elif options.list:
         with open(options.list) as file:
             games = [line.strip() for line in file if line.strip()]
@@ -194,7 +249,7 @@ def run(options):
     os.makedirs(options.out, exist_ok=True)
     with open(os.path.join(options.out, "variants.json"), "w") as file:
         json.dump([name for name, _, _ in variants], file)
-    jobs = [(g, *v) for g in games for v in variants if not os.path.exists(os.path.join(options.out, "runs", slug(g), v[0] + ".json"))]
+    jobs = [job for g in games for v in variants if not there(job := (g, *v), options)]
     begun, left, lock = time.time(), [0], threading.Lock()
 
     def step(job):
@@ -210,7 +265,28 @@ def run(options):
     with ThreadPoolExecutor(options.jobs) as pool:
         list(pool.map(step, jobs))
     print(f"left {left[0]} of {len(games) * len(variants)}")
-    sys.exit(3 if left[0] else 0)
+    return left[0]
+
+
+def quick(options):
+    """Runs a set with the build, and says what differs from Accurate, or from the same modes of the build that --against names."""
+    known = sets(options.sets)
+    if options.set not in known:
+        sys.exit(f"not a set: {options.set}. There are: {', '.join(known)}")
+    chosen = known[options.set]
+    options.titles, options.modes = chosen["titles"], options.modes or chosen["modes"]
+    options.frames = options.frames or chosen["frames"]
+    options.out = os.path.join(options.out, options.set)
+    options.by_mode = bool(options.against)
+    if options.against:
+        options.build = ["old=" + options.against, "new=" + options.build]
+        options.modes = ",".join(m for m in options.modes.split(",") if m != "acc") or "acc"
+    else:
+        options.build = [options.build]
+    if run(options):
+        print("not all of them ran: the same command goes on")
+    options.only = [slug(newest(options.games, t) or t) for t in options.titles]
+    report(options)
 
 
 def load(out, game, variant):
@@ -305,7 +381,8 @@ def compare_game(options, variants, game):
 def compare(options):
     with open(os.path.join(options.out, "variants.json")) as file:
         variants = json.load(file)
-    games = sorted(os.listdir(os.path.join(options.out, "runs")))
+    games = [g for g in sorted(os.listdir(os.path.join(options.out, "runs"))) if g in (getattr(options, "only", None) or [g])]
+    options = argparse.Namespace(**{k: v for k, v in vars(options).items() if k != "lock"})
     with ProcessPoolExecutor(4) as pool:
         made = pool.map(compare_game, *zip(*((options, variants, game) for game in games)))
         return variants, {game: rows for game, rows in zip(games, made) if rows}
@@ -379,6 +456,9 @@ def report(options):
         wrong = sorted((g for g, (level, match, shape) in sounds.items() if abs(level) > 1.5 or match < 0.9 or shape > 3), key=lambda g: sounds[g][1])
         table(f"{variant} sound apart from {base} (level dB, loudness match, spectrum dB; {len(sounds)} games have sound)", [
             f"{g[:40]:40} {sounds[g][0]:+6.1f} {sounds[g][1]:5.2f} {sounds[g][2]:5.1f}" for g in wrong])
+        tasks = {g: b["rsp_hle"] for g, (_, b) in both.items() if b.get("rsp_hle", {}).get("fallback")}
+        table(f"{variant} tasks that fall back to the RSP (fallback, and graphics and audio in HLE)", [
+            f"{g[:40]:40} {tasks[g]['fallback']:5} {tasks[g]['gfx']:5} {tasks[g]['audio']:5}" for g in sorted(tasks, key=lambda g: -tasks[g]["fallback"])])
     kinds = {}
     for game, each in rows.items():
         for row in each.values():
@@ -398,6 +478,8 @@ def last_sheet(options):
     with open(os.path.join(options.out, "variants.json")) as file:
         base = options.base or json.load(file)[0]
     chosen = [g for g in sorted(os.listdir(os.path.join(options.out, "runs"))) if any(slug(want).lower() in g.lower() for want in options.game)]
+    if not chosen:
+        sys.exit("no results of such a game")
     made = Image.new("RGB", (1200, 312 * len(chosen)))
     pen = ImageDraw.Draw(made)
     for line, game in enumerate(chosen):
@@ -420,6 +502,8 @@ def sheet(options):
     base = options.base or variants[0]
     chosen = [g for g in rows if any(slug(want).lower() in g.lower() for want in options.game)]
     others = [v for v in variants if v != base]
+    if not chosen:
+        sys.exit("no results of such a game")
     width, height = THUMB
     made = Image.new("RGB", (width * 2 * len(others), (height + 12) * len(chosen)))
     pen = ImageDraw.Draw(made)
@@ -460,6 +544,21 @@ def main():
     sub.add_argument("--jobs", type=int, default=2)
     sub.add_argument("--budget", type=float, default=55, help="seconds after which no new run is started")
     sub.add_argument("--option", action="append", default=[], help="one more argument for n64emu-dev, as --option=--no-lead")
+    sub = commands.add_parser("quick")
+    sub.add_argument("set", help="a set of tools/compare-sets.txt")
+    sub.add_argument("--out", required=True)
+    sub.add_argument("--games", required=True, help="the folder of the games, which is only read")
+    sub.add_argument("--build", required=True)
+    sub.add_argument("--against", help="another build: compare the same modes of both, and not with Accurate")
+    sub.add_argument("--modes", help="in place of the set's")
+    sub.add_argument("--frames", type=int, help="in place of the set's")
+    sub.add_argument("--sets", default=SETS)
+    sub.add_argument("--gpu", default="Arc")
+    sub.add_argument("--jobs", type=int, default=2)
+    sub.add_argument("--budget", type=float, default=90)
+    sub.add_argument("--window", type=int, default=100)
+    sub.add_argument("--most", type=int, default=20)
+    sub.set_defaults(seconds=45, shots_from=200, shots_step=10, option=[], states=None, list=None, base=None, tsv=None)
     sub = commands.add_parser("states")
     sub.add_argument("--out", required=True, help="where the savestates go, outside of the repository")
     sub.add_argument("--games", required=True, help="the folder of the games, which is only read")
@@ -486,7 +585,9 @@ def main():
     if options.command == "titles":
         print("\n".join(titles(options.folder, options.region)))
     elif options.command == "run":
-        run(options)
+        sys.exit(3 if run(options) else 0)
+    elif options.command == "quick":
+        quick(options)
     elif options.command == "states":
         states(options)
     elif options.command == "report":
