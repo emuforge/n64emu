@@ -189,7 +189,7 @@ frames are the same in both builds, in these and in eight more games:
 | Super Mario 64 (USA) | 7.86G of 30.14G | 6.24G of 28.45G |
 | Star Wars: Rogue Squadron (USA) | 6.75G of 30.78G | 5.02G of 29.13G |
 
-**Compiling is the largest part that is left on a first run:** 1.4G of the 6.24G in Super Mario 64. Star Wars: Rogue Squadron goes on
+**On a first run, compiling is the largest part after compiled code itself:** 1.4G and 2.1G of the 6.24G in Super Mario 64. Star Wars: Rogue Squadron goes on
 meeting new places in its microcode: 173 units after 600 frames, 908 after 1,200 and about 1,400 after 4,800, 1.2 s of compiling in all.
 
 ## High-level emulation (`n64-rsp-hle`)
