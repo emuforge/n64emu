@@ -109,6 +109,7 @@ the core's own test programs, and `-` reads the game from standard input. The op
 | `--registers`, `--accesses N`, `--exceptions`, `--chips`, `--unknown-*`, and the options for RDRAM's guesses | finding what a boot code needs, by addresses, times and hashes only |
 | `--compare`, `--compare-frames`, `--own-start-wait`, `--own-start-try` | [comparing two starts](#comparing-two-starts) |
 | `--isviewer` | IS-Viewer 64, for our test programs only, never for games |
+| `--press FRAME:BUTTON`, `--hold FROM-TO[/EVERY]:BUTTONS\|X,Y`, `--inputs FILE` | controller 1's buttons and stick by frames, on the command line or from a file |
 | `--state FILE`, `--save-state FRAME:PATH` | start from a savestate (an app slot's `.state` file, or one that `--save-state` wrote), and write the core's state after a frame: to get to a hang in seconds |
 | `--rcp-status` | at the end, the status bits of the RSP, the RDP and the MI, which show whether a task is stuck; never game data |
 
@@ -150,10 +151,8 @@ Because `n64emu-dev` contains both the LLE VR4300 interpreter / LLE RSP and the 
 
    Lockstep applies four targeted architectural tolerances where fastmem intentionally differs from a cycle-exact cache/FPU pipeline: `FCR31` IEEE sticky flags (`0x0003_F07C`) when a block executes `CFC1 $31` (inline SSE2 does not update sticky flags), `CACHE 0x0D` (`Create_Dirty_Exclusive_D`, which allocates an uninitialized dirty D-cache line), cached write-allocate refills past RDRAM end (`>= rdram_size`), and 4 KiB pages written asynchronously mid-block by RCP/DMA (for example, RSP `lead()` DMA triggered inside an MMIO read). When a game passes `--cpu-hle-lockstep` cleanly yet hangs in `--cpu-hle`, use `--compare cpu_hle=on --compare-frames N` to inspect whether it relies on D-cache coherency or cycle-exact timing.
 
-2. **Library sweeps (`Accurate` vs `--cpu-hle` vs `--rsp-hle`):** because HLE intentionally changes CPU/RSP cycle timing, raw end-of-run RDRAM hashes differ even on working games. Instead, sweep a library in parallel (8 to 10 workers run cleanly on a discrete Vulkan GPU) over an intro/title window (for example 450 frames) and compare:
-   - Liveness counters (`rdp_full_syncs`, `rsp_tasks`, `pi_dmas`, `si_reads_of_64_bytes`, `bad_addresses`) and wall-clock time.
-   - Sliding-window screenshot MAE/PSNR (`--screenshot` across a small frame window such as `[-30..+20]` around the target frame in `Accurate`, matched against the single target frame in `--cpu-hle` / `--rsp-hle` to tolerate small timing offsets without hiding real visual bugs).
-   - End-of-run `cpu_hle`, `rsp_hle`, and `rsp_hle_ucode` diagnostic lines (which group microcode banners, hashes, fallback counts, and unknown GBI opcodes across the library so fixes can be ranked by game impact).
+2. **Many games in each mode:** HLE changes the CPU's and the RSP's timing on purpose, so the hashes of the memory differ even in games that
+   run well. [`tools/hle-compare.py`](#comparing-modes-and-builds) compares what they do instead.
 
 3. **Investigating a gameplay savestate (`--state`, LLE vs HLE):** fixed-frame intro sweeps cannot reach mid-game effects (camera/HUD readbacks, boss shaders, late microcode switches). When a player reports a gameplay bug and provides a `.state` file (never modify or copy the player's ROM or savestate files), isolate the subsystem in four short runs from the same `--state`:
 
@@ -166,6 +165,47 @@ Because `n64emu-dev` contains both the LLE VR4300 interpreter / LLE RSP and the 
    ```
 
    Compare `cpu.png` and `rsp.png` against `acc.png` (amplified pixel diff heatmaps, bounding box of differing pixels, `rdp_commands` counts, and `rsp_hle` / `rsp_hle_ucode` lines), and compare `rsp.pcm` against `acc.pcm` (signed 16-bit LE stereo PCM: RMS amplitude ratio and FFT cross-correlation lag) to verify audio HLE accuracy quantitatively. If `cpu.png` differs while `--cpu-hle-lockstep` reports `error none`, the divergence is a timing, D-cache coherency, or CPU-to-RDP framebuffer synchronization issue rather than a CPU instruction bug; if only `rsp.png` differs, inspect the `rsp_hle` unknown-opcode / RDP command delta and zoomed region crops against `acc.png`.
+
+### Comparing modes and builds
+
+`tools/hle-compare.py` runs a list of games in several modes of `n64emu-dev`, or in several builds of it, and says where they differ. It needs
+Python with NumPy and Pillow, and `perf` for the costs. It only reads the games. **Its results have pictures of the games, so `--out` is outside
+the repository.**
+
+```sh
+tools/hle-compare.py titles GAMES > games.txt                                        # the newest USA release of each title
+tools/hle-compare.py run --out OUT --games GAMES --list games.txt --build target/release/n64emu-dev
+tools/hle-compare.py run --out OUT --games GAMES --list games.txt --build old=PATH --build new=PATH --modes rsp,hle
+tools/hle-compare.py report --out OUT                                                # short lists, and OUT/runs.tsv with each run
+tools/hle-compare.py sheet --out OUT --to sheet.png GAME...                          # where the pictures are the furthest apart
+tools/hle-compare.py sheet --out OUT --last rsp --to last.png GAME...                # the last pictures, and their difference
+```
+
+`run` starts no new run after `--budget` seconds (55), exits with 3 when something is left, and goes on from there the next time. The modes are
+`acc` (Accurate), `cpu`, `rsp` and `hle` (both). The first variant is what the others are compared with, or the one that `--base` names. With two
+builds, `report --by-mode` compares each mode of the second with the same mode of the first. That finds what changed for a player; whether
+Accurate is still the same in every frame is for `--hashes` to say.
+
+What the lists say, and what they do not:
+
+- **What stops or draws less** goes by the result, the RDP's full syncs, the pictures that show something, and when the picture last moved.
+  Fewer syncs can also be a game that loads for longer. The same list the other way round shows where the base is the one that stops.
+- **Costs** are user instructions and cycles. On a busy computer only the instructions can be trusted.
+- **Pictures** are taken every 10 frames, and each is compared with the nearest one of the base within `--window` frames (100), at 160x120, so a
+  shift in time counts little. A moving scene is still a little apart, so look at the sheet before calling it a fault.
+- **Sound** is compared by its level, by its loudness over time, and by its spectrum. No recording is kept.
+- **Microcodes that fall back** to the RSP are listed by the hashes that `n64-rsp-hle` prints and the games that had them.
+
+Intros show little of a game. `tools/play-inputs.txt` has buttons and frames that take some games into play, and `states` plays them with
+Accurate and keeps a savestate of each there. `run` then compares the modes from those, with the inputs that follow:
+
+```sh
+tools/hle-compare.py states --out STATES --games GAMES --build target/release/n64emu-dev
+tools/hle-compare.py run --out OUT --games GAMES --states STATES --shots-from 10 --frames 300 --build target/release/n64emu-dev
+```
+
+An input is `FROM-TO[/EVERY]:WHAT`, as `--hold` of `n64emu-dev` takes it: `10-900/40:start` presses Start every 40 frames, and `1-200:0,80` holds
+the stick forward. They go by frames, so a change to Accurate's timing can make one miss: look at the pictures beside the savestates.
 
 ## The lab
 
@@ -270,7 +310,7 @@ It is in no state. The others are not built yet.
    `n64emu-dev` otherwise never does, so it is only for test programs and never for games in a sweep.
 2. **emux,** later: an interface for emulators that lets a test print, ask for full speed, and end the run with
    its own result. Its description is a page of n64brew that has not been saved yet.
-3. **Buttons by frame,** such as `--press FRAME:A`, so that snapper64 can start.
+3. **Buttons by frame,** so that snapper64 can start: `--press FRAME:a` is built.
 4. **SummerCart64's registers** (optional): the unlock sequence, its identifier, its 8 KiB buffer and its USB
    command, printed like IS-Viewer text, so that a measurement program takes the same path as on the console.
    Without them, our programs fall back to IS-Viewer.
