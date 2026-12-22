@@ -16,7 +16,7 @@
 use crate::decode::{BRANCH, Instruction, decode};
 use crate::pipeline::{Pipeline, Step as Issue};
 use crate::transfer::Memory;
-use crate::{Bus, Rsp};
+use crate::{Bus, Calls, Rsp};
 
 /// A recompiler, which the RSP asks to run its program between calls of the [`Bus`](crate::Bus).
 pub trait Recompiler {
@@ -26,14 +26,9 @@ pub trait Recompiler {
     /// it ran nothing: then the interpreter does the next step or block.
     fn run(&mut self, rsp: &mut Rsp, limit: u64) -> bool;
 
-    /// For developers: one call of [`Rsp::run_to`] (or of the others) ended, in which the program ran for these cycles. It changes nothing.
-    fn called(&mut self, cycles: u64) {
-        let _ = cycles;
-    }
-
-    /// For developers: what it did, as text of one or more lines that start with `rsp_jit`.
-    fn report(&self) -> String {
-        String::new()
+    /// For developers: what it did, as text of one or more lines that start with `rsp_jit`. `calls` is how the console called the RSP.
+    fn report(&self, calls: &Calls) -> String {
+        calls.report()
     }
 
     /// **Compiles the code that was hot in an earlier run** (the bytes of [`Recompiler::hot_code`]), before the game runs. It changes no
@@ -54,39 +49,43 @@ pub trait Recompiler {
 
 /// Where the recompiler is kept. A copy of the RSP has none, and it is not in a state.
 #[derive(Default)]
-pub(crate) struct Slot(Option<Box<dyn Recompiler>>);
+pub(crate) struct Slot {
+    recompiler: Option<Box<dyn Recompiler>>,
+    /// Whether it was taken out for a call, and calls the interpreter in turn.
+    runs: bool,
+}
 
 impl Slot {
     /// Whether there is one.
     #[inline(always)]
     pub(crate) fn is_some(&self) -> bool {
-        self.0.is_some()
+        self.recompiler.is_some()
+    }
+
+    /// Whether it runs now, and called the interpreter.
+    #[inline(always)]
+    pub(crate) fn runs(&self) -> bool {
+        self.runs
     }
 
     /// Takes it out, for a call.
     #[inline(always)]
     pub(crate) fn take(&mut self) -> Option<Box<dyn Recompiler>> {
-        self.0.take()
+        self.runs = self.recompiler.is_some();
+        self.recompiler.take()
     }
 
     /// Puts it back.
     #[inline(always)]
     pub(crate) fn set(&mut self, recompiler: Box<dyn Recompiler>) {
-        self.0 = Some(recompiler);
-    }
-
-    /// A call of [`Rsp::run_to`] or of the others ended.
-    #[inline(always)]
-    pub(crate) fn called(&mut self, cycles: u64) {
-        if let Some(recompiler) = &mut self.0 {
-            recompiler.called(cycles);
-        }
+        self.runs = false;
+        self.recompiler = Some(recompiler);
     }
 }
 
 impl Clone for Slot {
     fn clone(&self) -> Self {
-        Self(None)
+        Self::default()
     }
 }
 
@@ -99,7 +98,7 @@ impl PartialEq for Slot {
 
 impl core::fmt::Debug for Slot {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(if self.0.is_some() { "Recompiler" } else { "None" })
+        f.write_str(if self.recompiler.is_some() { "Recompiler" } else { "None" })
     }
 }
 
@@ -189,13 +188,16 @@ pub struct Offsets {
 impl Rsp {
     /// Uses this recompiler from now on, or none. It stays through [`Rsp::reset`], and a copy of the RSP has none.
     pub fn set_recompiler(&mut self, recompiler: Option<Box<dyn Recompiler>>) {
-        self.recompiler = Slot(recompiler);
+        self.recompiler = Slot { recompiler, runs: false };
     }
 
     /// For developers: what the recompiler did ([`Recompiler::report`]), if there is one.
     #[must_use]
     pub fn recompiler_report(&self) -> Option<String> {
-        self.recompiler.0.as_ref().map(|recompiler| recompiler.report() + &self.accesses.report())
+        self.recompiler
+            .recompiler
+            .as_ref()
+            .map(|recompiler| recompiler.report(&self.calls) + &self.accesses.report())
     }
 
     /// **Compiles the recompiler's hot code of an earlier run** ([`Recompiler::prepare`]). An error if there is no recompiler.
@@ -203,7 +205,7 @@ impl Rsp {
     /// # Errors
     /// What [`Recompiler::prepare`] says, or that there is no recompiler.
     pub fn prepare_recompiler(&mut self, list: &[u8]) -> Result<(), String> {
-        match &mut self.recompiler.0 {
+        match &mut self.recompiler.recompiler {
             Some(recompiler) => recompiler.prepare(list),
             None => Err("no recompiler".into()),
         }
@@ -212,7 +214,7 @@ impl Rsp {
     /// The recompiler's hot code of this run ([`Recompiler::hot_code`]), if there is a recompiler that keeps it.
     #[must_use]
     pub fn recompiler_hot_code(&self) -> Option<Vec<u8>> {
-        self.recompiler.0.as_ref().and_then(|recompiler| recompiler.hot_code())
+        self.recompiler.recompiler.as_ref().and_then(|recompiler| recompiler.hot_code())
     }
 
     /// For a recompiler: does what one instruction does that calls no [`Bus`](crate::Bus) and is no branch, as the interpreter does,

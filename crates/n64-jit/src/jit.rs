@@ -289,20 +289,39 @@ impl<F: FrontEnd> Jit<F> {
     where
         F: OnHost<H>,
     {
+        self.run_with(&Slots::new(), state, host, limit)
+    }
+
+    /// [`Jit::run`] with a table of calls that the caller keeps.
+    #[inline]
+    pub fn run_with<H: ?Sized>(
+        &mut self,
+        slots: &Slots<F, H>,
+        state: &mut F::State,
+        host: &mut H,
+        limit: u64,
+    ) -> RunEnd
+    where
+        F: OnHost<H>,
+    {
         self.counts.runs += 1;
         let began = F::now(state);
-        let end = self.dispatch(state, host, &Slots::new::<F, H>(), limit);
+        let end = match self.check {
+            Check::Off => self.dispatch::<H, false>(state, host, slots, limit),
+            Check::Lockstep => self.dispatch::<H, true>(state, host, slots, limit),
+        };
         self.counts.run_cycles.add(F::now(state).saturating_sub(began));
         end
     }
 
-    /// The loop of [`Jit::run`].
+    /// The loop of [`Jit::run`]. `LOCKSTEP` is whether each block is compared ([`Check::Lockstep`]), which copies the state.
     #[allow(clippy::too_many_lines)]
-    fn dispatch<H: ?Sized>(
+    #[inline(never)]
+    fn dispatch<H: ?Sized, const LOCKSTEP: bool>(
         &mut self,
         state: &mut F::State,
         host: &mut H,
-        slots: &Slots,
+        slots: &Slots<F, H>,
         mut limit: u64,
     ) -> RunEnd
     where
@@ -360,11 +379,11 @@ impl<F: FrontEnd> Jit<F> {
                 continue;
             };
             self.counts.entries += 1;
-            let before = (self.check == Check::Lockstep).then(|| state.clone());
+            let before = LOCKSTEP.then(|| Box::new(state.clone()));
             let left = i64::try_from(limit - now).unwrap_or(i64::MAX);
             // From unit to unit in one frame, where exits give the key and each unit does not have to be compared.
             let (directory, codes) = (&self.directories[self.active_dir], &self.cache.codes);
-            let chained = F::EXIT_IS_KEY && before.is_none();
+            let chained = F::EXIT_IS_KEY && !LOCKSTEP;
             let last = std::cell::Cell::new(id);
             let (exit, moved, followed) =
                 self.engine.enter_chain::<F, H>(unit, entry, state, host, slots, left, |key| {
@@ -436,6 +455,8 @@ impl<F: FrontEnd> Jit<F> {
 
     /// **After a [`Stop::Changed`] at `key` of unit `id`:** whether the front end found its words again ([`FrontEnd::recheck`]) and the
     /// unit has an entry there; then the key enters it.
+    #[cold]
+    #[inline(never)]
     fn recheck(&mut self, id: UnitId, key: u64, state: &mut F::State) -> bool {
         let Some((source, _, keys)) = self.cache.units.get(id.0 as usize) else { return false };
         let Some(entry) = keys.iter().position(|&other| other == key) else { return false };
@@ -484,6 +505,8 @@ impl<F: FrontEnd> Jit<F> {
 
     /// **What enters at a key that the directory does not know,** or that it asks about again: the unit of its source, found by its words or
     /// compiled. `None`: the interpreter runs it, and the directory says so.
+    #[cold]
+    #[inline(never)]
     fn resolve(&mut self, key: u64, state: &mut F::State) -> Result<Option<(UnitId, u32)>, Error> {
         let Some(source) = self.front.source(state, key) else {
             self.directories[self.active_dir].interpret(key);

@@ -20,11 +20,11 @@ use std::fmt::Write as _;
 
 use n64_jit::{
     CallFn, CallStats, Check, Counts, Emit, Error, FrontEnd, HotList, Jit, OnHost, REGIONS,
-    RawRegion, RunEnd, Settings, Source, Stop,
+    RawRegion, RunEnd, Settings, Slots, Source, Stop,
 };
 use n64_rsp::recompile::Recompiler;
 use n64_rsp::transfer::Memory;
-use n64_rsp::{Bus, Rsp};
+use n64_rsp::{Bus, Calls, Rsp};
 
 use crate::{build, calls, key, plan};
 
@@ -74,6 +74,8 @@ struct Family {
     source: Source,
     /// The words that its units were made from, one bit for each. Never all zeros.
     read: [u64; 16],
+    /// The same as a mask for the bits of IMEM, for [`Family::fits`].
+    mask: Box<[u32; 1024]>,
     /// Number of tracked words in `read`.
     read_words: u32,
     /// **The keys that were asked about:** a key is compiled when it is asked about the second time (the dispatcher asks again after
@@ -85,6 +87,40 @@ struct Family {
     /// **Places inside the nodes of its units,** after their first step: a run that starts there (as the run before it ended there) is
     /// left to the interpreter up to the next node, unless asked repeatedly (hot `JR`/`JALR` target), so cold interior keys never bloat units.
     inside: HashMap<u64, u8>,
+}
+
+impl Family {
+    /// Whether its units are for this IMEM: it has all words that they were made from.
+    fn fits(&self, imem: &Memory) -> bool {
+        const LINE: usize = 16;
+        let lines = self.mask.as_chunks::<LINE>().0.iter();
+        let words = self.imem.as_chunks::<{ 4 * LINE }>().0.iter();
+        self.read_words > 0
+            && lines.zip(words.zip(imem.as_chunks::<{ 4 * LINE }>().0)).all(|(mask, (a, b))| {
+                let (a, b) = (a.as_chunks::<4>().0, b.as_chunks::<4>().0);
+                (0..LINE).fold(0, |other, n| {
+                    other | (u32::from_ne_bytes(a[n]) ^ u32::from_ne_bytes(b[n])) & mask[n]
+                }) == 0
+            })
+    }
+
+    /// Notes that more words were read for its units.
+    fn reads(&mut self, read: &[u64; 16]) {
+        for (all, new) in self.read.iter_mut().zip(read) {
+            *all |= new;
+        }
+        self.read_words = word_count(&self.read);
+        self.mask = mask_of(&self.read);
+    }
+}
+
+/// All bits of each word that `read` has.
+fn mask_of(read: &[u64; 16]) -> Box<[u32; 1024]> {
+    let mut mask = Box::new([0; 1024]);
+    for (n, word) in mask.iter_mut().enumerate() {
+        *word = if read[n / 64] >> (n % 64) & 1 != 0 { u32::MAX } else { 0 };
+    }
+    mask
 }
 
 /// Deterministic 64-bit hash over 512 big-endian 64-bit chunks of IMEM.
@@ -184,6 +220,7 @@ impl Front {
             imem: Box::new(*imem),
             source: source_of(imem),
             read,
+            mask: mask_of(&read),
             read_words,
             asked: HashSet::new(),
             compiled: HashSet::new(),
@@ -241,18 +278,18 @@ impl Front {
         let kept = if !self.active.is_empty() {
             self.active.iter().all(|&idx| {
                 let family = &self.families[idx];
-                family.read_words > 0 && same(&family.imem, &rsp.imem, &family.read)
+                family.fits(&rsp.imem)
             })
         } else if let Some((_, cur)) = self.current {
             let family = &self.families[cur];
-            family.read_words > 0 && same(&family.imem, &rsp.imem, &family.read)
+            family.fits(&rsp.imem)
         } else {
             false
         };
         if kept {
             if let Some((_, cur)) = self.current {
                 let family = &self.families[cur];
-                if family.read_words > 0 && same(&family.imem, &rsp.imem, &family.read) {
+                if family.fits(&rsp.imem) {
                     self.current = Some((epoch, cur));
                 } else {
                     self.current = None;
@@ -293,6 +330,7 @@ impl Front {
                 imem,
                 source: source.clone(),
                 read,
+                mask: mask_of(&read),
                 read_words,
                 asked: keys.iter().copied().collect(),
                 compiled: keys.iter().copied().collect(),
@@ -319,7 +357,7 @@ impl Front {
             if best.is_some_and(|(_, words)| family.read_words <= words) {
                 continue;
             }
-            if same(&family.imem, imem, &family.read) {
+            if family.fits(imem) {
                 best = Some((idx, family.read_words));
             }
         }
@@ -339,7 +377,7 @@ impl Front {
             {
                 continue;
             }
-            if same(&family.imem, imem, &family.read) && same(&family.imem, imem, read) {
+            if family.fits(imem) && same(&family.imem, imem, read) {
                 best = Some((idx, knows, family.read_words));
             }
         }
@@ -423,10 +461,7 @@ impl Front {
             }
         };
         let fam = &mut self.families[chosen];
-        for (all, new) in fam.read.iter_mut().zip(read) {
-            *all |= new;
-        }
-        fam.read_words = word_count(&fam.read);
+        fam.reads(&read);
         let first = fam.asked.insert(key);
         if !first || self.lockstep {
             fam.compiled.insert(key);
@@ -821,9 +856,6 @@ pub struct Options {
 /// More counters than `n64-jit`'s [`Counts`] has, for the RSP.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct More {
-    /// The calls of `n64-rsp`'s `run_to` (and the others) in which a program ran, with the RSP's cycles in each: how the console calls the
-    /// RSP.
-    pub calls: CallStats,
     /// Calls of [`Recompiler::run`] from `n64-rsp`.
     pub asked: u64,
     /// Those that ran nothing: the next step was the interpreter's.
@@ -837,6 +869,8 @@ pub struct More {
 /// **The RSP's recompiler,** which `n64-rsp` runs between the steps that call the console ([`Rsp::set_recompiler`]).
 pub struct RspJit {
     jit: Jit<Front>,
+    /// What units call.
+    slots: Slots<Front, ()>,
     epoch: Option<u64>,
     more: More,
     /// Why it stopped: a difference that lockstep found, or a fault. Then it runs nothing more.
@@ -867,6 +901,7 @@ impl RspJit {
         let front = Front::new(options.check == Check::Lockstep);
         Ok(Self {
             jit: Jit::new(front, settings, options.check)?,
+            slots: Slots::new(),
             epoch: None,
             more: More::default(),
             failed: None,
@@ -892,10 +927,10 @@ impl RspJit {
     }
 
     /// The text of [`Recompiler::report`].
-    fn text(&self) -> String {
+    fn text(&self, calls: &Calls) -> String {
         let counts = self.counts();
         let more = self.more;
-        let mut text = String::new();
+        let mut text = calls.report();
         let histogram = |stats: &CallStats| {
             stats
                 .by_length
@@ -908,14 +943,6 @@ impl RspJit {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        let _ = writeln!(
-            text,
-            "rsp_jit calls {} cycles {} per_call {:.1} by_length [{}]",
-            more.calls.calls,
-            more.calls.cycles,
-            more.calls.mean(),
-            histogram(&more.calls)
-        );
         let _ = writeln!(
             text,
             "rsp_jit asked {} declined {} runs {} run_cycles {} per_run {:.1} by_length [{}]",
@@ -932,7 +959,7 @@ impl RspJit {
             counts.entries,
             counts.compiled_cycles,
             counts.interpreted_cycles,
-            more.calls.cycles.saturating_sub(counts.compiled_cycles + counts.interpreted_cycles),
+            calls.cycles.saturating_sub(counts.compiled_cycles + counts.interpreted_cycles),
             counts.stops[Stop::Limit as usize],
             counts.stops[Stop::Leave as usize],
             counts.stops[Stop::Contact as usize],
@@ -1001,7 +1028,7 @@ impl Recompiler for RspJit {
         }
         let start = rsp.clock;
         loop {
-            let end = self.jit.run(rsp, &mut (), limit);
+            let end = self.jit.run_with(&self.slots, rsp, &mut (), limit);
             if self.jit.front.need_scratch {
                 self.jit.front.need_scratch = false;
                 self.jit.front.active.clear();
@@ -1026,12 +1053,8 @@ impl Recompiler for RspJit {
         ran
     }
 
-    fn called(&mut self, cycles: u64) {
-        self.more.calls.add(cycles);
-    }
-
-    fn report(&self) -> String {
-        self.text()
+    fn report(&self, calls: &Calls) -> String {
+        self.text(calls)
     }
 
     /// Its microcodes (families) from the list, and then `n64-jit` compiles each unit's keys ([`Jit::prepare`]).

@@ -9,6 +9,8 @@
 //! A call is slow next to compiled code (an indirect call, and the regions made again), so a unit should call out only where the console
 //! has to be seen, and never for ordinary instructions.
 
+use std::marker::PhantomData;
+
 use crate::FrontEnd;
 use crate::frame::{RawFrame, Slot};
 use crate::jit::OnHost;
@@ -67,26 +69,37 @@ pub const MOST_CALLS: usize = 16;
 /// **The table of calls for a host of type `H`:** what the frame points to while a unit runs on such a host. Its places from
 /// [`FrontEnd::CALL_COUNT`] on are empty, and no unit has a call of them.
 ///
-/// It is made for each run, as that takes no more than a few stores. It is not kept and compared: a function can have several addresses,
-/// one in each part of the program that it is compiled into.
-pub(crate) struct Slots([Slot; MOST_CALLS]);
+/// A caller that runs often on one type of host keeps one ([`Jit::run_with`](crate::Jit::run_with)). Whether a table is for a host is in
+/// its type, and not found by comparing functions: one can have several addresses, one in each part of the program that it is
+/// compiled into.
+pub struct Slots<F, H: ?Sized>([Slot; MOST_CALLS], PhantomData<fn(&mut F, &mut H)>);
 
-impl Slots {
+impl<F: OnHost<H>, H: ?Sized> Default for Slots<F, H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<F: OnHost<H>, H: ?Sized> Slots<F, H> {
     /// The table for `F` on `H`.
+    #[must_use]
     #[inline(always)]
-    pub(crate) fn new<F: OnHost<H>, H: ?Sized>() -> Self {
+    pub fn new() -> Self {
         const { assert!(F::CALL_COUNT <= MOST_CALLS, "too many calls into Rust") };
-        Self(std::array::from_fn(|number| {
-            if number < F::CALL_COUNT {
-                let function = F::call(number);
-                Slot {
-                    trampoline: trampoline::<F, H> as *const u8,
-                    function: function as *const u8,
+        Self(
+            std::array::from_fn(|number| {
+                if number < F::CALL_COUNT {
+                    let function = F::call(number);
+                    Slot {
+                        trampoline: trampoline::<F, H> as *const u8,
+                        function: function as *const u8,
+                    }
+                } else {
+                    Slot { trampoline: std::ptr::null(), function: std::ptr::null() }
                 }
-            } else {
-                Slot { trampoline: std::ptr::null(), function: std::ptr::null() }
-            }
-        }))
+            }),
+            PhantomData,
+        )
     }
 
     /// Where it starts, for the frame.

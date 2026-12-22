@@ -251,7 +251,7 @@ impl Engine {
     ) -> Exit {
         assert_eq!(unit.engine, self.id, "a unit of another engine");
         assert!(unit.fits::<F>(), "a unit made for another front end");
-        let slots = Slots::new::<F, H>();
+        let slots = Slots::<F, H>::new();
         self.enter_with::<F, H>(unit, entry, state, host, &slots, left).0
     }
 
@@ -264,7 +264,7 @@ impl Engine {
         entry: u32,
         state: &mut F::State,
         host: &mut H,
-        slots: &Slots,
+        slots: &Slots<F, H>,
         left: i64,
     ) -> (Exit, u64) {
         let (exit, moved, _) =
@@ -284,7 +284,7 @@ impl Engine {
         entry: u32,
         state: &mut F::State,
         host: &mut H,
-        slots: &Slots,
+        slots: &Slots<F, H>,
         left: i64,
         following: impl Fn(u64) -> Option<(&'u Unit, u32)>,
     ) -> (Exit, u64, u64) {
