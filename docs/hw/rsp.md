@@ -259,6 +259,8 @@ RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, an
   - Linear texture generation is a cubic, `x * a + x^3 * b`: `a` is 0.340 and `b` 0.182 in Fast3D and F3DEX, 0.269 and 0.231 in F3DEX2. F3DEX2 up
     to 2.04 takes the first part as if `x` were 1, so its coordinates lie between 17,618 and 32,767. It also gives no light at all to a normal that
     is so long that its cosine passes 1.
+  - `G_MODIFYVTX` takes a depth times 32. One that is too large goes to the limit, whole in F3DEX and without its fraction in F3DEX2, and runs over in the `.Rej` microcodes of F3DEX.
+  - A task starts with matrices and a viewport of zeros: until a list has loaded both matrices, every vertex has a `w` of zero, and nothing is drawn unless `G_MODIFYVTX` places it.
   - With flat shading, F3DEX2 keeps the alpha smooth. Fast3D, F3DEX and F3DFLX.Rej take all four from the first corner.
   - Fast3D and F3DEX scale `s`, `t` and `w` of a triangle down together when `w` changes by more than its own range from pixel to pixel, which is so
     in slivers.
@@ -273,6 +275,7 @@ RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, an
   |---|---|
   | whole lines: F3DLX 1.21 and 1.23, F3DLP.Rej 1.23, F3DLX.Rej 1.23, 2.05 and 2.08, F3DFLX.Rej | the height of a corner is rounded to the nearest line |
   | `.Rej` | a triangle with a corner outside the clip box is not drawn, and none is cut. In F3DEX2 the clip ratio (2) widens the box in depth too, on both sides; in F3DEX only the far plane counts |
+  | `.Rej` | a vertex outside the box is marked when it is loaded: `0x7FFF` as its `y` in F3DEX2 and as its `x` in F3DEX, and `0x7FFF` as its depth. Only the mark drops a triangle, so a corner that `G_MODIFYVTX` places afterwards is drawn, at that depth |
   | `.Rej`, F3DEX2 | the first triangle of a pair is drawn first, and slopes have no limit |
   | F3DLX.Rej 2.08 and 1.23, F3DLP.Rej 1.23 | slopes are the width times 65536 / lines, without a fraction |
   | F3DLX.Rej and F3DLP.Rej 1.23 | shades are sent even without `G_SHADE` and have no change per line, all attributes start from whole numbers, and one over the area is taken straight from the RSP's table. F3DLX.Rej weighs texture coordinates as F3DEX2 does |

@@ -152,6 +152,7 @@ pub(crate) fn crossing(a: i64, b: i64, arith: Arith) -> i64 {
 pub(crate) struct Mtx(pub(crate) [[i32; 4]; 4]);
 
 impl Mtx {
+    pub(crate) const ZERO: Self = Self([[0; 4]; 4]);
     pub(crate) const IDENTITY: Self =
         Self([[1 << 16, 0, 0, 0], [0, 1 << 16, 0, 0], [0, 0, 1 << 16, 0], [0, 0, 0, 1 << 16]]);
 
@@ -225,16 +226,11 @@ impl Arith {
 }
 
 /// The viewport as the game gives it: x and y in quarters of a pixel.
-#[derive(Clone, Copy, Debug)]
+/// All zeros until a list sets one.
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Viewport {
     pub(crate) scale: [i16; 3],
     pub(crate) trans: [i16; 3],
-}
-
-impl Default for Viewport {
-    fn default() -> Self {
-        Self { scale: [640, 480, 511], trans: [640, 480, 511] }
-    }
 }
 
 /// A vertex after transformation, with its place on the screen.
@@ -257,6 +253,23 @@ pub(crate) struct Vertex {
 
 /// Largest distance from the origin at which Fast3D and F3DEX place a vertex, in quarter pixels.
 const GBI1_SCREEN_LIMIT: i64 = 4090;
+
+/// The place of a vertex that a `.Rej` microcode drops: `y` in GBI 2, `x` in GBI 1.
+const MARK: i32 = 0x7FFF;
+
+/// A depth that a game gives a vertex itself, as the RDP takes it. The microcodes differ in what
+/// they do with one that is too large.
+pub(crate) fn modified_depth(z: i32, arith: Arith, rejects: bool) -> i32 {
+    let scaled = i64::from(z) * 32;
+    match (arith, rejects) {
+        (Arith::Gbi1, true) => scaled as i32,
+        (Arith::Gbi1, false) => sat32(scaled),
+        // The fraction is cut on its own.
+        (Arith::Gbi2(_), _) => {
+            ((scaled >> 16).clamp(-0x8000, 0x7FFF) << 16) as i32 | (scaled & 0xFFFF) as i32
+        }
+    }
+}
 
 /// A clip coordinate over `w`, in 16.16.
 #[inline(always)]
@@ -282,8 +295,38 @@ impl Vertex {
         };
         self.x = place(self.clip[0], i64::from(vp.scale[0]), vp.trans[0]);
         self.y = place(self.clip[1], -i64::from(vp.scale[1]), vp.trans[1]);
-        let z = (i64::from(vp.trans[2]) << 16) + ndc(self.clip[2]) * i64::from(vp.scale[2]);
-        self.z = sat32(z * 32).max(0);
+        self.z = sat32(self.depth(vp, persp) * 32).max(0);
+    }
+
+    /// Screen depth in 16.16, before the RDP's scale of 32.
+    fn depth(&self, vp: &Viewport, persp: u16) -> i64 {
+        let z = ndc(self.clip[2], self.inv_w, persp) * i64::from(vp.scale[2]);
+        (i64::from(vp.trans[2]) << 16) + z
+    }
+
+    /// Marks a vertex outside the box of a `.Rej` microcode: with a place that no vertex has, and
+    /// with the largest depth. A game can give it another place afterwards, and then it counts.
+    ///
+    /// In GBI 2 the clip ratio widens the box in depth too, on both sides.
+    pub(crate) fn mark_outside(&mut self, ratio: i32, vp: &Viewport, persp: u16, arith: Arith) {
+        let [x, y, z, w] = self.clip.map(i64::from);
+        let wide = w * i64::from(ratio);
+        let deep = if arith == Arith::Gbi1 { z > w } else { z.abs() > wide };
+        if w > 0 && x.abs() <= wide && y.abs() <= wide && !deep {
+            return;
+        }
+        if arith == Arith::Gbi1 {
+            self.x = MARK;
+            // The fraction stays, and the scale runs over.
+            self.z = (MARK << 16 | sat32(self.depth(vp, persp)) & 0xFFFF).wrapping_mul(32);
+        } else {
+            self.y = MARK;
+            self.z = 0x7FFF_FFE0;
+        }
+    }
+
+    pub(crate) fn is_marked(&self, arith: Arith) -> bool {
+        MARK == if arith == Arith::Gbi1 { self.x } else { self.y }
     }
 
     /// Fog alpha from the depth that `project` works with.

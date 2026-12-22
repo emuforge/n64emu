@@ -7,7 +7,7 @@
 use crate::diddy::{self, Diddy};
 use crate::gfx_setup::{
     Arith, Gbi2Rev, Mtx, TriStyle, Vertex, Viewport, cosine, crossing, dir_to_model, fine_cosine,
-    texgen_linear, triangle, vector_to_model,
+    modified_depth, texgen_linear, triangle, vector_to_model,
 };
 use crate::point_light::{Corner, LIGHT_SIZE, PointLights};
 use crate::s2dex::{self, S2dex, Step};
@@ -102,6 +102,8 @@ pub struct GfxState {
     force_mtx_raw: [u8; 64],
     vtx: [Vertex; VERTICES],
     viewport: Viewport,
+    /// A `.Rej` microcode, which marks the vertices outside its box as it loads them.
+    rejects: bool,
     lights: [Light; 10], // 0..num_lights = directional, lights[num_lights] = ambient
     lookat_x: [i8; 3],
     lookat_y: [i8; 3],
@@ -243,6 +245,7 @@ impl Default for GfxState {
             force_mtx_raw: [0; 64],
             vtx: [Vertex::default(); VERTICES],
             viewport: Viewport::default(),
+            rejects: false,
             lights: [Light::default(); 10],
             lookat_x: [127, 0, 0],
             lookat_y: [0, 127, 0],
@@ -288,10 +291,12 @@ impl GfxState {
     fn reset_task(&mut self, gbi: Gbi, opts: DlOpts) {
         self.segments = [0; 16];
         self.mv_stack.clear();
-        self.mv = Mtx::IDENTITY;
-        self.proj = Mtx::IDENTITY;
-        self.mvp = Mtx::IDENTITY;
+        // Without a matrix, or without one of the two, every vertex is at zero with a `w` of zero.
+        self.mv = Mtx::ZERO;
+        self.proj = Mtx::ZERO;
+        self.mvp = Mtx::ZERO;
         self.mvp_dirty = false;
+        self.viewport = Viewport::default();
         self.force_mtx_raw = [0; 64];
         self.other_mode_h = OTHER_MODE_H;
         self.other_mode_l = 0;
@@ -317,6 +322,7 @@ impl GfxState {
         self.tex_scale = [0xFFFF; 2];
         self.num_lights = usize::from(opts.alpha_table);
         self.lights = [Light::default(); 10];
+        self.rejects = opts.reject_mode;
         self.alpha_table = opts.alpha_table.then(|| Box::new([0; 256]));
         self.point_lights = opts.conker.then(|| Box::new(PointLights::new(opts.normal_table)));
         self.colour_table = opts.colour_table.then(|| Box::new([0; 256]));
@@ -570,6 +576,7 @@ impl GfxState {
 
         let mvp = self.mvp;
         let arith = self.arith;
+        let rejects = self.rejects;
         let old = arith == Arith::Gbi2(Gbi2Rev::V203);
         let alpha_table = self.alpha_table.as_deref();
         let point_lights = self.point_lights.as_deref();
@@ -581,6 +588,9 @@ impl GfxState {
             let at = |o: usize| i16::from_be_bytes([raw[o], raw[o + 1]]);
             let mut v = Vertex { clip: mvp.transform([at(0), at(2), at(4)]), ..Vertex::default() };
             v.project(&self.viewport, self.persp_norm, arith);
+            if rejects {
+                v.mark_outside(self.clip_ratio, &self.viewport, self.persp_norm, arith);
+            }
 
             let mut st = [i32::from(at(8)), i32::from(at(10))];
             v.rgba = [raw[12], raw[13], raw[14], raw[15]];
@@ -762,13 +772,8 @@ impl GfxState {
         let cr = i64::from(self.clip_ratio);
         let clip = [v0, v1, v2].map(|v| v.clip.map(i64::from));
         if opts.reject_mode {
-            // `.Rej` microcodes never clip: a corner outside the box drops the triangle. In GBI 2
-            // the clip ratio widens the box in depth too, on both sides.
-            let deep = |z: i64, w| if gbi == Gbi::F3dex2 { z.abs() > w * cr } else { z > w };
-            let out = |[x, y, z, w]: [i64; 4]| {
-                w <= 0 || x.abs() > w * cr || y.abs() > w * cr || deep(z, w)
-            };
-            if !clip.into_iter().any(out) {
+            // `.Rej` microcodes never clip: a corner outside the box drops the triangle.
+            if ![v0, v1, v2].iter().any(|v| v.is_marked(self.arith)) {
                 self.emit_tri([&v0, &v1, &v2], &style, f3dex);
             }
             return;
@@ -977,13 +982,14 @@ impl GfxState {
 
     /// `G_MODIFYVTX`: replaces one field of a vertex that is already transformed.
     fn modify_vtx(&mut self, idx: usize, field: u8, val: u32) {
+        let (arith, rejects) = (self.arith, self.rejects);
         let v = &mut self.vtx[idx];
         let (hi, lo) = ((val >> 16) as i16, val as i16);
         match field {
             0x10 => v.rgba = val.to_be_bytes(),
             0x14 => v.st = [hi, lo],
             0x18 => (v.x, v.y) = (hi.into(), lo.into()),
-            0x1C => v.z = val as i32,
+            0x1C => v.z = modified_depth(val as i32, arith, rejects),
             _ => {}
         }
     }
@@ -2486,6 +2492,99 @@ mod tests {
         assert_eq!(draw(Gbi::F3dex, DlOpts::default(), F3D_SHADE, Some(2), into), 1);
     }
 
+    /// The kinds that drop triangles outside their box, and whether they are of GBI 2.
+    const REJECTING: [(UcodeKind, bool); 5] = [
+        (UcodeKind::GfxF3dexRej, false),
+        (UcodeKind::GfxF3dlpRej, false),
+        (UcodeKind::GfxF3dex2Rej(Gbi2Rev::V205), true),
+        (UcodeKind::GfxF3dlx2Rej(Gbi2Rev::V208), true),
+        (UcodeKind::GfxF3dflx2Rej(Gbi2Rev::V203), true),
+    ];
+
+    /// `G_MODIFYVTX`, which gives a vertex of the last load one field.
+    fn modify(l: &mut List, vertex: u64, field: u64, value: u64) {
+        let op = if l.gbi2 { 0x02 } else { 0xB2 };
+        l.command((op << 24 | field << 16 | (vertex * 2)) << 32 | value);
+    }
+
+    #[test]
+    fn a_rej_microcode_draws_what_is_outside_once_the_game_places_it_and_at_the_largest_depth() {
+        for (kind, gbi2) in REJECTING {
+            let drawn = |placed: bool, depth: Option<u64>| {
+                let mut l = List::flat(gbi2);
+                l.vertices(&[
+                    ([0, 60, 100], [0; 2], [255; 4]),
+                    ([-5000, 60, 100], [0; 2], [255; 4]),
+                    ([0, -68, 100], [0; 2], [255; 4]),
+                ]);
+                if placed {
+                    modify(&mut l, 1, 0x18, 0x0180_00F0);
+                }
+                if let Some(depth) = depth {
+                    modify(&mut l, 1, 0x1C, depth);
+                }
+                l.triangle([0, 1, 2]);
+                let sent = l.run_as(kind);
+                // The depth is in the last two words. It starts at the highest corner, the second.
+                sent.first().map(|t| (t[t.len() - 2] >> 32) as u32)
+            };
+            let largest = if gbi2 { 0x7FFF_FFE0 } else { 0xFFFC_A020 };
+            assert_eq!(drawn(false, None), None, "{kind:?}");
+            assert_eq!(drawn(false, Some(0x0100_0000)), None, "{kind:?}");
+            assert_eq!(drawn(true, None), Some(largest), "{kind:?}");
+            assert_eq!(drawn(true, Some(0x0100_0000)), Some(0x2000_0000), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_depth_that_the_game_sets_is_taken_times_32_and_each_family_limits_it_in_its_way() {
+        let (gbi1, gbi2) = (Arith::Gbi1, Arith::Gbi2(Gbi2Rev::V208));
+        for (z, limited, run_over, cut) in [
+            (0x0000_1234u32, 0x0002_4680u32, 0x0002_4680u32, 0x0002_4680u32),
+            (0x03FF_8000, 0x7FF0_0000, 0x7FF0_0000, 0x7FF0_0000),
+            (0x0400_1234, 0x7FFF_FFFF, 0x8002_4680, 0x7FFF_4680),
+            (0x7FFF_1234, 0x7FFF_FFFF, 0xFFE2_4680, 0x7FFF_4680),
+            (0xFFFF_0000, 0xFFE0_0000, 0xFFE0_0000, 0xFFE0_0000),
+            (0x8000_0800, 0x8000_0000, 0x0001_0000, 0x8000_0000),
+        ] {
+            let depth = |arith, rejects| modified_depth(z as i32, arith, rejects) as u32;
+            assert_eq!(depth(gbi1, false), limited, "{z:x}");
+            assert_eq!(depth(gbi1, true), run_over, "{z:x}");
+            assert_eq!(depth(gbi2, false), cut, "{z:x}");
+            assert_eq!(depth(gbi2, true), cut, "{z:x}");
+        }
+    }
+
+    #[test]
+    fn a_task_starts_without_matrices_and_viewport() {
+        // Which of the model's matrix, the projection and the viewport a list sets.
+        let drawn = |gbi2, set: [bool; 3]| {
+            let mut l = List::new(gbi2);
+            l.geometry_mode(F3D_SHADE);
+            if set[0] {
+                l.matrix(&[[ONE, 0, 0, 0], [0, ONE, 0, 0], [0, 0, ONE, 0], [0, 0, 0, ONE]], false);
+            }
+            if set[1] {
+                l.matrix(&[[409, 0, 0, 0], [0, 546, 0, 0], [0, 0, 64, 0], [0, 0, 0, ONE]], true);
+            }
+            if set[2] {
+                l.viewport();
+            }
+            let corner = |x, y| ([x, y, 0], [0; 2], [255; 4]);
+            l.vertices(&[corner(0, 60), corner(-64, 60), corner(0, -68)]);
+            l.triangle([0, 1, 2]);
+            l.run_as(if gbi2 { UcodeKind::GfxF3dex2(Gbi2Rev::V208) } else { UcodeKind::GfxF3dex })
+                .len()
+        };
+        for gbi2 in [false, true] {
+            assert_eq!(drawn(gbi2, [true; 3]), 1);
+            for left_out in 0..3 {
+                let set = std::array::from_fn(|i| i != left_out);
+                assert_eq!(drawn(gbi2, set), 0, "GBI 2 {gbi2}, without {left_out}");
+            }
+        }
+    }
+
     #[test]
     fn only_gbi_2_and_s2dex_change_parts_of_other_modes_that_were_sent_whole() {
         let (kept, start) = (0xEF12_3456_89AB_CDE1u64, 0xEF08_0CFF_0000_0001u64);
@@ -2808,6 +2907,9 @@ mod tests {
         for (v, p) in st.vtx.iter_mut().zip(pos) {
             v.clip = [p[0] * ONE / 10, p[1] * ONE / 10, p[2] * ONE / 10, ONE];
             v.project(&st.viewport, st.persp_norm, st.arith);
+            if opts.reject_mode {
+                v.mark_outside(st.clip_ratio, &st.viewport, st.persp_norm, st.arith);
+            }
         }
         st.draw_tri([0, 1, 2], 0, gbi, opts);
         st.pending_lens.len()
@@ -3095,11 +3197,16 @@ mod tests {
                     bus.write_bytes(vertex + i as u32 * 2, &half.to_be_bytes());
                 }
             }
+            for i in 0..4 {
+                bus.write_bytes(0x3000 + i * 10, &1u16.to_be_bytes());
+            }
+            bus.write_u64(0xFF0, 0xDA38_0003_0000_3000);
+            bus.write_u64(0xFF8, 0xDA38_0007_0000_3000);
             bus.write_u64(0x1000, 0x0100_2004_0000_2000);
             bus.write_u64(0x1008, 0x0300_0000_0000_0002);
             bus.write_u64(0x1010, 0xFA00_0000_DEAD_BEEF);
             bus.write_u64(0x1018, 0xDF00_0000_0000_0000);
-            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let task = OsTask { task_type: 1, data_ptr: 0xFF0, ..OsTask::default() };
             let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
             assert!(run(&mut st, kind, &task, &mut bus, &mut counts));
             assert_eq!(bus.rdp_cmds.is_empty(), culled, "{at:?} {kind:?}");
@@ -3132,11 +3239,12 @@ mod tests {
             for i in 0..4 {
                 bus.write_bytes(0x2000 + i * 10, &1u16.to_be_bytes());
             }
+            bus.write_u64(0xFF8, 0xDA38_0007_0000_2000); // the projection
             bus.write_bytes(0x2100, &10i16.to_be_bytes());
             for (i, word) in list.iter().chain(&[0xDF00_0000_0000_0000]).enumerate() {
                 bus.write_u64(0x1000 + i as u32 * 8, *word);
             }
-            let task = OsTask { task_type: 1, data_ptr: 0x1000, ..OsTask::default() };
+            let task = OsTask { task_type: 1, data_ptr: 0xFF8, ..OsTask::default() };
             let (mut st, mut counts) = (GfxState::default(), HleCounts::default());
             run(&mut st, kind, &task, &mut bus, &mut counts).then_some(st.vtx[0].clip[0])
         };
