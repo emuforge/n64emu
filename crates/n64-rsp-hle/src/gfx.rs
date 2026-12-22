@@ -5,6 +5,7 @@
 //! natively in Rust, then emits standard 64-bit RDP commands directly to `RealRdp`.
 
 use crate::s2dex::{self, S2dex, Step};
+use crate::sprite2d::Sprite2d;
 use crate::{
     HleBus, HleCounts, OsTask, UcodeKind, identify_loaded_ucode, loaded_ucode_fingerprint,
 };
@@ -1202,6 +1203,7 @@ impl GfxState {
         let mut task_unk_ops = 0u64;
         let mut task_last_unk = 0u8;
 
+        let mut sprite: Option<Sprite2d> = None;
         while steps < 250_000 {
             let cur_pc = pc;
             steps += 1;
@@ -1234,12 +1236,33 @@ impl GfxState {
                     Step::Unsupported => return self.give_up(),
                 }
             }
-            if op == if gbi2 { 0xDD } else { 0xAF } && matches!(gbi, Gbi::F3dex | Gbi::F3dex2) {
+            // From the first sprite on, two numbers of Fast3D mean the commands for sprites.
+            if gbi == Gbi::Fast3D && (op == 0x09 || sprite.is_some() && matches!(op, 0xBD | 0xBE)) {
+                let mut env = s2dex::Env {
+                    segments: &self.segments,
+                    bus: &mut *bus,
+                    words: &mut self.pending_words,
+                    lens: &mut self.pending_lens,
+                };
+                match (&mut sprite, op) {
+                    (Some(s), 0xBE) => s.scale_flip(w0, w1),
+                    (Some(s), 0xBD) => {
+                        let low = self.other_mode_l;
+                        if s.draw(w1, &mut self.other_mode_h, low, &mut env) == Step::Unsupported {
+                            return self.give_up();
+                        }
+                    }
+                    _ => sprite = Some(Sprite2d::new(w1, &mut env)),
+                }
+                continue;
+            }
+            if op == if gbi2 { 0xDD } else { 0xAF } {
                 // G_LOAD_UCODE: the RDPHALF_1 before it has the address of the data.
                 let kind = self.loaded_kind(w1, self.rdp_half_1, w0 & 0xFFFF, bus);
                 let Some(variant) = Variant::of(kind) else { return self.give_up() };
                 (gbi, opts) = (variant.gbi, variant.opts);
                 self.load_ucode(variant);
+                sprite = None;
                 continue;
             }
 
@@ -1251,8 +1274,8 @@ impl GfxState {
             match gbi {
                 Gbi::Fast3D | Gbi::F3dGoldenEye | Gbi::F3dWrus | Gbi::F3dex => match op {
                     0x00 | 0xC0 => {} // G_SPNOOP / G_NOOP
-                    0x09 | 0xAF => {
-                        // G_SPRITE2D_BASE (0x09) / G_LOAD_UCODE (0xAF): fall back cleanly to LLE RSP.
+                    0x09 => {
+                        // G_SPRITE2D_BASE, which only Fast3D 2.0H is known to have.
                         return self.give_up();
                     }
                     0x01 => {

@@ -31,37 +31,38 @@ pub(crate) struct Env<'a, B: HleBus> {
 }
 
 impl<B: HleBus> Env<'_, B> {
-    fn addr(&self, a: u32) -> u32 {
+    pub fn addr(&self, a: u32) -> u32 {
         self.segments[(a >> 24 & 0xF) as usize].wrapping_add(a & 0xFF_FFFF) & 0xFF_FFFF
     }
 
-    fn read<const N: usize>(&mut self, a: u32) -> Raw<N> {
+    pub fn read<const N: usize>(&mut self, a: u32) -> Raw<N> {
         let mut raw = [0; N];
         let at = self.addr(a);
         self.bus.rdram_read(at, &mut raw);
         Raw(raw)
     }
 
-    fn push(&mut self, words: &[u64]) {
+    pub fn push(&mut self, words: &[u64]) {
         self.words.extend_from_slice(words);
         self.lens.push(words.len() as u8);
     }
 }
 
 /// A structure as it is in RDRAM, big-endian.
-struct Raw<const N: usize>([u8; N]);
+#[derive(Clone, Debug)]
+pub(crate) struct Raw<const N: usize>([u8; N]);
 
 impl<const N: usize> Raw<N> {
-    fn u8(&self, at: usize) -> i32 {
+    pub fn u8(&self, at: usize) -> i32 {
         i32::from(self.0[at])
     }
-    fn u16(&self, at: usize) -> i32 {
+    pub fn u16(&self, at: usize) -> i32 {
         i32::from(u16::from_be_bytes([self.0[at], self.0[at + 1]]))
     }
-    fn s16(&self, at: usize) -> i32 {
+    pub fn s16(&self, at: usize) -> i32 {
         self.u16(at) as i16 as i32
     }
-    fn u32(&self, at: usize) -> u32 {
+    pub fn u32(&self, at: usize) -> u32 {
         (self.u16(at) as u32) << 16 | self.u16(at + 2) as u32
     }
 }
@@ -77,9 +78,9 @@ mod mode {
     pub const WIDEN: u8 = 0x40;
 }
 
-const LOAD_SYNC: u64 = 0xE6 << 56;
-const PIPE_SYNC: u64 = 0xE7 << 56;
-const TILE_SYNC: u64 = 0xE8 << 56;
+pub(crate) const LOAD_SYNC: u64 = 0xE6 << 56;
+pub(crate) const PIPE_SYNC: u64 = 0xE7 << 56;
+pub(crate) const TILE_SYNC: u64 = 0xE8 << 56;
 /// Mirrors in both directions with the widest mask, as the backgrounds set tile 0.
 const BG_WRAP: u64 = 0x0007_C1F0;
 
@@ -719,7 +720,15 @@ fn reciprocal(v: i32) -> i64 {
     ((1i64 << 32) + (1 << 18)) / i64::from(v)
 }
 
-fn set_tile(tile: u64, fmt: u64, siz: u64, line: u64, tmem: u64, pal: u64, wrap: u64) -> u64 {
+pub(crate) fn set_tile(
+    tile: u64,
+    fmt: u64,
+    siz: u64,
+    line: u64,
+    tmem: u64,
+    pal: u64,
+    wrap: u64,
+) -> u64 {
     0x35 << 56
         | fmt << 53
         | siz << 51
@@ -731,12 +740,17 @@ fn set_tile(tile: u64, fmt: u64, siz: u64, line: u64, tmem: u64, pal: u64, wrap:
 }
 
 /// `SetTextureImage` for 16-bit texels.
-fn set_image(width: i32, address: i32) -> u64 {
+pub(crate) fn set_image(width: i32, address: i32) -> u64 {
     0x3D << 56 | 2 << 51 | ((width - 1) as u64 & 0xFFF) << 32 | address as u64 & 0xFF_FFFF
 }
 
 /// A textured rectangle with its corners in quarter pixels.
-fn rectangle(tile: u64, [x0, y0, x1, y1]: [i32; 4], st: [i32; 2], slope: [u16; 2]) -> [u64; 2] {
+pub(crate) fn rectangle(
+    tile: u64,
+    [x0, y0, x1, y1]: [i32; 4],
+    st: [i32; 2],
+    slope: [u16; 2],
+) -> [u64; 2] {
     let at = |v: i32, shift: u32| (v as u64 & 0xFFF) << shift;
     [
         0x24 << 56 | at(x1, 44) | at(y1, 32) | tile << 24 | at(x0, 12) | at(y0, 0),

@@ -12,6 +12,7 @@ pub mod compare;
 pub mod gfx;
 pub mod probe;
 mod s2dex;
+mod sprite2d;
 
 pub use s2dex::Rev as S2dexRev;
 use std::collections::HashMap;

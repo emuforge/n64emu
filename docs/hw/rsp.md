@@ -196,7 +196,7 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   `G_TEXTURE_GEN` / `G_TEXTURE_GEN_LINEAR` (`0.5 + asin(dot) / pi`) map `[0, 1]` to `tex_scale * 1024` texels (`32768 / 32`), and GBI 0/1
   tasks initialize the static DMEM defaults (`G_MV_LOOKATY = (1, 0, 0)`, `G_MV_LOOKATX = (0, 1, 0)`, `G_MV_L0 = (255, 0, 0)`) relied on by
   titles that omit `gSPLookAt` (such as Mario Kart 64's spinning Nintendo logo). Tasks encountering a `G_LOAD_UCODE` of an unknown microcode,
-  `G_SPRITE2D_BASE` (`0x09`), `G_SPECIAL_1` (`0xD5`), or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
+  `G_SPRITE2D_BASE` (`0x09`) outside Fast3D, `G_SPECIAL_1` (`0xD5`), or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
   buffered commands and fall back cleanly to LLE `n64-rsp`.
 - **Switching microcodes (`G_LOAD_UCODE`, `0xDD` / `0xAF`):** the display list goes on with the microcode at the given address when it is one
   that the HLE knows. Watched with our own display lists on F3DZEX and S2DEX 2.08: segments, matrices and their stack, the viewport, the
@@ -208,6 +208,9 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   1.03, 1.06 and 2.06: copied backgrounds are the same in every random case, rectangles in 98 to 99%, those moved by the matrix in about 93% (1.06, 2.06), and scaled
   backgrounds in 97%, where the rest is a quarter of a pixel or a row of a load off. A sprite's corners are the same in 95%, with its texture
   mostly less than a quarter of a texel off. `G_SELECT_DL` is not done and leaves the task to the exact RSP.
+- **Sprites of Fast3D 2.0H (`sprite2d.rs`, `G_SPRITE2D_BASE`):** learnt and confirmed in the same way. Unscaled sprites on whole lines are the
+  same as the exact RSP's in every random case, other than bits that the RDP does not use. Scaled ones, and ones that start inside a line, are left to
+  the exact RSP.
 - **Audio HLE (`AudioAbi1` & `AudioAbi2`):** executes classic `aspMain` ABI 1 (VADPCM decode with 32-byte history prefix, 64-phase 4-tap
   Kaiser-windowed sinc polyphase resampling, exponential envelope mixing, wet/dry mixing, stereo interleave, and 1-pole filtering) and
   `n_aspMain` N-Audio ABI 2 (fixed 184-sample frames, packed `n_aResample` `(flags<<30)|(pitch<<14)|(in_dmem<<2)|out_sel` where bit 0
