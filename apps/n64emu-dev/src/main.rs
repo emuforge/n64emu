@@ -22,6 +22,8 @@
 //! | `--accesses N` | prints the first N accesses of the processor before the game ends its boot, to devices, the PIF and RDRAM's registers: the time, the address, the size, whether it is a write, and for RDRAM which chip the model chose (`chip 0`, `chip all`, `chip none`). For RDRAM's registers, also which register the model reaches (`register Delay`), and the MI's modes then (`modes repeat+upper`) |
 //! | `--press FRAME:BUTTON` | holds a button (an id of the core's `BUTTONS`, such as `start` or `a`) on the first controller for 5 frames from that frame, for a test program's menus. Each run without it presses nothing |
 //! | `--stick FROM-TO:X,Y` | holds controller 1's analog stick at `(X, Y)` (`-127..=127`) for frames `FROM..=TO`, for reproducing gameplay bugs from a savestate |
+//! | `--hold FROM-TO[/EVERY]:WHAT` | holds controller 1's buttons (`a`, or `a+z`), or its stick (`X,Y`), for frames `FROM..=TO`. With `/EVERY`, for 5 frames in each EVERY frames of them, to press a button again and again |
+//! | `--inputs FILE` | the same from a file: `FROM-TO[/EVERY]:WHAT` in each line, and lines that start with `#` are notes |
 //! | `--accesses-after N` | the same for the first N accesses after the boot ended, printed at the end as `after_boot_access` lines, to see where a game waits. With `--accesses-memory`, also those to RDRAM itself |
 //! | `--accesses-memory` | the same list also has the accesses to RDRAM itself |
 //! | `--registers-without-chip zero\|hang` | what a read of an RDRAM chip's register gives that no chip answers. `zero` is the default, from what the pages make likelier |
@@ -94,6 +96,55 @@ use n64emu_core::{
 
 const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];
 
+/// Buttons or a place of the stick, held for a range of frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    from: u64,
+    to: u64,
+    /// 0: for the whole range. Else for [`PRESS`] frames in each `every` of it.
+    every: u64,
+    buttons: u16,
+    stick: Option<(i8, i8)>,
+}
+
+/// How many frames a press lasts.
+const PRESS: u64 = 5;
+
+impl Held {
+    /// `FROM-TO[/EVERY]:WHAT`, where WHAT is `a`, `a+z` or `X,Y`.
+    fn parse(text: &str) -> Result<Self, String> {
+        let form = || format!("FROM-TO[/EVERY]:BUTTONS or :X,Y, not {text}");
+        let (range, what) = text.split_once(':').ok_or_else(form)?;
+        let (range, every) = match range.split_once('/') {
+            Some((range, every)) => (range, number(every)?),
+            None => (range, 0),
+        };
+        let (from, to) = range.split_once('-').ok_or_else(form)?;
+        let mut held =
+            Self { from: number(from)?, to: number(to)?, every, buttons: 0, stick: None };
+        if let Some((x, y)) = what.split_once(',') {
+            held.stick = Some((x.parse().map_err(|_| form())?, y.parse().map_err(|_| form())?));
+        } else {
+            for id in what.split('+') {
+                held.buttons |= button(id)?;
+            }
+        }
+        Ok(held)
+    }
+
+    /// Whether it is held in the frame with this number, from 1.
+    fn holds(&self, frame: u64) -> bool {
+        (self.from..=self.to).contains(&frame)
+            && (self.every == 0 || (frame - self.from) % self.every < PRESS)
+    }
+}
+
+/// The bit of a button in [`Pad::buttons`], by its id.
+fn button(id: &str) -> Result<u16, String> {
+    let place = n64emu_core::BUTTONS.iter().position(|button| button.id == id);
+    place.map(|bit| 1 << bit).ok_or_else(|| format!("no button {id}"))
+}
+
 /// What the command line says.
 struct Run {
     game: String,
@@ -135,6 +186,8 @@ struct Run {
     presses: Vec<(u64, u16)>,
     /// `--stick FROM-TO:X,Y`: holds controller 1's analog stick at `(x, y)` for `from..=to`.
     sticks: Vec<(u64, u64, i8, i8)>,
+    /// `--hold` and `--inputs`.
+    held: Vec<Held>,
     shader_list: Option<String>,
     hot: Option<String>,
     scale: u32,
@@ -159,7 +212,7 @@ fn usage() -> String {
         })
         .collect();
     format!(
-        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers|program:rdram-steps-08|program:rdram-steps-04|program:rdram-steps-normal\n  --frames N  --seconds S  --gpu NAME  --hashes  --no-rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --frame-times  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH  --press FRAME:BUTTON\n  --accesses N  --accesses-after N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --trace FROM-TO\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
+        "n64emu-dev [options] GAME|-|program:end-boot|program:rsp-rounds|program:rdram-registers|program:rdram-steps-08|program:rdram-steps-04|program:rdram-steps-normal\n  --frames N  --seconds S  --gpu NAME  --hashes  --no-rsp-jit  --rsp-jit-lockstep  --shader-list PATH  --hot PATH  --scale 1|2|4  --pace HZ  --pictures  --pictures-late  --rdp-waits  --frame-times  --gpu-times  --scaled-pictures  --screenshot-scaled FRAME:PATH  --compare ID=VALUE  --compare-frames N  --entry  --own-start-wait CYCLES  --own-start-try NAME=VALUE  --screenshot FRAME:PATH  --press FRAME:BUTTON  --stick FROM-TO:X,Y  --hold FROM-TO[/EVERY]:BUTTONS|X,Y  --inputs FILE  --state FILE  --save-state FRAME:PATH  --audio-pcm PATH\n  --accesses N  --accesses-after N  --accesses-memory  --registers  --rsp-counts  --calls  --each-rsp-step  --exact-waits  --quantum N  --no-lead  --rsp-spins  --trace FROM-TO\n  --registers-without-chip zero|hang  --register-lines answer|hang  --late-writes own|next  --odd-register-writes both|zeros|before  --ninth-bits odd-byte|own-byte  --chips  --exceptions  --isviewer\n  --unknown-register N=VALUE  --unknown-cop0 N=VALUE  --unknown-imem OFFSET=WORD  --unknown-dmem OFFSET=WORD  --memory-hash START+LENGTH\n{}",
         settings.join("\n")
     )
 }
@@ -207,6 +260,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         screenshots: Vec::new(),
         presses: Vec::new(),
         sticks: Vec::new(),
+        held: Vec::new(),
         shader_list: None,
         hot: None,
         scale: 1,
@@ -311,11 +365,18 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--press" => {
                 let given = value(&mut at, argument)?;
                 let (frame, id) = given.split_once(':').ok_or("FRAME:BUTTON")?;
-                let bit = n64emu_core::BUTTONS
-                    .iter()
-                    .position(|button| button.id == id)
-                    .ok_or_else(|| format!("no button {id}"))?;
-                run.presses.push((number(frame)?, 1 << bit));
+                run.presses.push((number(frame)?, button(id)?));
+            }
+            "--hold" => run.held.push(Held::parse(&value(&mut at, argument)?)?),
+            "--inputs" => {
+                let path = value(&mut at, argument)?;
+                let text =
+                    std::fs::read_to_string(&path).map_err(|why| format!("{path}: {why}"))?;
+                for line in text.lines().map(str::trim) {
+                    if !line.is_empty() && !line.starts_with('#') {
+                        run.held.push(Held::parse(line)?);
+                    }
+                }
             }
             "--stick" => {
                 let given = value(&mut at, argument)?;
@@ -825,8 +886,14 @@ fn main() -> ExitCode {
         }
         let mut pads = NO_PADS;
         for &(from, bit) in &run.presses {
-            if (from..from + 5).contains(&(frames + 1)) {
+            if (from..from + PRESS).contains(&(frames + 1)) {
                 pads[0].buttons |= bit;
+            }
+        }
+        for held in run.held.iter().filter(|held| held.holds(frames + 1)) {
+            pads[0].buttons |= held.buttons;
+            if let Some((x, y)) = held.stick {
+                (pads[0].x, pads[0].y) = (x, y);
             }
         }
         for &(from, to, x, y) in &run.sticks {
@@ -1566,6 +1633,20 @@ mod tests {
 
     fn arguments(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_held_range_presses_again_in_each_period_of_it() {
+        let run = parse(&arguments("--hold 10-40/20:a+z --hold 5-6:-80,127 game")).unwrap();
+        let [again, stick] = run.held[..] else { panic!("{:?}", run.held) };
+        assert_eq!(again.buttons, button("a").unwrap() | button("z").unwrap());
+        let held: Vec<u64> = (0..60).filter(|&frame| again.holds(frame)).collect();
+        assert_eq!(held, [10, 11, 12, 13, 14, 30, 31, 32, 33, 34]);
+        assert_eq!((stick.stick, stick.buttons), (Some((-80, 127)), 0));
+        assert!(stick.holds(5) && stick.holds(6) && !stick.holds(7));
+        for wrong in ["10:a", "10-20:nothing", "10-20:1,200", "10-20"] {
+            assert!(Held::parse(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]
