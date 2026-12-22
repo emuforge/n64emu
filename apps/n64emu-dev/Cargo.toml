@@ -18,3 +18,8 @@ forge-app = { git = "https://github.com/emuforge/forge", rev = "9a49aa96e80d63b1
 n64emu-core = { path = "../../crates/n64emu-core" }
 # The app's savestate files, for --state.
 forge-state.workspace = true
+
+[dev-dependencies]
+# `audio_lab` gives one RSP lists of audio commands, and compares the HLE with what comes out.
+n64-rsp.workspace = true
+n64-rsp-hle.workspace = true

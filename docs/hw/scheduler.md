@@ -262,7 +262,8 @@ RDP's fetches (the channel is first come, first served), never bring them earlie
 its own. It answers a read of the RDP's registers at a cycle before their steady time with their value now, and `dpc_steady_until` with
 that steady time, so that the RSP's loops that wait for the RDP are passed as when it does not lead. **The RSP can ask for the time of its last read
 only after its run was cut,** when a register has changed since. Then the answer is the cycle after that read (`Dpc::changed_after`), and it reads again. **Every other call ends the lead
-before it,** as now. The lead is undone as before.
+before it,** as now. **When a lead is undone,** the RSP runs again up to the processor's time and makes the same reads. They get the lead's
+answers again, as the RDP's interface can be at a later cycle by then.
 
 **This needed two things of n64-rsp that its public interface did not have** (asked of the RSP's port on 2026-12-02, and built since):
 - `run_to_call` that lets some calls through: before each call of the bus, it asks the bus whether this one may be made now (its kind,
