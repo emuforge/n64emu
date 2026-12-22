@@ -84,6 +84,9 @@ tables. Each side keeps its own notes apart. This page, too, is written from sid
 - **The rules were part of every agent's task.** They include no search for code, no tables from memory, and no source that was not
   really opened. **A value that comes from an agent's training is called that,** in the code and on the page, as the colour carriers of
   the television standards in [the VI's clock](hw/vi-and-dpc.md#its-clock) are.
+- **The graphics microcodes of `n64-rsp-hle` were known in outline from training,** such as the numbers of the commands and the order of the
+  fields. Each part that is used was then confirmed by giving our own display lists to the game's microcode on the exact RSP
+  (`n64emu-dev --gfx-probe`) and reading the RDP commands that came out. What was not confirmed is left to the exact RSP.
 - **A search that has the expected answer in its words is no evidence,** and neither is its summary.
 - **When it was not clear whether a source could be used, agents stopped and said so,** with what is known about where it comes from, and
   the person decided. For example, the PIF's page says that its facts rest on the PIF's own program, which was dumped. The person allowed

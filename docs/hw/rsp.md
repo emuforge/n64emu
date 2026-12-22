@@ -209,17 +209,24 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   `w = 0` is a guess.
 - **Writing the combined matrix (`G_MW_MATRIX`, GBI 2):** a word counts when the matrix has been made, that is after a vertex load, and until a
   matrix command. In F3DEX 2.04H `0xD5` makes it at once; in 2.08 `0xD5` does not. A task of any other version with a `0xD5` goes to the LLE.
-- **`F3DFLX.Rej` (`highlight.rs`):** `F3DLX.Rej` with another use of `G_TEXTURE_GEN`. `G_DMA_IO` loads a table of 256 bytes, and the alpha of a
+- **`F3DFLX.Rej` (`highlight.rs`):** `F3DLX.Rej` with another use of `G_TEXTURE_GEN`. The command `0xD6` loads a table of 256 bytes, and the alpha of a
   lit vertex is the entry at 128 plus the dot product of its normal with a 16-bit vector in the place of the second `LookAt` light. Fog, when it is
   on, comes before it. A list that uses the table before it loads one goes to the LLE. Vectors shorter than about 1/16 are not made one long by the
   microcode, which the HLE does not follow.
 - **S2DEX (`s2dex.rs`):** backgrounds in copy mode and scaled backgrounds, rectangles, rectangles moved by the matrix, sprites, texture loads
   with their status, and the render mode. Command numbers and structures were guesses from general knowledge, and each was confirmed by
   what the exact RSP makes of display lists of ours (`n64emu-dev --gfx-probe`); the arithmetic was fitted to such recordings. Compared on
-  1.03, 1.06 and 2.06: copied backgrounds are the same in every random case, rectangles in 98 to 99%, those moved by the matrix in about 93% (1.06, 2.06), and scaled
-  backgrounds in 97%, where the rest is a quarter of a pixel or a row of a load off. A sprite's corners are the same in 95%, with its texture
-  mostly less than a quarter of a texel off. `G_SELECT_DL` is not done and leaves the task to the exact RSP.
-- **Sprites of Fast3D 2.0H (`sprite2d.rs`, `G_SPRITE2D_BASE`):** learnt and confirmed in the same way. Unscaled sprites on whole lines are the
+  1.03, 1.06 and 2.06 with random cases that the fit had not seen:
+  - Copied backgrounds are the same in 298 of 300 cases, also when the words of the structure do not fit each other: the microcode takes the
+    length of a row, and the bytes of a load, as they are given, and does not look at the image's width.
+  - A row of a scaled background is as long as the whole texels of the image's width, down to whole 8-byte words. That held at each of 748 widths. With
+    less than one word the microcode loads something else or stops, and the task goes to the exact RSP.
+  - Rectangles are the same in 97% (175 of 180), and those moved by the matrix in 91% (163 of 180). The rest is a quarter of a pixel off.
+  - Turned sprites are two triangles. The first has the highest corner and its neighbours. The corners are at most a quarter of a pixel off in
+    1.06 and 2.06. Of the pixels that sprites cover, 0.1% (1.06, 2.06) and 0.6% (1.03) differ, along their edges.
+  - Left to the exact RSP: the command that chooses another list (`0xB0`, `0x04`), turned sprites smaller than what the mode takes off them,
+    and in 1.03 those with mode bit `0x02`, which moves edges in a way that is not known.
+- **Sprites of Fast3D 2.0H (`sprite2d.rs`, commands `0x09`, `0xBE` and `0xBD`):** learnt and confirmed in the same way. Unscaled sprites on whole lines are the
   same as the exact RSP's in every random case, other than bits that the RDP does not use. Scaled ones, and ones that start inside a line, are left to
   the exact RSP.
 - **L3DEX:** lists that only set state are handled as F3DEX. One that draws a line or a triangle is left to the exact RSP.

@@ -1,11 +1,11 @@
 //! The highlight of `F3DFLX.Rej`, which is `F3DLX.Rej` with another use of `G_TEXTURE_GEN`.
 //!
 //! The alpha of a lit vertex comes from a table of 256 entries that the display list loads with
-//! `G_DMA_IO`. The entry is 128 plus the dot product of the normal with a vector, which lies in
+//! command `0xD6`. The entry is 128 plus the dot product of the normal with a vector, which lies in
 //! the place of the second `LookAt` light. Texture coordinates stay the vertex's own. All of it was
 //! watched on the exact RSP with our own tables, vectors and vertices.
 
-/// `G_DMA_IO` as it loads the table: 256 bytes to `0x8B0` of the RSP's memory.
+/// The command `0xD6` as it loads the table: 256 bytes to `0x8B0` of the RSP's memory.
 pub(crate) const LOAD_TABLE: u32 = 0xD622_C0FF;
 
 #[derive(Debug)]
