@@ -93,9 +93,14 @@ const PAGE_BYTES: usize = PAGE as usize;
 const PAGE_PAIRS: usize = PAGE_BYTES / 2;
 /// How many bytes the parts of one batch can have together, with what they are rounded up by.
 const DATA: usize = 0x8_0000;
-/// After so many batches, or so many primitives, the GPU gets them. Nothing here depends on time.
+/// After so many batches, or so many primitives, the GPU gets them.
 const MOST_BATCHES: usize = 8;
 const MOST_PRIMITIVES: usize = 256;
+/// The same while nobody waits for the GPU ([`Renderer::hurry`]): each submission costs the host as much as recording a batch or more.
+const MOST_BATCHES_AT_EASE: usize = 16;
+const MOST_PRIMITIVES_AT_EASE: usize = 1024;
+/// For so many full syncs after a wait for the GPU, it gets its work early.
+const HURRY: u32 = 64;
 /// **For developers:** what the host does for the RDP, for [`Profile`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Work {
@@ -489,6 +494,11 @@ pub(crate) struct Renderer {
     /// The room of the last upload, and of the sets of pages that a batch draws to.
     upload: Upload,
     drawn: PageSet,
+    /// The full syncs that are left in which the GPU gets its work as soon as it is recorded, as this process waited for it not long ago.
+    /// Without them, work is put together until a picture or a [`Renderer::finish`] needs it. **No result depends on it.**
+    hurry: u32,
+    /// What a wait sets `hurry` to: [`HURRY`], or 0 in tests.
+    hurry_after_wait: u32,
     submitted: Vec<Submitted>,
     /// The objects of finished submissions, emptied, for the next recorders.
     spare: Vec<Spare>,
@@ -587,6 +597,8 @@ impl Renderer {
             primitives: 0,
             upload: Upload::default(),
             drawn: PageSet::new(size),
+            hurry: HURRY,
+            hurry_after_wait: HURRY,
             submitted: Vec::new(),
             spare: Vec::new(),
             waits: crate::Waits::default(),
@@ -1283,7 +1295,12 @@ impl Renderer {
         self.recorder = Some(recorder);
         self.batches += 1;
         self.primitives += batch.primitives();
-        if self.batches >= MOST_BATCHES || self.primitives >= MOST_PRIMITIVES {
+        let (batches, primitives) = if self.hurry == 0 {
+            (MOST_BATCHES_AT_EASE, MOST_PRIMITIVES_AT_EASE)
+        } else {
+            (MOST_BATCHES, MOST_PRIMITIVES)
+        };
+        if self.batches >= batches || self.primitives >= primitives {
             self.submit()?;
         }
         Ok(())
@@ -1534,6 +1551,21 @@ impl Renderer {
         self.pipeline(Shader::Blender(target.format as u32, target.color == target.depth, pass))
     }
 
+    /// For tests: from now on, no wait makes the GPU get its work early.
+    pub(crate) fn never_hurry(&mut self) {
+        (self.hurry, self.hurry_after_wait) = (0, 0);
+    }
+
+    /// The end of a list of commands. The GPU gets what was recorded now if this process waited for it lately, and otherwise with what comes
+    /// next.
+    pub(crate) fn full_sync(&mut self) -> Result<(), Error> {
+        if self.hurry == 0 {
+            return Ok(());
+        }
+        self.hurry -= 1;
+        self.submit()
+    }
+
     /// Gives the GPU what was recorded.
     pub(crate) fn submit(&mut self) -> Result<(), Error> {
         self.profile.enter();
@@ -1590,6 +1622,7 @@ impl Renderer {
 
     /// Counts a wait, with its time since `began`.
     fn waited(&mut self, why: Why, began: Option<std::time::Instant>) {
+        self.hurry = self.hurry_after_wait;
         let wait = match why {
             Why::Finish => &mut self.waits.finish,
             Why::Picture => &mut self.waits.picture,
