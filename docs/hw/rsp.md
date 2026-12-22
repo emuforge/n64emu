@@ -189,8 +189,14 @@ frames are the same in both builds, in these and in eight more games:
 | Super Mario 64 (USA) | 7.86G of 30.14G | 6.24G of 28.45G |
 | Star Wars: Rogue Squadron (USA) | 6.75G of 30.78G | 5.02G of 29.13G |
 
-**On a first run, compiling is the largest part after compiled code itself:** 1.4G and 2.1G of the 6.24G in Super Mario 64. Star Wars: Rogue Squadron goes on
-meeting new places in its microcode: 173 units after 600 frames, 908 after 1,200 and about 1,400 after 4,800, 1.2 s of compiling in all.
+**On a first run, compiling is the largest part after compiled code itself:** 1.4G and 2.1G of the 6.24G in Super Mario 64.
+
+**Code loaded in two places can need a microcode of its own.** A program that loads its parts separately has IMEM in many combinations. One microcode
+can know the part in the first place and have old code in the second, and another the reverse. Where a key's code is not what the chosen
+microcode has there, the run goes on in the directory of one that fits, and that one is chosen first from then on; when two send runs to each
+other, IMEM as it is now becomes a new one (`Front::family_for`, counted as `misfits`). Star Wars: Rogue Squadron (USA) (Rev 1), 900 frames in play from
+a savestate, instructions of the whole program, two runs each: 142.8G and 140.1G when such keys were left to the interpreter, and 127.4G and 127.3G
+now, with about 440 units compiled in place of 1,400. From power-on, 4,800 frames of the first revision compile 481 units in place of 1,316.
 
 **Another thread makes the machine code during play** (`Jit::set_compile_in_background`, `n64-jit`'s `worker.rs`). The emulation thread makes a unit's IR,
 and copies its code to the heap between runs when it is there; until then the interpreter runs its keys, and no other key of that microcode is

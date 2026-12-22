@@ -870,6 +870,11 @@ impl<F: FrontEnd> Jit<F> {
         self.active_dir = slot;
     }
 
+    /// Forgets one key of the active directory: it is asked about at its next visit, however often the interpreter was to run it first.
+    pub fn forget_key(&mut self, key: u64) {
+        self.directories[self.active_dir].remove(key);
+    }
+
     /// Forgets which unit each key enters in the active directory, as after a state was loaded. Units stay, and are found again by their words.
     pub fn forget(&mut self) {
         self.directories[self.active_dir].clear();
