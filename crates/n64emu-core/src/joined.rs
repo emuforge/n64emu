@@ -730,6 +730,10 @@ pub(crate) struct RspHleCompare {
     pub(crate) stats: n64_rsp_hle::compare::CompareStats,
     active_gfx: Option<PendingGfxShadow>,
     active_audio: Option<PendingAudioShadow>,
+    /// Display lists that a graphics task gets in place of the game's (`--gfx-probe`).
+    pub(crate) probe: Option<n64_rsp_hle::probe::GfxProbe>,
+    /// Whether the graphics task that runs now has one, and what our HLE made of it.
+    probing: Option<Option<(Vec<u64>, Vec<u8>)>>,
 }
 
 impl RspHleCompare {
@@ -748,6 +752,16 @@ impl RspHleCompare {
     }
 
     fn finish_gfx<P: Parts>(&mut self, bus: &mut Rcp<P>) {
+        if let Some(ours) = self.probing.take() {
+            bus.run_rdp();
+            if let (Some(probe), Some((words, lens))) =
+                (self.probe.as_mut(), bus.memory.rdp_tap.as_mut())
+            {
+                probe.record((words, lens), ours.as_ref().map(|(w, l)| (&w[..], &l[..])));
+            }
+            self.active_gfx = None;
+            return;
+        }
         if let Some(gfx) = self.active_gfx.take() {
             bus.run_rdp();
             if let Some((lle_words, lle_lens)) = bus.memory.rdp_tap.as_mut() {
@@ -1243,7 +1257,7 @@ impl<P: Parts> Rsp<P> for KeptRsp {
             {
                 *chunk = self.rsp.read(at, addr, bus).to_be_bytes();
             }
-            let task = n64_rsp_hle::OsTask::from_bytes(&raw);
+            let mut task = n64_rsp_hle::OsTask::from_bytes(&raw);
             if let Some(cmp) = self.compare.as_mut() {
                 cmp.finish_audio(bus);
                 if task.task_type == 1 && (task.flags & 1) == 0 {
@@ -1259,8 +1273,25 @@ impl<P: Parts> Rsp<P> for KeptRsp {
                         rdp_lens: Vec::new(),
                         writes: Vec::new(),
                     };
+                    if let Some(probe) = cmp.probe.as_mut() {
+                        let (banner, hash) = n64_rsp_hle::RspHle::signature(&task, &mut shadow);
+                        if let Some((area, case)) = probe.next(&banner, hash) {
+                            for (offset, bytes) in &case.writes {
+                                shadow.rcp.hle_rdram_write(area + offset, bytes);
+                            }
+                            if !case.writes.is_empty() {
+                                task.data_ptr = area;
+                                self.rsp.write(at, 0x0400_0FF0, area, shadow.rcp);
+                            }
+                            cmp.probing = Some(None);
+                        }
+                    }
                     let (outcome, kind) = cmp.hle.try_execute_with_kind(&task, &mut shadow);
-                    if outcome == n64_rsp_hle::TaskOutcome::Handled {
+                    if let Some(ours) = cmp.probing.as_mut() {
+                        if outcome == n64_rsp_hle::TaskOutcome::Handled {
+                            *ours = Some((shadow.rdp_words, shadow.rdp_lens));
+                        }
+                    } else if outcome == n64_rsp_hle::TaskOutcome::Handled {
                         cmp.active_gfx = Some(PendingGfxShadow {
                             kind,
                             hle_words: shadow.rdp_words,

@@ -738,6 +738,20 @@ impl Console {
         self.machine.bus.rcp.memory.rdp_tap = Some((Vec::new(), Vec::new()));
     }
 
+    /// **For developers:** as [`Self::use_rsp_hle_compare`], and graphics tasks get the display lists of a probe file in place of the game's
+    /// (`n64_rsp_hle::probe`).
+    ///
+    /// # Errors
+    /// When the file is not in the probe format.
+    pub fn use_gfx_probe(&mut self, text: &str) -> Result<(), String> {
+        let probe = n64_rsp_hle::probe::GfxProbe::parse(text)?;
+        self.use_rsp_hle_compare();
+        if let Some(cmp) = self.machine.bus.rsp.compare.as_mut() {
+            cmp.probe = Some(probe);
+        }
+        Ok(())
+    }
+
     /// **For developers:** finalizes any in-flight compared tasks and returns the RSP HLE vs LLE
     /// comparison report, if [`Self::use_rsp_hle_compare`] was enabled.
     pub fn rsp_hle_compare_report(&mut self) -> Option<String> {
@@ -746,6 +760,9 @@ impl Console {
         let cmp = self.machine.bus.rsp.compare.as_mut()?;
         cmp.finish_all(halted, &mut self.machine.bus.rcp);
         let mut out = cmp.hle.report();
+        if let Some(probe) = &cmp.probe {
+            out.push_str(&probe.report());
+        }
         out.push_str(&cmp.stats.report());
         Some(out)
     }

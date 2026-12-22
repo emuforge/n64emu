@@ -44,6 +44,7 @@
 //! | `--no-rsp-jit` | runs the RSP's interpreter alone |
 //! | `--cpu-hle`, `--rsp-hle`, `--hle` | enables the optional fast HLE CPU dynarec, RSP microcode HLE, or both |
 //! | `--rsp-hle-compare` | runs in LLE RSP while shadow-executing RSP HLE on each `OSTask` and reports per-task RDP and audio PCM divergences |
+//! | `--gfx-probe FILE` | gives a game's own graphics microcode display lists of ours, and prints the RDP commands that come out (`n64_rsp_hle::probe` has the format). The game goes on without its picture |
 //! | `--cpu-hle-lockstep` | compares every compiled fast HLE VR4300 block against the LLE interpreter (`result cpu-hle-differs` on the first mismatch; alias `--cpu-jit-lockstep`) |
 //! | `--each-rsp-step` | stops the processor at each step of the RSP, as the exact way does. Only the speed may differ |
 //! | `--state FILE` | starts from a savestate of the app (a slot's `.state` file), after the console was made with the other options. Frames and presses count from there |
@@ -165,6 +166,8 @@ struct Run {
     cpu_hle_lockstep: bool,
     /// `--rsp-hle-compare`.
     rsp_hle_compare: bool,
+    /// `--gfx-probe`: the file.
+    gfx_probe: Option<String>,
     exact_waits: bool,
     quantum: u64,
     no_lead: bool,
@@ -241,6 +244,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         rsp_jit: 0,
         cpu_hle_lockstep: false,
         rsp_hle_compare: false,
+        gfx_probe: None,
         exact_waits: false,
         quantum: 0,
         no_lead: false,
@@ -325,6 +329,7 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             "--rsp-hle-compare" => {
                 run.rsp_hle_compare = true;
             }
+            "--gfx-probe" => run.gfx_probe = Some(value(&mut at, argument)?.to_string()),
             "--hle" => {
                 for id in ["cpu_hle", "rsp_hle"] {
                     if let Some(idx) = SETTINGS.iter().position(|s| s.id == id) {
@@ -847,6 +852,15 @@ fn main() -> ExitCode {
     }
     if run.rsp_hle_compare {
         console.use_rsp_hle_compare();
+    }
+    if let Some(path) = &run.gfx_probe {
+        let used = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| console.use_gfx_probe(&text));
+        if let Err(why) = used {
+            println!("result bad-probe {why}");
+            return ExitCode::from(1);
+        }
     }
     console.count_rsp(run.rsp_counts);
     console.count_calls(run.calls);

@@ -30,7 +30,7 @@ Players can toggle two independent live settings in the menu (both default to `A
 - **`CPU mode = Fast (HLE)` (`crates/n64-vr4300-jit`, x86-64 Unix):** direct-RDRAM fastmem dynarec
   with coarse RCP synchronization. Verified at the instruction/block level via
   `n64emu-dev --cpu-hle-lockstep` against the LLE VR4300 interpreter ([Verifying HLE against LLE](development.md#verifying-hle-against-lle)).
-- **`RSP mode = Fast (HLE)` (`crates/n64-rsp-hle`):** clean-room high-level implementation of
+- **`RSP mode = Fast (HLE)` (`crates/n64-rsp-hle`):** our own high-level implementation of
   the common audio microcodes and of Fast3D / F3DEX / F3DEX2 graphics microcodes emitting authentic 64-bit
   commands to `n64-rdp`, with transparent LLE fallback for unrecognized microcodes.
   Verified per `OSTask` against LLE using `n64emu-dev --rsp-hle-compare`.
@@ -51,7 +51,7 @@ hardware notes (naming the test workload, GPU/host, and options):
 - **VR4300 loops that mask interrupts, wait for a time, or calculate while they wait (against `8d2f74b`, `perf` user instructions, `n64emu-dev --gpu Arc --frames 900 --hashes`, which includes the time to hash):**
   Quake II 206 G to 95 G, Lode Runner 3-D 202 G to 97 G, All-Star Baseball 2000 167 G to 96 G,
   Resident Evil 2 150 G to 92 G, NBA Jam 2000 162 G to 105 G, WWF No Mercy 150 G to 115 G, with
-  identical memory, sound, state, and picture hashes on every frame ([Architecture](architecture.md#speed)).
+  the memory, sound, state, and picture hashes of the exact way (`--exact-waits --no-lead --each-rsp-step --no-rsp-jit`) on every frame ([Architecture](architecture.md#speed)).
 - **Apple M2 / MoltenVK RDP shader and unified-memory pass (2026-12-09, `n64emu-dev --scale 2 --scaled-pictures --pictures-late --frame-times`):**
   on 900 frames of Ocarina of Time (USA) without a saved shader list, `rdp_host record` dropped
   from 1,805.8 ms (641.8 ms worst compile pause, 10 frames over 33.3 ms) to 38.4 ms (0.10 ms worst

@@ -3,6 +3,21 @@
 Versioned release notes for n64emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/n64emu/compatibility/).
 
+## Next version
+
+Fast (HLE) runs more games, draws them as `Accurate` does more often, and takes much less of the processor. `Accurate` is faster in games
+that wait in loops.
+
+- **RSP mode, Fast (HLE):** more graphics microcodes are drawn without the exact RSP, among them S2DEX, F3DEX.Rej and
+  several that single studios made. Triangles, cuts at the edges, fog, sprites and backgrounds are set up in the RSP's own integer
+  arithmetic, measured on the exact RSP. Sound is mixed in the same arithmetic, and in most games each task gives the same samples as the exact RSP.
+- **CPU mode, Fast (HLE):** code at mapped addresses, system instructions and loops that wait are compiled, and each kind of instruction has
+  its own time.
+- **Accurate:** loops that wait while they mask interrupts, compare times or draw random numbers are passed, with the same result in every frame.
+- **RSP and RDP:** the RSP's code is compiled on a thread of its own, and less work goes to the GPU for the same picture.
+- **Fixed:** the RSP could read the RDP's registers as they were a little later, or miss a change of them, so that some frames came out differently.
+- **Fixed:** a crash when the app closes while shaders are still being compiled.
+
 ## 0.1.2
 
 The same emulation as 0.1.1. A game streamed from an emuforge server is encoded where the GPU drew it.
@@ -59,7 +74,7 @@ Built and attested by CI (see [Releasing](releasing.md) for exact filenames and 
   wait-loop skipping and real-console-measured FPU/RDRAM/bus behavior, plus optional live
   `CPU mode = Fast (HLE)` (`n64-vr4300-jit`) direct-RDRAM dynarec on x86-64 Unix.
 - **RSP (`crates/n64-rsp`, `n64-rsp-jit`, `n64-rsp-hle`):** ares-derived LLE RSP with Cranelift
-  JIT and lookahead scheduling by default, plus optional live `RSP mode = Fast (HLE)` clean-room
+  JIT and lookahead scheduling by default, plus optional live `RSP mode = Fast (HLE)`
   Audio ABI 1 and Fast3D/F3DEX/F3DEX2 microcode HLE with automatic LLE fallback.
 - **RDP and VI (`crates/n64-rdp`):** paraLLEl-RDP Rust port on Vulkan 1.1 (including MoltenVK on
   macOS/iOS) with `1x`/`2x`/`4x` side-by-side upscaling, zero-copy OpenGL sharing where supported,

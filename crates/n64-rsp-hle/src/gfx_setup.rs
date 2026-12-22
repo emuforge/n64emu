@@ -111,7 +111,7 @@ fn rcp_pos(x: u32) -> u32 {
 
 /// Reciprocal of a signed number as the RSP gives it.
 #[inline(always)]
-fn rcp(x: i32) -> i32 {
+pub(crate) fn rcp(x: i32) -> i32 {
     match x {
         0 => i32::MAX,
         -0x8000 => -0x1_0000,
@@ -138,12 +138,13 @@ fn reciprocal(x: i32, arith: Arith) -> i32 {
 
 /// How far a clip plane lies from `a` to `b` in 0.16, from the distances of both to the plane.
 ///
-/// This is a guess at the rounding: the microcodes are up to two units higher or lower, and GBI 1
-/// up to 60 higher where `b` is more than about 170 clip units away.
+/// The microcodes give this in 86% of the cuts measured, and else one unit more or less, or two
+/// where the points are close. How they round is not known. The distance of the two points has a
+/// limit, over which a cut is beside the plane.
 #[inline(always)]
 pub(crate) fn crossing(a: i64, b: i64, arith: Arith) -> i64 {
-    let up = if arith == Arith::Gbi1 { 2 } else { 0 };
-    (a << 16) / (a - b) + up
+    let up = if arith == Arith::Gbi1 { 3 } else { 0 };
+    (a << 16) / (a - b).min(i32::MAX.into()) + up
 }
 
 /// A 4x4 matrix of 16.16 numbers, for row vectors.
@@ -151,6 +152,7 @@ pub(crate) fn crossing(a: i64, b: i64, arith: Arith) -> i64 {
 pub(crate) struct Mtx(pub(crate) [[i32; 4]; 4]);
 
 impl Mtx {
+    pub(crate) const ZERO: Self = Self([[0; 4]; 4]);
     pub(crate) const IDENTITY: Self =
         Self([[1 << 16, 0, 0, 0], [0, 1 << 16, 0, 0], [0, 0, 1 << 16, 0], [0, 0, 0, 1 << 16]]);
 
@@ -224,16 +226,11 @@ impl Arith {
 }
 
 /// The viewport as the game gives it: x and y in quarters of a pixel.
-#[derive(Clone, Copy, Debug)]
+/// All zeros until a list sets one.
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Viewport {
     pub(crate) scale: [i16; 3],
     pub(crate) trans: [i16; 3],
-}
-
-impl Default for Viewport {
-    fn default() -> Self {
-        Self { scale: [640, 480, 511], trans: [640, 480, 511] }
-    }
 }
 
 /// A vertex after transformation, with its place on the screen.
@@ -256,6 +253,23 @@ pub(crate) struct Vertex {
 
 /// Largest distance from the origin at which Fast3D and F3DEX place a vertex, in quarter pixels.
 const GBI1_SCREEN_LIMIT: i64 = 4090;
+
+/// The place of a vertex that a `.Rej` microcode drops: `y` in GBI 2, `x` in GBI 1.
+const MARK: i32 = 0x7FFF;
+
+/// A depth that a game gives a vertex itself, as the RDP takes it. The microcodes differ in what
+/// they do with one that is too large.
+pub(crate) fn modified_depth(z: i32, arith: Arith, rejects: bool) -> i32 {
+    let scaled = i64::from(z) * 32;
+    match (arith, rejects) {
+        (Arith::Gbi1, true) => scaled as i32,
+        (Arith::Gbi1, false) => sat32(scaled),
+        // The fraction is cut on its own.
+        (Arith::Gbi2(_), _) => {
+            ((scaled >> 16).clamp(-0x8000, 0x7FFF) << 16) as i32 | (scaled & 0xFFFF) as i32
+        }
+    }
+}
 
 /// A clip coordinate over `w`, in 16.16.
 #[inline(always)]
@@ -281,8 +295,38 @@ impl Vertex {
         };
         self.x = place(self.clip[0], i64::from(vp.scale[0]), vp.trans[0]);
         self.y = place(self.clip[1], -i64::from(vp.scale[1]), vp.trans[1]);
-        let z = (i64::from(vp.trans[2]) << 16) + ndc(self.clip[2]) * i64::from(vp.scale[2]);
-        self.z = sat32(z * 32).max(0);
+        self.z = sat32(self.depth(vp, persp) * 32).max(0);
+    }
+
+    /// Screen depth in 16.16, before the RDP's scale of 32.
+    fn depth(&self, vp: &Viewport, persp: u16) -> i64 {
+        let z = ndc(self.clip[2], self.inv_w, persp) * i64::from(vp.scale[2]);
+        (i64::from(vp.trans[2]) << 16) + z
+    }
+
+    /// Marks a vertex outside the box of a `.Rej` microcode: with a place that no vertex has, and
+    /// with the largest depth. A game can give it another place afterwards, and then it counts.
+    ///
+    /// In GBI 2 the clip ratio widens the box in depth too, on both sides.
+    pub(crate) fn mark_outside(&mut self, ratio: i32, vp: &Viewport, persp: u16, arith: Arith) {
+        let [x, y, z, w] = self.clip.map(i64::from);
+        let wide = w * i64::from(ratio);
+        let deep = if arith == Arith::Gbi1 { z > w } else { z.abs() > wide };
+        if w > 0 && x.abs() <= wide && y.abs() <= wide && !deep {
+            return;
+        }
+        if arith == Arith::Gbi1 {
+            self.x = MARK;
+            // The fraction stays, and the scale runs over.
+            self.z = (MARK << 16 | sat32(self.depth(vp, persp)) & 0xFFFF).wrapping_mul(32);
+        } else {
+            self.y = MARK;
+            self.z = 0x7FFF_FFE0;
+        }
+    }
+
+    pub(crate) fn is_marked(&self, arith: Arith) -> bool {
+        MARK == if arith == Arith::Gbi1 { self.x } else { self.y }
     }
 
     /// Fog alpha from the depth that `project` works with.
@@ -313,12 +357,18 @@ pub(crate) struct TriStyle {
     pub(crate) whole_lines: bool,
     /// `.Rej`: slopes have no limit, and equal heights are ordered in their own way.
     pub(crate) reject: bool,
-    /// F3DLP: attributes are less exact and have no change per line, and textures no perspective.
+    /// F3DLP: textures have no perspective, and `s` and `t` no change per line.
     pub(crate) low_precision: bool,
 }
 
 impl TriStyle {
-    /// F3DLX.Rej 2.08 and F3DLP.Rej 1.23 divide by the number of lines, 2.05 by its quarters.
+    /// F3DLX.Rej and F3DLP.Rej 1.23, whose attributes are less exact.
+    #[inline(always)]
+    fn rejects_in_gbi_1(&self) -> bool {
+        self.reject && self.arith == Arith::Gbi1
+    }
+
+    /// F3DLX.Rej 2.08 and the `.Rej` of 1.23 divide by the number of lines, 2.05 by its quarters.
     #[inline(always)]
     fn by_lines(&self) -> bool {
         self.reject
@@ -363,7 +413,7 @@ fn inv_area(area: i32, arith: Arith, rough: bool) -> i64 {
     let a = -i64::from(area);
     let r = i64::from(rcp(-area));
     let v = match arith {
-        // F3DLP leaves out the refinement.
+        // The `.Rej` of 1.23 leave out the refinement.
         _ if rough => 2 * r,
         Arith::Gbi1 => (2 * r * ((2 << 16) - ((a * 2 * r) >> 16))) >> 16,
         Arith::Gbi2(_) => (r * ((2 << 15) - ((a * r) >> 16))) >> 12,
@@ -381,7 +431,7 @@ struct Plane {
     slope_h: i64,
     /// Quarters of a pixel from the scanline to the first corner.
     frac: i64,
-    /// F3DLP: one over the height in lines, which the change along the edge is taken from.
+    /// The `.Rej` of 1.23: one over the height in lines, which the change along the edge is taken from.
     line: Option<i64>,
     arith: Arith,
 }
@@ -422,13 +472,13 @@ impl Plane {
 
 /// Scales of `1/w` for the three corners, with the nearest at about `0x7FFF`.
 #[inline(always)]
-fn w_weights(v: &[&Vertex; 3], arith: Arith) -> [i32; 3] {
-    match arith {
-        Arith::Gbi1 => {
+fn w_weights(v: &[&Vertex; 3], style: &TriStyle) -> [i32; 3] {
+    match style.arith {
+        Arith::Gbi1 if !style.reject => {
             let half = i64::from(v[0].w.min(v[1].w).min(v[2].w) >> 1);
             v.map(|v| sat32((i64::from(v.inv_w) * half) >> 16))
         }
-        Arith::Gbi2(_) => {
+        _ => {
             let r = i64::from(rcp(v[0].inv_w.max(v[1].inv_w).max(v[2].inv_w)));
             v.map(|v| sat32((i64::from(v.inv_w) * r) >> 16))
         }
@@ -558,14 +608,14 @@ pub(crate) fn triangle(
         dym: i64::from(dym),
         dxh: i64::from(dxh),
         dyh: i64::from(dyh),
-        inv: inv_area(area, arith, style.low_precision),
-        line: style.low_precision.then(|| line_reciprocal(dyh)),
+        inv: inv_area(area, arith, style.rejects_in_gbi_1()),
+        line: style.rejects_in_gbi_1().then(|| line_reciprocal(dyh)),
         slope_h: i64::from(slope_h),
         frac: i64::from(frac),
         arith,
     };
     if style.shade {
-        let round = if style.low_precision { 0 } else { 0x8000 };
+        let round = if style.rejects_in_gbi_1() { 0 } else { 0x8000 };
         // With flat shading, GBI 2 keeps the alpha smooth, and F3DFLX.Rej does not.
         let smooth_alpha = match arith {
             Arith::Gbi1 => false,
@@ -575,7 +625,7 @@ pub(crate) fn triangle(
             Some(rgba) if k < 3 || !smooth_alpha => [(i32::from(rgba[k]) << 16) + round, 0, 0, 0],
             _ => {
                 let [at, dx, de, dy] = plane.solve(v.map(|v| i32::from(v.rgba[k]) << 16), round);
-                [at, dx, de, if style.low_precision { 0 } else { dy }]
+                [at, dx, de, if style.rejects_in_gbi_1() { 0 } else { dy }]
             }
         });
         pack(&mut out[len..len + 8], ch);
@@ -589,11 +639,15 @@ pub(crate) fn triangle(
             };
             [st(0), st(1), [0x7FFF << 16, 0, 0, 0], [0; 4]]
         } else {
-            let w = w_weights(&v, arith);
-            let st = |k: usize| {
-                plane.solve(std::array::from_fn(|i| i32::from(v[i].st[k]).wrapping_mul(w[i])), 0)
+            let w = w_weights(&v, style);
+            // F3DLX.Rej 1.23 starts from the whole part.
+            let cut = if style.rejects_in_gbi_1() { 0xFFFF } else { 0 };
+            let weighted = |a: [i32; 3]| {
+                let a: [i32; 3] = std::array::from_fn(|i| a[i].wrapping_mul(w[i]));
+                plane.solve(a, -(a[0] & cut))
             };
-            let planes = [st(0), st(1), plane.solve(w.map(|w| w.wrapping_mul(0x7FFF)), 0)];
+            let st = |k: usize| weighted(v.map(|v| i32::from(v.st[k])));
+            let planes = [st(0), st(1), weighted([0x7FFF; 3])];
             let [s, t, w] = if arith == Arith::Gbi1 { calm(planes) } else { planes };
             [s, t, w, [0; 4]]
         };
@@ -607,6 +661,89 @@ pub(crate) fn triangle(
         len += 2;
     }
     len
+}
+
+/// A corner of a sprite: its place in quarters of a pixel and in the texture, in 1/32 texels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpriteCorner {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) st: [i32; 2],
+}
+
+/// Slope of a sprite's edge in 16.16. S2DEX refines the reciprocal of the height once, and counts a
+/// flat edge as half a line high. 1.03 does neither.
+fn sprite_slope(dx: i32, dy: i32, old: bool) -> i32 {
+    let r = i64::from(rcp(dy));
+    let dx = i64::from(dx);
+    if old {
+        return if dy == 0 { 0 } else { sat32((dx * r) >> 16 << 1) };
+    }
+    let refined = sat_upper((2 * r * ((2 << 16) - ((i64::from(dy) * 2 * r) >> 16))) >> 16);
+    sat32((dx * refined) >> 16)
+}
+
+/// The RDP command of half a turned sprite, or `None` if it has no area. `old` is S2DEX 1.03,
+/// and `first` the half with the highest corner.
+pub(crate) fn sprite_triangle(
+    tile: u8,
+    mut v: [SpriteCorner; 3],
+    old: bool,
+    first: bool,
+) -> Option<[u64; 12]> {
+    v.sort_by_key(|c| c.y);
+    let [v0, v1, v2] = v;
+    let (dxm, dym, dxh, dyh) = (v1.x - v0.x, v1.y - v0.y, v2.x - v0.x, v2.y - v0.y);
+    let area = dxm * dyh - dxh * dym;
+    if area == 0 {
+        return None;
+    }
+    let slope_h = sprite_slope(dxh, dyh, old);
+    let slope_m = sprite_slope(dxm, dym, old);
+    let slope_l = sprite_slope(v2.x - v1.x, v2.y - v1.y, old);
+    let frac = v0.y & 3;
+    let start = |slope: i32| {
+        let back = if old {
+            (-i64::from(frac) * i64::from(slope)) >> 2
+        } else {
+            -i64::from(frac) * i64::from(slope >> 2)
+        };
+        (v0.x << 14).wrapping_add(back as i32)
+    };
+    // The reciprocal of the area is not refined, and gradients are cut to steps of 8.
+    // 1.03 reckons the first of the two with the signs turned round, which only the rounding shows.
+    let turned = old && first;
+    let inv = i64::from(rcp(if turned { area >> 1 } else { -area >> 1 }));
+    let texture = |k: usize| {
+        let (d1, d2) = (v1.st[k] - v0.st[k], v2.st[k] - v0.st[k]);
+        let gradient = |a: i32, b: i32, c: i32, d: i32| {
+            let cross = i64::from(a) * i64::from(b) - i64::from(c) * i64::from(d);
+            let cross = if turned { cross } else { -cross };
+            sat32((cross * inv) >> 17 << 3)
+        };
+        let dx = gradient(d1, dyh, d2, dym);
+        // 1.03 cuts this one the other way.
+        let dy = if old { -gradient(d1, dxh, d2, dxm) } else { gradient(d2, dxm, d1, dxh) };
+        let de = sat32(i64::from(dy) + ((i64::from(dx) * i64::from(slope_h)) >> 16));
+        let back = ((-i64::from(frac) * i64::from(de)) >> 2) as i32;
+        [(v0.st[k] << 16).wrapping_add(back), dx, de, dy]
+    };
+    let y14 = |y: i32| u64::from(y as u32 & 0x3FFF);
+    let mut out = [0; 12];
+    out[0] = 0x0A << 56
+        | u64::from(area > 0) << 55
+        | u64::from(tile) << 48
+        | y14(v2.y) << 32
+        | y14(v1.y) << 16
+        | y14(v0.y);
+    out[1] = pair(v1.x << 14, slope_l);
+    out[2] = pair(start(slope_h), slope_h);
+    // The minor edge starts one unit further unless the major one goes to the left.
+    let further = i32::from(!old && slope_h >= 0);
+    out[3] = pair(start(slope_m) + further, slope_m);
+    let w = if old { 1 << 16 } else { 0x7FFF << 16 };
+    pack(&mut out[4..], [texture(0), texture(1), [w, 0, 0, 0], [0; 4]]);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -632,6 +769,15 @@ mod tests {
     const V203: Arith = Arith::Gbi2(Gbi2Rev::V203);
     const V207: Arith = Arith::Gbi2(Gbi2Rev::V207);
     const V208: Arith = Arith::Gbi2(Gbi2Rev::V208);
+
+    #[test]
+    fn an_edge_longer_than_a_number_holds_is_cut_as_if_it_ended_at_the_limit() {
+        let far = |units: i64| units << 16;
+        assert_eq!(crossing(far(100), far(-300), Arith::Gbi2(Gbi2Rev::V205)), 0x4000);
+        assert_eq!(crossing(far(100), far(-300), Arith::Gbi1), 0x4003);
+        let cut = crossing(far(0x4000), far(-0x6000), Arith::Gbi2(Gbi2Rev::V205));
+        assert_eq!(cut, 0x8000);
+    }
 
     #[test]
     fn a_flat_edge_stops_at_the_limit_of_its_version() {

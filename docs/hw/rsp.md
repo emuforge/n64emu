@@ -218,19 +218,19 @@ It takes 1.2% more instructions in all in the first two, as the interpreter runs
 ## High-level emulation (`n64-rsp-hle`)
 
 **Off by default** (`RSP mode = Accurate`). Selecting `RSP mode = Fast (HLE)` in settings (or `--rsp-hle` / `--hle` in `n64emu-dev`) enables
-clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, and can be toggled live while a game runs.
+RSP task interception (`#![forbid(unsafe_code)]`), independent of `CPU mode`, and can be toggled live while a game runs.
 
 - **Task interception and transparent fallback:** when the processor clears `SP_STATUS` halt with no SP DMA in flight, `KeptRsp` reads the
   64-byte `OSTask` header from `DMEM[0xFC0..0x1000]` and classifies the microcode by its `ucode_data` banner, full 4 KiB code hash, and
   2 KiB code prefix hash (which ignores trailing linker padding past the end of `aspMain` / `n_aspMain`). Standard F3DEX2 microcodes carry
   `"F3DEX"` banners with `"2.0x"` versions (`fifo 2.` / `xbus 2.`) and route to `GfxF3dex2`, or to a kind of their own for `.NoN`, `.Rej`,
-  `F3DFLX` and `F3DEXBG`. Other microcodes (`S2DEX`, `L3DEX`, `ZSort`, `F3DAM`, and those not recognized) return `TaskOutcome::Fallback`
+  `F3DFLX` and `F3DEXBG`. `S2DEX` goes to `GfxS2dex`. Other microcodes (`ZSort`, `F3DAM`, and those not recognized) return `TaskOutcome::Fallback`
   and run bit-exactly on LLE `n64-rsp` / `n64-rsp-jit` without changing game behavior.
 - **Graphics HLE (`Fast3D`, `F3DWRUS`, `F3DEX`, `F3DEX2`):** executes display lists natively in Rust (matrix stacks, `G_MV_MATRIX` /
   `G_MW_FORCEMTX`, `G_MODIFYVTX` `RGBA`/`ST`/`XYSCREEN`/`ZSCREEN`, directional lighting, spherical and linear `G_TEXTURE_GEN`, fog, frustum
   clipping with optional `.NoN` / `.Rej` near-plane bypass, and triangle setup) and buffers RDP commands atomically per task before emitting
-  authentic 64-bit commands directly to `n64-rdp`, preserving full RDP accuracy and upscaling. Tasks encountering `G_LOAD_UCODE` (`0xDD` / `0xAF`),
-  `G_SPRITE2D_BASE` (`0x09`), `G_SPECIAL_1` (`0xD5`), or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
+  authentic 64-bit commands directly to `n64-rdp`, preserving full RDP accuracy and upscaling. Tasks encountering a `G_LOAD_UCODE` of an unknown microcode,
+  `G_SPRITE2D_BASE` (`0x09`) outside Fast3D, `0xD5` in all but F3DEX 2.04H, or a self-branching CPU/RSP streaming `G_DL` sentinel (`0xDE -> cur_pc`) discard
   buffered commands and fall back cleanly to LLE `n64-rsp`.
 - **Graphics arithmetic (`gfx_setup.rs`):** vertices and triangles are computed in the fixed point of the RSP, with its reciprocal and
   reciprocal square root tables. The formulas were found by running synthetic display lists on the LLE RSP with the microcode of a game as a
@@ -246,32 +246,68 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   | alpha of a clipped corner with fog | from its own depth | blend | blend | blend | blend |
 
   - The second triangle of `G_TRI2` and `G_QUAD` is drawn first, in F3DEX and F3DEX2.
-  - `0xB5` draws a quadrangle only in F3DEX 0.9x (and, as a guess, in `F3DWRUS`). It is cut along the diagonal that spans fewer lines.
+  - `0xB5` draws a quadrangle only in F3DEX 0.9x and `F3DWRUS`. It is cut along the diagonal that spans fewer lines; of equal ones `F3DWRUS` takes the one from the first corner, and F3DEX the other.
+  - `F3DWRUS` and the GBI 1 `.Rej` microcodes ignore `G_CULL_FRONT`.
+  - `F3DLP.Rej` holds 80 vertices (Quake II uses more than 64).
+  - GoldenEye's Fast3D gives the RDP the words of `0xB4` with those of the `0xB2` or `0xB3` after it as they are. The game draws its sky so.
+  - Perfect Dark's Fast3D is GoldenEye's with vertices of 12 bytes: place, the offset of the colour or normal in a table, and texture coordinates. `0x07` loads the table, of up to 64 entries.
+  - A corner on a clip plane counts as outside, so what only touches the edge of the screen from outside is not drawn. The `.Rej` microcodes draw it.
+  - A task starts with the other modes `0xEF080CFF00000000`. A whole `0xEF` command changes what later partial changes build on in F3DEX2 and S2DEX, and not in Fast3D and F3DEX.
+  - A Fast3D or F3DEX task starts with one light, a black one, and a red ambient light.
+  - F3DEX2 never ends a list that has vertices with lighting and no lights, so HLE leaves such a task to LLE. F3DFLX.Rej has one light, whatever `G_MW_NUMLIGHT` says.
   - F3DEX2 multiplies the ambient light, and the alpha of a lit vertex, by `0x7FFF / 0x8000`: 255 becomes 254.
   - Linear texture generation is a cubic, `x * a + x^3 * b`: `a` is 0.340 and `b` 0.182 in Fast3D and F3DEX, 0.269 and 0.231 in F3DEX2. F3DEX2 up
     to 2.04 takes the first part as if `x` were 1, so its coordinates lie between 17,618 and 32,767. It also gives no light at all to a normal that
     is so long that its cosine passes 1.
+  - `G_MODIFYVTX` takes a depth times 32. One that is too large goes to the limit, whole in F3DEX and without its fraction in F3DEX2, and runs over in the `.Rej` microcodes of F3DEX.
+  - A task starts with matrices and a viewport of zeros: until a list has loaded both matrices, every vertex has a `w` of zero, and nothing is drawn unless `G_MODIFYVTX` places it.
   - With flat shading, F3DEX2 keeps the alpha smooth. Fast3D, F3DEX and F3DFLX.Rej take all four from the first corner.
   - Fast3D and F3DEX scale `s`, `t` and `w` of a triangle down together when `w` changes by more than its own range from pixel to pixel, which is so
     in slivers.
   - Without `gSPLookAt`, Fast3D and F3DEX take `s` from the normal's `y` and `t` from its `x` (Mario Kart 64's spinning Nintendo logo needs this),
     and F3DEX2 gives the middle of the texture. In Fast3D and F3DEX the red and green of the vertical look-at vector weigh it in `s` and `t`.
   - GoldenEye's Fast3D has no near plane.
+  - Blast Corps has a second Fast3D that writes its RDP commands to memory and sends none. It is known by the hash of its code and runs on LLE.
 
   What the variants do, each found on the microcodes named:
 
   | | |
   |---|---|
-  | whole lines: F3DLX 1.21 and 1.23, F3DLP.Rej 1.23, F3DLX.Rej 2.05 and 2.08, F3DFLX.Rej | the height of a corner is rounded to the nearest line |
+  | whole lines: F3DLX 1.21 and 1.23, F3DLP.Rej 1.23, F3DLX.Rej 1.23, 2.05 and 2.08, F3DFLX.Rej | the height of a corner is rounded to the nearest line |
   | `.Rej` | a triangle with a corner outside the clip box is not drawn, and none is cut. In F3DEX2 the clip ratio (2) widens the box in depth too, on both sides; in F3DEX only the far plane counts |
+  | `.Rej` | a vertex outside the box is marked when it is loaded: `0x7FFF` as its `y` in F3DEX2 and as its `x` in F3DEX, and `0x7FFF` as its depth. Only the mark drops a triangle, so a corner that `G_MODIFYVTX` places afterwards is drawn, at that depth |
   | `.Rej`, F3DEX2 | the first triangle of a pair is drawn first, and slopes have no limit |
-  | F3DLX.Rej 2.08, F3DLP.Rej 1.23 | slopes are the width times 65536 / lines, without a fraction |
-  | F3DLP.Rej 1.23 | textures have no perspective (`w` is `0x7FFF`), attributes have no change per line, and one over the area is taken straight from the RSP's table |
-  | F3DFLX.Rej 2.03F (F-Zero X) | `G_DMA_IO` loads a table of 256 bytes to `0x8B0` in DMEM. Texture generation leaves `s` and `t` alone and takes the alpha of the corner from the table, at 128 plus the cosine between the normal and the vector at byte 8 of the vertical look-at slot (three halves of 16 bits, 256 is a length of 1, longer ones are shortened). Lights have finer directions |
-  | F3DEXBG.NoN 2.08 (Conker's Bad Fur Day) | `0x10` to `0x1F` draw four triangles, with twelve numbers of 5 bits. Its `G_MOVEWORD` `0x10` and its two lights with positions are not imitated: they changed nothing in the lists seen, which had no lighting |
+  | F3DLX.Rej 2.08 and 1.23, F3DLP.Rej 1.23 | slopes are the width times 65536 / lines, without a fraction |
+  | F3DLX.Rej and F3DLP.Rej 1.23 | shades are sent even without `G_SHADE` and have no change per line, all attributes start from whole numbers, and one over the area is taken straight from the RSP's table. F3DLX.Rej weighs texture coordinates as F3DEX2 does |
+  | F3DLP.Rej 1.23 | textures have no perspective (`w` is `0x7FFF`), and `s` and `t` no change per line |
+  | F3DFLX.Rej 2.03F (F-Zero X) | The command `0xD6` loads a table of 256 bytes to `0x8B0` in DMEM. Texture generation leaves `s` and `t` alone and takes the alpha of the corner from the table, at 128 plus the cosine between the normal and the vector at byte 8 of the vertical look-at slot (three halves of 16 bits, 256 is a length of 1, longer ones are shortened). Lights have finer directions |
+  | F3DEXBG.NoN 2.08 and a second microcode with the banner of F3DEX.NoN 2.08, known by the hash of its code (both Conker's Bad Fur Day) | `0x10` to `0x1F` draw four triangles, with twelve numbers of 5 bits. Lights have positions, below |
+
+  **Rare's microcodes for Diddy Kong Racing and Jet Force Gemini (`diddy.rs`; Mickey's Speedway USA has the second)** are Fast3D with other
+  matrices, vertices and triangles, and no lights:
+
+  | | |
+  |---|---|
+  | `0x01` | loads one of four matrices from model to clip space and chooses it: its number is in bits 22 and 23, in Jet Force Gemini in bits 16 and 17. There, bit 23 multiplies it with the first |
+  | `0xBC`, index `0x0A` | chooses a matrix by its number times 64 |
+  | `0x04` | vertices of 10 bytes: place and colour. The count less one is in bits 19 to 23, and bit 16 adds them after those before. In Jet Force Gemini the count is whole, and the first place is in bits 9 to 15 |
+  | `0xBC`, index 2 | with 1, vertices stand around vertex 0 in clip space, for sprites |
+  | `0x05` | up to 16 triangles of 16 bytes: a flag (`0x40` shows the back too), three vertices, and `s` and `t` of each corner. Bit 16 is for textures |
+  | `0x07` | a display list of as many commands as bits 16 to 23 say |
+  | `0xBF` | Jet Force Gemini: what the addresses of matrices and vertices count from |
+  | `0x02` | Jet Force Gemini: reads 80 bytes. No value in them changed a triangle, so it is left out |
+
+  **Conker's lights (`point_light.rs`)** take 48 bytes: the colour, a direction, a power at byte 12, and at byte 40 a position with four
+  coordinates. The last light has a direction only, and there has to be an odd number: with an even one the microcode hangs. A corner's place among
+  them is `(clip + offset) * scale`, with both from `G_MOVEWORD` `0x10`. A light gives `power * 2048 / distance^2` of its colour, at most all of it. The
+  ambient light and the sum are multiplied by the vertex colour. The second microcode also has normals: `z` is the byte after the position, and `x` and
+  `y` come from a table for 32 vertices that `G_MOVEMEM` loads under the number of `G_MV_MATRIX`. They count for the last light, and for the others when
+  geometry mode `0x40_0000` is on. A vertex is not lit when the 16 bits after its position are negative. The microcode reads the scale, offset and lights in
+  two copies, and HLE uses the second; that they are always the same is a guess from the lists seen.
 
   Known differences from LLE: the place of a corner made by clipping is up to 2 / 65536 of the edge off, and in Fast3D and F3DEX up to 60 / 65536 when
-  the edge ends more than about 170 clip units outside; linear texture coordinates can be one unit off. F3DEX2 up to 2.06 with a near plane loses a
+  the edge ends more than about 170 clip units outside; linear texture coordinates can be one unit off, and so can a colour under
+  many of Conker's lights. F3DEX2 up to 2.06 with a near plane loses a
   corner when an edge that it clips spans less than 1.0 in clip space; this is not imitated.
 - **Audio HLE:** runs a task's command list with the RSP's own integer arithmetic, so that it writes the samples that LLE writes. The
   arithmetic is learnt with `audio_lab` ([development](../development.md#the-audio-lab)), which gives commands to the game's microcode on an
@@ -287,6 +323,40 @@ clean-room RSP task interception (`#![forbid(unsafe_code)]`), independent of `CP
   ones backwards. A microcode without one falls back to LLE, as do unknown ones. What a command does with counts and addresses that games do not
   send (a count of 0, buffers of the mixers off a multiple of 16) is not reproduced. After the start of a voice, the resampler's state has
   unused words that differ from the RSP's, which leaves its scratch there.
+- **Switching microcodes (`G_LOAD_UCODE`, `0xDD` / `0xAF`):** the display list goes on with the microcode at the given address when it is one
+  that the HLE knows. Watched with our own display lists on F3DZEX and S2DEX 2.08: segments, matrices and their stack, the viewport, the
+  perspective scale, other modes and the scissor stay; geometry mode, texture state, lights, fog and vertices do not. GBI 1 also takes other
+  modes back to their start, seen with F3DLX 1.21 and F3DEX 1.23. That the rest is the same in GBI 1 is a guess.
+- **What a task starts with:** the high half of the other modes is `0x080CFF` in every microcode watched (Fast3D, and F3DEX, F3DLX and S2DEX
+  of both GBIs): perspective, bilinear filter, and both dithers off.
+- **Texture rectangles in GBI 2:** `G_TEXRECT` keeps the rectangle, and each `G_RDPHALF_2` draws it. Without one nothing is drawn.
+- **`G_CULLDL`:** a corner on a plane counts as outside. GBI 2 `.NoN` leaves the near plane out and culls a volume behind the eye; the limit at
+  `w = 0` is a guess.
+- **Writing the combined matrix (`G_MW_MATRIX`, GBI 2):** a word counts when the matrix has been made, that is after a vertex load, and until a
+  matrix command. In F3DEX 2.04H `0xD5` makes it at once; in 2.08 `0xD5` does not. A task of any other version with a `0xD5` goes to the LLE.
+- **S2DEX (`s2dex.rs`):** backgrounds in copy mode and scaled backgrounds, rectangles, rectangles moved by the matrix, sprites, texture loads
+  with their status, and the render mode. Command numbers and structures were guesses from general knowledge, and each was confirmed by
+  what the exact RSP makes of display lists of ours (`n64emu-dev --gfx-probe`); the arithmetic was fitted to such recordings. Compared on
+  1.03, 1.06 and 2.06 with random cases that the fit had not seen:
+  - Copied backgrounds are the same in 298 of 300 cases, also when the words of the structure do not fit each other: the microcode takes the
+    length of a row, and the bytes of a load, as they are given, and does not look at the image's width.
+    The bytes of a load are at `0x26` of the structure. 1.07 and 2.0x take them from `0x20`, with `0x26` as the bits above, when the image is
+    loaded as tiles: 540 of 540 cases with random words are the same (90 each for 1.03, 1.06, 1.07, 2.06, 2.07 and 2.08). Rows that are not whole 8-byte words go
+    to the exact RSP when the first one shown is odd.
+  - A row of a scaled background is as long as the whole texels of the image's width, down to whole 8-byte words. That held at each of 748 widths. With
+    less than one word the microcode loads something else or stops, and the task goes to the exact RSP.
+  - Rectangles are the same in 97% (175 of 180), and those moved by the matrix in 91% (163 of 180). The rest is a quarter of a pixel off.
+  - Turned sprites are two triangles. The first has the highest corner and its neighbours. Their words are the exact RSP's in 579 of 600 random
+    triangles in each of 1.06, 1.07, 2.06, 2.07 and 2.08; the rest have an edge less than one line high. In 1.03 332 of 600 are the same. It divides
+    in a simpler way, and where some corners lie is not known. Of the pixels that sprites cover, 0.09% (2.06), 0.06% (1.06) and 0.6% (1.03) differ.
+  - Left to the exact RSP: the command that chooses another list (`0xB0`, `0x04`), turned sprites smaller than what the mode takes off them,
+    and in 1.03 those with mode bit `0x02`, which moves edges in a way that is not known.
+  When the RDP copies or fills (cycle type 2 or 3), a sprite's rectangle ends 4 quarter pixels earlier on both axes and its S step
+  is four times as large. Backgrounds and turned sprites are the same in every cycle type. Measured in 1.03, 1.06, 2.06 and 2.08.
+- **Sprites of Fast3D 2.0H (`sprite2d.rs`, commands `0x09`, `0xBE` and `0xBD`):** learnt and confirmed in the same way. Unscaled sprites on whole lines are the
+  same as the exact RSP's in every random case, other than bits that the RDP does not use. Scaled ones, and ones that start inside a line, are left to
+  the exact RSP.
+- **L3DEX:** lists that only set state are handled as F3DEX. One that draws a line or a triangle is left to the exact RSP.
 - **Timing and `DPC_FREEZE` pacing:** handled tasks complete natively and schedule `SP_INTR` and `DP_INTR` independently so `osSpTaskStartGo`
   and OS schedulers observe authentic completion ordering. Audio tasks complete in `2,000` RCP cycles. Graphics tasks mirror real
   `F3DEX`/`F3DEX2` FIFO microcode: they clear `DPC_XBUS` (leaving `DPC_FREEZE` untouched), and if the processor had set `DPC_FREEZE` (as

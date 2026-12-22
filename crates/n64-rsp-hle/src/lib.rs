@@ -1,4 +1,4 @@
-//! **Clean-room N64 RSP High-Level Emulation (`n64-rsp-hle`).**
+//! **N64 RSP High-Level Emulation (`n64-rsp-hle`).**
 //!
 //! Intercepts standard libultra `OSTask` submissions (`DMEM[0xFC0..0x1000]`) when the VR4300 unhalts
 //! the RSP, runs recognized audio (ABI1/ABI2) and graphics (Fast3D/F3DEX/F3DEX2) microcodes natively
@@ -9,11 +9,16 @@
 
 pub mod audio;
 pub mod compare;
-pub mod gfx;
+mod diddy;
+mod gfx;
 mod gfx_setup;
+mod point_light;
+pub mod probe;
+mod s2dex;
+mod sprite2d;
 
 pub use gfx_setup::Gbi2Rev;
-
+pub use s2dex::Rev as S2dexRev;
 use std::collections::HashMap;
 
 /// `OSTask` header parsed from `DMEM[0xFC0..0x1000]` (64 bytes, big-endian).
@@ -173,6 +178,12 @@ pub enum UcodeKind {
     GfxFast3D,
     /// Graphics Rare Fast3D variant with `G_TRI4` on opcode `0xB1` (GoldenEye 007).
     GfxF3dGoldenEye,
+    /// Graphics Fast3D of Perfect Dark: GoldenEye's with short vertices and a table of colours.
+    GfxF3dPerfectDark,
+    /// Graphics of Diddy Kong Racing: Fast3D with its own matrices, vertices and triangles.
+    GfxF3dDiddy,
+    /// Graphics of Jet Force Gemini and Mickey's Speedway USA, made from Diddy Kong Racing's.
+    GfxF3dJet,
     /// Graphics Wave Race 64 `F3DWRUS` (Fast3D variant with 32-vertex cache, stride-5 indices, and `G_QUAD`).
     GfxF3dWrus,
     /// Graphics F3DEX (GBI 1: Star Fox 64, Banjo-Kazooie, DKR, Mario Kart 64 variants).
@@ -185,10 +196,14 @@ pub enum UcodeKind {
     GfxF3dlx,
     /// Graphics F3DLX.NoN (GBI 1 non-subpixel microcodes with near-plane clipping disabled).
     GfxF3dlxNoN,
-    /// Graphics F3DLX.Rej / F3DLP.Rej (GBI 1 rejection microcodes: reject box, no near clip, `G_CULL_FRONT` ignored).
+    /// Graphics F3DLX.Rej of GBI 1: triangles are rejected, not clipped, and `G_CULL_FRONT` is ignored.
     GfxF3dexRej,
+    /// Graphics F3DLP.Rej of GBI 1: as F3DLX.Rej, with textures without perspective.
+    GfxF3dlpRej,
     /// Graphics F3DEX2 (GBI 2: Ocarina of Time, Majora's Mask, Paper Mario, Smash Bros).
     GfxF3dex2(Gbi2Rev),
+    /// F3DEX 2.04H, whose `G_SPECIAL_1` makes the combined matrix.
+    GfxF3dex2V204H,
     /// Graphics F3DEX2 with near-plane clipping disabled (`.NoN` variants).
     GfxF3dex2NoN(Gbi2Rev),
     /// Graphics F3DEX.Rej 2.0x: triangles are rejected, not clipped.
@@ -199,6 +214,14 @@ pub enum UcodeKind {
     GfxF3dflx2Rej(Gbi2Rev),
     /// Graphics F3DEXBG.NoN 2.08 (Conker's Bad Fur Day): F3DEX.NoN with a command for four triangles.
     GfxF3dexBgNoN,
+    /// The microcode with the banner of F3DEX.NoN 2.08 that Conker's Bad Fur Day draws figures with.
+    GfxF3dexNoNConker,
+    /// Graphics S2DEX (backgrounds and sprites; 1.0x with GBI 1, 2.0x with GBI 2).
+    GfxS2dex(S2dexRev),
+    /// Graphics L3DEX 1.x (F3DEX for lines). A list that draws is left to the LLE RSP.
+    GfxL3dex,
+    /// Graphics L3DEX 2.0x (GBI 2).
+    GfxL3dex2,
     /// Unrecognized microcode (fall back to LLE RSP).
     Unknown,
 }
@@ -254,7 +277,7 @@ pub struct RspHle {
     /// Persistent graphics HLE state.
     pub gfx: gfx::GfxState,
     /// Cached microcode classification keyed by `(task_type, ucode_addr, code_hash)`.
-    cache: HashMap<(u32, u32, u32), UcodeKind>,
+    cache: HashMap<(u32, u32, u32, u32), UcodeKind>,
     /// 1-entry fast caches for steady-state Gfx (`[0]`) and Audio (`[1]`) tasks.
     fast_slots: [FastUcodeSlot; 2],
     /// Unique microcodes observed during this session (capped at 32 entries).
@@ -299,6 +322,12 @@ impl RspHle {
         let ucode_data_addr = task.ucode_data & 0x1FFF_FFFF;
         let ucode_addr = task.ucode & 0x1FFF_FFFF;
         if ucode_data_addr >= (8 << 20) || ucode_addr >= (8 << 20) {
+            self.counts.fallback_tasks += 1;
+            return (TaskOutcome::Fallback, UcodeKind::Unknown);
+        }
+
+        // A graphics task that goes on after a yield has the exact RSP's memory as its data.
+        if task.task_type == 1 && task.flags & 1 != 0 {
             self.counts.fallback_tasks += 1;
             return (TaskOutcome::Fallback, UcodeKind::Unknown);
         }
@@ -349,6 +378,15 @@ impl RspHle {
             ));
         }
         out
+    }
+
+    /// **For developers:** a task's banner and the hash of its code, as [`SeenUcode`] has them.
+    pub fn signature<B: HleBus>(task: &OsTask, bus: &mut B) -> (String, u32) {
+        let mut code = vec![0u8; (task.ucode_size as usize).clamp(64, 4096)];
+        bus.rdram_read(task.ucode & 0x1FFF_FFFF, &mut code);
+        let mut data = vec![0u8; (task.ucode_data_size as usize).clamp(64, 2048)];
+        bus.rdram_read(task.ucode_data & 0x1FFF_FFFF, &mut data);
+        (extract_banner(&data), fnv1a_32(&code))
     }
 
     fn identify<B: HleBus>(&mut self, task: &OsTask, bus: &mut B) -> UcodeKind {
@@ -419,7 +457,7 @@ impl RspHle {
         code_hash_2k: u32,
         bus: &mut B,
     ) -> UcodeKind {
-        let key = (task.task_type, code_addr, code_hash);
+        let key = (task.task_type, code_addr, code_hash, data_addr);
         if let Some(&cached) = self.cache.get(&key) {
             return cached;
         }
@@ -462,6 +500,33 @@ impl RspHle {
 
 /// The hash of bytes 0xB00 to 0xC00 of GoldenEye's audio microcode.
 const GOLDENEYE_ENVELOPE: u32 = 0xed8c_42b1;
+
+/// Recognizes a graphics microcode by its code and data in RDRAM.
+fn identify_loaded_ucode<B: HleBus>(
+    code: u32,
+    data: u32,
+    data_size: u32,
+    bus: &mut B,
+) -> UcodeKind {
+    let mut code_buf = [0u8; 4096];
+    bus.rdram_read(code, &mut code_buf);
+    let mut data_buf = [0u8; 2048];
+    let data_len = (data_size as usize).clamp(64, 2048);
+    bus.rdram_read(data, &mut data_buf[..data_len]);
+    let data = &data_buf[..data_len];
+    let (code_hash, code_hash_2k) = fnv1a_32_pair(&code_buf);
+    classify_ucode(1, &extract_banner(data), fnv1a_32(data), code_hash, code_hash_2k)
+}
+
+/// The fingerprint of the microcode at two addresses, or 0 when RDRAM cannot be read in place.
+fn loaded_ucode_fingerprint<B: HleBus>(code: u32, data: u32, bus: &mut B) -> u64 {
+    let Some(mem) = bus.rdram_slice() else { return 0 };
+    let (code, data) = (code as usize, data as usize);
+    match (mem.get(code..code + 4096), mem.get(data..data + 8)) {
+        (Some(code), Some(data)) => quick_ucode_sig(code, data),
+        _ => 0,
+    }
+}
 
 /// Computes a fast 64-bit fingerprint from 8 strided 8-byte words across the microcode plus the
 /// first 8 bytes of `ucode_data`.
@@ -531,18 +596,21 @@ fn classify_ucode(
 ) -> UcodeKind {
     match task_type {
         1 => {
-            if banner.contains("S2DEX")
-                || banner.contains("L3DEX")
-                || banner.contains("ZSort")
-                || banner.contains("F3DAM")
-            {
+            if banner.contains("S2DEX") {
+                UcodeKind::GfxS2dex(S2dexRev::of(banner))
+            } else if banner.contains("L3DEX") {
+                if banner.contains(" 2.") { UcodeKind::GfxL3dex2 } else { UcodeKind::GfxL3dex }
+            } else if banner.contains("ZSort") || banner.contains("F3DAM") {
                 UcodeKind::Unknown
             } else if banner.contains("F3DEXBG.NoN fifo 2.08") {
                 UcodeKind::GfxF3dexBgNoN
+            } else if code_hash == 0x6c93_2455 {
+                UcodeKind::GfxF3dexNoNConker
             } else if banner.contains("F3DEX2")
                 || banner.contains("F3DZEX")
                 || banner.contains("F3DLX2")
                 || ((banner.contains("F3DEX")
+                    || banner.contains("F3DFLX.Rej")
                     || banner.contains("F3DLX")
                     || banner.contains("F3DFLX")
                     || banner.contains("F3DLP"))
@@ -558,6 +626,8 @@ fn classify_ucode(
                     UcodeKind::GfxF3dex2Rej(gbi2_rev(banner))
                 } else if banner.contains(".NoN") {
                     UcodeKind::GfxF3dex2NoN(gbi2_rev(banner))
+                } else if banner.contains("2.04H") {
+                    UcodeKind::GfxF3dex2V204H
                 } else {
                     UcodeKind::GfxF3dex2(gbi2_rev(banner))
                 }
@@ -565,7 +635,9 @@ fn classify_ucode(
                 || banner.contains("F3DLX")
                 || banner.contains("F3DLP")
             {
-                if banner.contains(".Rej") {
+                if banner.contains("F3DLP.Rej") {
+                    UcodeKind::GfxF3dlpRej
+                } else if banner.contains(".Rej") {
                     UcodeKind::GfxF3dexRej
                 } else if banner.contains("F3DLX") || banner.contains("F3DLP") {
                     if banner.contains(".NoN") {
@@ -584,8 +656,18 @@ fn classify_ucode(
                 UcodeKind::GfxF3dWrus
             } else if code_hash == 0x4819_bf4b {
                 UcodeKind::GfxF3dGoldenEye
+            } else if code_hash == 0x8dd6_373b {
+                UcodeKind::GfxF3dDiddy
+            } else if code_hash == 0xebae_ab63 {
+                UcodeKind::GfxF3dJet
+            } else if code_hash == 0xe114_c257 {
+                UcodeKind::GfxF3dPerfectDark
             } else if code_hash == 0x6e5d_65f0 {
                 // Star Wars: Shadows of the Empire custom Fast3D variant; fall back cleanly to LLE.
+                UcodeKind::Unknown
+            } else if code_hash == 0x1213_8898 {
+                // The second Fast3D of Blast Corps leaves its RDP commands in memory for the CPU
+                // to send. What is written there is only known from LLE.
                 UcodeKind::Unknown
             } else if banner.contains("RSP SW Version: 2.0") || banner.contains("Fast3D") {
                 UcodeKind::GfxFast3D
@@ -714,6 +796,26 @@ mod tests {
         assert_eq!(got, [1000, -1000, 2000, -2000]);
     }
 
+    /// Puts three commands before the list at `0x2000`: two identity matrices, and a viewport of 320
+    /// by 240. Gives the address of the first.
+    fn set_scene(bus: &mut TestBus, gbi2: bool) -> u32 {
+        for diagonal in [0, 10, 20, 30] {
+            bus.ram[0x601 + diagonal] = 1;
+        }
+        for (i, half) in [640i16, 480, 511, 0, 640, 480, 511, 0].into_iter().enumerate() {
+            bus.ram[0x700 + i * 2..][..2].copy_from_slice(&half.to_be_bytes());
+        }
+        let commands: [u64; 3] = if gbi2 {
+            [0xDA38_0003_0000_0600, 0xDA38_0007_0000_0600, 0xDC08_0008_0000_0700]
+        } else {
+            [0x0102_0040_0000_0600, 0x0103_0040_0000_0600, 0x0380_0010_0000_0700]
+        };
+        for (i, command) in commands.into_iter().enumerate() {
+            bus.write_u64(0x1FE8 + i * 8, command);
+        }
+        0x1FE8
+    }
+
     #[test]
     fn fast3d_emits_shaded_triangle_and_full_sync() {
         let mut bus = TestBus::new(0x10000);
@@ -743,7 +845,7 @@ mod tests {
         }
         let task = OsTask {
             task_type: 1,
-            data_ptr: 0x2000,
+            data_ptr: set_scene(&mut bus, false),
             data_size: (dl.len() * 8) as u32,
             ..OsTask::default()
         };
@@ -838,7 +940,7 @@ mod tests {
         }
         let task = OsTask {
             task_type: 1,
-            data_ptr: 0x2000,
+            data_ptr: set_scene(&mut bus, false),
             data_size: (dl.len() * 8) as u32,
             ..OsTask::default()
         };
@@ -853,6 +955,26 @@ mod tests {
         // XH = 160.25 - 0.5 * 0.5 = 160.0, XM = 160.25 - 0.5 * (-1.0) = 160.75.
         assert!((xh - 160.0).abs() < 1e-3, "expected xh=160.0, got {xh}");
         assert!((xm - 160.75).abs() < 1e-3, "expected xm=160.75, got {xm}");
+    }
+
+    #[test]
+    fn a_resumed_task_leaves_the_microcode_known() {
+        let mut bus = TestBus::new(0x10000);
+        bus.ram[0x2000..0x2025].copy_from_slice(b"RSP Gfx ucode F3DEX       fifo 2.08  ");
+        bus.ram[0x5000] = 0xDF; // the end of the display list
+        let task = OsTask {
+            task_type: 1,
+            ucode: 0x1000,
+            ucode_size: 0x1000,
+            ucode_data: 0x2000,
+            ucode_data_size: 0x800,
+            data_ptr: 0x5000,
+            ..OsTask::default()
+        };
+        let resumed = OsTask { flags: 1, ucode_data: 0x4000, ..task };
+        let mut hle = RspHle::default();
+        assert_eq!(hle.try_execute(&resumed, &mut bus), TaskOutcome::Fallback);
+        assert_eq!(hle.try_execute(&task, &mut bus), TaskOutcome::Handled);
     }
 
     #[test]
@@ -949,7 +1071,7 @@ mod tests {
                 0,
                 0
             ),
-            UcodeKind::Unknown
+            UcodeKind::GfxS2dex(S2dexRev::V2)
         );
         assert_eq!(
             classify_ucode(
@@ -959,7 +1081,7 @@ mod tests {
                 0,
                 0
             ),
-            UcodeKind::Unknown
+            UcodeKind::GfxL3dex2
         );
     }
 
@@ -1023,7 +1145,8 @@ mod tests {
         for (i, &c) in dl.iter().enumerate() {
             bus.write_u64(0x2000 + i * 8, c);
         }
-        let task = OsTask { task_type: 1, data_ptr: 0x2000, ..OsTask::default() };
+        let data_ptr = set_scene(&mut bus, true);
+        let task = OsTask { task_type: 1, data_ptr, ..OsTask::default() };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
         assert!(gfx::run(
@@ -1066,7 +1189,8 @@ mod tests {
         bus.write_u64(0x2000, 0x0100_3006_0000_1000); // G_VTX n=3
         bus.write_u64(0x2008, 0x0500_0204_0000_0000); // G_TRI1
         bus.write_u64(0x2010, 0xDF00_0000_0000_0000); // G_ENDDL
-        let task = OsTask { task_type: 1, data_ptr: 0x2000, ..OsTask::default() };
+        let data_ptr = set_scene(&mut bus, true);
+        let task = OsTask { task_type: 1, data_ptr, ..OsTask::default() };
         let mut state = gfx::GfxState::default();
         let mut counts = HleCounts::default();
         assert!(gfx::run(
@@ -1131,9 +1255,11 @@ mod tests {
             classify_ucode(2, "RSP SW Version: 2.0D, 04-01-96", 0, 0xf445_f9aa, 0),
             UcodeKind::AudioAbi1Linear
         );
-        assert_eq!(
-            classify_ucode(1, "RSP SW Version: 2.0D, 04-01-96", 0, 0x6e5d_65f0, 0),
-            UcodeKind::Unknown
-        );
+        for code_hash in [0x6e5d_65f0, 0x1213_8898] {
+            assert_eq!(
+                classify_ucode(1, "RSP SW Version: 2.0D, 04-01-96", 0, code_hash, 0),
+                UcodeKind::Unknown
+            );
+        }
     }
 }
