@@ -249,6 +249,23 @@ tools/hle-compare.py run --out OUT --games GAMES --states STATES --shots-from 10
 An input is `FROM-TO[/EVERY]:WHAT`, as `--hold` of `n64emu-dev` takes it: `10-900/40:start` presses Start every 40 frames, and `1-200:0,80` holds
 the stick forward. They go by frames, so a change to Accurate's timing can make one miss: look at the pictures beside the savestates.
 
+## The audio lab
+
+`audio_lab` learns what an audio microcode's commands do, from inputs and outputs alone. It runs a game to a frame, finds the audio tasks in
+RDRAM, and gives lists of commands to an RSP of its own, which runs the game's microcode. After each command it compares DMEM and RDRAM with
+`n64-rsp-hle`'s.
+
+```sh
+cargo build --release -p n64emu-dev --example audio_lab
+target/release/examples/audio_lab tasks GAME 500,600   # the tasks, and how many there are of each command
+target/release/examples/audio_lab eachv GAME 500,600   # each command of the game's own lists
+target/release/examples/audio_lab madev GAME 500       # 4,000 random commands with random data
+```
+
+`eachv` is what counts for a game. `madev` finds what no list in these frames has, and also reports commands that a microcode does not have.
+Tasks are taken from RDRAM as it is at the end of a frame, so some of the sound data can have changed since they ran; `--rsp-hle-compare`
+compares each task when it runs.
+
 ## The lab
 
 ```
