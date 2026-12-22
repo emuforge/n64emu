@@ -15,12 +15,8 @@ use n64_vr4300::recompile::{
 };
 use n64_vr4300::{Bus, Vr4300};
 
-use crate::plan::{is_likely_branch, is_load, is_unconditional, is_wait, static_target};
+use crate::plan::{cycles, is_likely_branch, is_load, is_unconditional, is_wait, static_target};
 use crate::x64::{Asm, Cc, DualCodeHeap, Label, Reg, patch_rel32};
-
-/// **A power of two.** Emulated VR4300 cycles charged per guest instruction in fast HLE mode (matches real hardware ~2 CPI average
-/// including cache misses, preventing audio/timer runaway and halving busy-wait iterations).
-const CYCLES_PER_INSN: i32 = 2;
 
 /// Maximum guest instructions per compiled fastmem basic block.
 const MAX_FAST_INSNS: usize = 32;
@@ -2004,7 +2000,7 @@ impl FastCompiler<'_> {
 
     fn emit(&mut self) {
         let n = self.words.len();
-        let total_cycles = (n as i32) * CYCLES_PER_INSN;
+        let total_cycles = self.time(n);
 
         // 1. Entry cycle-limit check: 9 bytes (`cmp r14, r11; jae l_limit`)!
         let l_limit = self.a.label();
@@ -2043,6 +2039,11 @@ impl FastCompiler<'_> {
 
         // 4. Emit cold stubs into the separate cold arena!
         self.emit_stubs();
+    }
+
+    /// The cycles of the block's first `n` instructions.
+    fn time(&self, n: usize) -> i32 {
+        self.words[..n].iter().map(|&word| cycles(word)).sum()
     }
 
     /// The physical address of code in kseg0 or kseg1, or `u32::MAX`.
@@ -2109,7 +2110,7 @@ impl FastCompiler<'_> {
         self.rax_holds_gpr = None;
         match i.rd() {
             COUNT => {
-                self.a.lea64(dst, NOW, k as i32 * CYCLES_PER_INSN);
+                self.a.lea64(dst, NOW, self.time(k));
                 self.a.shr64_imm(dst, 1);
                 self.a.add32_rm(dst, CPU, self.l.cop0_count_base as i32);
                 self.a.movsxd(dst, dst);
@@ -2148,12 +2149,13 @@ impl FastCompiler<'_> {
         self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
         self.a.mov32_ri(Reg::Rcx, cycles as u32);
         self.a.div64_r(Reg::Rcx);
+        self.a.mov64_rr(Reg::R8, Reg::Rax);
         self.a.mov32_ri(Reg::Rcx, instructions as u32);
         self.a.mul64_r(Reg::Rcx);
         self.a.add64_mr(CPU, self.l.instructions as i32, Reg::Rax);
         self.a.add64_mr(CTX, CTX_PASSED, Reg::Rax);
-        // A block takes the same number of cycles for each instruction
-        self.a.shl64_imm(Reg::Rax, CYCLES_PER_INSN.trailing_zeros() as u8);
+        self.a.mov32_ri(Reg::Rax, cycles as u32);
+        self.a.mul64_r(Reg::R8);
         self.a.add64_rr(NOW, Reg::Rax);
         self.a.bind(l_chain);
     }
@@ -3770,7 +3772,7 @@ impl FastCompiler<'_> {
                 FastStub::ExitAt { label, kind, k, next_pc } => {
                     self.a.bind(label);
                     if k > 0 {
-                        self.a.add64_ri(NOW, (k as i32) * CYCLES_PER_INSN);
+                        self.a.add64_ri(NOW, self.time(k));
                         self.a.add64_mi(CPU, self.l.instructions as i32, k as i32);
                     }
                     self.a.mov32_ri(Reg::Rdi, kind);
@@ -3821,7 +3823,7 @@ impl FastCompiler<'_> {
                     self.a.cmp64_rr(NOW, LIMIT);
                     self.a.jcc(Cc::B, l_ok_continue);
                     // Charge cycles up to & including `k`, exit at next instruction!
-                    self.a.add64_ri(NOW, ((k + 1) as i32) * CYCLES_PER_INSN);
+                    self.a.add64_ri(NOW, self.time(k + 1));
                     self.a.add64_mi(CPU, self.l.instructions as i32, (k + 1) as i32);
                     if is_delay_slot {
                         self.a.mov64_rm(Reg::Rsi, Reg::Rsp, STK_TARGET_PC);
@@ -3841,7 +3843,7 @@ impl FastCompiler<'_> {
                     // Status 2: `now >= stop_at` before MMIO; charge `k` insns and exit to interpreter/attend BEFORE `k`!
                     self.a.bind(l_need_attend);
                     if k > 0 {
-                        self.a.add64_ri(NOW, (k as i32) * CYCLES_PER_INSN);
+                        self.a.add64_ri(NOW, self.time(k));
                         self.a.add64_mi(CPU, self.l.instructions as i32, k as i32);
                     }
                     self.a.mov32_ri(Reg::Rdi, EXIT_INTERP);
@@ -3852,7 +3854,7 @@ impl FastCompiler<'_> {
                     // Status 3: Exception raised (pipe.pc already set by `hle_raise_at`); exit immediately!
                     self.a.bind(l_reenter_ex);
                     if k > 0 {
-                        self.a.add64_ri(NOW, (k as i32) * CYCLES_PER_INSN);
+                        self.a.add64_ri(NOW, self.time(k));
                         self.a.add64_mi(CPU, self.l.instructions as i32, k as i32);
                     }
                     self.a.mov32_ri(Reg::Rdi, EXIT_REENTER);
@@ -3869,7 +3871,7 @@ impl FastCompiler<'_> {
                     self.a.call_rm64(Reg::Rax, HLP_SMC_INVAL);
                     self.a.mov64_rm(CTX, Reg::Rsp, STK_CTX);
                     self.a.mov64_rm(LIMIT, CTX, CTX_LIMIT);
-                    self.a.add64_ri(NOW, ((k + 1) as i32) * CYCLES_PER_INSN);
+                    self.a.add64_ri(NOW, self.time(k + 1));
                     self.a.add64_mi(CPU, self.l.instructions as i32, (k + 1) as i32);
                     self.a.mov32_ri(Reg::Rdi, EXIT_REENTER);
                     if next_pc == 0 {
@@ -4196,6 +4198,27 @@ mod tests {
         assert_eq!((each.1, each.2), (8, 1));
         assert_eq!(each.3, 0);
         assert!(passed.3 > 40_000);
+    }
+
+    #[test]
+    fn a_block_takes_the_time_of_each_kind_of_instruction_in_it() {
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x09, 0, 5, 7),     // addiu $5, $0, 7
+            immediate(0x23, 4, 8, 0x100), // lw $8, 0x100($4)
+            immediate(0x2B, 4, 8, 0x104), // sw $8, 0x104($4)
+            0x00A8_0018,                  // mult $5, $8
+            0x1000_0002,                  // beq $0, $0, past the next two
+            0,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            bus.write_word(i * 4, word);
+        }
+        let mut cpu = processor();
+        cpu.set_register(4, KSEG0_BASE);
+        let mut jit = FastmemJit::new().expect("jit");
+        jit.run(&mut cpu, &mut bus, 1);
+        assert_eq!((cpu.now(), cpu.instructions()), (1 + 3 + 4 + 5 + 2 + 1, 6));
     }
 
     #[test]

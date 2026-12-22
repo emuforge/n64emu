@@ -241,7 +241,7 @@ commit `bae7f7d`. What it was, and what was learned:
   renders once on demand without stalling normal memory traffic (in such a region, each 4 KiB page that the RDP does not write to is asked for
   once, until the RDP's writes change), delegates MMIO, ROM, TLB misses, partial loads/stores (`LWL`/`LWR`/`SWL`/`SWR`) and
   `CACHE Index_Load_Tag` to `n64-vr4300`, guards inline SSE2 floating-point ops with a runtime `FCR31.RM != 0` fallback
-  to exact `n64-vr4300` rounding, and charges a fixed 2 cycles per guest instruction with coarse RCP synchronization. It trades away cycle-exact
+  to exact `n64-vr4300` rounding, and charges each kind of guest instruction a fixed number of cycles with coarse RCP synchronization. It trades away cycle-exact
   cache-tag and pipeline stall timing in exchange for low host CPU overhead; games that depend on exact CPU timing or D-cache coherency can switch
   `CPU mode` back to `Accurate` at any time.
 - **Mapped addresses:** compiled code finds the RDRAM behind a mapped address in two tables, for loads and for stores, with one entry for each
@@ -256,6 +256,12 @@ commit `bae7f7d`. What it was, and what was learned:
   MI's interrupts while the RSP is idle. A loop that counts, stores or calls something is run.
 - **When it stops:** compiled code runs up to the processor's own limit, which is the next event, the timer or the end of the run. Each access to a
   device can bring the next event nearer, also a read. So the limit is looked at again after each one.
+- **Time:** each kind of instruction has a fixed number of cycles (`plan::cycles`), from averages measured in `Accurate`: 1 for most, 2 for a branch,
+  3 for a load, 4 for a store, and more for multiplications, divisions and floating point. A whole block's time is known when it is compiled. The
+  caches are not modelled. So code that misses a lot is faster than on a console, such as a program that clears memory as it starts.
+  **BattleTanx (USA) does not start for that reason:** it comes to a place in its start before Count has reached 500 ms, and hangs there. In
+  `Accurate` it hangs in the same way if Count is 1,000,000 cycles behind there. Tags of the data cache in compiled code would model this, and are
+  not written.
 - **What is not exact:** JR to an address that is not a multiple of 4 goes to the instruction that has it. The sticky flags of FCR31 are not set by
   the inline floating point.
 - **Another host:** `x64.rs` writes the machine code and `FastCompiler` in `fastmem.rs` chooses it; the tables, the links, the helpers and
