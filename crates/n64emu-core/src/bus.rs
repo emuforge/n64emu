@@ -208,6 +208,8 @@ pub(crate) struct Bus<P: Parts> {
     pub(crate) rsp_ran: u64,
     /// **The RSP leads** ([`Bus::lead`]): what it was before, at this cycle, as it has made no call of the bus since.
     lead: Option<u64>,
+    /// What its reads of the RDP's registers were answered from, if they were.
+    lead_ahead: Option<crate::rcp::Ahead>,
     /// The RSP may lead. Nothing may differ but the speed.
     pub(crate) leads: bool,
     /// **A lead goes on across the RSP's reads of the RDP's registers** where they are known ([`crate::rcp::Ahead`]). Nothing may differ
@@ -317,6 +319,7 @@ impl<P: Parts> Bus<P> {
             imem_watch: None,
             rsp_ran: 0,
             lead: None,
+            lead_ahead: None,
             leads: true,
             reads_ahead: true,
             lead_counts: [0; 2],
@@ -453,7 +456,7 @@ impl<P: Parts> Bus<P> {
             count_rsp(&mut self.rsp, &mut self.rcp, Part::RspRunToCall, Why::Stop, |rsp, rcp| {
                 rsp.run_to_call(to, rcp)
             });
-        self.rcp.ahead = None;
+        self.lead_ahead = self.rcp.ahead.take();
         if let Some(calls) = &mut self.rcp.calls
             && let (false, cycles) = calls.last_rsp
         {
@@ -485,7 +488,8 @@ impl<P: Parts> Bus<P> {
         self.lead.is_some()
     }
 
-    /// **The RSP is brought back to now, if it leads,** and is no longer ahead. It makes no call of the bus on its way.
+    /// **The RSP is brought back to now, if it leads,** and is no longer ahead. On its way it calls the bus only for the RDP's registers, as
+    /// the lead did, and gets the lead's answers: the RDP's interface can have gone on since then, up to now.
     pub(crate) fn behind(&mut self, cause: Cause) {
         let Some(from) = self.lead.take() else { return };
         let cycle = self.rcp.cycle();
@@ -497,6 +501,7 @@ impl<P: Parts> Bus<P> {
             if let Some(calls) = &mut self.rcp.calls {
                 calls.given_up(cause);
             }
+            self.rcp.ahead = self.lead_ahead.take();
             count_rsp(
                 &mut self.rsp,
                 &mut self.rcp,
@@ -506,6 +511,7 @@ impl<P: Parts> Bus<P> {
                     rsp.run_to(cycle.max(from), rcp);
                 },
             );
+            self.rcp.ahead = None;
             self.rsp_ran = cycle.max(from);
         }
         self.look_at_rsp();
