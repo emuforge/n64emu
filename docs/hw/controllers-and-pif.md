@@ -443,8 +443,10 @@ n64brew's CIC-NUS table says. **IMEM was not read:** it holds the maker's IPL2, 
 ##### The RSP's registers after a 6105's boot
 
 **Our start sets five of them (`rsp_after_6105` in `boot.rs`), and none was measured on a console.** In the first task, the RSP's boot program of
-6105 games tests them. When one does not fit, it changes itself in RDRAM. In later tasks it then reads DPC_CLOCK, and when bits 0 to 6 are 0, it
-writes 8 bytes to RDRAM at the clock shifted right by 2, which can damage anything there.
+6105 games tests the four scalars, and in some games vector 13 too, and changes 8 bytes of itself in RDRAM. Which 8 depends on whether all that it tests
+fit. In later tasks it reads DPC_CLOCK in both cases.
+**When one did not fit,** and bits 0 to 6 of the clock are 0, it writes 8 bytes to RDRAM at the clock shifted right by 2, which can damage anything
+there. When all fit, it makes no such write.
 
 **How this was found:** a scratch build of n64emu logged which of the RSP's registers were read before anything had written them, and which
 registers a step changed. It printed no instruction, no opcode and no byte of the program. Then every value was tried on the exact RSP, to see which way the
@@ -456,9 +458,25 @@ program goes: all 2^32 of them for each of scalars 4, 6 and 11.
 | scalar 6 | one value | the ROM's word at 520h | **supported** in the same way. 530h and 6D0h have the same word, so which of the three it comes from is open |
 | scalar 11 | one value, 3D8h | 3D8h | **supported:** nothing else fits. Where the boot has it from is not known |
 | scalar 5 | 4C000h to 4FFFFh | 4E000h, the middle | **a guess** within what fits |
-| vector 13 | the sum of its eight elements is E2AAh to E2B9h | E2B0h in element 0, and 0 in the others | **a guess** within what fits |
+| vector 13 | the sum of its eight elements, in 16 bits, is one of 16 values, which are others in each game | element i is the sum, in 16 bits, of the halfwords i, i + 8, i + 16 and so on of the game's first 4 KiB (ROM 1000h to 1FFFh) | **supported:** one rule gives the right number in three games (below) |
 
-That they are the same after a power-on and after a reset is a guess too. `--own-start-try rsp_r4=VALUE` and `rsp_v13=VALUE` (element 0) try others.
+**The rule for vector 13** was compared with what fits in the four games whose range is known:
+
+| Game | What fits | The rule's sum of all eight elements |
+|---|---|---|
+| Jet Force Gemini (USA) | E2AAh to E2B9h | E2B2h |
+| Jet Force Gemini (Europe) | B612h to B621h | B61Ah |
+| Mickey's Speedway USA (USA) | 76B9h to 76C8h | 76C1h |
+| Majora's Mask (USA) | 122Ch to 123Bh | C556h, **which does not fit** |
+
+In the first three, it is 8 above the lowest value that fits. Majora's Mask (USA, Europe) does not pass this test with it, and why is not known. It
+did not read DPC_CLOCK in 900 frames, with these registers or without, so no such write came of it.
+
+**With all five registers,** Accurate made no write by the clock in 900 frames in Jet Force Gemini (USA, Europe, and the kiosk demo), Star Twins (Japan),
+Mickey's Speedway USA (USA), Ocarina of Time (USA Rev 2, and Japan) and Majora's Mask (Japan). With the four scalars alone, the versions of Jet Force Gemini
+made 4 to 15 and Mickey's Speedway USA 1. For Ocarina of Time and Majora's Mask (Japan) the four are enough: they do not test vector 13.
+
+That they are the same after a power-on and after a reset is a guess. `--own-start-try rsp_r4=VALUE` and `rsp_v13=VALUE` (element 0) try others.
 
 **The 6105's answer to the challenge (02h)** is `n64-cic-6105`, X-Scale's algorithm, ported ([the security chip](#the-security-chip)).
 

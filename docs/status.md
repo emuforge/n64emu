@@ -50,8 +50,9 @@ Against [the ten commandments](https://github.com/emuforge/harness/blob/main/gui
   checksum-remnant registers unset; at least one CIC-6105 title checks a boot-code word (`0xA5C`)
   against an as-yet-unidentified value. CIC-6105 challenge nibble order (`0x30` onward, high
   nibble first) and instant response timing are documented guesses.
-- **RSP start program of CIC-6105 games:** it tests five of the RSP's registers, and our start sets them to values that fit. None of the five was
-  measured on a console ([which and why](hw/controllers-and-pif.md#the-rsps-registers-after-a-6105s-boot)).
+- **RSP start program of CIC-6105 games:** it tests up to five of the RSP's registers, which our start sets. None of the five was measured on a
+  console. Four are supported by what fits in several games, and scalar 5 is a guess within a range. Majora's Mask (USA, Europe) does not pass the test of
+  vector 13 with it, without a known effect ([which and why](hw/controllers-and-pif.md#the-rsps-registers-after-a-6105s-boot)).
 - **CPU, FPU, and bus guesses:** Power-on stack pointer / `t3` values, 32-bit normal-mode MI
   write behavior on the unused half-bus, two FPU edge cases (`hw/fpu.md#what-is-a-guess`), and the
   early-silicon VR4300 multiplication bug are open or named guesses.

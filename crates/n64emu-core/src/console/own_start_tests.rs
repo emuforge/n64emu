@@ -135,7 +135,13 @@ fn our_own_start_gives_the_rsp_its_registers_after_a_power_on_and_after_a_reset(
         let rsp = &console.machine.bus.rsp;
         ([4, 5, 6, 11].map(|n| rsp.scalar.r[n]), rsp.vector.r[13].0)
     };
-    let expected = ([first, 0x4_E000, 0x3333_4444, 0x3D8], [0xE2B0, 0, 0, 0, 0, 0, 0, 0]);
+    let sums = std::array::from_fn(|n| {
+        game[0x1000..0x2000].as_chunks::<16>().0.iter().fold(0u16, |sum, row| {
+            sum.wrapping_add(u16::from_be_bytes([row[n * 2], row[n * 2 + 1]]))
+        })
+    });
+    assert_ne!(sums, [0; 8]);
+    let expected = ([first, 0x4_E000, 0x3333_4444, 0x3D8], sums);
     let mut console = Console::new(&game, &options(1)).unwrap();
     assert_eq!(given(&console), expected);
     assert!(boots(&mut console));
