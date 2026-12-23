@@ -196,6 +196,12 @@ away. Games of three other chips were compared this way. What only the 6105 does
 [measured on a console](#what-a-6105s-boot-leaves-2026-12-04).
 ([The PIF](hw/controllers-and-pif.md#our-own-start) has the details.)
 
+**Five registers of the RSP were found from what the games' own RSP program accepts.** At its first task it tests them, and goes a way that later
+damages RDRAM when one does not fit. A scratch build logged which registers were read before anything had written them, and no instruction.
+Then every value was tried on the exact RSP: for a 32-bit register, all 2^32 of them, which takes less than a minute. The one that fits another number in each game
+is a sum over the game's first 4 KiB: that rule gives the right number in games that had no part in finding it
+([the registers](hw/controllers-and-pif.md#the-rsps-registers-after-a-6105s-boot)).
+
 ## Speed
 
 **The first builds were slow,** and nobody had timed the whole app on a real game before. **A profile showed where the
@@ -243,6 +249,16 @@ at the start. All of its `unsafe` code is in that crate.
   [the processor's page](hw/cpu.md#a-recompiler-that-was-tried).
 - **Tried, measured, and left out:** builds for newer x86 processors, a quicker floating point unit on the computer's own arithmetic, one
   flat table for all opcodes, and SIMD for the RSP's vector unit alone (13% of Super Mario 64's time). None gained what could be measured.
+
+**Fast (HLE) against the exact console** (2026-12-22). `Accurate` is n64emu's own measure for its fast modes, so each task of the RSP and each
+block of the processor can be compared on the same game at the same moment ([how](development.md#verifying-hle-against-lle)):
+
+- **The arithmetic of graphics and sound microcodes was found by experiment:** made-up display lists and sound lists ran on the exact RSP with a
+  game's microcode as a closed box, and formulas in the RSP's fixed point were fitted to what came out ([the RSP](hw/rsp.md#high-level-emulation-n64-rsp-hle)).
+- **Comparing the two found faults on both sides.** The RSP's lead could read the RDP's registers a little late, which only the exact way without
+  a lead showed. Loops that wait while they calculate are passed now, in `Accurate` too.
+- **Agents worked on it in lanes that stay apart,** as [the sides](#four-sides-that-stay-apart) ask: graphics, sound, the processor, the RSP, the RDP
+  and the tools, each with its own worktree, and one that joined them and ran the checks again.
 
 ## Render scale, and pictures with no copy
 
@@ -292,6 +308,7 @@ has a way in which somebody could find out:
 | Question | How someone could find out |
 |---|---|
 | What the 6105's boot code leaves in seven registers, from its checksum of the first megabyte, and how that checksum is made | a clean source for the checksum. The rest of what it leaves [was measured](#what-a-6105s-boot-leaves-2026-12-04) |
+| What the 6105's boot leaves in the RSP's registers. Five are set to what games accept | a program that stores them to DMEM at the game's entry, on a console |
 | How the RCP chooses between the processor, the RSP's DMA, the RDP and the VI when they all want RDRAM | a program on a console that times one of them while the others run |
 | How long the RDP takes for anything | RDP-Timing-Tests, or a program of ours, on a console |
 | The serial bus's rate, and how long the PIF takes | a program that times reads of the controllers on a console |

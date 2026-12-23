@@ -42,8 +42,10 @@ and Elitendo for public save-type research. Full credits are in [Attribution](..
 - **Accurate core by default, with live optional Fast (HLE) modes.** Stock execution runs the
   cycle-modeled VR4300 interpreter with wait-loop skipping and the LLE RSP with Cranelift JIT
   lookahead. Players can also toggle live `CPU mode` (`n64-vr4300-jit` direct-RDRAM dynarec on
-  x86-64 Unix) and `RSP mode` (`n64-rsp-hle` audio/graphics microcode HLE with automatic LLE
-  fallback) independently ([Performance](performance.md)).
+  x86-64 Linux) and `RSP mode` (`n64-rsp-hle` audio/graphics microcode HLE with automatic LLE
+  fallback) independently ([Performance](performance.md)). The microcode HLE computes in the RSP's own
+  integer arithmetic, and is compared with the exact RSP task by task
+  ([The RSP](hw/rsp.md#high-level-emulation-n64-rsp-hle)).
 - **Shared emuforge app, front ends, and default-built extras.** Standalone app on `forge-app`
   with ten savestate slots, per-port Controller/Rumble Paks, customizable analog deadzone and
   range, fast forward, dual-exported libretro + `forge-c` v0.2 core with N64 controller assets,
