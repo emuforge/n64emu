@@ -622,7 +622,7 @@ type RspRegisters = (Vec<(usize, u32)>, Vec<(usize, [u16; 8])>);
 /// **Five registers that the RSP has after a 6105's boot. None was measured on a console.**
 ///
 /// In the first task, the RSP's boot program of 6105 games tests them and changes 8 bytes of itself in RDRAM. When one does not fit, it
-/// becomes a program that writes to RDRAM by DPC_CLOCK in later tasks. Which values fit was found by trying every value on n64emu's exact RSP
+/// becomes a program that writes to RDRAM by DPC_CLOCK in later tasks. Which values fit was found by trying values on n64emu's exact RSP
 /// (docs/hw/controllers-and-pif.md). Only scalar 5 is a guess within a range.
 fn rsp_after_6105(rom: &[u8]) -> RspRegisters {
     let scalar = vec![
@@ -636,7 +636,8 @@ fn rsp_after_6105(rom: &[u8]) -> RspRegisters {
         (5, 0x4_E000),
     ];
     // **Supported:** the program tests the sum of the eight elements, and what fits is another range in each game. This one rule gives a sum
-    // within it in three of the four games whose range is known
+    // within it in all seven releases of Jet Force Gemini and Mickey's Speedway USA, and not in Majora's Mask outside of Japan. How the sum is
+    // spread over the elements is a guess
     (scalar, vec![(13, sums_of_first_4_kib(rom))])
 }
 
