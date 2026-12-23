@@ -622,7 +622,8 @@ type RspRegisters = (Vec<(usize, u32)>, Vec<(usize, [u16; 8])>);
 /// **Five registers that the RSP has after a 6105's boot. None was measured on a console.**
 ///
 /// In the first task, the RSP's boot program of 6105 games tests them and changes 8 bytes of itself in RDRAM. When one does not fit, it
-/// becomes a program that writes to RDRAM by DPC_CLOCK in later tasks. Which values fit was found by trying every value on n64emu's exact RSP (docs/hw/controllers-and-pif.md).
+/// becomes a program that writes to RDRAM by DPC_CLOCK in later tasks. Which values fit was found by trying every value on n64emu's exact RSP
+/// (docs/hw/controllers-and-pif.md). Only scalar 5 is a guess within a range.
 fn rsp_after_6105(rom: &[u8]) -> RspRegisters {
     let scalar = vec![
         // **Supported:** one value fits each of 4 and 6, and it is the word of the boot code at this place in all four games that were looked
@@ -634,8 +635,21 @@ fn rsp_after_6105(rom: &[u8]) -> RspRegisters {
         // **A guess within what fits,** 4C000h to 4FFFFh: the middle
         (5, 0x4_E000),
     ];
-    // **A guess within what fits:** the sum of the eight elements has to be E2AAh to E2B9h
-    (scalar, vec![(13, [0xE2B0, 0, 0, 0, 0, 0, 0, 0])])
+    // **Supported:** the program tests the sum of the eight elements, and what fits is another range in each game. This one rule gives a sum
+    // within it in three of the four games whose range is known
+    (scalar, vec![(13, sums_of_first_4_kib(rom))])
+}
+
+/// The game's first 4 KiB, ROM 1000h to 1FFFh, added up as a vector register would: element i is the sum, in 16 bits, of the halfwords i, i + 8,
+/// i + 16 and so on. What a short ROM does not have is 0.
+fn sums_of_first_4_kib(rom: &[u8]) -> [u16; 8] {
+    let mut sums = [0u16; 8];
+    for at in (0x1000..0x2000).step_by(2) {
+        let byte = |at: usize| rom.get(at).copied().unwrap_or(0);
+        let sum = &mut sums[at / 2 % 8];
+        *sum = sum.wrapping_add(u16::from_be_bytes([byte(at), byte(at + 1)]));
+    }
+    sums
 }
 
 /// Our own start, for this chip, region and memory. `rom` is the game's data. `reset` is after the NMI.

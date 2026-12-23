@@ -99,6 +99,14 @@ fn a_6105_s_rsp_gets_the_registers_that_its_games_test_after_a_power_on_and_afte
     let mut rom = rom(0x8000_0400);
     rom[0x40..0x44].copy_from_slice(&0x1111_2222_u32.to_be_bytes());
     rom[0x520..0x524].copy_from_slice(&0x3333_4444_u32.to_be_bytes());
+    // 256 rows of eight halfwords, each 100h, 101h, ... 107h: the sums are 256 times that, in 16 bits. The last row has 1 more in its last one
+    for (n, half) in rom[0x1000..0x2000].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        *half = (0x100 + n as u16 % 8 + u16::from(n == 0x7FF)).to_be_bytes();
+    }
+    // What is before and after it does not count
+    rom[0xFFE..0x1000].fill(0xFF);
+    rom[0x2000..0x2010].fill(0xFF);
+    let sums = [0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x701];
     let start =
         |cic, reset| own_start(cic, Region::Ntsc, reset, &rom, 8 << 20, &Unknown::default());
     for reset in [false, true] {
@@ -108,10 +116,14 @@ fn a_6105_s_rsp_gets_the_registers_that_its_games_test_after_a_power_on_and_afte
             scalar.into_iter().collect::<Vec<_>>(),
             [(4, 0x1111_2222), (5, 0x4_E000), (6, 0x3333_4444), (11, 0x3D8)]
         );
-        assert_eq!(own.rsp_vector, [(13, [0xE2B0, 0, 0, 0, 0, 0, 0, 0])]);
+        assert_eq!(own.rsp_vector, [(13, sums)]);
         let own = start(Cic::C6102, reset);
         assert!(own.rsp_scalar.is_empty() && own.rsp_vector.is_empty());
     }
+    // A ROM that ends within the 4 KiB, in the middle of a halfword: what is missing is 0
+    let short =
+        own_start(Cic::C6105, Region::Ntsc, false, &rom[..0x1013], 8 << 20, &Unknown::default());
+    assert_eq!(short.rsp_vector, [(13, [0x200, 0x201, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107])]);
     // A try takes the place of what is there
     let mut own = start(Cic::C6105, false);
     assert!(own.try_value("rsp_r4", 5) && own.try_value("rsp_v13", 6));
