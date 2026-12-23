@@ -1508,22 +1508,22 @@ dependencies = [
 
 [[package]]
 name = "n64-cart"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "forge-state",
 ]
 
 [[package]]
 name = "n64-cic-6105"
-version = "0.1.2"
+version = "0.2.0"
 
 [[package]]
 name = "n64-fpu"
-version = "0.1.2"
+version = "0.2.0"
 
 [[package]]
 name = "n64-jit"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "n64-pif"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "forge-state",
  "n64-cic-6105",
@@ -1541,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "n64-rdp"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "ash",
  "forge-state",
@@ -1549,18 +1549,18 @@ dependencies = [
 
 [[package]]
 name = "n64-rsp"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "forge-state",
 ]
 
 [[package]]
 name = "n64-rsp-hle"
-version = "0.1.2"
+version = "0.2.0"
 
 [[package]]
 name = "n64-rsp-jit"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "n64-jit",
  "n64-rsp",
@@ -1568,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "n64-vr4300"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "forge-state",
  "n64-fpu",
@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "n64-vr4300-jit"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "libc",
  "n64-vr4300",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "n64emu"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "forge-app",
  "forge-extra-aa",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "n64emu-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "forge-state",
  "n64-cart",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "n64emu-dev"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "forge-app",
  "forge-state",
@@ -1626,11 +1626,11 @@ dependencies = [
 
 [[package]]
 name = "n64emu-hd-textures"
-version = "0.1.2"
+version = "0.2.0"
 
 [[package]]
 name = "n64emu-lab"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "forge-app",
  "forge-sweep",
@@ -1640,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "n64emu-libretro"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "forge-c",
  "forge-libretro",

@@ -3,7 +3,7 @@
 Versioned release notes for n64emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/n64emu/compatibility/).
 
-## Next version
+## 0.2.0
 
 Fast (HLE) runs more games, draws them as `Accurate` does more often, and takes much less of the processor. `Accurate` is faster in games
 that wait in loops.
