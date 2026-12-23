@@ -443,8 +443,9 @@ n64brew's CIC-NUS table says. **IMEM was not read:** it holds the maker's IPL2, 
 ##### The RSP's registers after a 6105's boot
 
 **Our start sets five of them (`rsp_after_6105` in `boot.rs`), and none was measured on a console.** In the first task, the RSP's boot program of
-6105 games tests them. When one does not fit, it changes itself in RDRAM. In later tasks it then reads DPC_CLOCK, and when bits 0 to 6 are 0, it
-writes 8 bytes to RDRAM at the clock shifted right by 2, which can damage anything there.
+6105 games tests them, and changes 8 bytes of itself in RDRAM. Which 8 depends on whether all five fit. In later tasks it reads DPC_CLOCK in both cases.
+**When one did not fit,** and bits 0 to 6 of the clock are 0, it writes 8 bytes to RDRAM at the clock shifted right by 2, which can damage anything
+there. When all fit, it makes no such write.
 
 **How this was found:** a scratch build of n64emu logged which of the RSP's registers were read before anything had written them, and which
 registers a step changed. It printed no instruction, no opcode and no byte of the program. Then every value was tried on the exact RSP, to see which way the

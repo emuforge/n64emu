@@ -621,8 +621,8 @@ type RspRegisters = (Vec<(usize, u32)>, Vec<(usize, [u16; 8])>);
 
 /// **Five registers that the RSP has after a 6105's boot. None was measured on a console.**
 ///
-/// In the first task, the RSP's boot program of 6105 games tests them. When one does not fit, it changes itself in RDRAM, and in later tasks
-/// it writes to RDRAM by DPC_CLOCK. Which values fit was found by trying every value on n64emu's exact RSP (docs/hw/controllers-and-pif.md).
+/// In the first task, the RSP's boot program of 6105 games tests them and changes 8 bytes of itself in RDRAM. When one does not fit, it
+/// becomes a program that writes to RDRAM by DPC_CLOCK in later tasks. Which values fit was found by trying every value on n64emu's exact RSP (docs/hw/controllers-and-pif.md).
 fn rsp_after_6105(rom: &[u8]) -> RspRegisters {
     let scalar = vec![
         // **Supported:** one value fits each of 4 and 6, and it is the word of the boot code at this place in all four games that were looked
