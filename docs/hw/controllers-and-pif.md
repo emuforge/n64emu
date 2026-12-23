@@ -444,14 +444,21 @@ n64brew's CIC-NUS table says. **IMEM was not read:** it holds the maker's IPL2, 
 
 **Our start sets five of them (`rsp_after_6105` in `boot.rs`), and none was measured on a console.** In the first task, the RSP's boot program of
 6105 games tests the four scalars, and in some games vector 13 too, and changes 8 bytes of itself in RDRAM. Which 8 depends on whether all that it tests
-fit. In later tasks it reads DPC_CLOCK in both cases.
+fit. In later tasks it reads DPC_CLOCK in both cases, but for Majora's Mask (USA, Europe), which did not in the first 900 frames.
 **When one did not fit,** and bits 0 to 6 of the clock are 0, it writes 8 bytes to RDRAM at the clock shifted right by 2, which can damage anything
 there. When all fit, it makes no such write.
 
-**How this was found:** a scratch build of n64emu logged which of the RSP's registers were read before anything had written them, and which
-registers a step changed. It printed no instruction, no opcode and no byte of the program. Then values were tried on the exact RSP, to see which way the
-program goes: all 2^32 for each of scalars 4, 6 and 11, and all 2^16 sums for vector 13. For scalar 5, they were single bits, 64 values between 40800h and
-7F800h, and both ends of what fits with the values next to them.
+**How this was found.** A probe in a scratch build sat in n64emu's RSP and used its decoder, as each run does. For the first tasks it printed:
+
+- which registers a step read before anything had written them, and which it changed;
+- the kind, size and address of loads and stores, and the DMAs;
+- the RSP's and the RDP's registers that were read and written, with their values;
+- 16-bit hashes of the scalar registers, of the 8 bytes that a DMA wrote, and of what a register is compared with.
+
+**It printed no instruction and no byte of the program.** Each test is reached only when those before it fit. So one build set the register equal to what
+it is compared with, without showing that value, to reach the next test. **The values came afterwards, by trying, from a build without that:** all 2^32 for
+each of scalars 4, 6 and 11, and all 2^16 sums for vector 13. For scalar 5, they were single bits, 64 values between 40800h and 7F800h, and both ends of
+what fits with the values next to them.
 
 | Register | What fits | Our start | |
 |---|---|---|---|
@@ -477,9 +484,9 @@ program goes: all 2^32 for each of scalars 4, 6 and 11, and all 2^16 sums for ve
 In the five releases that were compared exactly, the rule's sum is the ninth of the 16. **Majora's Mask (USA, Europe) does not pass this test,** and no sum of
 its ROM that does was found. The versions that were run never read DPC_CLOCK, with these registers or without, so no such write came of it.
 
-**With all five registers,** Accurate made no write by the clock in 900 frames in Jet Force Gemini (USA, Europe, and the kiosk demo), Star Twins (Japan),
-Mickey's Speedway USA (USA), Ocarina of Time (USA Rev 2, and Japan) and Majora's Mask (Japan). With the four scalars alone, the versions of Jet Force Gemini
-made 4 to 15 and Mickey's Speedway USA 1. For Ocarina of Time and Majora's Mask (Japan) the four are enough: they do not test vector 13.
+**With and without the five registers,** all 58 files at hand with this boot code were run for 1,500 frames in Accurate. Without them, 12 had writes by the
+clock: versions of Jet Force Gemini, Star Twins, Mickey's Speedway USA, Ocarina of Time and Majora's Mask (Japan). With them, none had. Ocarina of Time and Majora's
+Mask (Japan) do not test vector 13.
 
 That they are the same after a power-on and after a reset is a guess. `--own-start-try rsp_r4=VALUE` and `rsp_v13=VALUE` (element 0) try others.
 
