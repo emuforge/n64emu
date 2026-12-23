@@ -453,12 +453,19 @@ there. When all fit, it makes no such write.
 - which registers a step read before anything had written them, and which it changed;
 - the kind, size and address of loads and stores, and the DMAs;
 - the RSP's and the RDP's registers that were read and written, with their values;
-- 16-bit hashes of the scalar registers, of the 8 bytes that a DMA wrote, and of what a register is compared with.
+- the processor's accesses to the RSP's registers, with their values, and which of the 8 bytes of a DMA differed from RDRAM;
+- 16-bit hashes of the scalar registers, of the 8 bytes that a DMA wrote, and of what a register is compared with;
+- whether that word is below 10000h, is an address of the RSP, is one of a few measured words, or stands in DMEM or parts of RDRAM.
 
 **It printed no instruction and no byte of the program.** Each test is reached only when those before it fit. So one build set the register equal to what
-it is compared with, without showing that value, to reach the next test. **The values came afterwards, by trying, from a build without that:** all 2^32 for
-each of scalars 4, 6 and 11, and all 2^16 sums for vector 13. For scalar 5, they were single bits, 64 values between 40800h and 7F800h, and both ends of
-what fits with the values next to them.
+it is compared with, without showing that value, to reach the next test. **The values came by trying:**
+
+- **Scalars 4, 6 and 11:** all 2^32 for each, in a build that sets nothing by itself.
+- **Vector 13:** all 2^16 sums. The first range, of Jet Force Gemini (USA), came from the build that sets registers. The other build gave the same one, and
+  those of the other games.
+- **Scalar 5:** single bits, 64 values between 40800h and 7F800h, and both ends of what fits, in the build that sets registers. **n64emu without a probe shows the
+  same range:** with `--own-start-try rsp_r5=0x4C000`, `0x4D000`, `0x4E000`, `0x4F000` or `0x4FFFF`, Jet Force Gemini (USA) makes 949 full syncs in 2,000 frames of
+  Accurate. With `0x4BFFF`, `0x50000` and nine others from 40000h up, it stops at 673.
 
 | Register | What fits | Our start | |
 |---|---|---|---|

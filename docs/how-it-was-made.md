@@ -197,7 +197,9 @@ away. Games of three other chips were compared this way. What only the 6105 does
 ([The PIF](hw/controllers-and-pif.md#our-own-start) has the details.)
 
 **Five registers of the RSP were found from what the games' own RSP program accepts.** At its first task it tests them, and goes a way that later
-damages RDRAM when one does not fit. A scratch build logged which registers were read before anything had written them, and no instruction.
+damages RDRAM when one does not fit. A probe in a scratch build followed that task step by step: which registers were read and changed, the loads, stores and DMAs, and the
+RSP's and RDP's registers with their values. It printed no instruction and no byte of the program.
+To get from one test to the next, it also set a register equal to what it is compared with, without showing that value.
 Then values were tried on the exact RSP: for three of the 32-bit registers all 2^32 of them, which takes less than a minute, and for the
 fourth a sample and the ends of its range. The one that fits another number in each game
 is a sum over the game's first 4 KiB: that rule gives the right number in games that had no part in finding it
