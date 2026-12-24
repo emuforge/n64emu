@@ -16,9 +16,9 @@
 
 use std::ops::Range;
 
-pub use n64_rdp::{Error, Picture, ViRegisters};
 #[cfg(unix)]
 pub use n64_rdp::{DmabufEvent, Shared};
+pub use n64_rdp::{Error, Picture, ViRegisters};
 
 /// RDRAM, as the console has it.
 pub trait Source {

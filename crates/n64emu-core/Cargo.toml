@@ -19,6 +19,7 @@ n64-cart.workspace = true
 n64-jit.workspace = true
 n64-pif.workspace = true
 n64-rdp.workspace = true
+n64-rdp-raster.workspace = true
 n64-rsp.workspace = true
 n64-rsp-hle.workspace = true
 n64-rsp-jit.workspace = true

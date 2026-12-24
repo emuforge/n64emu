@@ -26,6 +26,7 @@ pub(crate) const CIC: usize = 4;
 pub(crate) const OWN_START: usize = 5;
 pub(crate) const CPU_HLE: usize = 6;
 pub(crate) const RSP_HLE: usize = 7;
+pub(crate) const RDP_HLE: usize = 8;
 /// **How many of [`SETTINGS`] a player sees,** from the first: all settings are exposed in the
 /// flat settings list, ordered from the most-used player options down to the rarer cartridge and
 /// boot options.
@@ -116,6 +117,14 @@ pub const SETTINGS: &[Setting] = &[
         default: 0,
         restart: false,
     },
+    Setting {
+        id: "rdp_hle",
+        name: "RDP mode",
+        help: "Draws the picture with the GPU's triangle hardware, for GPUs that are too slow for a large render scale. It looks cleaner, and less like the console",
+        values: &[("off", "Accurate"), ("on", "Fast (HLE)")],
+        default: 0,
+        restart: false,
+    },
 ];
 
 /// A button of the controller.
@@ -169,8 +178,22 @@ mod tests {
             assert!(setting.default < setting.values.len(), "{}", setting.id);
             assert!(SETTINGS[..at].iter().all(|other| other.id != setting.id), "{}", setting.id);
         }
-        let places = [PAK, MEMORY, REGION, SAVE, CIC, OWN_START].map(|place| SETTINGS[place].id);
-        assert_eq!(places, ["pak", "memory", "region", "save", "cic", "own_start"]);
+        let places = [PAK, MEMORY, REGION, SAVE, CIC, OWN_START, CPU_HLE, RSP_HLE, RDP_HLE]
+            .map(|place| SETTINGS[place].id);
+        assert_eq!(
+            places,
+            [
+                "pak",
+                "memory",
+                "region",
+                "save",
+                "cic",
+                "own_start",
+                "cpu_hle",
+                "rsp_hle",
+                "rdp_hle"
+            ]
+        );
         assert_eq!(PLAYER_SETTINGS, SETTINGS.len());
     }
 

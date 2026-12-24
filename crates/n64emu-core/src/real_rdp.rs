@@ -13,6 +13,7 @@ use std::ops::Range;
 
 use forge_state::{StateIo, Stateful};
 use n64_rdp::{Device, Error, Gpu, Memory, Rdp, RdpState, Rdram, ViRegisters};
+use n64_rdp_raster::{Raster, Source};
 
 use crate::{
     Graphics, Parity, Picture,
@@ -103,8 +104,41 @@ pub(crate) struct RealRdp {
     scale: u32,
     #[cfg_attr(not(unix), allow(dead_code))]
     sharing: bool,
+    /// The renderer of the scaled pictures, when the RDP mode is Fast. Then the RDP itself draws only at 1x.
+    raster: Option<Box<Raster>>,
+    /// Whether the picture that was started last is the raster renderer's.
+    raster_started: bool,
+    /// Why the raster renderer was dropped, until the front end asks.
+    raster_stopped: Option<String>,
     /// The first error. From then on, every call fails with it.
     failed: Option<Error>,
+}
+
+/// RDRAM for the raster renderer.
+struct Exact<'a> {
+    rdp: &'a mut Rdp,
+    rdram: &'a mut Rdram,
+}
+
+/// These bytes, as far as they are in the memory.
+fn part(bytes: &[u8], range: &Range<u32>) -> Range<usize> {
+    let end = (range.end as usize).min(bytes.len());
+    (range.start as usize).min(end)..end
+}
+
+impl Source for Exact<'_> {
+    fn now(&mut self, range: Range<u32>) -> &[u8] {
+        let bytes = self.rdram.bytes();
+        &bytes[part(bytes, &range)]
+    }
+
+    fn exact(&mut self, range: Range<u32>) -> Result<&[u8], Error> {
+        let writes = self.rdp.pending_writes();
+        if writes.iter().any(|other| other.start < range.end && range.start < other.end) {
+            self.rdp.finish(self.rdram)?;
+        }
+        Ok(self.now(range))
+    }
 }
 
 impl RealRdp {
@@ -112,7 +146,20 @@ impl RealRdp {
     pub(crate) fn new((device, gpu): (Device, Gpu), size: u32) -> Result<Self, String> {
         let (mut rdp, mut rdram) = Rdp::new(&gpu, size).map_err(|why| words(&why))?;
         let blank = rdp.save(&mut rdram).map_err(|why| words(&why))?;
-        Ok(Self { device, gpu, size, rdp, rdram, blank, scale: 1, sharing: false, failed: None })
+        Ok(Self {
+            device,
+            gpu,
+            size,
+            rdp,
+            rdram,
+            blank,
+            scale: 1,
+            sharing: false,
+            raster: None,
+            raster_started: false,
+            raster_stopped: None,
+            failed: None,
+        })
     }
 
     /// The result of a call, and the error that stays.
@@ -122,6 +169,45 @@ impl RealRdp {
             self.failed.get_or_insert(why);
             said
         })
+    }
+
+    /// Calls the raster renderer, if it is on. **Its error stops only itself:** the RDP's own pictures come back.
+    fn with_raster<T>(
+        &mut self,
+        call: impl FnOnce(&mut Raster, &mut Exact<'_>) -> Result<T, Error>,
+    ) -> Option<T> {
+        let raster = self.raster.as_mut()?;
+        match call(raster, &mut Exact { rdp: &mut self.rdp, rdram: &mut self.rdram }) {
+            Ok(done) => Some(done),
+            Err(why) => {
+                self.raster_stopped = Some(why.message);
+                self.drop_raster();
+                None
+            }
+        }
+    }
+
+    /// The RDP makes the scaled pictures itself again. Its error is met at its next call.
+    fn drop_raster(&mut self) {
+        self.raster = None;
+        self.raster_started = false;
+        let scaled = self.rdp.set_render_scale(self.scale);
+        let _ = self.note(scaled);
+        self.share_again();
+    }
+
+    /// The renderer that is on now shares its pictures, if they were shared. **Its buffers are new ones,** which the front end gets with the next
+    /// picture in place of all that it had.
+    fn share_again(&mut self) {
+        #[cfg(unix)]
+        if self.sharing {
+            let _ = self.rdp.share(false);
+            let shared = match &mut self.raster {
+                Some(raster) => raster.share(true),
+                None => self.rdp.share(true),
+            };
+            self.sharing = shared.is_ok();
+        }
     }
 
     fn failed(&self) -> Result<(), String> {
@@ -148,10 +234,11 @@ impl RealRdp {
             }
         }
         // The extras that were on stay on. A new set of shared buffers comes with the next picture.
-        let scaled = self.rdp.set_render_scale(self.scale);
+        let scale = if self.raster.is_some() { 1 } else { self.scale };
+        let scaled = self.rdp.set_render_scale(scale);
         self.note(scaled)?;
         #[cfg(unix)]
-        if self.sharing {
+        if self.sharing && self.raster.is_none() {
             let shared = self.rdp.share(true);
             self.note(shared)?;
         }
@@ -183,7 +270,12 @@ impl Kept for RealRdp {
     fn replace(&mut self, read: RdpState) -> Result<(), String> {
         self.again()?;
         let loaded = self.rdp.load(&read, &mut self.rdram);
-        self.note(loaded)
+        self.note(loaded)?;
+        self.raster_started = false;
+        if let Some(raster) = &mut self.raster {
+            raster.restart(read.tmem());
+        }
+        Ok(())
     }
 }
 
@@ -196,7 +288,14 @@ impl parts::Rdp for RealRdp {
         self.rdram.bytes()
     }
 
+    /// **The whole memory at once is not told to the raster renderer:** that is a state, for which it starts again, or the fast CPU mode's
+    /// view of the memory, which names what it wrote later.
     fn write(&mut self, range: Range<u32>) -> &mut [u8] {
+        if let Some(raster) = &mut self.raster
+            && range != (0..self.size)
+        {
+            raster.written(range.clone());
+        }
         Memory::write(&mut self.rdram, range)
     }
 
@@ -344,6 +443,7 @@ impl parts::Rdp for RealRdp {
 
     fn commands(&mut self, words: &[u64]) -> Result<(), String> {
         self.failed()?;
+        self.with_raster(|raster, memory| raster.commands(words, memory));
         let done = self.rdp.commands(words, &mut self.rdram);
         self.note(done)
     }
@@ -385,12 +485,19 @@ impl parts::Rdp for RealRdp {
 
     fn start_picture(&mut self, registers: &[u32; 14], field: u64) -> Result<(), String> {
         self.failed()?;
+        self.raster_started = false;
         let started = self.rdp.start_picture(&ViRegisters(*registers), field, &mut self.rdram);
         self.note(started)
     }
 
     fn start_picture_scaled(&mut self, registers: &[u32; 14], field: u64) -> Result<(), String> {
         self.failed()?;
+        let vi = ViRegisters(*registers);
+        let started = self.with_raster(|raster, memory| raster.start_picture(&vi, field, memory));
+        self.raster_started = started.is_some();
+        if self.raster_started {
+            return Ok(());
+        }
         let started =
             self.rdp.start_picture_scaled(&ViRegisters(*registers), field, &mut self.rdram);
         self.note(started)
@@ -398,16 +505,51 @@ impl parts::Rdp for RealRdp {
 
     fn take_picture(&mut self, rgba: &mut Vec<u8>) -> Result<Option<Picture>, String> {
         self.failed()?;
+        if std::mem::take(&mut self.raster_started) {
+            // After an error there is no picture for one frame
+            let taken = self.with_raster(|raster, _| raster.take_picture(rgba));
+            return Ok(taken.flatten().map(picture));
+        }
         let taken = self.rdp.take_picture(rgba);
         Ok(self.note(taken)?.map(picture))
     }
 
     fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
         self.failed()?;
-        let done = self.rdp.set_render_scale(scale);
-        self.note(done)?;
+        if self.with_raster(|raster, _| raster.set_scale(scale)).is_none() {
+            let done = self.rdp.set_render_scale(scale);
+            self.note(done)?;
+        }
         self.scale = scale;
         Ok(())
+    }
+
+    fn set_raster(&mut self, on: bool) -> Result<(), String> {
+        self.failed()?;
+        if on == self.raster.is_some() {
+            return Ok(());
+        }
+        if !on {
+            self.drop_raster();
+            return self.failed();
+        }
+        let made = Raster::new(self.gpu.uuids().0, self.size).and_then(|mut raster| {
+            raster.set_scale(self.scale)?;
+            Ok(raster)
+        });
+        let mut raster = made.map_err(|why| why.message)?;
+        let state = self.rdp.save(&mut self.rdram);
+        raster.restart(self.note(state)?.tmem());
+        self.raster = Some(Box::new(raster));
+        self.raster_started = false;
+        let exact = self.rdp.set_render_scale(1);
+        self.note(exact)?;
+        self.share_again();
+        Ok(())
+    }
+
+    fn raster_stopped(&mut self) -> Option<String> {
+        self.raster_stopped.take()
     }
 
     fn uuids(&self) -> Option<([u8; 16], [u8; 16])> {
@@ -419,7 +561,11 @@ impl parts::Rdp for RealRdp {
         self.failed()?;
         #[cfg(unix)]
         {
-            match self.rdp.share(on) {
+            let shared = match &mut self.raster {
+                Some(raster) => raster.share(on),
+                None => self.rdp.share(on),
+            };
+            match shared {
                 Ok(()) => {
                     self.sharing = on;
                     Ok(())
@@ -444,14 +590,19 @@ impl parts::Rdp for RealRdp {
         follows: bool,
     ) -> Result<crate::SharedFrame, String> {
         self.failed()?;
-        let shared = self.rdp.shared_picture(
-            &ViRegisters(*registers),
-            field,
-            &mut self.rdram,
-            scaled,
-            follows,
-        );
-        let n64_rdp::Shared { buffers, picture: shown } = self.note(shared)?;
+        let vi = ViRegisters(*registers);
+        // While the raster renderer is on, only its buffers are the front end's, so every shared picture is its own
+        let raster =
+            self.with_raster(|raster, memory| raster.shared_picture(&vi, field, memory, follows));
+        let shared = match raster {
+            Some(shared) => shared,
+            None if !self.sharing => return Err("pictures are no longer shared".into()),
+            None => {
+                let shared = self.rdp.shared_picture(&vi, field, &mut self.rdram, scaled, follows);
+                self.note(shared)?
+            }
+        };
+        let n64_rdp::Shared { buffers, picture: shown } = shared;
         let picture = shown.map(|shown| crate::SharedPicture {
             id: shown.id,
             picture: picture(shown.picture),
@@ -471,28 +622,30 @@ impl parts::Rdp for RealRdp {
         f: &mut dyn FnMut(crate::DmabufEvent) -> Result<(), String>,
     ) -> Result<(), String> {
         self.failed()?;
-        let res = self.rdp.dmabuf_picture(
-            &ViRegisters(*registers),
-            field,
-            &mut self.rdram,
-            scaled,
-            follows,
-            |event| match event {
-                n64_rdp::DmabufEvent::Wait(id) => f(crate::DmabufEvent::Wait(id)),
-                n64_rdp::DmabufEvent::Present(frame) => {
-                    let mapped = frame
-                        .filter(|fr| fr.picture.width > 0 && fr.picture.height > 0)
-                        .map(|fr| crate::DmabufPicture {
+        let vi = ViRegisters(*registers);
+        let mut tell = |event| match event {
+            n64_rdp::DmabufEvent::Wait(id) => f(crate::DmabufEvent::Wait(id)),
+            n64_rdp::DmabufEvent::Present(frame) => {
+                let mapped =
+                    frame.filter(|fr| fr.picture.width > 0 && fr.picture.height > 0).map(|fr| {
+                        crate::DmabufPicture {
                             id: fr.id,
                             fd: fr.fd,
                             picture: picture(fr.picture),
                             stride: fr.stride,
                             offset: fr.offset,
-                        });
-                    f(crate::DmabufEvent::Present(mapped))
-                }
-            },
-        );
+                        }
+                    });
+                f(crate::DmabufEvent::Present(mapped))
+            }
+        };
+        let raster = self.with_raster(|raster, memory| {
+            raster.dmabuf_picture(&vi, field, memory, follows, &mut tell)
+        });
+        if let Some(done) = raster {
+            return done;
+        }
+        let res = self.rdp.dmabuf_picture(&vi, field, &mut self.rdram, scaled, follows, &mut tell);
         self.note(res)?
     }
 
@@ -503,6 +656,14 @@ impl parts::Rdp for RealRdp {
         rgba: &mut Vec<u8>,
     ) -> Result<Picture, String> {
         self.failed()?;
+        let vi = ViRegisters(*registers);
+        let raster = self.with_raster(|raster, memory| {
+            raster.start_picture(&vi, field, memory)?;
+            raster.take_picture(rgba)
+        });
+        if let Some(made) = raster.flatten() {
+            return Ok(picture(made));
+        }
         let made = self.rdp.picture_scaled(&ViRegisters(*registers), field, &mut self.rdram, rgba);
         self.note(made).map(picture)
     }
