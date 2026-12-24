@@ -1,4 +1,4 @@
-// The RDP's formats, sizes and mode bits, as its public documentation has them.
+// The RDP's formats, sizes and mode bits, with the values of n64brew.dev's page "Reality Display Processor/Commands".
 // Ported in part from RT64 (MIT, the RT64 contributors): shared/rt64_other_mode.h, shared/rt64_render_flags.h.
 
 const uint FMT_RGBA = 0u;

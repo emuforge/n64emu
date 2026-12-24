@@ -3,7 +3,7 @@
 use n64_rdp::{Device, Memory as _, Rdp, Rdram};
 
 use super::lists::{self, Corner, List};
-use super::{COLOR, DEPTH, Pixels, RDRAM, Ram, SECOND, TEXTURE, WIDTH, device, picture, quarters};
+use super::{COLOR, DEPTH, Pixels, RDRAM, Ram, SECOND, TEXTURE, WIDTH, device, quarters};
 use super::{registers, start};
 use crate::{Raster, ViRegisters};
 
@@ -126,7 +126,8 @@ fn pictures_have_the_exact_rdps_shape_place_and_field() {
         (525, 0x008C_02D0, 0x0035_01E1),
         (524, 0x006D_02ED, 0x0024_01FE),
     ] {
-        for (serrate, current) in [(0, 0), (1, 0), (1, 1)] {
+        // On the console the field is bit 0, and the bits above it count half lines.
+        for (serrate, current) in [(0, 0), (0, 1), (1, 0), (1, 1), (1, 0x20A), (1, 0x20B)] {
             let mut r = usual;
             r.0[0] |= serrate << 6;
             r.0[4] = current;
@@ -138,10 +139,14 @@ fn pictures_have_the_exact_rdps_shape_place_and_field() {
     }
     let mut rgba = Vec::new();
     for r in &all {
-        let wanted = rdp.picture(r, 0, &mut memory, &mut rgba).unwrap();
-        let got = picture(&mut raster, r, &mut ram).0;
-        assert_eq!(got, wanted, "{r:08X?}");
+        for field in 0..4 {
+            let wanted = rdp.picture(r, field, &mut memory, &mut rgba).unwrap();
+            raster.start_picture(r, field, &mut ram).unwrap();
+            let got = raster.take_picture(&mut rgba).unwrap().unwrap();
+            assert_eq!(got, wanted, "field {field} of {r:08X?}");
+        }
     }
+    println!("{} pictures", all.len() * 4);
 }
 
 /// In copy mode, a texel's own alpha bit decides in the exact RDP. The base compares it with the blend color's alpha.

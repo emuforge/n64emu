@@ -197,7 +197,9 @@ impl Device {
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut limits);
         // SAFETY: as for the features.
         unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
-        let largest_image = properties.properties.limits.max_image_dimension2_d.min(0x4000);
+        let core = properties.properties.limits;
+        let largest_image = core.max_image_dimension2_d.min(0x4000);
+        let storage_buffers = core.max_per_stage_descriptor_storage_buffers;
         let textures = MOST_TEXTURES
             .min(limits.max_per_stage_descriptor_update_after_bind_sampled_images)
             .min(limits.max_descriptor_set_update_after_bind_sampled_images)
@@ -205,6 +207,10 @@ impl Device {
             .saturating_sub(64);
         if textures < 256 {
             return Err(unsupported("256 textures for a shader"));
+        }
+        // Vulkan promises only 4.
+        if storage_buffers < 5 {
+            return Err(unsupported("5 storage buffers for a shader"));
         }
 
         // SAFETY: the physical device is valid.

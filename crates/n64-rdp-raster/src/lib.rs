@@ -16,7 +16,7 @@
 //! # What a GPU needs
 //! Vulkan 1.1 with `VK_EXT_descriptor_indexing` (and of it `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`,
 //! `descriptorBindingPartiallyBound`, `descriptorBindingSampledImageUpdateAfterBind`, `descriptorBindingUpdateUnusedWhilePending` and at least
-//! 256 sampled images), `dualSrcBlend`, `depthClamp`, `robustBufferAccess`, and `D32_SFLOAT` images that can be sampled. [`Raster::new`]
+//! 256 sampled images), 5 storage buffers for a shader, `dualSrcBlend`, `depthClamp`, `robustBufferAccess`, and `D32_SFLOAT` images that can be sampled. [`Raster::new`]
 //! says what is missing.
 //!
 //! # Shaders

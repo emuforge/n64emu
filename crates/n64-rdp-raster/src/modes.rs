@@ -1,4 +1,6 @@
-//! The RDP's mode bits, as its public documentation has them, and what the renderer has to know of a combiner and a blender.
+//! The RDP's mode bits, and what the renderer has to know of a combiner and a blender.
+//!
+//! The values are those of n64brew.dev's page "Reality Display Processor/Commands". `FMT_DEPTH` is the base's.
 //!
 //! Ported from RT64 (MIT, the RT64 contributors): `shared/rt64_other_mode.h`, `shared/rt64_color_combiner.h`, `shared/rt64_blender.h` and
 //! `shared/rt64_render_flags.h`. The shaders have the other half.

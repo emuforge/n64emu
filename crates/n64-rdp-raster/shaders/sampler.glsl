@@ -1,6 +1,6 @@
 // Texture sampling as the RDP does it: shift, tile offset, clamp, mirror, mask, and the filter with three samples.
 // Ported from RT64 (MIT, the RT64 contributors): shaders/TextureSampler.hlsli and shaders/Math.hlsli, without its filter with three samples,
-// which came from elsewhere. The one here is written from the RDP's public documentation.
+// which came from elsewhere. The one here is our own: the plane through the three texels around a point.
 
 struct Tile {
     uint fmt;
