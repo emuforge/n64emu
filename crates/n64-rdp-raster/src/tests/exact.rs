@@ -149,9 +149,9 @@ fn pictures_have_the_exact_rdps_shape_place_and_field() {
     println!("{} pictures", all.len() * 4);
 }
 
-/// In copy mode, a texel's own alpha bit decides in the exact RDP. The base compares it with the blend color's alpha.
+/// In copy mode on a 16-bit image, a texel's own alpha bit decides, and the blend color's alpha and dithering do not.
 #[test]
-fn copy_mode_compares_with_the_blend_colors_alpha() {
+fn copy_mode_looks_at_the_texels_alpha_bit() {
     let Some((uuid, _guard)) = device() else { return };
     let mut raster = Raster::new(uuid, RDRAM as u32).unwrap();
     let mut ram = Ram::new();
@@ -161,12 +161,11 @@ fn copy_mode_compares_with_the_blend_colors_alpha() {
     }
     let texels: Vec<u16> = (0..64).map(|i| if i % 8 < 4 { 0xF801 } else { 0x07C0 }).collect();
     ram.write(TEXTURE, &texels);
-    for alpha in [0, 1, 255] {
+    for (alpha, compare) in [0, 1, 255].into_iter().flat_map(|a| [0, 1, 2, 3].map(|c| (a, c))) {
         let mut list = start(COLOR);
-        list.load(TEXTURE, 8, 8).modes(lists::COPY, 1).blend(alpha);
+        list.load(TEXTURE, 8, 8).modes(lists::COPY, compare).blend(alpha);
         list.texture_rectangle([16, 8, 24, 16], [0, 0], 4.0);
         let wrong = both(&mut raster, &mut ram, &list, COLOR);
-        // With 0, the base draws the 32 texels without alpha too.
-        assert_eq!(wrong, if alpha == 0 { 32 } else { 0 }, "a blend alpha of {alpha}");
+        assert_eq!(wrong, 0, "a blend alpha of {alpha}, compare bits {compare}");
     }
 }

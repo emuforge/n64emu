@@ -65,6 +65,7 @@ uint flagSampler0(uint f) { return (f >> 15) & 15u; }
 uint flagSampler1(uint f) { return (f >> 19) & 15u; }
 bool flagUpscale2D(uint f) { return (f & (1u << 23)) != 0u; }
 bool flagDeepColor(uint f) { return (f & (1u << 24)) != 0u; }
+bool flagAlphaBit(uint f) { return (f & (1u << 25)) != 0u; }
 
 const uint SAMPLER_NONE = 0u;
 

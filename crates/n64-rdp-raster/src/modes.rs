@@ -240,6 +240,8 @@ pub(crate) struct Flags {
     pub texture: [bool; 2],
     pub upscale_2d: bool,
     pub deep_color: bool,
+    /// Copy mode on a 16-bit image, where alpha compare looks at the texel's own alpha bit.
+    pub alpha_bit: bool,
 }
 
 impl Flags {
@@ -258,6 +260,7 @@ impl Flags {
             | u32::from(self.sampler[1] & 15) << 19
             | u32::from(self.upscale_2d) << 23
             | u32::from(self.deep_color) << 24
+            | u32::from(self.alpha_bit) << 25
     }
 }
 

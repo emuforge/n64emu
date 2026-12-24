@@ -578,7 +578,10 @@ impl Rdp {
                         pair.ops.extend(op);
                     }
                 }
-                call.flags = flags(call, &self.workload.tiles);
+                call.flags = Flags {
+                    alpha_bit: call.state.modes.cycle() == Cycle::Copy && pair.color.siz == SIZ_16,
+                    ..flags(call, &self.workload.tiles)
+                };
             }
         }
         Ok(())

@@ -103,7 +103,12 @@ bool shade(out vec4 color, out vec4 share) {
     const vec4 combined = combinerRun(inputs, COMBINE_LOW, COMBINE_HIGH, cycle, alphaTested);
 
     const uint compare = modesLow & L_ALPHA_COMPARE;
-    if (compare == ALPHA_COMPARE_DITHER) {
+    if (flagAlphaBit(flags)) {
+        // Copy mode writes 16-bit texels, and looks only at their alpha bit.
+        if ((modesLow & ALPHA_COMPARE_THRESHOLD) != 0u && alphaTested < 0.5) {
+            return false;
+        }
+    } else if (compare == ALPHA_COMPARE_DITHER) {
         if (alphaTested < noiseNext(seed)) {
             return false;
         }

@@ -228,7 +228,7 @@ fn copy_mode_leaves_out_texels_without_alpha() {
         let texels: Vec<u16> = (0..64).map(|i| if i % 8 < 4 { 0xF801 } else { 0x07C0 }).collect();
         ram.write(TEXTURE, &texels);
         let mut list = start(COLOR);
-        list.load(TEXTURE, 8, 8).modes(lists::COPY, 1).blend(1);
+        list.load(TEXTURE, 8, 8).modes(lists::COPY, 1);
         list.texture_rectangle([16, 8, 24, 16], [0, 0], 4.0);
         raster.commands(&list.words, ram).unwrap();
         let p = Pixels::of(raster, COLOR, scale);

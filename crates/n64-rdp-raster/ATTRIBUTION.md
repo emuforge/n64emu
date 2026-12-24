@@ -3,7 +3,7 @@
 `n64-rdp-raster` is a port of the renderer of [RT64](https://github.com/rt64/rt64), by the RT64 contributors, at
 `d9817c68ffd7328cd0af383af124971489366e18`. Its license is MIT (`LICENSE-MIT`), and our own code here is MPL-2.0.
 
-Paths of RT64 are below its `src/`.
+Paths of RT64 are below its `src/`, except `include/`, which is beside it.
 
 | Here | From RT64 | What was changed |
 |---|---|---|
@@ -27,16 +27,40 @@ Paths of RT64 are below its `src/`.
 
 Display lists and microcode, compute shaders for vertices, frame interpolation, matching of draw calls, ray tracing, presets, the debugger,
 texture packs, the extended commands, and the renderer at the console's own size with its writes to RDRAM, which `n64-rdp` does.
-Three-sample filtering in `shaders/TextureSampler.hlsli` names a forum's thread without a license, and `shaders/Random.hlsli` a tutorial. Neither
-was copied: the filter is our own (the plane through the three texels around a point), and the noise is our own, with the finalizer of MurmurHash3 (public domain,
-by Austin Appleby). The formulas in `shaders/formats.glsl` for converting colors are, as RT64 says, from Tharo.
+
+## Code that RT64 took from elsewhere
+
+| In RT64 | It names | Here |
+|---|---|---|
+| `shaders/TextureSampler.hlsli`, the bilinear filter with three samples | a thread of emutalk.net (54215), no license | not copied; `shaders/sampler.glsl` has our own: the plane through the three texels around a point |
+| `shaders/Random.hlsli`, random numbers | the tutorial intro-to-dxr.cwyman.org, no license | not copied; `shaders/noise.glsl` is our own, with the finalizer of MurmurHash3 (public domain, by Austin Appleby) |
+| `shaders/VideoInterfacePS.hlsl`, smoothing of enlarged pixels | shadertoy.com/view/csX3RH | not ported |
+| `shaders/Depth.hlsli`, depth packed in a color | a post on skytiger.wordpress.com | not ported |
+| `shared/rt64_formats.h`, the formulas for converting colors | Tharo, no other license than RT64's | ported, in `shaders/formats.glsl` |
+
+`src/tools/texture_hasher`, which has a GPL license, was not opened.
 
 ## The hardware's numbers
 
-RT64 names the RDP's formats, modes and commands with constants of `shared/rt64_f3d_defines.h` and `gbi/rt64_f3d.h`. Neither file is ported. The
-layouts of commands, the formats, sizes, mode bits, and the combiner's and the blender's inputs were compared, one by one, with n64brew.dev's page
-"Reality Display Processor/Commands", as it was on 2026-12-24, and are the same. That page has both dither tables too. How depth is kept in 16 bits,
-the tolerance of decals and what the renderer does with all of it are from RT64's own code.
+RT64 names many of the RDP's values with constants of `shared/rt64_f3d_defines.h`, `gbi/rt64_f3d.h` and `include/rt64_extended_gbi.h`. Their names
+are those of the console's development kit. None of the three is ported, and no file here includes one or has a name from them. The last two were
+not opened. Of the first, its header and seven of its definitions (alpha compare, depth source, color dither) were seen, and the rest was not
+read. The header says only "RT64", and names no other origin or license. RT64's shaders for drawing, decoding and reading framebuffers include that file, directly or through
+`shared/rt64_other_mode.h` and `shared/rt64_texture_decoder.h`. Ours have the values in `shaders/modes.glsl`, under our own names.
+
+| Values | Where they come from | Checked against |
+|---|---|---|
+| Command numbers and the fields of each command | `gbi/rt64_gbi_rdp.cpp` | n64brew.dev, "Reality Display Processor/Commands" |
+| Formats and sizes, clamp and mirror bits | `gbi/rt64_gbi_rdp.cpp`, `shared/rt64_texture_decoder.h` | the same page |
+| Mode bits | `shared/rt64_other_mode.h`; the values of alpha compare and depth source from the page | the same page |
+| Inputs of the combiner and the blender | `shared/rt64_color_combiner.h`, `shared/rt64_blender.h` | the same page |
+| Both dither tables | `shared/rt64_formats.h` | the same page |
+| VI registers | `hle/rt64_vi.cpp`; their order from `n64_rdp::ViRegisters` | n64brew.dev, "Video Interface", `docs/hw/rdp.md`, and the pictures of `n64-rdp` |
+| Copy mode's alpha compare | n64brew.dev, "Reality Display Processor/Pipeline" | the pixels of `n64-rdp` |
+| Depth in 16 bits, the tolerance of decals, the least level of detail (5 bits) | RT64's own code | nothing else |
+
+The pages of n64brew.dev are as they were on 2026-12-24. Every value that was compared is the same there, except that the page gives the least level of
+detail 8 bits.
 
 ## Where it differs
 
@@ -46,6 +70,8 @@ the tolerance of decals and what the renderer does with all of it are from RT64'
   overwrite all of them. Textures that cannot be decoded as an image are read from a copy of TMEM in a buffer, and not in a texture of one dimension.
 - **Textures** are found by a 64-bit hash of our own instead of XXH3.
 - **Copies of framebuffers** that a part of TMEM still names are not used again for something else.
+- **Copy mode** on a 16-bit image looks at the texel's own alpha bit when alpha compare is on, as the console does. RT64 compares it with the blend color's
+  alpha or with noise, as in the other modes, and still does here for images of other sizes.
 - **Rectangles.** Fills are cut off at the scissor, and 8-bit images have fill colors.
 - **Surfaces** keep what is in them when they grow. Rows that nothing drew come from RDRAM in one step, a fragment shader that reads the bytes.
 - **Reading a framebuffer in another format** is a fragment shader, and not a compute shader.
