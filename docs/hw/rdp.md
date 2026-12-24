@@ -186,7 +186,8 @@ slow for the exact RDP at a large render scale.
 - **What it shows is not exact:** edges have no antialiasing from coverage, and the VI's filters are missing.
 - After an error it is dropped, the log says why, and the exact RDP's pictures come back.
 - **What a GPU needs** beyond Vulkan 1.1: `dualSrcBlend`, `depthClamp`, `robustBufferAccess`, depth in `D32_SFLOAT` that can be sampled, and
-  `VK_EXT_descriptor_indexing` with 256 textures. Without one of these the mode cannot be turned on.
+  `VK_EXT_descriptor_indexing` with 256 textures, and 5 storage buffers for each shader stage (Vulkan promises 4). Without one of these the mode
+  cannot be turned on.
 
 ## Pictures shared with the front end, without a copy
 
