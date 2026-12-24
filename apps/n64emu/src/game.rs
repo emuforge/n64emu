@@ -56,10 +56,10 @@ use crate::OVERSCAN;
 #[cfg(feature = "widescreen")]
 use crate::WIDESCREEN;
 use crate::{
-    BEST, CIC_IDX, CORE_CIC, CORE_CPU_HLE, CORE_MEMORY, CORE_OWN_START, CORE_REGION, CORE_RSP_HLE,
-    CORE_SAVE, CPU_HLE_IDX, DEFAULT_STICK_DEADZONE, DEFAULT_STICK_RANGE, DEVICES, GPU, MEMORY_IDX,
-    OWN_START_IDX, PAK_1, PAK_2, PAK_3, PAK_4, REGION_IDX, RSP_HLE_IDX, SAVE_IDX, SCALE, SCALES,
-    STICK_DEADZONE, STICK_RANGE,
+    BEST, CIC_IDX, CORE_CIC, CORE_CPU_HLE, CORE_MEMORY, CORE_OWN_START, CORE_RDP_HLE, CORE_REGION,
+    CORE_RSP_HLE, CORE_SAVE, CPU_HLE_IDX, DEFAULT_STICK_DEADZONE, DEFAULT_STICK_RANGE, DEVICES,
+    GPU, MEMORY_IDX, OWN_START_IDX, PAK_1, PAK_2, PAK_3, PAK_4, RDP_HLE_IDX, REGION_IDX,
+    RSP_HLE_IDX, SAVE_IDX, SCALE, SCALES, STICK_DEADZONE, STICK_RANGE,
 };
 #[cfg(feature = "vi_filters")]
 use crate::{DEINTERLACE, VI_DEBLUR};
@@ -195,6 +195,8 @@ pub(crate) struct Game {
     forgot: bool,
     /// The render scale.
     scale: u32,
+    /// The RDP mode is Fast (HLE), whose pictures are the scaled ones at every scale.
+    raster: bool,
     /// Whether the pictures are shared with forge-app's OpenGL.
     #[cfg_attr(not(unix), allow(dead_code))]
     sharing: Sharing,
@@ -382,6 +384,7 @@ impl Game {
             picture_frame: 0,
             forgot: true,
             scale: 1,
+            raster: false,
             sharing: Sharing::Unknown,
             shape: 4.0 / 3.0,
             let_go: false,
@@ -458,6 +461,20 @@ impl Game {
             log::info!(target: "core", "rsp_hle {}", if on { "on" } else { "off" });
             return;
         }
+        if setting == RDP_HLE_IDX {
+            let on = value != 0;
+            match self.console.set_rdp_hle(on) {
+                Ok(()) => {
+                    self.raster = on;
+                    log::info!(target: "core", "rdp_hle {}", if on { "on" } else { "off" });
+                }
+                Err(why) => {
+                    self.raster = false;
+                    log::warn!(target: "core", "rdp_hle failed, so the pictures stay the exact RDP's: {why}");
+                }
+            }
+            return;
+        }
         if setting == STICK_DEADZONE {
             self.stick_deadzone = value.clamp(0, 35);
             return;
@@ -528,6 +545,11 @@ impl Game {
         }
     }
 
+    /// Whether the pictures shown are the scaled ones.
+    fn scaled(&self) -> bool {
+        self.scale > 1 || self.raster
+    }
+
     /// Sets the render scale by the setting's value. One that the RDP cannot draw is logged, and the scale stays.
     fn set_scale(&mut self, value: i32) {
         let Some(&scale) = usize::try_from(value).ok().and_then(|at| SCALES.get(at)) else {
@@ -571,7 +593,7 @@ impl Game {
     fn present_dmabuf(&mut self, screen: &mut Screen<'_>, follows: bool) -> Result<bool, String> {
         let mut presented_shape = None;
         let use_ring = screen.accepts_dmabuf_ring();
-        let res = self.console.dmabuf_picture(self.scale > 1, follows, |event| match event {
+        let res = self.console.dmabuf_picture(self.scaled(), follows, |event| match event {
             n64emu_core::DmabufEvent::Wait(id) => {
                 if use_ring {
                     screen.dmabuf_wait(id);
@@ -619,7 +641,7 @@ impl Game {
     /// It says whether it could; when it cannot, sharing stops, and the picture goes through memory.
     #[cfg(unix)]
     fn present_shared(&mut self, screen: &mut Screen<'_>, follows: bool) -> Result<bool, String> {
-        let shared = self.console.shared_picture(self.scale > 1, follows)?;
+        let shared = self.console.shared_picture(self.scaled(), follows)?;
         let given = (!shared.buffers.is_empty())
             .then(|| screen.share(shared.buffers.into_iter().map(buffer).collect()));
         let shown = match (given, shared.picture) {
@@ -657,7 +679,7 @@ impl Game {
 
     /// The picture through memory: the late one, read back from the GPU, woven, and written where forge-app gives it.
     fn present_pixels(&mut self, screen: &mut Screen<'_>, of_frame: u64) -> Result<(), String> {
-        let picture = if self.scale > 1 {
+        let picture = if self.scaled() {
             self.console.previous_picture_scaled(&mut self.field)?
         } else {
             self.console.previous_picture(&mut self.field)?
@@ -744,6 +766,7 @@ pub(crate) fn options(settings: &[i32]) -> Options {
     for (app_idx, core_idx) in [
         (CPU_HLE_IDX, CORE_CPU_HLE),
         (RSP_HLE_IDX, CORE_RSP_HLE),
+        (RDP_HLE_IDX, CORE_RDP_HLE),
         (MEMORY_IDX, CORE_MEMORY),
         (REGION_IDX, CORE_REGION),
         (SAVE_IDX, CORE_SAVE),
@@ -789,6 +812,10 @@ impl App for Game {
         let range = self.stick_range;
         let pads = input.each_ref().map(|i| pad_calibrated(i, deadzone, range));
         let ran = self.console.run_frame(pads, true);
+        if let Some(why) = self.console.rdp_hle_stopped() {
+            self.raster = false;
+            log::warn!(target: "video", "rdp_hle stopped, so the pictures are the exact RDP's again: {why}");
+        }
         self.sound.clear();
         self.sound.extend_from_slice(self.console.sound());
         self.frame += 1;

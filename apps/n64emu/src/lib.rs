@@ -64,6 +64,7 @@ pub(crate) const CORE_CIC: usize = 4;
 pub(crate) const CORE_OWN_START: usize = 5;
 pub(crate) const CORE_CPU_HLE: usize = 6;
 pub(crate) const CORE_RSP_HLE: usize = 7;
+pub(crate) const CORE_RDP_HLE: usize = 8;
 
 /// Flat app setting indices ordered from most-used player settings down to rarer boot/cartridge
 /// options.
@@ -74,12 +75,14 @@ pub(crate) const SCALE: usize = 1;
 pub(crate) const CPU_HLE_IDX: usize = 2;
 /// RSP mode (Accurate LLE / Fast HLE audio & graphics microcodes feeding RealRdp).
 pub(crate) const RSP_HLE_IDX: usize = 3;
+/// RDP mode (the exact pictures / pictures drawn with the GPU's triangle hardware).
+pub(crate) const RDP_HLE_IDX: usize = 4;
 /// Console memory size (8 MB Expansion Pak vs 4 MB).
-pub(crate) const MEMORY_IDX: usize = 4;
+pub(crate) const MEMORY_IDX: usize = 5;
 /// Console TV region (Auto / NTSC / PAL / MPAL).
-pub(crate) const REGION_IDX: usize = 5;
+pub(crate) const REGION_IDX: usize = 6;
 
-const AFTER_REGION: usize = 6;
+const AFTER_REGION: usize = 7;
 
 /// VI display filter override (Authentic / Deblur / Unfiltered).
 #[cfg(feature = "vi_filters")]
@@ -191,6 +194,7 @@ fn settings(devices: &[String]) -> Vec<Setting> {
     });
     all.push(from_core(CORE_CPU_HLE));
     all.push(from_core(CORE_RSP_HLE));
+    all.push(from_core(CORE_RDP_HLE));
     all.push(from_core(CORE_MEMORY));
     all.push(from_core(CORE_REGION));
 
@@ -420,6 +424,7 @@ mod tests {
         for (app_idx, core_idx) in [
             (CPU_HLE_IDX, CORE_CPU_HLE),
             (RSP_HLE_IDX, CORE_RSP_HLE),
+            (RDP_HLE_IDX, CORE_RDP_HLE),
             (MEMORY_IDX, CORE_MEMORY),
             (REGION_IDX, CORE_REGION),
             (SAVE_IDX, CORE_SAVE),

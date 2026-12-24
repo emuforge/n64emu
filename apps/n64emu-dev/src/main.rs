@@ -43,6 +43,7 @@
 //! | `--rsp-jit-lockstep` | the same, and each block of compiled code is compared with the interpreter (much slower). A difference ends the run with `result rsp-jit-differs`, and a fault of the recompiler (such as a full code heap) with `result rsp-jit-failed` |
 //! | `--no-rsp-jit` | runs the RSP's interpreter alone |
 //! | `--cpu-hle`, `--rsp-hle`, `--hle` | enables the optional fast HLE CPU dynarec, RSP microcode HLE, or both |
+//! | `--rdp-hle` | draws the scaled pictures (`--scale`, `--scaled-pictures`, `--screenshot-scaled`) with the GPU's triangle hardware. Memory, states and exact pictures are the same |
 //! | `--rsp-hle-compare` | runs in LLE RSP while shadow-executing RSP HLE on each `OSTask` and reports per-task RDP and audio PCM divergences |
 //! | `--gfx-probe FILE` | gives a game's own graphics microcode display lists of ours, and prints the RDP commands that come out (`n64_rsp_hle::probe` has the format). The game goes on without its picture |
 //! | `--cpu-hle-lockstep` | compares every compiled fast HLE VR4300 block against the LLE interpreter (`result cpu-hle-differs` on the first mismatch; alias `--cpu-jit-lockstep`) |
@@ -323,6 +324,11 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             }
             "--rsp-hle" => {
                 if let Some(idx) = SETTINGS.iter().position(|s| s.id == "rsp_hle") {
+                    run.options.settings[idx] = 1;
+                }
+            }
+            "--rdp-hle" => {
+                if let Some(idx) = SETTINGS.iter().position(|s| s.id == "rdp_hle") {
                     run.options.settings[idx] = 1;
                 }
             }
@@ -834,6 +840,16 @@ fn main() -> ExitCode {
         println!("result scale {why}");
         return ExitCode::from(1);
     }
+    // The console goes on without it, so a run that was asked for it says so and stops
+    if SETTINGS
+        .iter()
+        .position(|s| s.id == "rdp_hle")
+        .is_some_and(|at| run.options.settings[at] == 1)
+        && let Err(why) = console.set_rdp_hle(true)
+    {
+        println!("result rdp-hle {why}");
+        return ExitCode::from(1);
+    }
     if run.entry {
         to_entry(&mut console);
     }
@@ -1210,6 +1226,9 @@ fn main() -> ExitCode {
     if console.cpu_hle_lockstep_error().is_some() {
         println!("result cpu-hle-differs");
         return ExitCode::from(1);
+    }
+    if let Some(why) = console.rdp_hle_stopped() {
+        println!("rdp_hle stopped {why}");
     }
     if let Some(report) = console.rsp_hle_report() {
         print!("{report}");

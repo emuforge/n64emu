@@ -7,7 +7,7 @@ use crate::{
     joined::{self, Joined},
     machine::{Batteries, Machine},
     parts::RspCounts,
-    settings::{CPU_HLE, MEMORY, PAK, REGION, RSP_HLE},
+    settings::{CPU_HLE, MEMORY, PAK, RDP_HLE, REGION, RSP_HLE},
 };
 
 pub use n64_pif::boot::{ChosenBy, Cic, KeptCic};
@@ -94,6 +94,11 @@ impl Options {
     /// Whether fast HLE RSP mode (native audio & graphics microcode HLE feeding `RealRdp`) is enabled.
     pub(crate) fn rsp_hle(&self) -> bool {
         self.value(RSP_HLE) == 1
+    }
+
+    /// Whether the scaled pictures are drawn with the GPU's triangle hardware.
+    pub(crate) fn rdp_hle(&self) -> bool {
+        self.value(RDP_HLE) == 1
     }
 }
 
@@ -266,6 +271,10 @@ impl Console {
         if options.rsp_hle() {
             new.set_rsp_hle(true);
         }
+        // Where the GPU cannot, the exact pictures are shown
+        if options.rdp_hle() {
+            let _ = new.set_rdp_hle(true);
+        }
         new.plug(0, true);
         // All paks are looked at first, so that a bad one is not found after something has run
         for (port, data) in options.paks.iter().enumerate() {
@@ -436,6 +445,7 @@ impl Console {
                 self.set_rsp_hle(value == 1);
                 true
             }
+            RDP_HLE => self.set_rdp_hle(value == 1).is_ok(),
             _ => false,
         }
     }
@@ -882,6 +892,24 @@ impl Console {
     /// Another scale, or the RDP cannot make it.
     pub fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
         crate::parts::Rdp::set_render_scale(&mut self.machine.bus.rcp.memory.rdp, scale)
+    }
+
+    /// Whether the scaled pictures ([`Console::picture_scaled`] and the others at the render scale, which can be 1 then) are drawn with the
+    /// GPU's triangle hardware, by `n64-rdp-raster`. **It changes nothing exact:** the RDP still does each command for memory, states and
+    /// [`Console::picture`]. The first pictures after it is turned on, or after a state is loaded, can lack what the game drew before.
+    ///
+    /// # Errors
+    /// The GPU cannot do it. The scaled pictures stay the RDP's own, and the console goes on.
+    pub fn set_rdp_hle(&mut self, on: bool) -> Result<(), String> {
+        let memory = &mut self.machine.bus.rcp.memory;
+        // Commands from before belong to the way that was on until now
+        memory.hand_over();
+        crate::parts::Rdp::set_raster(&mut memory.rdp, on)
+    }
+
+    /// Why [`Console::set_rdp_hle`] was turned off by an error since the last call. The console goes on with the RDP's own pictures.
+    pub fn rdp_hle_stopped(&mut self) -> Option<String> {
+        crate::parts::Rdp::raster_stopped(&mut self.machine.bus.rcp.memory.rdp)
     }
 
     /// The last frame's picture at the scale of [`Console::set_render_scale`]: not exact, and with that many times as many dots across

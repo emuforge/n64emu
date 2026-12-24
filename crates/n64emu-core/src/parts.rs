@@ -343,6 +343,14 @@ pub(crate) trait Rdp: Kept {
     fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
         if scale == 1 { Ok(()) } else { Err("this RDP has no upscaled picture".into()) }
     }
+    /// Whether the scaled pictures are drawn with the GPU's triangle hardware. It changes nothing exact. An RDP without a GPU cannot.
+    fn set_raster(&mut self, on: bool) -> Result<(), String> {
+        if on { Err("this RDP has no GPU to draw with".into()) } else { Ok(()) }
+    }
+    /// Why that stopped by itself, once. The scaled pictures are the exact RDP's again.
+    fn raster_stopped(&mut self) -> Option<String> {
+        None
+    }
     /// The picture at that scale. Without one, it is [`Rdp::picture`].
     fn picture_scaled(
         &mut self,
