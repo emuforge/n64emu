@@ -443,13 +443,14 @@ impl<P: Parts> Machine<P> {
         }
     }
 
-    /// Renders this frame's picture directly into a linear DMA-BUF and passes its borrowed fd to `f`.
+    /// Starts this frame's picture into a 3-slot linear DMA-BUF ring and hands the completed
+    /// previous frame to `f` via [`crate::DmabufEvent`].
     #[cfg(unix)]
     pub(crate) fn dmabuf_picture(
         &mut self,
         scaled: bool,
         follows: bool,
-        mut f: impl FnMut(Option<crate::DmabufPicture>) -> Result<(), String>,
+        mut f: impl FnMut(crate::DmabufEvent) -> Result<(), String>,
     ) -> Result<(), String> {
         self.check()?;
         let rcp = &mut self.bus.rcp;

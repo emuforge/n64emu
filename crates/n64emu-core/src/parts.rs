@@ -372,7 +372,8 @@ pub(crate) trait Rdp: Kept {
     ) -> Result<crate::SharedFrame, String> {
         Err("there is no GPU to share pictures from".into())
     }
-    /// Renders this frame's picture into a linear DMA-BUF and passes its borrowed descriptor to `f`.
+    /// Starts this frame's picture into a 3-slot linear DMA-BUF ring and hands the completed
+    /// previous frame to `f` via [`crate::DmabufEvent`].
     #[cfg(unix)]
     fn dmabuf_picture(
         &mut self,
@@ -380,7 +381,7 @@ pub(crate) trait Rdp: Kept {
         _field: u64,
         _scaled: bool,
         _follows: bool,
-        _f: &mut dyn FnMut(Option<crate::DmabufPicture>) -> Result<(), String>,
+        _f: &mut dyn FnMut(crate::DmabufEvent) -> Result<(), String>,
     ) -> Result<(), String> {
         Err("there is no GPU to export DMA-BUF pictures from".into())
     }

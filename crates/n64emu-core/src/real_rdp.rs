@@ -468,7 +468,7 @@ impl parts::Rdp for RealRdp {
         field: u64,
         scaled: bool,
         follows: bool,
-        f: &mut dyn FnMut(Option<crate::DmabufPicture>) -> Result<(), String>,
+        f: &mut dyn FnMut(crate::DmabufEvent) -> Result<(), String>,
     ) -> Result<(), String> {
         self.failed()?;
         let res = self.rdp.dmabuf_picture(
@@ -477,17 +477,20 @@ impl parts::Rdp for RealRdp {
             &mut self.rdram,
             scaled,
             follows,
-            |frame| {
-                let mapped =
-                    frame.filter(|fr| fr.picture.width > 0 && fr.picture.height > 0).map(|fr| {
-                        crate::DmabufPicture {
+            |event| match event {
+                n64_rdp::DmabufEvent::Wait(id) => f(crate::DmabufEvent::Wait(id)),
+                n64_rdp::DmabufEvent::Present(frame) => {
+                    let mapped = frame
+                        .filter(|fr| fr.picture.width > 0 && fr.picture.height > 0)
+                        .map(|fr| crate::DmabufPicture {
+                            id: fr.id,
                             fd: fr.fd,
                             picture: picture(fr.picture),
                             stride: fr.stride,
                             offset: fr.offset,
-                        }
-                    });
-                f(mapped)
+                        });
+                    f(crate::DmabufEvent::Present(mapped))
+                }
             },
         );
         self.note(res)?

@@ -342,8 +342,8 @@ impl Console {
         self.machine.shared_picture(scaled, follows)
     }
 
-    /// Renders this frame's picture directly into a cached linear DMA-BUF and passes its borrowed
-    /// file descriptor to `f` without `dup()`.
+    /// Starts this frame's picture into a 3-slot linear DMA-BUF ring without blocking on the GPU
+    /// and passes the completed previous frame (plus slot wait barriers) to `f`.
     ///
     /// # Errors
     /// There is no GPU, DMA-BUF export is unavailable, or `f` returned an error.
@@ -352,7 +352,7 @@ impl Console {
         &mut self,
         scaled: bool,
         follows: bool,
-        f: impl FnMut(Option<crate::DmabufPicture>) -> Result<(), String>,
+        f: impl FnMut(crate::DmabufEvent) -> Result<(), String>,
     ) -> Result<(), String> {
         self.machine.dmabuf_picture(scaled, follows, f)
     }

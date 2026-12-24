@@ -44,9 +44,11 @@ pub struct SharedPicture {
 }
 
 /// A picture rendered directly into a linear DMA-BUF buffer for headless streaming encoders
-/// (VA-API / NVENC). Valid for the duration of the callback passed to [`crate::Rdp::dmabuf_picture`].
+/// (VA-API / NVENC). Valid until the host signals slot release via `DmabufEvent::Wait`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmabufFrame {
+    /// Monotonic non-zero ring slot id (unique across reallocations).
+    pub id: u64,
     /// Borrowed Linux DRM PRIME DMA-BUF file descriptor (`DRM_FORMAT_ABGR8888`, linear).
     pub fd: RawFd,
     /// Woven picture metadata (for interlaced frames, `height` has both fields' rows).
@@ -55,6 +57,15 @@ pub struct DmabufFrame {
     pub stride: u32,
     /// Byte offset of row 0 in the DMA-BUF.
     pub offset: u64,
+}
+
+/// Callback event delivered by [`crate::Rdp::dmabuf_picture`] to a streaming host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmabufEvent {
+    /// Wait until the host's async encoder has finished reading slot `id` (`0` = all slots).
+    Wait(u64),
+    /// Present the completed previous frame's DMA-BUF, or `None` during warmup / blank VI.
+    Present(Option<DmabufFrame>),
 }
 
 /// What [`DmabufState::prepare`] plans for a frame.
@@ -71,10 +82,30 @@ pub(crate) struct Prepared {
     pub(crate) woven: Picture,
 }
 
-/// Persistent linear DMA-BUF buffer state for zero-copy streaming hosts.
+/// Number of linear DMA-BUF ring slots: GPU renders frame `N` into one slot while the host
+/// encoder reads frame `N-1` from another, and the third stays ready for frame `N+1`.
+const DMABUF_SLOTS: usize = 3;
+
+struct DmabufSlot {
+    id: u64,
+    exported: Exported,
+}
+
+/// A frame whose VI pass was submitted into a ring slot and will be handed out on the next call.
+pub(crate) struct StartedDmabuf {
+    pub(crate) slot_index: usize,
+    pub(crate) id: u64,
+    pub(crate) picture: Picture,
+    pub(crate) stride: u32,
+}
+
+/// Persistent 3-slot linear DMA-BUF ring for 1-frame-late zero-copy streaming hosts.
 pub(crate) struct DmabufState {
     gpu: Gpu,
-    exported: Option<Exported>,
+    slots: Vec<DmabufSlot>,
+    cursor: usize,
+    next_id: u64,
+    started: Option<StartedDmabuf>,
     log2: Option<u32>,
     last_field: Option<Picture>,
     last: Option<Arc<Buffer>>,
@@ -83,7 +114,16 @@ pub(crate) struct DmabufState {
 impl DmabufState {
     pub(crate) fn new(gpu: &Gpu) -> Result<Self, Error> {
         gpu.can_export_dmabuf()?;
-        Ok(Self { gpu: gpu.clone(), exported: None, log2: None, last_field: None, last: None })
+        Ok(Self {
+            gpu: gpu.clone(),
+            slots: Vec::new(),
+            cursor: 0,
+            next_id: 1,
+            started: None,
+            log2: None,
+            last_field: None,
+            last: None,
+        })
     }
 
     fn largest(log2: u32) -> usize {
@@ -91,24 +131,60 @@ impl DmabufState {
         row_pixels * (576usize << log2) * 4
     }
 
-    /// Ensures the cached DMA-BUF buffer fits `log2` and plans progressive or interlaced weaving.
-    pub(crate) fn prepare(
-        &mut self,
-        picture: Picture,
-        log2: u32,
-        follows: bool,
-    ) -> Result<Prepared, Error> {
+    /// Checks whether the ring needs (re)allocation for `picture` at `log2`, returning
+    /// `(needs_realloc, needed_bytes, row_pixels)`.
+    pub(crate) fn layout(&self, picture: Picture, log2: u32) -> (bool, usize, i32) {
         let row_pixels = (picture.width as usize).next_multiple_of(64);
         let woven_height =
             if picture.field.is_some() { picture.height * 2 } else { picture.height };
         let needed = (row_pixels * woven_height as usize * 4).max(Self::largest(log2));
-        let realloc = self.log2 != Some(log2)
-            || self.exported.as_ref().is_none_or(|e| e.buffer.size() < needed);
-        if realloc {
-            self.exported = Some(self.gpu.exported_dmabuf_buffer(needed)?);
-            self.log2 = Some(log2);
+        let realloc = self.slots.len() < DMABUF_SLOTS
+            || self.log2 != Some(log2)
+            || self.slots[0].exported.buffer.size() < needed;
+        (realloc, needed, row_pixels as i32)
+    }
+
+    /// Takes the previously started frame together with its buffer and fd so the caller can wait
+    /// for Vulkan completion and hand it to the host.
+    pub(crate) fn take_started(&mut self) -> Option<(StartedDmabuf, Arc<Buffer>, RawFd)> {
+        let started = self.started.take()?;
+        let slot = &self.slots[started.slot_index];
+        Some((started, slot.exported.buffer.clone(), slot.exported.memory.as_raw_fd()))
+    }
+
+    /// Reallocates all [`DMABUF_SLOTS`] exported buffers with fresh monotonic non-zero ids.
+    /// Caller must drain in-flight GPU work and host encoder reads (`Wait(0)`) first.
+    pub(crate) fn reallocate(&mut self, needed: usize, log2: u32) -> Result<(), Error> {
+        self.slots.clear();
+        self.slots.reserve(DMABUF_SLOTS);
+        for _ in 0..DMABUF_SLOTS {
+            let exported = self.gpu.exported_dmabuf_buffer(needed)?;
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            self.slots.push(DmabufSlot { id, exported });
         }
-        let buf = self.exported.as_ref().expect("just allocated").buffer.clone();
+        self.cursor = 0;
+        self.log2 = Some(log2);
+        Ok(())
+    }
+
+    /// Returns the id of the next ring slot that [`Self::prepare_next`] will write into.
+    pub(crate) fn next_slot_id(&self) -> u64 {
+        self.slots[self.cursor].id
+    }
+
+    /// Claims the next ring slot and plans progressive or interlaced weaving into it.
+    pub(crate) fn prepare_next(
+        &mut self,
+        picture: Picture,
+        row_pixels: i32,
+        follows: bool,
+    ) -> Result<(usize, u64, Prepared), Error> {
+        let idx = self.cursor;
+        self.cursor = (self.cursor + 1) % self.slots.len();
+        let slot = &self.slots[idx];
+        let id = slot.id;
+        let buf = slot.exported.buffer.clone();
 
         let (weave, woven) = match picture.field {
             None => {
@@ -133,15 +209,15 @@ impl DmabufState {
             }
         };
         let last = self.last.clone().unwrap_or_else(|| buf.clone());
-        Ok(Prepared { buffer: buf, last, weave, row_pixels: row_pixels as i32, woven })
+        Ok((idx, id, Prepared { buffer: buf, last, weave, row_pixels, woven }))
+    }
+
+    pub(crate) fn set_started(&mut self, started: StartedDmabuf) {
+        self.started = Some(started);
     }
 
     pub(crate) fn clear_last(&mut self) {
         self.last_field = None;
-    }
-
-    pub(crate) fn fd(&self) -> Option<RawFd> {
-        self.exported.as_ref().map(|e| e.memory.as_raw_fd())
     }
 }
 

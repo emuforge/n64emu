@@ -574,41 +574,46 @@ impl Rdp {
         Ok(sharing.hand_out(Some((plan, buffers, picture))))
     }
 
-    /// Renders this frame's picture directly into a cached linear DMA-BUF buffer, waits for the
-    /// GPU to finish writing it, and passes the borrowed file descriptor to `f` without `dup()`.
-    /// Passes `None` when the VI is blank.
+    /// Starts this frame's picture into the next slot of a 3-slot linear DMA-BUF ring without
+    /// waiting for the GPU, then waits on and hands out the previously started frame (1 frame
+    /// late, matching [`Rdp::shared_picture`]).
+    ///
+    /// Calls `f` with [`crate::DmabufEvent::Wait`] before overwriting or reallocating any slot
+    /// and with [`crate::DmabufEvent::Present`] for the completed previous frame (or `None` during
+    /// warmup / blank VI).
     ///
     /// # Errors
     /// The device cannot export DMA-BUFs, or Vulkan failed.
     #[cfg(unix)]
-    pub fn dmabuf_picture<R>(
+    pub fn dmabuf_picture(
         &mut self,
         registers: &ViRegisters,
         field: u64,
         memory: &mut Rdram,
         scaled: bool,
         follows: bool,
-        f: impl FnOnce(Option<crate::DmabufFrame>) -> Result<R, String>,
-    ) -> Result<Result<R, String>, Error> {
+        mut f: impl FnMut(crate::DmabufEvent) -> Result<(), String>,
+    ) -> Result<Result<(), String>, Error> {
         self.check(memory)?;
         let mut dmabuf = match self.dmabuf.take() {
             Some(state) => state,
             None => crate::share::DmabufState::new(self.renderer.gpu())?,
         };
-        let rendered = self.dmabuf_one(&mut dmabuf, registers, field, memory, scaled, follows);
-        let frame = match rendered {
-            Ok(frame) => frame,
+        let rendered =
+            self.dmabuf_one(&mut dmabuf, registers, field, memory, scaled, follows, &mut f);
+        let res = match rendered {
+            Ok(frame) => f(crate::DmabufEvent::Present(frame)),
             Err(err) => {
                 self.dmabuf = Some(dmabuf);
                 return self.keep(Err(err));
             }
         };
-        let res = f(frame);
         self.dmabuf = Some(dmabuf);
         Ok(res)
     }
 
     #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
     fn dmabuf_one(
         &mut self,
         dmabuf: &mut crate::share::DmabufState,
@@ -617,6 +622,7 @@ impl Rdp {
         memory: &mut Rdram,
         scaled: bool,
         follows: bool,
+        host: &mut impl FnMut(crate::DmabufEvent) -> Result<(), String>,
     ) -> Result<Option<crate::DmabufFrame>, Error> {
         if self.renderer.copy_all {
             self.finish(memory)?;
@@ -625,11 +631,35 @@ impl Rdp {
         }
         let Some(picture) = Vi::shape(&self.renderer, registers, scaled) else {
             dmabuf.clear_last();
+            if let Some((prev, prev_buf, prev_fd)) = dmabuf.take_started() {
+                self.renderer.wait_for(&prev_buf, crate::Why::Picture)?;
+                return Ok(Some(crate::DmabufFrame {
+                    id: prev.id,
+                    fd: prev_fd,
+                    picture: prev.picture,
+                    stride: prev.stride,
+                    offset: 0,
+                }));
+            }
             return Ok(None);
         };
         let log2 = if scaled { self.renderer.upscaled.as_ref().map_or(0, |up| up.log2) } else { 0 };
-        let crate::share::Prepared { buffer: buf, last, weave, row_pixels, woven } =
-            dmabuf.prepare(picture, log2, follows)?;
+        let (realloc, needed, row_pixels) = dmabuf.layout(picture, log2);
+        if realloc {
+            if let Some((_, prev_buf, _)) = dmabuf.take_started() {
+                self.renderer.wait_for(&prev_buf, crate::Why::Picture)?;
+            }
+            let _ = host(crate::DmabufEvent::Wait(0));
+            dmabuf.reallocate(needed, log2)?;
+        }
+        let prev = dmabuf.take_started();
+        let write_id = dmabuf.next_slot_id();
+        let _ = host(crate::DmabufEvent::Wait(write_id));
+        let (
+            slot_index,
+            id,
+            crate::share::Prepared { buffer: buf, last, weave, row_pixels, woven },
+        ) = dmabuf.prepare_next(picture, row_pixels, follows)?;
         let written = &self.written_bytes;
         self.renderer.profile.enter();
         let target =
@@ -638,12 +668,21 @@ impl Rdp {
             self.vi.start(&mut self.renderer, (registers, field), memory, scaled, target, written);
         self.renderer.profile.exit(Work::Picture);
         result?;
-        self.renderer.wait_for(&buf, crate::Why::Picture)?;
-        let Some(fd) = dmabuf.fd() else { return Ok(None) };
-        Ok(Some(crate::DmabufFrame {
-            fd,
+        dmabuf.set_started(crate::share::StartedDmabuf {
+            slot_index,
+            id,
             picture: woven,
             stride: (row_pixels as u32) * 4,
+        });
+        let Some((prev, prev_buf, prev_fd)) = prev else {
+            return Ok(None);
+        };
+        self.renderer.wait_for(&prev_buf, crate::Why::Picture)?;
+        Ok(Some(crate::DmabufFrame {
+            id: prev.id,
+            fd: prev_fd,
+            picture: prev.picture,
+            stride: prev.stride,
             offset: 0,
         }))
     }

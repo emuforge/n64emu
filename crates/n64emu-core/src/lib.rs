@@ -156,6 +156,8 @@ pub struct SharedPicture {
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmabufPicture {
+    /// Monotonic non-zero ring slot id (unique across reallocations).
+    pub id: u64,
     /// Borrowed Linux DRM PRIME DMA-BUF file descriptor (`DRM_FORMAT_ABGR8888`, linear).
     pub fd: std::os::fd::RawFd,
     /// Woven picture metadata.
@@ -164,6 +166,16 @@ pub struct DmabufPicture {
     pub stride: u32,
     /// Byte offset of row 0 in the DMA-BUF.
     pub offset: u64,
+}
+
+/// Callback event emitted by [`Console::dmabuf_picture`] for a streaming host.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmabufEvent {
+    /// Wait until the host encoder has finished reading slot `id` (`0` = all in-flight slots).
+    Wait(u64),
+    /// Present the completed previous frame's DMA-BUF, or `None` during warmup / blank VI.
+    Present(Option<DmabufPicture>),
 }
 
 #[cfg(unix)]

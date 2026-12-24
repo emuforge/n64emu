@@ -31,7 +31,7 @@ pub use memory::{Memory, PAGE, Rdram};
 pub use rdp::{Rdp, RdpState};
 use renderer::Why;
 #[cfg(unix)]
-pub use share::{DmabufFrame, Shared, SharedBuffer, SharedPicture};
+pub use share::{DmabufEvent, DmabufFrame, Shared, SharedBuffer, SharedPicture};
 pub use vulkan::{Device, FrontEnd, Gpu};
 
 /// The VI's registers, in their order from 04400000.

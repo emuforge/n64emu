@@ -566,27 +566,35 @@ impl Game {
         self.sharing == Sharing::On
     }
 
-    /// Presents this frame directly via a linear DMA-BUF for zero-copy streaming hosts.
+    /// Presents this frame directly via a 3-slot linear DMA-BUF ring for zero-copy streaming hosts.
     #[cfg(unix)]
     fn present_dmabuf(&mut self, screen: &mut Screen<'_>, follows: bool) -> Result<bool, String> {
         let mut presented_shape = None;
-        let res = self.console.dmabuf_picture(self.scale > 1, follows, |frame| match frame {
-            Some(shown) => {
+        let use_ring = screen.accepts_dmabuf_ring();
+        let res = self.console.dmabuf_picture(self.scale > 1, follows, |event| match event {
+            n64emu_core::DmabufEvent::Wait(id) => {
+                if use_ring {
+                    screen.dmabuf_wait(id);
+                }
+                Ok(())
+            }
+            n64emu_core::DmabufEvent::Present(Some(shown)) => {
                 let mut field = shown.picture;
                 if field.field.is_some() {
                     field.height /= 2;
                 }
                 presented_shape = Some(shape(&field));
-                screen.dmabuf(DmabufPicture {
+                let pic = DmabufPicture {
                     fd: shown.fd,
                     size: (shown.picture.width, shown.picture.height),
                     offset: shown.offset,
                     stride: shown.stride,
                     drm_format: DRM_FORMAT_ABGR8888,
                     modifier: DRM_FORMAT_MOD_LINEAR,
-                })
+                };
+                if use_ring { screen.dmabuf_push(shown.id, pic) } else { screen.dmabuf(pic) }
             }
-            None => {
+            n64emu_core::DmabufEvent::Present(None) => {
                 presented_shape = Some(4.0 / 3.0);
                 screen.pixels(4, 3).copy_from_slice(&[0, 0, 0, 255].repeat(12));
                 Ok(())
