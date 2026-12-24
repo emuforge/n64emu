@@ -1,7 +1,7 @@
 # Attribution
 
 **n64emu is our own implementation, written from public documentation and tests,** and not a port of an emulator.
-**Three parts are ported,** each in a crate of its own, and named below. Our code is MPL-2.0 (`COPYING`). It is not
+**Four parts are ported,** each in a crate of its own, and named below. Our code is MPL-2.0 (`COPYING`). It is not
 called a clean room: AI agents write it with a person, and what they learned in their training cannot be ruled out.
 [How it was made](docs/how-it-was-made.md) says how, and [the harness](https://github.com/emuforge/harness/blob/main/guides/from-scratch.md)
 has the general rules.
@@ -19,13 +19,13 @@ If somebody is missing or something is wrong, please say so: that comes first.
 - **NEC,** for the public user's manual of the VR4300, which the processor and its floating point unit are written from, and for the
   data book of its RDRAM chip, which the memory's times come from.
 - **Hans-Kristian Arntzen (Themaister),** for paraLLEl-RDP, and **Near, Giovanni Bajo, invertego** and the other authors of ares, for
-  its RSP, and **X-Scale,** for the 6105's answer to a challenge: the three ported parts, below.
+  its RSP, **the RT64 contributors,** for RT64's renderer, and **X-Scale,** for the 6105's answer to a challenge: the four ported parts, below.
 - **Giovanni Bajo and thekovic,** for libdragon's own boot code, which told us what a game's boot code finds at its start.
 - **The makers of SummerCart64,** whose flashcart and its documentation let our measurement programs run on a console.
 
 ## Not used
 
-- The source of any other emulator of this console, but for the three ported parts.
+- The source of any other emulator of this console, but for the four ported parts.
 - Leaked or confidential documents, with the console maker's development kits and manuals among them, and libultra.
 - Dumps, disassemblies and decompilations of the PIF's boot program, the security chips, the cartridges' boot code and games.
 - Where a page of n64brew rests on one of these, or on libultra or a manual of the console maker, that part is not used. The
@@ -36,6 +36,7 @@ If somebody is missing or something is wrong, please say so: that comes first.
 | Crate | From | License | Commit | What |
 |---|---|---|---|---|
 | `crates/n64-rdp` | [paraLLEl-RDP](https://github.com/Themaister/parallel-rdp-standalone), by Hans-Kristian Arntzen (Themaister) | MIT | `388d70f5835b352d841d9d9e5a08c5de01470f41` of its standalone version | the RDP and the VI's filters, with their shaders. Its noise, its Vulkan code, its upscaling beside the exact picture and the pictures that it shares are our own. [Its credits](crates/n64-rdp/ATTRIBUTION.md) name the files, the license and what was changed |
+| `crates/n64-rdp-raster` | [RT64](https://github.com/rt64/rt64), by the RT64 contributors | MIT | `d9817c68ffd7328cd0af383af124971489366e18` | the renderer behind the RDP mode Fast (HLE), with its shaders: framebuffers, TMEM and textures, the combiner and the blender on the GPU's triangle hardware. It only makes pictures. Its microcodes, its frame interpolation and its texture packs are not ported. [Its credits](crates/n64-rdp-raster/ATTRIBUTION.md) have the details |
 | `crates/n64-rsp` | the RSP of [ares](https://github.com/ares-emulator/ares), by Near, Giovanni Bajo, invertego and others | ISC (the crate is `MPL-2.0 AND ISC`) | `1875ec6ec4942e162b1ac84ed482dc8d960ed69f` | the RSP's interpreter, its timing, DMA and registers. Its interface, what it finds ahead and how it passes its waits are our own. [Its credits](crates/n64-rsp/ATTRIBUTION.md) name everyone, the files and the license |
 | `crates/n64-cic-6105` | [X-Scale's algorithm](https://github.com/mupen64plus/mupen64plus-core/blob/43206c936f7453047140b33c0d143882d7f07c05/src/memory/n64_cic_nus_6105.c) for the 6105, by X-Scale (2011), as published in mupen64plus-core | BSD-2-Clause (the crate is `MPL-2.0 AND BSD-2-Clause`) | `43206c936f7453047140b33c0d143882d7f07c05` of mupen64plus-core: only `src/memory/n64_cic_nus_6105.c` and `.h`, X-Scale's own files with only X-Scale's notice | the 6105's and 7105's answer to a challenge. Its interface and how the 15 bytes become nibbles are our own. X-Scale states that it was found only from recorded challenges and answers, from Jet Force Gemini and Banjo-Tooie. [Its credits](crates/n64-cic-6105/ATTRIBUTION.md) name everyone and the guesses |
 | `crates/n64-rsp-jit` | the same port of ares's RSP | ISC (the crate is `MPL-2.0 AND ISC`) | as above | the RSP's recompiler. Its design is our own, and ares's recompiler is not ported. What each instruction does is written again as Cranelift's code from `n64-rsp`'s port, so ares's notice is kept. [Its credits](crates/n64-rsp-jit/ATTRIBUTION.md) have the details |

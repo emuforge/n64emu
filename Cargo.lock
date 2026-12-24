@@ -1548,6 +1548,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "n64-rdp-raster"
+version = "0.2.1"
+dependencies = [
+ "ash",
+ "n64-rdp",
+]
+
+[[package]]
 name = "n64-rsp"
 version = "0.2.1"
 dependencies = [

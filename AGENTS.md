@@ -20,9 +20,9 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
   `docs/performance.md`, `docs/savestates.md`, `docs/how-it-was-made.md`, and `docs/hw/*.md`) and
   `ROADMAP.md` in sync with code changes in the same piece of work. Always update
   `docs/releases.md` on `main` before cutting a version tag.
-- **n64emu is written from scratch,** from public documentation and tests, and is MPL-2.0. **Three parts are ported,**
-  as an owner decided, each in a crate of its own: `n64-rdp` (from paraLLEl-RDP, MIT), `n64-rsp` (from ares, ISC) and
-  `n64-cic-6105` (from X-Scale's algorithm for the 6105's answer, BSD-2-Clause).
+- **n64emu is written from scratch,** from public documentation and tests, and is MPL-2.0. **Four parts are ported,**
+  as an owner decided, each in a crate of its own: `n64-rdp` (from paraLLEl-RDP, MIT), `n64-rdp-raster` (from RT64, MIT), `n64-rsp`
+  (from ares, ISC) and `n64-cic-6105` (from X-Scale's algorithm for the 6105's answer, BSD-2-Clause).
   No other emulator's source is read. `ATTRIBUTION.md` names what everything rests on. Nothing is ported before
   it is there, and the bases' projects are not contacted.
 - **Those who port one of these crates write nothing else, and those who write the rest do not open the crates' source,**

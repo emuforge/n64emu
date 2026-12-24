@@ -1,0 +1,19 @@
+[package]
+name = "n64-rdp-raster"
+description = "Pictures of the Nintendo 64's RDP drawn with the GPU's triangle hardware, on Vulkan. A port of RT64's renderer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0 AND MIT"
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Vulkan: its types, and how its functions are found when the crate runs.
+ash = "0.38.0"
+# Only its public types: what a picture, an error and a shared buffer are.
+n64-rdp.workspace = true

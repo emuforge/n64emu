@@ -28,6 +28,8 @@ n64-rsp = { path = "crates/n64-rsp" }
 n64-rsp-hle = { path = "crates/n64-rsp-hle" }
 n64-rsp-jit = { path = "crates/n64-rsp-jit" }
 n64-rdp = { path = "crates/n64-rdp" }
+# The same commands drawn with the GPU's triangle hardware, for the RDP mode Fast.
+n64-rdp-raster = { path = "crates/n64-rdp-raster" }
 # The recompilers' framework, on Cranelift (Apache-2.0 WITH LLVM-exception).
 n64-jit = { path = "crates/n64-jit" }
 
