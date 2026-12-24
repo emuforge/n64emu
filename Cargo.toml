@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*", "extras/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.90"
 license = "MPL-2.0"
@@ -14,9 +14,9 @@ publish = false
 
 [workspace.dependencies]
 # How all state is saved.
-forge-state = { git = "https://github.com/emuforge/forge", rev = "9a49aa96e80d63b17812534e32d61b8567406c26" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
 # Memory that the recompilers' code is written to and run from.
-forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "9a49aa96e80d63b17812534e32d61b8567406c26" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
 n64-cart = { path = "crates/n64-cart" }
 n64-fpu = { path = "crates/n64-fpu" }
 n64-pif = { path = "crates/n64-pif" }

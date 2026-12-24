@@ -14,10 +14,10 @@ workspace = true
 
 [dependencies]
 # The same commit as forge-state's in the workspace.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "9a49aa96e80d63b17812534e32d61b8567406c26" }
-forge-extra-aa = { git = "https://github.com/emuforge/forge", rev = "9a49aa96e80d63b17812534e32d61b8567406c26", optional = true }
-forge-extra-overscan = { git = "https://github.com/emuforge/forge", rev = "9a49aa96e80d63b17812534e32d61b8567406c26", optional = true }
-forge-extra-speed = { git = "https://github.com/emuforge/forge", rev = "9a49aa96e80d63b17812534e32d61b8567406c26", optional = true }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
+forge-extra-aa = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967", optional = true }
+forge-extra-overscan = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967", optional = true }
+forge-extra-speed = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967", optional = true }
 forge-state.workspace = true
 # forge-app's own, for its log.
 log = "0.4.29"

@@ -3,6 +3,14 @@
 Versioned release notes for n64emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/n64emu/compatibility/).
 
+## 0.2.1
+
+Pipelined zero-copy streaming for emuserver, eliminating per-frame GPU/encoder stalls at high render scales.
+
+- **Streaming from a server:** `n64-rdp` now exports frames across a 3-slot 1-frame-late DMA-BUF ring so Vulkan rendering overlaps CPU emulation and hardware video encoding on emuserver (smooth 4x streaming on integrated GPUs). Falls back cleanly to synchronous DMA-BUF on ABI 0.4 hosts.
+- **For front ends:** core interface 0.5 (`Screen::accepts_dmabuf_ring`, `dmabuf_push`, and `dmabuf_wait`).
+- **Docs:** added the full hardware probe record for the CIC-6105 RSP boot register state.
+
 ## 0.2.0
 
 Fast (HLE) runs more games, draws them as `Accurate` does more often, and takes much less of the processor. `Accurate` is faster in games
