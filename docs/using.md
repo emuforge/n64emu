@@ -92,6 +92,7 @@ Rumble) plus the Nintendo 64 settings below (defined in `apps/n64emu/src/lib.rs`
 | Render scale | `1x`, `2x`, `4x` | Immediately | Upscaled alongside the exact 1x buffer so games see no difference |
 | CPU mode | `Accurate`, `Fast (HLE)` | Immediately | `Fast (HLE)` enables direct-RDRAM dynarec (`n64-vr4300-jit`) on x86-64 Unix |
 | RSP mode | `Accurate`, `Fast (HLE)` | Immediately | `Fast (HLE)` runs our own audio/graphics microcode HLE with automatic LLE fallback |
+| RDP mode | `Accurate`, `Fast (HLE)` | Immediately | `Fast (HLE)` draws the picture with the GPU's triangle hardware at any render scale ([the RDP](hw/rdp.md#rdp-mode-fast-hle)). Where the GPU lacks something that it needs, the log says so and the accurate picture stays |
 | Memory | `8 MB (Expansion Pak)`, `4 MB` | On reset | Console RDRAM size |
 | Region | `As the game says`, `NTSC`, `PAL`, `MPAL` | On reset | TV timing and clock rate |
 | VI filter | `Authentic`, `Deblur (No VI AA/Bilinear)`, `Unfiltered` | Immediately | Controls VI post-processing filter bits |

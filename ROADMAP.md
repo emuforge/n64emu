@@ -19,7 +19,8 @@ Where n64emu is going. `docs/status.md` says where it is.
 7. **Speed** on modest hardware: the core, measured on movies that stay in sync,
    and each mode in use, from the core to the screen. One command measures the
    standard build against the standard in this repository. *Started:* waits are passed, the RSP runs ahead of the processor, and optional live
-   `CPU mode` (`n64-vr4300-jit`) and `RSP mode` (`n64-rsp-hle`) HLE modes are available alongside `Accurate` mode.
+   `CPU mode` (`n64-vr4300-jit`) and `RSP mode` (`n64-rsp-hle`) HLE modes are available alongside `Accurate` mode. `RDP mode` (`n64-rdp-raster`)
+   still runs the exact RDP at 1x beside it, and is not measured on a weak GPU yet.
 8. **More platforms.**
 
 It is complete when it keeps all of

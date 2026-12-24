@@ -1,7 +1,7 @@
 # How it was made
 
 AI agents wrote n64emu together with a person, in December 2026. It is our own implementation, written from public documents and tests,
-with [three parts that are ported](#three-parts-that-are-ported). This page says how that was done, in order, from the survey to today, with
+with [four parts that are ported](#four-parts-that-are-ported). This page says how that was done, in order, from the survey to today, with
 real examples, and what it can and cannot show. It is for people who want to do the same, or who want to check it.
 
 The general rules are in [the harness](https://github.com/emuforge/harness/blob/main/guides/from-scratch.md).
@@ -12,7 +12,7 @@ and measurements, none of it would have been possible.
 
 | The person (an owner of emuforge) | Agents |
 |---|---|
-| to write it from scratch under MPL-2.0, and **to port three parts**, each as a decision of its own: the RDP, the RSP and the 6105's answer to a challenge | the survey before that: which documents, tests and licenses there are, what each part would need, and what is missing |
+| to write it from scratch under MPL-2.0, and **to port four parts**, each as a decision of its own: the RDP, the RSP, the 6105's answer to a challenge and the renderer of the RDP mode Fast (HLE) | the survey before that: which documents, tests and licenses there are, what each part would need, and what is missing |
 | **which sources can be used,** and what happens when that is not clear. For example, which pages of n64brew.dev may be used, and which parts of them | read the documents, and wrote facts down in their own words with the page of each. They stopped and asked where the rules did not settle something |
 | to save the pages of n64brew.dev from a browser, as a site's tools are not used for it | worked only from the saved pages |
 | that games with the 6105 chip start with our own replacement of what their boot code does | found what that boot code leaves, from outside, by comparing with the other chips |
@@ -36,7 +36,7 @@ that a measurement can replace it.
 **MPL-2.0** lets others use the core in their own work, also in programs with another license. Changes to its own files stay open. It
 also means that code under the GPL or LGPL cannot be ported into it.
 
-## Three parts that are ported
+## Four parts that are ported
 
 **The RDP and the VI's filters, from paraLLEl-RDP (MIT).** No source that the survey read gives the whole drawing chip bit for bit. Its
 author says in its README that it was written from scratch by studying another program, and builds on what was learned from it, "but not
@@ -51,6 +51,10 @@ links to programs. Every MIT or BSD program for it that a survey of their licens
 Another, under ISC, was left out, as its history says that it follows the chip's own program. X-Scale's notice says that it was found only from
 recorded challenges and answers, with no access to the hardware. That is X-Scale's statement, and it is credited as such. The file is taken as
 mupen64plus-core first had it, as the same bytes are in other copies, and nothing else of that project was read.
+
+**The renderer of the RDP mode Fast (HLE), from RT64 (MIT).** It draws the RDP's commands with the GPU's triangle hardware. GLideN64 does that too, and is
+under the GPL, so it was not read. RT64's parts that name another source were looked at one by one, and those without a clear license were not
+ported: [its credits](https://github.com/emuforge/n64emu/blob/main/crates/n64-rdp-raster/ATTRIBUTION.md) say what stands in their place.
 
 **Each port is a crate of its own, with a small interface that is ours and was written down first.** The rest of n64emu uses only that.
 
@@ -72,7 +76,7 @@ tables. Each side keeps its own notes apart. This page, too, is written from sid
 
 | Used | Not used |
 |---|---|
-| NEC's public manual of the VR4300, and its data book of RDRAM chips | the source of any other emulator of this console, but for the three ported parts, whatever its license. An HDL or FPGA core counts as one |
+| NEC's public manual of the VR4300, and its data book of RDRAM chips | the source of any other emulator of this console, but for the four ported parts, whatever its license. An HDL or FPGA core counts as one |
 | n64brew.dev's pages, saved by the person (CC BY-SA 4.0): facts only, and no text, table or code | the console maker's development kits, manuals and libraries (libultra), also where a site has them openly, and anything leaked |
 | the parts of those pages about the PIF, the security chips and setting up RDRAM, which rest on the console's own programs: the person allowed facts from them, and no listing in them was read | dumps, disassemblies and decompilations of the PIF's programs, the security chips, the cartridges' boot code and games, and links to them |
 | Appendix A of US patent 6,331,856, for the formats of RDP commands, checked against tests, as it has errors | a part of a page that rests on libultra or the maker's manuals, until it is clear that the fact comes from elsewhere |

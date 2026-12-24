@@ -174,6 +174,20 @@ compares all of them, and the hashes of Super Mario 64 (900 frames, memory, soun
   At 2x with late scaled pictures, all three ran with 0 frames over 16.67 ms (max 10.14–12.45 ms, p50 3.71–4.21 ms); at 4x on Super Mario 64 (600
   frames), 0 frames exceeded 16.67 ms (max 15.22 ms, p50 3.48 ms).
 
+## RDP mode, Fast (HLE)
+
+**Off by default.** `crates/n64-rdp-raster`, a port of RT64's renderer, draws the same commands with the GPU's triangle hardware, for GPUs that are too
+slow for the exact RDP at a large render scale.
+
+- **It only makes pictures.** The exact RDP goes on at 1x, and memory, states, sound and `Console::picture` come from it. With the mode on, the hashes
+  of 700 frames of Super Mario 64, Ocarina of Time and Banjo-Kazooie (USA) were those of the mode off.
+- It gets each command just before the exact RDP does, in pieces that end before a new color image and after a full sync. It asks for bytes that commands
+  drew only when a texture needs them and it has no framebuffer for them, and then the exact RDP finishes first.
+- **What it shows is not exact:** edges have no antialiasing from coverage, and the VI's filters are missing.
+- After an error it is dropped, the log says why, and the exact RDP's pictures come back.
+- **What a GPU needs** beyond Vulkan 1.1: `dualSrcBlend`, `depthClamp`, `robustBufferAccess`, depth in `D32_SFLOAT` that can be sampled, and
+  `VK_EXT_descriptor_indexing` with 256 textures. Without one of these the mode cannot be turned on.
+
 ## Pictures shared with the front end, without a copy
 
 `Rdp::share(true)` and then `Rdp::shared_picture` once a frame, instead of `start_picture` and `take_picture`. **The picture is never copied

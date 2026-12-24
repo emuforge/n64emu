@@ -19,6 +19,7 @@ time and draws nothing (`NoRdp`), so that they need no GPU.
 | `crates/n64-rsp-hle` | optional RSP high-level emulation (`#![forbid(unsafe_code)]`) for audio (ABI 1, N-Audio, EAD) and Fast3D/F3DEX/F3DEX2/S2DEX graphics microcodes, used when `RSP mode` is `Fast (HLE)` | RDRAM read/write and a sink for 64-bit RDP commands |
 | `crates/n64-jit` | the Cranelift recompiler framework used by `n64-rsp-jit`: the code heap, the dispatcher, the code cache, the list of hot code, and calls back into Rust | a front end, which says what to compile and how its exits are found |
 | `crates/n64-rdp` | the RDP and the VI's filters, on Vulkan. **Its inside is a port** | commands, RDRAM and the VI's registers |
+| `crates/n64-rdp-raster` | the pictures of `RDP mode` `Fast (HLE)`, drawn with the GPU's triangle hardware. **Its inside is a port** | the commands that `n64-rdp` gets, a view of RDRAM, and the VI's registers |
 | `crates/n64-cart` | cartridges: file formats, and ROM, SRAM and FlashRAM on the parallel bus | the game's file |
 | `crates/n64-pif` | the PIF: the joybus with controllers, paks, EEPROM and the clock, the CIC, and the state in which a game starts | the buttons, and the player's time |
 | `crates/n64emu-core` | the console: time, the bus, RDRAM and its timing, MI, PI, SI, AI, VI, RI, the RDP's command interface, frames, states and saves, and all that joins the parts | a game and the buttons |
