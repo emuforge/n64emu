@@ -293,3 +293,17 @@ fn the_picture_of_a_field_shows_what_was_drawn() {
         }
     }
 }
+
+#[test]
+fn commands_are_split_before_a_color_image_and_after_a_full_sync_and_never_inside_one() {
+    let (image, sync, fill, rectangle) = (0x3F << 56, 0x29 << 56, 0x36 << 56, 0x24 << 56);
+    // The second word of a texture rectangle looks like a color image here, and is none
+    let mut left: &[u64] = &[image, fill, rectangle, image, image, fill, sync, fill];
+    let mut parts = Vec::new();
+    while !left.is_empty() {
+        let (now, later) = left.split_at(super::until_next_image(left));
+        parts.push(now.len());
+        left = later;
+    }
+    assert_eq!(parts, [4, 3, 1]);
+}

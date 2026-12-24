@@ -443,8 +443,19 @@ impl parts::Rdp for RealRdp {
 
     fn commands(&mut self, words: &[u64]) -> Result<(), String> {
         self.failed()?;
-        self.with_raster(|raster, memory| raster.commands(words, memory));
-        let done = self.rdp.commands(words, &mut self.rdram);
+        let mut left = words;
+        // The raster renderer can ask for the bytes that the calls before drew. So a call ends where another image can begin to be read.
+        while self.raster.is_some() && !left.is_empty() {
+            let (now, later) = left.split_at(until_next_image(left));
+            self.with_raster(|raster, memory| raster.commands(now, memory));
+            let done = self.rdp.commands(now, &mut self.rdram);
+            self.note(done)?;
+            left = later;
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        let done = self.rdp.commands(left, &mut self.rdram);
         self.note(done)
     }
 
@@ -699,6 +710,25 @@ impl parts::Rdp for RealRdp {
     fn compile_ahead(&mut self, list: &[u8]) {
         self.rdp.compile_ahead(list);
     }
+}
+
+/// How many of these words, which are whole commands, come before the next change of the color image, or are up to and with a full sync.
+/// It is at least the first command.
+fn until_next_image(words: &[u64]) -> usize {
+    const FULL_SYNC: u64 = 0x29;
+    const COLOR_IMAGE: u64 = 0x3F;
+    let mut at = 0;
+    while let Some(&first) = words.get(at) {
+        let command = first >> 56 & 0x3F;
+        if command == COLOR_IMAGE && at > 0 {
+            return at;
+        }
+        at += n64_rdp::length(first);
+        if command == FULL_SYNC {
+            break;
+        }
+    }
+    at.min(words.len())
 }
 
 /// The core's picture for `n64-rdp`'s.
