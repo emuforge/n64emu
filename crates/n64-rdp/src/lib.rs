@@ -32,7 +32,7 @@ pub use rdp::{Rdp, RdpState};
 use renderer::Why;
 #[cfg(unix)]
 pub use share::{DmabufEvent, DmabufFrame, Shared, SharedBuffer, SharedPicture};
-pub use vulkan::{Device, FrontEnd, Gpu};
+pub use vulkan::{Device, FrontEnd, Gpu, load_entry};
 
 /// The VI's registers, in their order from 04400000.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

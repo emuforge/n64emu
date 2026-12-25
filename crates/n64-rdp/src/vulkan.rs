@@ -106,7 +106,12 @@ fn vulkan_libraries_for(exe: Option<&std::path::Path>) -> Vec<std::path::PathBuf
 
 /// Loads the Vulkan library. On macOS and iOS, a bundled MoltenVK in the app bundle is tried first, as it
 /// needs no system Vulkan loader; on macOS, the system's loader and Homebrew's installations follow.
-fn load_entry() -> Result<ash::Entry, Error> {
+///
+/// It is public for a renderer beside this one, which has to find the same library.
+///
+/// # Errors
+/// There is none, or it cannot be loaded.
+pub fn load_entry() -> Result<ash::Entry, Error> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         let exe = std::env::current_exe().ok();
