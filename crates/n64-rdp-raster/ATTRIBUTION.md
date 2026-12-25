@@ -11,7 +11,7 @@ Paths of RT64 are below its `src/`, except `include/`, which is beside it.
 | `src/memory.rs` | nothing | which bytes of RDRAM are old is our own |
 | `src/rect.rs` | `common/rt64_common.h` (`FixedRect`) | `Area` and `Ranges` are our own |
 | `src/modes.rs` | `shared/rt64_other_mode.h`, `shared/rt64_color_combiner.h`, `shared/rt64_blender.h`, `shared/rt64_render_flags.h` | constants have our own names. Their values are from RT64's code and what was already known, and were then compared with n64brew.dev, "Reality Display Processor/Commands" |
-| `src/triangle.rs` | `gbi/rt64_gbi_rdp.cpp` (`decodeTriangles`) | each edge stays on its own line; rows are signed 14-bit numbers; W is at least 1/65536 |
+| `src/triangle.rs` | `gbi/rt64_gbi_rdp.cpp` (`decodeTriangles`) | each edge stays on its own line, and ends on a quarter of a pixel if it is close to one; rows are signed 14-bit numbers; W is at least 1/65536 |
 | `src/rdp.rs` | `gbi/rt64_gbi_rdp.cpp` (its low-level path), `hle/rt64_rdp.cpp`, `hle/rt64_state.cpp`, `hle/rt64_framebuffer_pair.cpp` | see below |
 | `src/tmem.rs` | `hle/rt64_rdp.cpp` (the loads), `hle/rt64_rdp_tmem.cpp`, `common/rt64_tmem_hasher.h` | see below |
 | `src/framebuffers.rs` | `hle/rt64_framebuffer_manager.cpp`, `hle/rt64_framebuffer.cpp` | see below |
@@ -74,8 +74,12 @@ detail 8 bits.
 - **Copies of framebuffers** that a part of TMEM still names are not used again for something else.
 - **Copy mode** on a 16-bit image looks at the texel's own alpha bit when alpha compare is on, as the console does. RT64 compares it with the blend color's
   alpha or with noise, as in the other modes, and still does here for images of other sizes.
-- **Triangles** have each edge on the line that the command gives it, as the RDP draws them. The RSP rounds slopes, so these lines do not quite meet in
-  the corners. RT64 takes three corners from them and bends an edge a little by it, which leaves pixels out between two triangles.
+- **Triangles** have each edge on the line that the command gives it, as the RDP draws them. The RSP rounds slopes, so an edge ends a little
+  beside its corner, and two triangles that share a corner find it from different edges. RT64 takes one of these places, which can be
+  another 1/256 of an output pixel in each triangle, and then rows of pixels between them stay empty. Here an end that is within 1/32 pixel
+  of a quarter of a pixel, which is what the RSP has corners in, is put there. That depends on the edge alone, so it is the same in both
+  triangles. Where the ends of a triangle still differ, one or two thin triangles are added; where its edges cross before its last row, it
+  ends there.
 - **Tiles without an end,** whose mask is larger than TMEM, can use the copy of a framebuffer when it has every texel that is read. RT64 takes them from RDRAM.
 - **Noise.** Alpha dither with noise moves the alpha for tests and for blending, as on the console; RT64 has none. Color dither with noise is for
   rectangles without depth, as in RT64, but the rectangle's own shader adds it. It is never more than what the rectangle adds to the pixel, so black stays

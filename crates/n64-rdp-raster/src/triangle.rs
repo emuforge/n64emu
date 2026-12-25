@@ -26,6 +26,9 @@ const MOST: usize = 9;
 /// Ends of edges that are not further apart than this many pixels are one corner.
 const SAME: f64 = 1.0 / 4096.0;
 
+/// An end of an edge that is not further than this from a quarter of a pixel is there. It is an eighth of an output pixel at 4x.
+const NEAR: f64 = 1.0 / 32.0;
+
 /// The upper and the lower half of a word as 32-bit numbers.
 fn halves(w: u64) -> (u32, u32) {
     ((w >> 32) as u32, w as u32)
@@ -48,6 +51,13 @@ fn four(whole: u64, fraction: u64) -> [f64; 4] {
 }
 
 type Point = [f64; 2];
+
+/// A place that an edge starts at or ends at. The RSP has corners in quarters of a pixel, and an edge ends beside them because its slope is
+/// rounded. What an end becomes depends only on its own edge, so it is the same in both triangles that share the edge.
+fn corner(x: f64, y: f64) -> Point {
+    let quarter = (x * 4.0).round() / 4.0;
+    [if (x - quarter).abs() <= NEAR { quarter } else { x }, y]
+}
 
 /// The three edges, each a line with a place and a slope of its own. Triangles that share an edge have the same line for it. But slopes are
 /// rounded, so the lines of one triangle do not meet in its corners: at the lower end of a high one, they can be a tenth of a pixel apart.
@@ -77,17 +87,19 @@ impl Edges {
     /// them go around in the same direction.
     fn pieces(&self) -> ([Point; MOST], usize) {
         let [top, middle, bottom] = self.rows;
-        let first = [self.on_major(top), top];
-        let upper = [self.upper[0] + self.upper[1] * (middle - self.floor()), middle];
-        let lower = [self.lower[0], middle];
-        let mut last = [self.lower[0] + self.lower[1] * (bottom - middle), bottom];
-        let mut end = [self.on_major(bottom), bottom];
+        let first = corner(self.on_major(top), top);
+        let upper = corner(self.upper[0] + self.upper[1] * (middle - self.floor()), middle);
+        let lower = corner(self.lower[0], middle);
+        let mut last = corner(self.lower[0] + self.lower[1] * (bottom - middle), bottom);
+        let mut end = corner(self.on_major(bottom), bottom);
+        let slope = if top < bottom { (end[0] - first[0]) / (bottom - top) } else { 0.0 };
+        let major = |y: f64| [first[0] + slope * (y - top), y];
         let gap = |a: Point, b: Point| (a[0] - b[0]) * self.side;
         // Below the row where the lines cross there is nothing.
-        let (open, crossed) = (gap(lower, [self.on_major(middle), middle]), gap(last, end));
+        let (open, crossed) = (gap(lower, major(middle)), gap(last, end));
         if crossed < 0.0 {
             let y = middle + (bottom - middle) * (open / (open - crossed)).clamp(0.0, 1.0);
-            end = [self.on_major(y), y];
+            end = major(y);
             last = end;
         }
 
@@ -238,5 +250,18 @@ mod tests {
         // And with the long edge past the corner, the two end where they cross.
         let words = [words[0], words[1], x(30.0) << 32 | x(-1.25), words[3]];
         assert_eq!(corners(&words), [(30.0, 0.0), (10.0, 16.0), (10.0, 0.0)]);
+    }
+
+    #[test]
+    fn an_edge_that_ends_close_to_a_quarter_of_a_pixel_ends_there() {
+        for slope in [-0.9999, -1.0, -1.0001] {
+            let words = [
+                0x08 << 56 | y(20.0) << 32,
+                x(10.0) << 32,
+                x(30.0) << 32 | x(slope),
+                x(30.0) << 32,
+            ];
+            assert_eq!(corners(&words), [(30.0, 0.0), (10.0, 20.0), (10.0, 0.0)]);
+        }
     }
 }
