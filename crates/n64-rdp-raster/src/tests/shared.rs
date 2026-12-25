@@ -44,10 +44,7 @@ impl FrontEnd {
         // SAFETY: plain Vulkan with handles that were just made. The structures live until each call returns, and the caller found the device
         // to have these extensions, as the renderer opened it with them.
         unsafe {
-            let entry = ash::Entry::load().unwrap();
-            let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
-            let info = vk::InstanceCreateInfo::default().application_info(&application);
-            let instance = entry.create_instance(&info, None).unwrap();
+            let (entry, instance) = crate::gpu::vk::instance().unwrap();
             let physical = instance
                 .enumerate_physical_devices()
                 .unwrap()

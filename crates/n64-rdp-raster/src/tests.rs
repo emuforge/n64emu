@@ -1,6 +1,7 @@
 //! Command lists of our own, drawn on a GPU, and their pixels.
 //!
-//! They run on the device whose exact name is in `N64_RASTER_TEST_DEVICE`, one after the other, and say so when they are skipped.
+//! They run on the device whose exact name is in `N64_RASTER_TEST_DEVICE`, one after the other. Without it they are
+//! skipped, and say so. They fail if there is no such device.
 
 mod exact;
 mod lists;
@@ -29,16 +30,14 @@ const BLACK: [u8; 4] = [0, 0, 0, 255];
 /// One test uses the GPU at a time.
 static GPU: Mutex<()> = Mutex::new(());
 
-/// The device to test on, or a note that there is none.
+/// The device to test on, or a note that none is named. Panics if the one that is named is not there.
 pub(super) fn device() -> Option<([u8; 16], MutexGuard<'static, ()>)> {
     let Ok(name) = std::env::var("N64_RASTER_TEST_DEVICE") else {
         println!("skipped: N64_RASTER_TEST_DEVICE names no device");
         return None;
     };
-    let Some(uuid) = crate::gpu::vk::device_named(&name) else {
-        println!("skipped: there is no device with the name {name}");
-        return None;
-    };
+    let uuid = crate::gpu::vk::device_named(&name)
+        .unwrap_or_else(|e| panic!("N64_RASTER_TEST_DEVICE: {e}"));
     Some((uuid, GPU.lock().unwrap_or_else(PoisonError::into_inner)))
 }
 

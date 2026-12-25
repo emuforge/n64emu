@@ -7,12 +7,26 @@ use super::{COLOR, DEPTH, Pixels, RDRAM, Ram, SECOND, TEXTURE, WIDTH, device, qu
 use super::{registers, start};
 use crate::{Raster, ViRegisters};
 
+/// The exact RDP on the same device, or a note of why it does not run there.
 fn exact(ram: &Ram) -> Option<(Rdp, Rdram)> {
     let name = std::env::var("N64_RASTER_TEST_DEVICE").ok()?;
-    let device = Device::all().ok()?.into_iter().find(|d| d.name() == name)?;
-    let (rdp, mut memory) = Rdp::new(&device.open().ok()?, RDRAM as u32).ok()?;
-    memory.write(0..RDRAM as u32).copy_from_slice(&ram.now);
-    Some((rdp, memory))
+    let open = || {
+        let all = Device::all().map_err(|e| e.message)?;
+        let device = all.into_iter().find(|d| d.name() == name);
+        let device = device.ok_or_else(|| format!("it does not list {name}"))?;
+        let gpu = device.open().map_err(|e| e.message)?;
+        Rdp::new(&gpu, RDRAM as u32).map_err(|e| e.message)
+    };
+    match open() {
+        Ok((rdp, mut memory)) => {
+            memory.write(0..RDRAM as u32).copy_from_slice(&ram.now);
+            Some((rdp, memory))
+        }
+        Err(e) => {
+            println!("skipped: the exact RDP does not run on this device: {e}");
+            None
+        }
+    }
 }
 
 /// How many of the 64 by 32 pixels differ by more than a few steps of the 5 bits that memory keeps.
@@ -44,7 +58,6 @@ fn the_exact_rdp_draws_the_same_at_1x() {
     let mut raster = Raster::new(uuid, RDRAM as u32).unwrap();
     let mut ram = Ram::new();
     if exact(&ram).is_none() {
-        println!("skipped: the exact RDP does not run on this device");
         return;
     }
     quarters(&mut ram, TEXTURE);
@@ -113,7 +126,6 @@ fn pictures_have_the_exact_rdps_shape_place_and_field() {
     let mut raster = Raster::new(uuid, RDRAM as u32).unwrap();
     let mut ram = Ram::new();
     let Some((mut rdp, mut memory)) = exact(&ram) else {
-        println!("skipped: the exact RDP does not run on this device");
         return;
     };
     let mut all: Vec<ViRegisters> = Vec::new();
@@ -156,7 +168,6 @@ fn copy_mode_looks_at_the_texels_alpha_bit() {
     let mut raster = Raster::new(uuid, RDRAM as u32).unwrap();
     let mut ram = Ram::new();
     if exact(&ram).is_none() {
-        println!("skipped: the exact RDP does not run on this device");
         return;
     }
     let texels: Vec<u16> = (0..64).map(|i| if i % 8 < 4 { 0xF801 } else { 0x07C0 }).collect();
@@ -203,7 +214,6 @@ fn gamma_and_its_noise_are_the_vis() {
     }
     ram.exact.copy_from_slice(&ram.now);
     let Some((mut rdp, mut memory)) = exact(&ram) else {
-        println!("skipped: the exact RDP does not run on this device");
         return;
     };
     for filters in 0..4 {
@@ -237,7 +247,6 @@ fn noise_in_alpha_moves_the_blending_as_the_rdp_does() {
     let mut raster = Raster::new(uuid, RDRAM as u32).unwrap();
     let mut ram = Ram::new();
     if exact(&ram).is_none() {
-        println!("skipped: the exact RDP does not run on this device");
         return;
     }
     for (alpha, test) in [8, 60, 65, 71, 124, 128, 180, 244, 248, 252, 255]

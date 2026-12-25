@@ -112,32 +112,34 @@ fn has(extensions: &[vk::ExtensionProperties], name: &CStr) -> bool {
     extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name))
 }
 
+/// The Vulkan library that the exact RDP uses, and an instance that also has devices with only a part of Vulkan, as MoltenVK's are.
+pub(crate) fn instance() -> Result<(ash::Entry, ash::Instance), Error> {
+    let entry = n64_rdp::load_entry()?;
+    // SAFETY: the entry points are loaded.
+    let available = unsafe { entry.enumerate_instance_extension_properties(None) }
+        .context("instance extensions")?;
+    let mut names = Vec::new();
+    let mut flags = vk::InstanceCreateFlags::empty();
+    if has(&available, ash::khr::portability_enumeration::NAME) {
+        names.push(ash::khr::portability_enumeration::NAME.as_ptr());
+        flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+    }
+    let application = vk::ApplicationInfo::default()
+        .application_name(c"n64-rdp-raster")
+        .api_version(vk::API_VERSION_1_1);
+    let info = vk::InstanceCreateInfo::default()
+        .application_info(&application)
+        .enabled_extension_names(&names)
+        .flags(flags);
+    // SAFETY: `info` and all that it points at live until the call returns, and the names are extensions that the loader has.
+    let instance = unsafe { entry.create_instance(&info, None) }.context("no instance")?;
+    Ok((entry, instance))
+}
+
 impl Device {
     /// Opens the device with this UUID. Without `deep`, color targets have 8 bits for each channel, as on a GPU with little memory.
     pub fn open(uuid: [u8; 16], deep: bool) -> Result<Arc<Device>, Error> {
-        // SAFETY: the system's Vulkan loader is trusted, as every Vulkan program does.
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error {
-            device_lost: false,
-            message: format!("the raster renderer: no Vulkan: {e}"),
-        })?;
-        // SAFETY: the entry points are loaded.
-        let available = unsafe { entry.enumerate_instance_extension_properties(None) }
-            .context("instance extensions")?;
-        let mut names = Vec::new();
-        let mut flags = vk::InstanceCreateFlags::empty();
-        if has(&available, ash::khr::portability_enumeration::NAME) {
-            names.push(ash::khr::portability_enumeration::NAME.as_ptr());
-            flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
-        }
-        let application = vk::ApplicationInfo::default()
-            .application_name(c"n64-rdp-raster")
-            .api_version(vk::API_VERSION_1_1);
-        let info = vk::InstanceCreateInfo::default()
-            .application_info(&application)
-            .enabled_extension_names(&names)
-            .flags(flags);
-        // SAFETY: `info` and all that it points at live until the call returns, and the names are extensions that the loader has.
-        let instance = unsafe { entry.create_instance(&info, None) }.context("no instance")?;
+        let (entry, instance) = instance()?;
         let mut guard = InstanceGuard(Some(instance.clone()));
 
         // SAFETY: the instance is valid.
@@ -1198,23 +1200,30 @@ impl Drop for Fence {
 }
 
 /// The UUID of the device with exactly this name, for tests.
+///
+/// # Errors
+/// There is no Vulkan, or no such device. The message has the names of those that are there.
 #[cfg(test)]
-pub(crate) fn device_named(name: &str) -> Option<[u8; 16]> {
-    // SAFETY: as in `Device::open`. The instance is destroyed after its last use, and the devices are its own.
-    unsafe {
-        let entry = ash::Entry::load().ok()?;
-        let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
-        let info = vk::InstanceCreateInfo::default().application_info(&application);
-        let instance = entry.create_instance(&info, None).ok()?;
-        let uuid = instance.enumerate_physical_devices().ok()?.into_iter().find_map(|p| {
-            let mut id = vk::PhysicalDeviceIDProperties::default();
-            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
-            instance.get_physical_device_properties2(p, &mut properties);
-            let found = properties.properties.device_name_as_c_str()
-                == Ok(&std::ffi::CString::new(name).ok()?);
-            found.then_some(id.device_uuid)
-        });
-        instance.destroy_instance(None);
-        uuid
+pub(crate) fn device_named(name: &str) -> Result<[u8; 16], String> {
+    let (_entry, instance) = instance().map_err(|e| e.message)?;
+    let guard = InstanceGuard(Some(instance.clone()));
+    // SAFETY: the instance is valid until the guard is dropped.
+    let all = unsafe { instance.enumerate_physical_devices() }.map_err(|e| e.to_string())?;
+    let mut names = Vec::new();
+    for p in all {
+        // SAFETY: the device is one of the instance's.
+        let properties = unsafe { instance.get_physical_device_properties(p) };
+        let its = properties.device_name_as_c_str().unwrap_or_default().to_string_lossy();
+        if its != name || properties.api_version < vk::API_VERSION_1_1 {
+            names.push(its.into_owned());
+            continue;
+        }
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+        // SAFETY: as above, and it has Vulkan 1.1, which has this call and the structure in the chain.
+        unsafe { instance.get_physical_device_properties2(p, &mut properties) };
+        return Ok(id.device_uuid);
     }
+    drop(guard);
+    Err(format!("no device with Vulkan 1.1 has the name {name:?}, but there are {names:?}"))
 }
