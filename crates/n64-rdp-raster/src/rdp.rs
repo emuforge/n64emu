@@ -396,7 +396,7 @@ impl Rdp {
         self.set_primitive_tile(t.tile, t.levels);
         self.check_tiles();
         let mut drawn = Rect::default();
-        for v in &t.vertices {
+        for v in t.vertices() {
             let [x, y, ..] = v.position;
             drawn.merge(Rect {
                 ulx: (x * 4.0) as i32,
@@ -410,7 +410,7 @@ impl Rdp {
             tile.min = [i32::MIN; 2];
             tile.max = [i32::MAX; 2];
         }
-        self.add_call(None, &t.vertices, drawn);
+        self.add_call(None, t.vertices(), drawn);
     }
 
     fn call_tiles(&mut self) -> &mut [CallTile] {

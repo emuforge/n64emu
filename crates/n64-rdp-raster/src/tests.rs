@@ -286,6 +286,59 @@ fn a_tile_without_an_end_reads_a_framebuffer_at_its_full_size() {
     });
 }
 
+/// The RSP rounds the slopes of edges, so an edge ends a little beside the corner that it goes to. Triangles that share one have the same
+/// slope for it, and between them no pixel is left out or drawn twice.
+#[test]
+fn triangles_that_share_an_edge_have_no_pixel_between_them() {
+    // In quarters of a pixel, as the RSP has them.
+    let shapes: [&[[u32; 3]]; 3] = [
+        &[[100, 48, 0], [0, 0, 1], [252, 0, 1], [252, 124, 1], [0, 124, 1], [0, 0, 1]],
+        &[
+            [33, 90, 0],
+            [0, 0, 1],
+            [126, 0, 1],
+            [252, 0, 1],
+            [252, 124, 1],
+            [201, 124, 1],
+            [0, 124, 1],
+            [0, 0, 1],
+        ],
+        &[[127, 0, 0], [0, 0, 1], [0, 80, 1], [127, 80, 1], [252, 80, 1], [252, 0, 1]],
+    ];
+    at_every_scale(|raster, ram, scale| {
+        for (i, shape) in shapes.iter().enumerate() {
+            let mut list = start(COLOR);
+            list.modes(0, lists::TRANSLUCENT).combine(lists::PRIMITIVE).primitive(0xFFFF_FF80);
+            let corner = |c: &[u32; 3]| Corner::at(c[0] as f32 / 4.0, c[1] as f32 / 4.0);
+            for pair in shape[1..].windows(2) {
+                list.rounded_triangle([corner(&shape[0]), corner(&pair[0]), corner(&pair[1])]);
+            }
+            raster.commands(&list.words, ram).unwrap();
+            let p = Pixels::of(raster, COLOR, scale);
+            let bottom = shape.iter().map(|c| c[1]).max().unwrap() / 4;
+            let mut wrong = Vec::new();
+            for (y, x) in
+                (scale..bottom * scale).flat_map(|y| (scale..62 * scale).map(move |x| (y, x)))
+            {
+                // Around a corner, the ends of the edges are where they are.
+                let near = |c: &[u32; 3]| {
+                    (x * 4).abs_diff(c[0] * scale) <= 4 && (y * 4).abs_diff(c[1] * scale) <= 4
+                };
+                let got = p.all[(y * p.width + x) as usize][0];
+                if !shape.iter().any(near) && got.abs_diff(128) > 4 {
+                    wrong.push((x, y, got));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "shape {i} at {scale}x: {} pixels, {:?}",
+                wrong.len(),
+                &wrong[..wrong.len().min(6)]
+            );
+        }
+    });
+}
+
 #[test]
 fn the_nearer_triangle_is_seen_and_a_far_one_is_not() {
     at_every_scale(|raster, ram, scale| {
