@@ -25,7 +25,7 @@ against exact execution:
 
 ## Optional Fast (HLE) modes
 
-Players can toggle two independent live settings in the menu (both default to `Accurate`):
+Players can toggle three independent live settings in the menu (all default to `Accurate`):
 
 - **`CPU mode = Fast (HLE)` (`crates/n64-vr4300-jit`, x86-64 Unix):** direct-RDRAM fastmem dynarec
   with coarse RCP synchronization. Verified at the instruction/block level via
@@ -34,6 +34,8 @@ Players can toggle two independent live settings in the menu (both default to `A
   the common audio microcodes and of Fast3D / F3DEX / F3DEX2 / S2DEX graphics microcodes emitting authentic 64-bit
   commands to `n64-rdp`, with transparent LLE fallback for unrecognized microcodes.
   Verified per `OSTask` against LLE using `n64emu-dev --rsp-hle-compare`.
+- **`RDP mode = Fast (HLE)` (`crates/n64-rdp-raster`):** the picture comes from the GPU's triangle hardware, and the exact RDP goes on at 1x for
+  memory. The two pictures are not the same ([The RDP](hw/rdp.md#rdp-mode-fast-hle)).
 
 ## Measured results
 
@@ -68,6 +70,20 @@ hardware notes (naming the test workload, GPU/host, and options):
   5.8 G, WWF No Mercy 12.4 G to 8.6 G, Super Mario 64 8.6 G to 6.7 G. With `--cpu-hle` alone it executes fewer instructions than
   `Accurate` in each of 53 games: half of them in the median, and 0.79 of them at most (Cruis'n USA). From 20 savestates in play, for up to
   1,500 frames, it is 0.46 of them in the median, and 0.61 at most (Doom 64) ([Fast HLE dynarec](hw/cpu.md#fast-hle-dynarec-n64-vr4300-jit)).
+
+- **`RDP mode = Fast (HLE)` at `4x`** (`n64emu-dev --hle --scale 4 --scaled-pictures --pictures-late`, without and with `--rdp-hle`, frames per
+  second from the start of each game, two alternating rounds unless it says one):
+
+  | GPU | Game | `Accurate` | `Fast (HLE)` |
+  |---|---|---|---|
+  | Apple M2, 1,200 frames | Super Mario 64 | 226, 220 | 286, 288 |
+  | Apple M2, 1,200 frames | Mario Kart 64 | 171, 171 | 241, 248 |
+  | Apple M2, 1,200 frames | Conker's Bad Fur Day | 145, 141 | 249, 247 |
+  | Mali-G715 (Pixel 8 Pro), 700 frames, one round | Super Mario 64 | 74 | 94 |
+  | Mali-G715 (Pixel 8 Pro), 900 frames | Mario Kart 64 | 57, 57 | 83, 77 |
+  | Mali-G715 (Pixel 8 Pro), 900 frames | Conker's Bad Fur Day | 49, 51 | 47, 49 |
+
+  On the phone the mode takes more processor time: 23.5 s for 19.7 s in Mario Kart 64, and 30.4 s for 22.4 s in Conker's Bad Fur Day.
 
 ## How to measure and verify
 

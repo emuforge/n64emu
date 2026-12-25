@@ -55,6 +55,7 @@ mupen64plus-core first had it, as the same bytes are in other copies, and nothin
 **The renderer of the RDP mode Fast (HLE), from RT64 (MIT).** It draws the RDP's commands with the GPU's triangle hardware. GLideN64 does that too, and is
 under the GPL, so it was not read. RT64's parts that name another source were looked at one by one, and those without a clear license were not
 ported: [its credits](https://github.com/emuforge/n64emu/blob/main/crates/n64-rdp-raster/ATTRIBUTION.md) say what stands in their place.
+Its constants were compared with pages of n64brew.dev, which were read through the wiki's own interface and not from saved pages.
 
 **Each port is a crate of its own, with a small interface that is ours and was written down first.** The rest of n64emu uses only that.
 
