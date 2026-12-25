@@ -140,17 +140,18 @@ impl Raster {
     }
 
     /// Starts the picture that the VI shows with these registers, and does not wait for it. A framebuffer that no command drew is taken
-    /// from `memory`. The dots are placed as [`n64_rdp::Rdp::picture_scaled`] has them.
+    /// from `memory`. The dots are placed as [`n64_rdp::Rdp::picture_scaled`] has them. `field` counts fields, and the VI's noise is
+    /// another one in each.
     ///
     /// # Errors
     /// The GPU failed.
     pub fn start_picture(
         &mut self,
         registers: &ViRegisters,
-        _field: u64,
+        field: u64,
         memory: &mut dyn Source,
     ) -> Result<(), Error> {
-        let (view, address) = self.view(registers, memory)?;
+        let (view, address) = self.view(registers, field, memory)?;
         let mut memory = Memory { source: memory, drawn: &mut self.drawn, size: self.rdram_size };
         self.renderer.start_picture(view.as_ref(), address, &mut memory)
     }
@@ -180,11 +181,11 @@ impl Raster {
     pub fn shared_picture(
         &mut self,
         registers: &ViRegisters,
-        _field: u64,
+        field: u64,
         memory: &mut dyn Source,
         follows: bool,
     ) -> Result<Shared, Error> {
-        let (view, address) = self.view(registers, memory)?;
+        let (view, address) = self.view(registers, field, memory)?;
         let mut memory = Memory { source: memory, drawn: &mut self.drawn, size: self.rdram_size };
         self.renderer.shared_picture(view.as_ref(), address, &mut memory, follows)
     }
@@ -198,12 +199,12 @@ impl Raster {
     pub fn dmabuf_picture<E>(
         &mut self,
         registers: &ViRegisters,
-        _field: u64,
+        field: u64,
         memory: &mut dyn Source,
         follows: bool,
         f: impl FnMut(DmabufEvent) -> Result<(), E>,
     ) -> Result<Result<(), E>, Error> {
-        let (view, address) = self.view(registers, memory)?;
+        let (view, address) = self.view(registers, field, memory)?;
         let mut memory = Memory { source: memory, drawn: &mut self.drawn, size: self.rdram_size };
         self.renderer.dmabuf_picture(view.as_ref(), address, &mut memory, follows, f)
     }
@@ -251,11 +252,12 @@ impl Raster {
     fn view(
         &mut self,
         registers: &ViRegisters,
+        field: u64,
         memory: &mut dyn Source,
     ) -> Result<(Option<View>, Option<u32>), Error> {
         self.drawn.next_call();
         self.take_written(memory, false)?;
-        let view = View::new(registers);
+        let view = View::new(registers, field);
         let address = view.as_ref().and_then(|v| self.shown(v));
         Ok((view, address))
     }

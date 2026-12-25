@@ -17,6 +17,9 @@ pub(crate) struct View {
     pub siz: u8,
     pub serrate: bool,
     pub gamma: bool,
+    /// Random low bits go into each dot, and `noise` makes them others in each field.
+    pub dither: bool,
+    pub noise: u32,
     /// The first dot and row, on the television's whole picture.
     pub at: [u32; 2],
     pub size: [u32; 2],
@@ -33,7 +36,7 @@ const COLUMNS: i32 = 640;
 
 impl View {
     /// Nothing when the VI is off or shows no dot.
-    pub fn new(registers: &ViRegisters) -> Option<View> {
+    pub fn new(registers: &ViRegisters, field: u64) -> Option<View> {
         let r = &registers.0;
         let siz = match r[0] & 3 {
             2 => SIZ_16,
@@ -66,6 +69,8 @@ impl View {
             siz,
             serrate,
             gamma: r[0] & (1 << 3) != 0,
+            dither: r[0] & (1 << 2) != 0,
+            noise: field as u32,
             at: [left as u32, top as u32],
             size: [(right - left) as u32, (bottom - top) as u32],
             whole_height: rows as u32,
@@ -121,7 +126,7 @@ mod tests {
 
     #[test]
     fn a_usual_picture_has_625_by_237_dots() {
-        let view = View::new(&usual()).unwrap();
+        let view = View::new(&usual(), 0).unwrap();
         assert_eq!((view.size, view.at, view.whole_height), ([625, 237], [8, 1], 240));
         assert_eq!((view.first, view.step), ([4.0, 0.0], [0.5, 1.0]));
         assert_eq!((view.siz, view.rows(), view.field), (SIZ_16, 238, None));
@@ -133,7 +138,7 @@ mod tests {
     fn a_line_that_is_cut_off_keeps_its_ends() {
         let mut registers = usual();
         registers.0[9] = 100 << 16 | 760;
-        let view = View::new(&registers).unwrap();
+        let view = View::new(&registers, 0).unwrap();
         assert_eq!((view.size[0], view.at[0], view.first[0]), (640, 0, 4.0));
     }
 
@@ -141,9 +146,9 @@ mod tests {
     fn a_vi_that_is_off_shows_nothing() {
         let mut registers = usual();
         registers.0[0] = 0;
-        assert_eq!(View::new(&registers), None);
+        assert_eq!(View::new(&registers, 0), None);
         let mut registers = usual();
         registers.0[9] = 0;
-        assert_eq!(View::new(&registers), None);
+        assert_eq!(View::new(&registers, 0), None);
     }
 }

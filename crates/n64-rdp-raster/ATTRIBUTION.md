@@ -10,7 +10,7 @@ Paths of RT64 are below its `src/`, except `include/`, which is beside it.
 | `src/lib.rs` | nothing | the interface is our own |
 | `src/memory.rs` | nothing | which bytes of RDRAM are old is our own |
 | `src/rect.rs` | `common/rt64_common.h` (`FixedRect`) | `Area` and `Ranges` are our own |
-| `src/modes.rs` | `shared/rt64_other_mode.h`, `shared/rt64_color_combiner.h`, `shared/rt64_blender.h`, `shared/rt64_render_flags.h` | constants have our own names, and the values of n64brew.dev |
+| `src/modes.rs` | `shared/rt64_other_mode.h`, `shared/rt64_color_combiner.h`, `shared/rt64_blender.h`, `shared/rt64_render_flags.h` | constants have our own names. Their values are from RT64's code and what was already known, and were then compared with n64brew.dev, "Reality Display Processor/Commands" |
 | `src/triangle.rs` | `gbi/rt64_gbi_rdp.cpp` (`decodeTriangles`) | rows are signed 14-bit numbers; W is at least 1/65536 |
 | `src/rdp.rs` | `gbi/rt64_gbi_rdp.cpp` (its low-level path), `hle/rt64_rdp.cpp`, `hle/rt64_state.cpp`, `hle/rt64_framebuffer_pair.cpp` | see below |
 | `src/tmem.rs` | `hle/rt64_rdp.cpp` (the loads), `hle/rt64_rdp_tmem.cpp`, `common/rt64_tmem_hasher.h` | see below |
@@ -57,6 +57,7 @@ read. The header says only "RT64", and names no other origin or license. RT64's 
 | Both dither tables | `shared/rt64_formats.h` | the same page |
 | VI registers | `hle/rt64_vi.cpp`; their order from `n64_rdp::ViRegisters` | n64brew.dev, "Video Interface", `docs/hw/rdp.md`, and the pictures of `n64-rdp` |
 | Copy mode's alpha compare | n64brew.dev, "Reality Display Processor/Pipeline" | the pixels of `n64-rdp` |
+| The VI's gamma and its noise | that gamma is a square root, and that noise goes into the low bits: n64brew.dev, "Video Interface"; the formulas: the pictures of `n64-rdp` for each of the 256 greys | the pictures of `n64-rdp` |
 | Depth in 16 bits, the tolerance of decals, the least level of detail (5 bits) | RT64's own code | nothing else |
 
 The pages of n64brew.dev are as they were on 2026-12-24. Every value that was compared is the same there, except that the page gives the least level of
@@ -78,3 +79,4 @@ detail 8 bits.
 - **Pipelines** for one state use Vulkan's specialization constants instead of changed SPIR-V. There are no linear samplers or mipmaps.
 - **Depth** goes up to 1.
 - **Pictures.** The VI shows the newest framebuffer that has its origin in it, with the same width and size of pixels. Rows that it lacks come from RDRAM.
+- **Gamma** is a square root, with the VI's noise in the low bits when it is on. RT64 uses a power of 1/2.2, and has no noise.

@@ -388,10 +388,10 @@ fn what_an_earlier_call_drew_is_waited_for_only_when_a_texture_needs_it() {
     });
 }
 
-/// 320 by 240 pixels of 16 bits on NTSC, without interlacing.
+/// 320 by 240 pixels of 16 bits on NTSC, without interlacing, gamma or noise.
 pub(super) fn registers(origin: u32) -> ViRegisters {
     ViRegisters([
-        0x0000_3206,
+        0x0000_3202,
         origin,
         320,
         2,

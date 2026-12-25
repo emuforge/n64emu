@@ -1331,7 +1331,6 @@ impl Renderer {
             }
         };
         if let Some(mut image) = s.color.take() {
-            let gamma = if view.gamma { 1.0 / 2.2 } else { 1.0 };
             let push = [
                 bits(first[0]),
                 bits(first[1]),
@@ -1341,7 +1340,8 @@ impl Renderer {
                 bits((s.rows * s.scale) as f32),
                 bits(image.width as f32),
                 bits(image.height as f32),
-                bits(gamma),
+                u32::from(view.dither) | u32::from(view.gamma) << 1,
+                view.noise,
             ];
             let area = Area::new(0, 0, picture.width, picture.height);
             self.effect(Effect::Video, &mut target, area, Some(&mut image), None, &push)?;
@@ -1422,7 +1422,7 @@ impl Renderer {
         let one = bits(1.0);
         let half = bits(0.5);
         let size = [width as f32, height as f32, from.width as f32, from.height as f32].map(bits);
-        let push = [half, half, one, one, size[0], size[1], size[2], size[3], one];
+        let push = [half, half, one, one, size[0], size[1], size[2], size[3], 0, 0];
         let area = Area::new(0, 0, width, height);
         self.effect(Effect::Video, &mut to, area, Some(&mut from), None, &push)?;
         s.color = Some(from);

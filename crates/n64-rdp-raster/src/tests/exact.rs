@@ -169,3 +169,64 @@ fn copy_mode_looks_at_the_texels_alpha_bit() {
         assert_eq!(wrong, 0, "a blend alpha of {alpha}, compare bits {compare}");
     }
 }
+
+/// How often each value comes.
+fn counts(values: impl Iterator<Item = u8>) -> [u32; 256] {
+    let mut all = [0; 256];
+    values.for_each(|v| all[usize::from(v)] += 1);
+    all
+}
+
+fn seen(all: &[u32; 256]) -> Vec<(usize, u32)> {
+    all.iter().copied().enumerate().filter(|(_, n)| *n > 0).collect()
+}
+
+/// The same values come, each about as often.
+fn alike(a: &[u32; 256], b: &[u32; 256]) -> bool {
+    let all: u32 = a.iter().sum();
+    a.iter().zip(b).all(|(&a, &b)| {
+        let few = a.min(b) == 0 && a.max(b) > all / 25;
+        !few && a.abs_diff(b) <= all / 5
+    })
+}
+
+#[test]
+fn gamma_and_its_noise_are_the_vis() {
+    let Some((uuid, _guard)) = device() else { return };
+    let mut raster = Raster::new(uuid, RDRAM as u32).unwrap();
+    let mut ram = Ram::new();
+    // Each column of the image has a grey of its own, with 8 bits.
+    for (i, pixel) in
+        ram.now[COLOR as usize..][..320 * 240 * 4].as_chunks_mut::<4>().0.iter_mut().enumerate()
+    {
+        pixel.fill((i % 320).min(255) as u8);
+    }
+    ram.exact.copy_from_slice(&ram.now);
+    let Some((mut rdp, mut memory)) = exact(&ram) else {
+        println!("skipped: the exact RDP does not run on this device");
+        return;
+    };
+    for filters in 0..4 {
+        let mut r = registers(COLOR);
+        // 32 bits, and no filter that mixes pixels.
+        r.0[0] = 0x3303 | filters << 2;
+        let (mut wanted, mut got, mut next) = (Vec::new(), Vec::new(), Vec::new());
+        let p = rdp.picture(&r, 0, &mut memory, &mut wanted).unwrap();
+        for (field, rgba) in [(0, &mut got), (1, &mut next)] {
+            raster.start_picture(&r, field, &mut ram).unwrap();
+            assert_eq!(raster.take_picture(rgba).unwrap(), Some(p));
+        }
+        assert_eq!(got != next, filters & 1 != 0, "noise is another one in each field");
+        let row = p.width as usize * 4;
+        for v in 4..256 {
+            // Two dots for a pixel, of which ours are at its middle and at its end. The picture starts at the image's fourth.
+            let column = |rgba: &[u8], channel: usize| {
+                counts(rgba.chunks_exact(row).map(|r| r[(v * 2 - 8) * 4 + channel]))
+            };
+            for channel in 0..3 {
+                let (a, b) = (column(&wanted, channel), column(&got, channel));
+                assert!(alike(&a, &b), "filters {filters}, {v}: {:?} and {:?}", seen(&a), seen(&b));
+            }
+        }
+    }
+}
