@@ -79,11 +79,16 @@ hardware notes (naming the test workload, GPU/host, and options):
   | Apple M2, 1,200 frames | Super Mario 64 | 226, 220 | 286, 288 |
   | Apple M2, 1,200 frames | Mario Kart 64 | 171, 171 | 241, 248 |
   | Apple M2, 1,200 frames | Conker's Bad Fur Day | 145, 141 | 249, 247 |
+  | Intel N97 (its integrated GPU), 900 frames | Super Mario 64 | 74, 74 | 127, 121 |
+  | Intel N97 (its integrated GPU), 900 frames | Mario Kart 64 | 69, 61 | 120, 105 |
+  | Intel N97 (its integrated GPU), 900 frames | Conker's Bad Fur Day | 61, 53 | 114, 113 |
   | Mali-G715 (Pixel 8 Pro), 700 frames, one round | Super Mario 64 | 74 | 94 |
   | Mali-G715 (Pixel 8 Pro), 900 frames | Mario Kart 64 | 57, 57 | 83, 77 |
   | Mali-G715 (Pixel 8 Pro), 900 frames | Conker's Bad Fur Day | 49, 51 | 47, 49 |
 
   On the phone the mode takes more processor time: 23.5 s for 19.7 s in Mario Kart 64, and 30.4 s for 22.4 s in Conker's Bad Fur Day.
+  **At `2x` there is less to gain:** in one round of Conker's Bad Fur Day, the N97 went from 161 frames per second to 132 with the mode on, and the phone
+  from 70 to 75.
 
 ## How to measure and verify
 

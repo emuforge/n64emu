@@ -64,6 +64,13 @@ n64emu-dev --gpu NAME --frames 90 --scale 4 --scaled-pictures GAME
 
 Look for `VUID-` and `SYNC-` in the output, as the tests pass even when there are messages.
 
+The tests of `n64-rdp-raster` need a GPU that they are told by its Vulkan name, and fail when it is not there. Without the name, those that need a GPU
+skip themselves and count as passed:
+
+```sh
+N64_RASTER_TEST_DEVICE="Intel(R) Graphics (ADL-N)" cargo test -p n64-rdp-raster -- --nocapture
+```
+
 ## The app
 
 ```

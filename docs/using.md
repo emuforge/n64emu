@@ -128,6 +128,15 @@ app-private storage on Android and iOS. Use `--data-dir DIR` to override.
 See [Savestates](savestates.md) for section details and how battery/Controller Pak backups are
 handled when loading a state.
 
+## When to use the RDP mode Fast (HLE)
+
+- **When `Accurate` is too slow at `4x`.** On an Intel N97 and an Apple M2 it was faster in each of the three games measured, and on a Pixel 8 Pro in
+  two of them, where it also took more processor time ([Performance](performance.md#measured-results)).
+- **At `2x`, try both.** On the N97, `Accurate` was the faster one in the game measured.
+- **At `1x`, stay on `Accurate`.** The exact RDP runs at 1x in both modes, so `Fast (HLE)` only adds work there.
+- **The picture differs a little** ([the RDP](hw/rdp.md#rdp-mode-fast-hle)). Games, saves and savestates are the same in both modes, and the mode can
+  change while a game runs.
+
 ## Platform notes
 
 - **Vulkan 1.1 required:** `n64-rdp` requires a Vulkan 1.1 driver on every platform (or a CPU
