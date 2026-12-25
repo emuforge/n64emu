@@ -74,6 +74,7 @@ detail 8 bits.
 - **Copies of framebuffers** that a part of TMEM still names are not used again for something else.
 - **Copy mode** on a 16-bit image looks at the texel's own alpha bit when alpha compare is on, as the console does. RT64 compares it with the blend color's
   alpha or with noise, as in the other modes, and still does here for images of other sizes.
+- **Tiles without an end,** whose mask is larger than TMEM, can use the copy of a framebuffer when it has every texel that is read. RT64 takes them from RDRAM.
 - **Noise.** Alpha dither with noise moves the alpha for tests and for blending, as on the console; RT64 has none. Color dither with noise is for
   rectangles without depth, as in RT64, but the rectangle's own shader adds it. It is never more than what the rectangle adds to the pixel, so black stays
   black. RT64 adds and takes away noise in two more passes. On the console, noise also decides how a color is rounded to 5 bits, and here colors are not

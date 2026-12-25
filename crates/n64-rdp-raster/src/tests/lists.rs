@@ -137,6 +137,12 @@ impl List {
         self.tile(0, format, columns)
     }
 
+    /// Tile 0 has these rows of 16-bit colors, and repeats only after more texels than TMEM has.
+    pub fn endless_tile(&mut self, columns: u32) -> &mut Self {
+        let line = u64::from(columns * 2).div_ceil(8);
+        self.put(0x35, RGBA16 << 51 | line << 41 | 15 << 14 | 15 << 4).put(0x32, 0)
+    }
+
     fn tile(&mut self, index: u64, format: u64, columns: u32) -> &mut Self {
         let line = u64::from(columns * 2).div_ceil(8);
         self.put(0x35, format << 51 | line << 41 | index << 24 | 2 << 18 | 2 << 8)

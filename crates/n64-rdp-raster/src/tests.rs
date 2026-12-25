@@ -264,6 +264,28 @@ fn noise_leaves_black_as_it_is_and_the_mean_of_others() {
     });
 }
 
+/// Games draw a picture again through tiles whose size says nothing. They still get the larger framebuffer, and nothing waits for RDRAM.
+#[test]
+fn a_tile_without_an_end_reads_a_framebuffer_at_its_full_size() {
+    at_every_scale(|raster, ram, scale| {
+        let mut list = start(COLOR);
+        list.modes(0, lists::OPAQUE).combine(lists::PRIMITIVE).primitive(0xFF00_00FF);
+        list.triangle([Corner::at(0.0, 0.0), Corner::at(32.0, 0.0), Corner::at(0.0, 16.0)]);
+        list.color_image(SECOND, WIDTH).fill(0x0001, [0, 0, WIDTH, 32]);
+        list.load_part(COLOR, WIDTH, [0, 0, 32, 16]).endless_tile(32);
+        list.modes(0, lists::OPAQUE).combine(lists::TEXEL);
+        list.texture_rectangle([0, 0, 32, 16], [0, 0], 1.0);
+        let waits = ram.waits;
+        raster.commands(&list.words, ram).unwrap();
+        let (from, to) = (Pixels::of(raster, COLOR, scale), Pixels::of(raster, SECOND, scale));
+        for y in 0..16 * scale {
+            let row = (y * from.width) as usize..(y * from.width + 32 * scale) as usize;
+            assert_eq!(from.all[row.clone()], to.all[row], "row {y} at {scale}x");
+        }
+        assert_eq!(ram.waits, waits);
+    });
+}
+
 #[test]
 fn the_nearer_triangle_is_seen_and_a_far_one_is_not() {
     at_every_scale(|raster, ram, scale| {

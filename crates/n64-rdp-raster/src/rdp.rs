@@ -300,6 +300,10 @@ impl Rdp {
 
         let copy_match = if tile.line == 0 {
             None
+        } else if end > limit {
+            // More than TMEM has, so where the texels end is known only from what calls read.
+            let row = (start, (start + tile.line).min(limit));
+            self.framebuffers.find_copy_at(row, tile.line_width(), tile.siz, tile.fmt)
         } else {
             self.framebuffers.find_copy(words, tile.line_width(), tile.siz, tile.fmt)
         };

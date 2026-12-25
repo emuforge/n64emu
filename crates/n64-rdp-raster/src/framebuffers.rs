@@ -343,6 +343,19 @@ impl Framebuffers {
         self.regions.extend(right);
     }
 
+    /// As [`Self::find_copy`], for a tile without an end, whose first row is these words. The copy has to begin where the tile does, and the
+    /// caller has to see to it that it has every texel that is read.
+    pub fn find_copy_at(
+        &self,
+        row: (u32, u32),
+        line_width: u32,
+        siz: u8,
+        fmt: u8,
+    ) -> Option<CopyMatch> {
+        let r = self.regions.iter().find(|r| row.0 >= r.start && row.0 < r.end)?;
+        if r.start == row.0 { self.find_copy(row, line_width, siz, fmt) } else { None }
+    }
+
     /// The copy of a framebuffer that a tile with these words of TMEM can use.
     pub fn find_copy(
         &self,
