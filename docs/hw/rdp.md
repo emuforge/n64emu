@@ -183,7 +183,8 @@ slow for the exact RDP at a large render scale.
   of 700 frames of Super Mario 64, Ocarina of Time and Banjo-Kazooie (USA) were those of the mode off.
 - It gets each command just before the exact RDP does, in pieces that end before a new color image and after a full sync. It asks for bytes that commands
   drew only when a texture needs them and it has no framebuffer for them, and then the exact RDP finishes first.
-- **What it shows is not exact:** edges have no antialiasing from coverage, and the VI's filters are missing.
+- **What it shows is not exact:** edges have no antialiasing from coverage, and of what the VI does only gamma and its dither are there. Colors keep more
+  than the console's 5 bits, so white is 255 where the exact picture has 248 or 249, and noise is as fine as the larger picture.
 - After an error it is dropped, the log says why, and the exact RDP's pictures come back.
 - **What a GPU needs** beyond Vulkan 1.1: `dualSrcBlend`, `depthClamp`, `robustBufferAccess`, depth in `D32_SFLOAT` that can be sampled, and
   `VK_EXT_descriptor_indexing` with 256 textures, and 5 storage buffers for each shader stage (Vulkan promises 4). Without one of these the mode
