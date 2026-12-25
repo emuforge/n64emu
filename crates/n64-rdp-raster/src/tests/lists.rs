@@ -165,14 +165,14 @@ impl List {
         self.put(0x29, 0)
     }
 
-    /// As [`Self::triangle`], with slopes that are as rough as the RSP makes them.
-    pub fn rounded_triangle(&mut self, corners: [Corner; 3]) -> &mut Self {
+    /// As [`Self::triangle`], with slopes that lack the bits in `rough`, as the RSP's do.
+    pub fn rounded_triangle(&mut self, corners: [Corner; 3], rough: i32) -> &mut Self {
         let at = self.words.len();
         self.triangle(corners);
         let start = (self.words[at] & 0x3FFF) % 4;
         for (i, edge) in self.words[at + 1..at + 4].iter_mut().enumerate() {
             let slope = *edge as i32;
-            let rounded = slope & !0x3F;
+            let rounded = slope & !rough;
             // The two that start on a whole row still go through the first corner.
             let above =
                 if i == 0 { 0 } else { (i64::from(slope - rounded) * start as i64 / 4) as i32 };

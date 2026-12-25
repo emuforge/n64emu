@@ -311,7 +311,10 @@ fn triangles_that_share_an_edge_have_no_pixel_between_them() {
             list.modes(0, lists::TRANSLUCENT).combine(lists::PRIMITIVE).primitive(0xFFFF_FF80);
             let corner = |c: &[u32; 3]| Corner::at(c[0] as f32 / 4.0, c[1] as f32 / 4.0);
             for pair in shape[1..].windows(2) {
-                list.rounded_triangle([corner(&shape[0]), corner(&pair[0]), corner(&pair[1])]);
+                list.rounded_triangle(
+                    [corner(&shape[0]), corner(&pair[0]), corner(&pair[1])],
+                    0x3F,
+                );
             }
             raster.commands(&list.words, ram).unwrap();
             let p = Pixels::of(raster, COLOR, scale);
@@ -335,6 +338,75 @@ fn triangles_that_share_an_edge_have_no_pixel_between_them() {
                 wrong.len(),
                 &wrong[..wrong.len().min(6)]
             );
+        }
+    });
+}
+
+/// See-through fans around a corner, with every corner on a quarter of a pixel. Inside of a fan each pixel is drawn once, and outside of it
+/// none is, also right at the corners.
+#[test]
+fn fans_draw_what_is_inside_of_them_once() {
+    let mut seed = 1u32;
+    let mut random = move |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) % n
+    };
+    // Eight corners around the middle one, each in a part of its own, so that the fan goes around it once.
+    let fans: Vec<[[i32; 2]; 9]> = (0..60)
+        .map(|_| {
+            let middle = [104 + random(48) as i32, 48 + random(24) as i32];
+            let ways = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]];
+            let mut fan = [middle; 9];
+            for (corner, way) in fan[1..].iter_mut().zip(ways) {
+                for (i, most) in [96, 44].into_iter().enumerate() {
+                    corner[i] += way[i] * (8 + random(most - 8) as i32);
+                }
+            }
+            fan
+        })
+        .collect();
+    at_every_scale(|raster, ram, scale| {
+        for (n, fan) in fans.iter().enumerate() {
+            // Slopes that are exact but for their last bits, and rougher ones.
+            let rough = [0x3, 0x3F][n % 2];
+            let mut list = start(COLOR);
+            list.modes(0, lists::TRANSLUCENT).combine(lists::PRIMITIVE).primitive(0xFFFF_FF80);
+            let triangles: Vec<[[i32; 2]; 3]> =
+                (1..9).map(|i| [fan[0], fan[i], fan[i % 8 + 1]]).collect();
+            for t in &triangles {
+                let corners = t.map(|[x, y]| Corner::at(x as f32 / 4.0, y as f32 / 4.0));
+                list.rounded_triangle(corners, rough);
+            }
+            raster.commands(&list.words, ram).unwrap();
+            let p = Pixels::of(raster, COLOR, scale);
+            let scale = scale as i32;
+            for (y, x) in (0..32 * scale).flat_map(|y| (0..64 * scale).map(move |x| (y, x))) {
+                // On which side of each edge the pixel is, in quarters of a pixel times the scale.
+                let sides = |t: &[[i32; 2]; 3]| {
+                    [0, 1, 2].map(|i| {
+                        let ([ax, ay], [bx, by]) = (t[i], t[(i + 1) % 3]);
+                        (bx - ax) * (4 * y - ay * scale) - (by - ay) * (4 * x - ax * scale)
+                    })
+                };
+                let outer = triangles.iter().any(|t| {
+                    let s = sides(t);
+                    s[1] == 0 && s[0] >= 0 && s[2] >= 0
+                });
+                let inside = triangles.iter().any(|t| sides(t).iter().all(|&s| s >= 0));
+                // A pixel on the outline belongs to either side.
+                let got = p.all[(y * p.width as i32 + x) as usize][0];
+                let once = got.abs_diff(128) <= 4;
+                assert!(
+                    if outer {
+                        once || got == 0
+                    } else if inside {
+                        once
+                    } else {
+                        got == 0
+                    },
+                    "fan {n} at {scale}x: {got} at {x}, {y}, {fan:?}"
+                );
+            }
         }
     });
 }
