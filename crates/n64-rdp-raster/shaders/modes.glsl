@@ -18,6 +18,10 @@ const uint TILE_MIRROR = 1u;
 const uint TILE_CLAMP = 2u;
 
 // The upper word of the other modes.
+const uint H_COLOR_DITHER = 3u << 6;
+const uint H_COLOR_DITHER_NOISE = 2u << 6;
+const uint H_ALPHA_DITHER = 3u << 4;
+const uint H_ALPHA_DITHER_NOISE = 2u << 4;
 const uint H_FILTER = 3u << 12;
 const uint H_FILTER_POINT = 0u;
 const uint H_FILTER_AVERAGE = 3u << 12;
@@ -40,6 +44,7 @@ const uint ALPHA_COMPARE_THRESHOLD = 1u;
 const uint ALPHA_COMPARE_DITHER = 3u;
 const uint L_PRIM_DEPTH = 1u << 2;
 const uint L_DEPTH_COMPARE = 1u << 4;
+const uint L_DEPTH_UPDATE = 1u << 5;
 const uint L_COVERAGE = 3u << 8;
 const uint COVERAGE_CLAMP = 0u;
 const uint COVERAGE_WRAP = 1u << 8;

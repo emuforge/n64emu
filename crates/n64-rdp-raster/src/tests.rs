@@ -239,6 +239,32 @@ fn copy_mode_leaves_out_texels_without_alpha() {
 }
 
 #[test]
+fn noise_leaves_black_as_it_is_and_the_mean_of_others() {
+    at_every_scale(|raster, ram, scale| {
+        for level in [0u32, 1, 40, 128, 255] {
+            let mut list = start(COLOR);
+            list.modes(0, lists::OPAQUE).dither(2, 3).combine(lists::PRIMITIVE);
+            list.primitive((level * 0x0101_0100) | 0xFF).rectangle([0, 0, WIDTH, 32]);
+            raster.commands(&list.words, ram).unwrap();
+            let p = Pixels::of(raster, COLOR, scale);
+            let all: Vec<f64> = p
+                .all
+                .iter()
+                .take((WIDTH * 32 * scale * scale) as usize)
+                .map(|p| f64::from(p[0]))
+                .collect();
+            let mean = all.iter().sum::<f64>() / all.len() as f64;
+            assert!(
+                (mean - f64::from(level)).abs() < 0.3,
+                "{level} at {scale}x has a mean of {mean}"
+            );
+            let varies = all.iter().any(|&v| (v - f64::from(level)).abs() > 2.0);
+            assert_eq!(varies, matches!(level, 40 | 128), "{level} at {scale}x");
+        }
+    });
+}
+
+#[test]
 fn the_nearer_triangle_is_seen_and_a_far_one_is_not() {
     at_every_scale(|raster, ram, scale| {
         let mut list = List::new();

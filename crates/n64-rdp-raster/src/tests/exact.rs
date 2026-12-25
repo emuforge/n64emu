@@ -230,3 +230,41 @@ fn gamma_and_its_noise_are_the_vis() {
         }
     }
 }
+
+#[test]
+fn noise_in_alpha_moves_the_blending_as_the_rdp_does() {
+    let Some((uuid, _guard)) = device() else { return };
+    let mut raster = Raster::new(uuid, RDRAM as u32).unwrap();
+    let mut ram = Ram::new();
+    if exact(&ram).is_none() {
+        println!("skipped: the exact RDP does not run on this device");
+        return;
+    }
+    for (alpha, test) in [8, 60, 65, 71, 124, 128, 180, 244, 248, 252, 255]
+        .into_iter()
+        .flat_map(|a| [(a, 0), (a, 1)])
+    {
+        // White over black, so that the color is the alpha.
+        let mut list = start(COLOR);
+        list.blend(128).modes(0, lists::TRANSLUCENT | test).dither(3, 2);
+        list.combine(lists::PRIMITIVE).primitive(0xFFFF_FF00 | alpha);
+        list.rectangle([0, 0, WIDTH, 32]);
+        let (mut rdp, mut memory) = exact(&ram).unwrap();
+        rdp.commands(&list.words, &mut memory).unwrap();
+        rdp.finish(&mut memory).unwrap();
+        raster.restart(&[0; 4096]);
+        raster.commands(&list.words, &mut ram).unwrap();
+        // Memory has 5 bits, which are the parts of 32 without the last one, or nothing where the test failed.
+        let bytes = &memory.bytes()[COLOR as usize..][..(WIDTH * 32 * 2) as usize];
+        let wanted = counts(bytes.as_chunks::<2>().0.iter().map(|b| b[0] >> 3));
+        let pixels = Pixels::of(&mut raster, COLOR, 1);
+        let parts = |v: u8| ((u32::from(v) * 32 + 127) / 255) as u8;
+        let got = counts(pixels.all.iter().map(|p| parts(p[0]).saturating_sub(1)));
+        assert!(
+            alike(&wanted, &got),
+            "alpha {alpha}, test {test}: {:?} and {:?}",
+            seen(&wanted),
+            seen(&got)
+        );
+    }
+}

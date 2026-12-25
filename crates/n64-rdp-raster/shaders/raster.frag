@@ -100,7 +100,15 @@ bool shade(out vec4 color, out vec4 share) {
     inputs.k4 = c.keyCenter.a;
     inputs.k5 = c.keyScale.a;
     float alphaTested;
-    const vec4 combined = combinerRun(inputs, COMBINE_LOW, COMBINE_HIGH, cycle, alphaTested);
+    vec4 combined = combinerRun(inputs, COMBINE_LOW, COMBINE_HIGH, cycle, alphaTested);
+
+    const float combinedAlpha = combined.a;
+    if (cycle != CYCLE_COPY && (modesHigh & H_ALPHA_DITHER) == H_ALPHA_DITHER_NOISE) {
+        // Three random bits are added, tests see the sum, and blending has its upper 5 bits as parts of 32. Only 255 is all of it.
+        const vec2 dithered = min(floor(vec2(combined.a, alphaTested) * 255.0 + 0.5) + floor(noiseNext(seed) * 8.0), 255.0);
+        combined.a = dithered.x == 255.0 ? 1.0 : floor(dithered.x / 8.0) / 32.0;
+        alphaTested = dithered.y / 255.0;
+    }
 
     const uint compare = modesLow & L_ALPHA_COMPARE;
     if (flagAlphaBit(flags)) {
@@ -119,7 +127,7 @@ bool shade(out vec4 color, out vec4 share) {
     }
 
     const float range = coverageRange(flagDeepColor(flags));
-    const float coverage = (8.0 / range) * ((modesLow & L_COVERAGE_TIMES_ALPHA) != 0u ? combined.a : 1.0);
+    const float coverage = (8.0 / range) * ((modesLow & L_COVERAGE_TIMES_ALPHA) != 0u ? combinedAlpha : 1.0);
     if (coverage < 1.0 / range) {
         return false;
     }
@@ -128,6 +136,15 @@ bool shade(out vec4 color, out vec4 share) {
     share = vec4(1.0);
     if (cycle != CYCLE_COPY && usesAlphaBlend(modesLow, cycle)) {
         share.a = color.a;
+    }
+    // Dither adds noise to rectangles without depth. It is never more than what the rectangle adds to the pixel, so that black stays black.
+    const bool noisy = (modesHigh & H_COLOR_DITHER) == H_COLOR_DITHER_NOISE && (modesLow & (L_DEPTH_COMPARE | L_DEPTH_UPDATE)) == 0u;
+    if (flagRect(flags) && noisy && cycle != CYCLE_COPY && share.a > 0.0) {
+        color.rgb = clamp(color.rgb, 0.0, 1.0);
+        const vec3 most = min(vec3(3.5 / 255.0) / share.a, min(color.rgb, 1.0 - color.rgb));
+        color.r += most.r * (2.0 * noiseNext(seed) - 1.0);
+        color.g += most.g * (2.0 * noiseNext(seed) - 1.0);
+        color.b += most.b * (2.0 * noiseNext(seed) - 1.0);
     }
     switch (modesLow & L_COVERAGE) {
     case COVERAGE_SAVE: color.a = 0.0; break;

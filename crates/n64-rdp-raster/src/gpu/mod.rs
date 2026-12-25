@@ -1195,7 +1195,6 @@ impl Renderer {
                 _ => Pass::ColorAndDepth,
             };
             let render_pass = self.pipelines.pass(kind);
-            let noise = [self.pipelines.noise(false), self.pipelines.noise(true)];
             let batch = self.batch()?;
             if pass != Some(decal) {
                 if pass.is_some() {
@@ -1259,14 +1258,6 @@ impl Renderer {
             c.bind(point, pipeline);
             debug_assert!((call.first_vertex + call.vertices) as usize <= w.vertices.len());
             c.draw(call.first_vertex, call.vertices);
-            // Noise that the RDP's dither adds is drawn over rectangles without depth.
-            let dithered = modes.rgb_dither() == 2 && modes.cycle() != Cycle::Copy;
-            if call.rect.is_some() && dithered && !modes.depth_compare() && !modes.depth_update() {
-                for pipeline in noise {
-                    c.bind(point, pipeline);
-                    c.draw(call.first_vertex, call.vertices);
-                }
-            }
         }
         if pass.is_some() {
             self.batch()?.commands.end_pass();

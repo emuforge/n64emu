@@ -24,12 +24,11 @@ macro_rules! shader {
 }
 
 /// Every compiled shader, by its file's name.
-pub(crate) const SHADERS: [(&str, &[u8]); 15] = [
+pub(crate) const SHADERS: [(&str, &[u8]); 14] = [
     ("raster_vert", shader!("raster_vert")),
     ("raster_frag", shader!("raster_frag")),
     ("raster_spec_vert", shader!("raster_spec_vert")),
     ("raster_spec_frag", shader!("raster_spec_frag")),
-    ("noise_frag", shader!("noise_frag")),
     ("screen_vert", shader!("screen_vert")),
     ("memory_color_frag", shader!("memory_color_frag")),
     ("memory_depth_frag", shader!("memory_depth_frag")),
@@ -138,28 +137,24 @@ impl Drop for Parts {
 #[derive(Clone, Copy)]
 enum Blend {
     Raster(Fixed),
-    Add,
-    Subtract,
     Copy,
 }
 
 impl Blend {
     fn state(self) -> vk::PipelineColorBlendAttachmentState {
         use vk::BlendFactor as F;
-        let blend = |color: [F; 2], alpha: [F; 2], op| {
+        let blend = |color: [F; 2], alpha: [F; 2]| {
             vk::PipelineColorBlendAttachmentState::default()
                 .blend_enable(true)
                 .src_color_blend_factor(color[0])
                 .dst_color_blend_factor(color[1])
-                .color_blend_op(op)
+                .color_blend_op(vk::BlendOp::ADD)
                 .src_alpha_blend_factor(alpha[0])
                 .dst_alpha_blend_factor(alpha[1])
-                .alpha_blend_op(op)
+                .alpha_blend_op(vk::BlendOp::ADD)
         };
         let state = match self {
             Blend::Copy => vk::PipelineColorBlendAttachmentState::default(),
-            Blend::Add => blend([F::ONE; 2], [F::ONE; 2], vk::BlendOp::ADD),
-            Blend::Subtract => blend([F::ONE; 2], [F::ONE; 2], vk::BlendOp::REVERSE_SUBTRACT),
             Blend::Raster(f) if !f.alpha_blend && !f.coverage_adds => {
                 vk::PipelineColorBlendAttachmentState::default()
             }
@@ -170,7 +165,6 @@ impl Blend {
                     [F::ONE, F::ZERO]
                 },
                 [F::ONE, if f.coverage_adds { F::ONE } else { F::ZERO }],
-                vk::BlendOp::ADD,
             ),
         };
         state.color_write_mask(vk::ColorComponentFlags::RGBA)
@@ -547,7 +541,6 @@ pub(crate) struct Pipelines {
     /// The threads leave what is still to do.
     stop: Arc<AtomicBool>,
     effects: Vec<vk::Pipeline>,
-    noise: [vk::Pipeline; 2],
     decode: vk::Pipeline,
 }
 
@@ -573,19 +566,6 @@ impl Pipelines {
                 depth: depth.then_some((vk::CompareOp::ALWAYS, true)),
             })?);
         }
-        let noise = |constants, blend| {
-            parts.graphics(&Graphics {
-                vertex: "raster_vert",
-                fragment: "noise_frag",
-                constants,
-                layout: parts.layouts[0],
-                pass: parts.passes[Pass::ColorAndDepth as usize],
-                vertices: true,
-                blend: Some(blend),
-                depth: Some((vk::CompareOp::ALWAYS, false)),
-            })
-        };
-        let noise = [noise(&[0], Blend::Add)?, noise(&[1], Blend::Subtract)?];
         let decode = parts.compute("decode_comp")?;
 
         let (jobs, todo) = channel::<Job>();
@@ -625,7 +605,6 @@ impl Pipelines {
             threads,
             stop,
             effects,
-            noise,
             decode,
         };
         // The large shader is needed for everything, so it is compiled now.
@@ -691,11 +670,6 @@ impl Pipelines {
 
     pub fn effect(&self, effect: Effect) -> vk::Pipeline {
         self.effects[effect as usize]
-    }
-
-    /// Adds noise, or takes it away.
-    pub fn noise(&self, subtract: bool) -> vk::Pipeline {
-        self.noise[usize::from(subtract)]
     }
 
     pub fn decode(&self) -> vk::Pipeline {

@@ -78,6 +78,14 @@ impl List {
         self.put(0x2F, u64::from(high | PLAIN) << 32 | u64::from(low))
     }
 
+    /// Changes the dither of the modes that were set last: 2 is noise, and 3 is none.
+    pub fn dither(&mut self, color: u64, alpha: u64) -> &mut Self {
+        if let Some(modes) = self.words.last_mut() {
+            *modes = *modes & !(0xF << 36) | color << 38 | alpha << 36;
+        }
+        self
+    }
+
     /// Fills a rectangle in fill mode.
     pub fn fill(&mut self, color: u16, area: [u32; 4]) -> &mut Self {
         let color = u64::from(color);

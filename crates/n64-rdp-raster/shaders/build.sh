@@ -17,6 +17,6 @@ build raster_spec_vert raster.vert -DSPECIALIZED
 build raster_spec_frag raster.frag -DSPECIALIZED
 build screen_vert screen.vert
 build decode_comp decode.comp
-for f in noise memory_color memory_depth copy_color copy_depth color_to_depth depth_to_color reinterpret video; do
+for f in memory_color memory_depth copy_color copy_depth color_to_depth depth_to_color reinterpret video; do
     build "${f}_frag" "$f.frag"
 done

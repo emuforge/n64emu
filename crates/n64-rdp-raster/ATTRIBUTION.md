@@ -57,6 +57,7 @@ read. The header says only "RT64", and names no other origin or license. RT64's 
 | Both dither tables | `shared/rt64_formats.h` | the same page |
 | VI registers | `hle/rt64_vi.cpp`; their order from `n64_rdp::ViRegisters` | n64brew.dev, "Video Interface", `docs/hw/rdp.md`, and the pictures of `n64-rdp` |
 | Copy mode's alpha compare | n64brew.dev, "Reality Display Processor/Pipeline" | the pixels of `n64-rdp` |
+| Noise in alpha | that alpha dither can be noise: n64brew.dev, "Reality Display Processor/Commands"; how much it is: the pixels of `n64-rdp` | the pixels of `n64-rdp` |
 | The VI's gamma and its noise | that gamma is a square root, and that noise goes into the low bits: n64brew.dev, "Video Interface"; the formulas: the pictures of `n64-rdp` for each of the 256 greys | the pictures of `n64-rdp` |
 | Depth in 16 bits, the tolerance of decals, the least level of detail (5 bits) | RT64's own code | nothing else |
 
@@ -73,6 +74,10 @@ detail 8 bits.
 - **Copies of framebuffers** that a part of TMEM still names are not used again for something else.
 - **Copy mode** on a 16-bit image looks at the texel's own alpha bit when alpha compare is on, as the console does. RT64 compares it with the blend color's
   alpha or with noise, as in the other modes, and still does here for images of other sizes.
+- **Noise.** Alpha dither with noise moves the alpha for tests and for blending, as on the console; RT64 has none. Color dither with noise is for
+  rectangles without depth, as in RT64, but the rectangle's own shader adds it. It is never more than what the rectangle adds to the pixel, so black stays
+  black. RT64 adds and takes away noise in two more passes. On the console, noise also decides how a color is rounded to 5 bits, and here colors are not
+  rounded.
 - **Rectangles.** Fills are cut off at the scissor, and 8-bit images have fill colors.
 - **Surfaces** keep what is in them when they grow. Rows that nothing drew come from RDRAM in one step, a fragment shader that reads the bytes.
 - **Reading a framebuffer in another format** is a fragment shader, and not a compute shader.
