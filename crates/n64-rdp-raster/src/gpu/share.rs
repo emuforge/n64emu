@@ -4,6 +4,7 @@
 
 use std::os::fd::{AsRawFd, OwnedFd};
 
+use ash::vk as api;
 use n64_rdp::{DmabufEvent, DmabufFrame, Parity, Shared, SharedBuffer, SharedPicture};
 
 use super::Renderer;
@@ -14,7 +15,7 @@ use crate::vi::View;
 use crate::{Error, Picture};
 
 /// The most dots of a whole picture, with both fields of PAL.
-const LARGEST: [u32; 2] = [640, 576];
+pub(super) const LARGEST: [u32; 2] = [640, 576];
 /// Encoders want rows that start at a multiple of these bytes.
 const DMABUF_STRIDE: u32 = 256;
 /// The exact RDP's slots have the numbers below.
@@ -70,7 +71,7 @@ pub(super) struct Sharing {
 }
 
 /// The other field is in the rows between this one's: whether the last picture can be used for them.
-fn weaves(now: &Picture, last: Option<&Picture>, follows: bool) -> bool {
+pub(super) fn weaves(now: &Picture, last: Option<&Picture>, follows: bool) -> bool {
     let Some(last) = last else { return false };
     follows
         && now.field.is_some()
@@ -80,32 +81,32 @@ fn weaves(now: &Picture, last: Option<&Picture>, follows: bool) -> bool {
             == (last.width, last.height, last.whole, last.at)
 }
 
-fn woven(picture: Picture) -> Picture {
+pub(super) fn woven(picture: Picture) -> Picture {
     let fields = if picture.field.is_some() { 2 } else { 1 };
     Picture { height: picture.height * fields, ..picture }
 }
 
 /// Copies a picture into a buffer. Interlaced, its rows go to the field's places, and the last field's, or its own again, beside them.
-fn write(
+pub(super) fn write(
     commands: &Commands,
     images: &mut [Option<Image>; 2],
     picture: &Picture,
     weave: bool,
-    buffer: &SharedMemory,
+    buffer: api::Buffer,
     stride: u32,
 ) {
     let [now, last] = images;
     let Some(field) = picture.field else {
         if let Some(now) = now {
             let (width, height) = (picture.width, picture.height);
-            let rows = Rows { buffer: buffer.raw, offset: 0, stride: stride / 4, width, height };
+            let rows = Rows { buffer, offset: 0, stride: stride / 4, width, height };
             commands.copy_out(now, rows);
         }
         return;
     };
     let own = u32::from(field == Parity::Odd);
     let rows = |row: u32| Rows {
-        buffer: buffer.raw,
+        buffer,
         offset: u64::from(row * stride),
         stride: stride / 4 * 2,
         width: picture.width,
@@ -234,7 +235,7 @@ impl Renderer {
                 hand_over(&batch.commands, &buffer.memory, Way::In);
                 buffer.handed_out = false;
             }
-            write(&batch.commands, &mut self.pictures, &picture, weave, &buffer.memory, stride);
+            write(&batch.commands, &mut self.pictures, &picture, weave, buffer.memory.raw, stride);
             hand_over(&batch.commands, &buffer.memory, Way::Out);
             signal = Some(buffer.ready.raw);
         }
@@ -330,7 +331,7 @@ impl Renderer {
         if let (Some(batch), Some((_, slots))) = (&self.open, &self.sharing.ring) {
             // Nothing of what it had is needed, so it is not taken back from outside.
             let slot = &slots[place];
-            write(&batch.commands, &mut self.pictures, &picture, weave, &slot.memory, stride);
+            write(&batch.commands, &mut self.pictures, &picture, weave, slot.memory.raw, stride);
             hand_over(&batch.commands, &slot.memory, Way::Out);
         }
         let batch = self.device.batch();

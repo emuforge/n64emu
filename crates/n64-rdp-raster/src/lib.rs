@@ -44,6 +44,8 @@ use crate::rdp::Rdp;
 use crate::rect::Ranges;
 use crate::vi::View;
 
+#[cfg(any(target_os = "android", target_os = "macos"))]
+pub use n64_rdp::Shown;
 #[cfg(unix)]
 pub use n64_rdp::{DmabufEvent, Shared};
 pub use n64_rdp::{Error, Picture, ViRegisters};
@@ -207,6 +209,30 @@ impl Raster {
         let (view, address) = self.view(registers, field, memory)?;
         let mut memory = Memory { source: memory, drawn: &mut self.drawn, size: self.rdram_size };
         self.renderer.dmabuf_picture(view.as_ref(), address, &mut memory, follows, f)
+    }
+
+    /// As [`n64_rdp::Rdp::shows_pictures`].
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    #[must_use]
+    pub fn shows_pictures(&self) -> bool {
+        self.renderer.shows_pictures()
+    }
+
+    /// As [`n64_rdp::Rdp::show_picture`], with this renderer's picture.
+    ///
+    /// # Errors
+    /// The GPU failed.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub fn show_picture(
+        &mut self,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut dyn Source,
+        follows: bool,
+    ) -> Result<Shown, Error> {
+        let (view, address) = self.view(registers, field, memory)?;
+        let mut memory = Memory { source: memory, drawn: &mut self.drawn, size: self.rdram_size };
+        self.renderer.show_picture(view.as_ref(), address, &mut memory, follows)
     }
 
     /// Brings framebuffers up to date with what something else wrote. With `discard`, one that was mostly written over is forgotten.

@@ -292,6 +292,12 @@ impl Device {
         if external_dmabuf {
             names.push(dmabuf_ext.as_ptr());
         }
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let pictures = forge_gpu_picture::extensions(|name| has(name)).is_some_and(|needed| {
+            let new = needed.iter().filter(|name| !(external_fd && external.contains(name)));
+            names.extend(new.map(|name| name.as_ptr()));
+            true
+        });
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -329,6 +335,8 @@ impl Device {
             small_types,
             external_fd,
             external_dmabuf,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures,
             lock: Arc::default(),
         };
         Gpu::new(Some(self.instance.clone()), &self.instance.instance, device, parts)
@@ -345,6 +353,9 @@ struct Parts {
     external_fd: bool,
     #[cfg_attr(not(unix), allow(dead_code))]
     external_dmabuf: bool,
+    /// Whether what [`forge_gpu_picture`] needs is on.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: bool,
     lock: Arc<Mutex<()>>,
 }
 
@@ -489,6 +500,8 @@ impl Gpu {
             small_types: f.small_types,
             external_fd: f.external_fd,
             external_dmabuf: false,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures: false,
             lock: f.queue_lock,
         };
         Gpu::new(None, &f.instance, f.device, parts)
@@ -614,7 +627,22 @@ impl Gpu {
         self.0.unified
     }
 
-    fn lock_queue(&self) -> std::sync::MutexGuard<'_, ()> {
+    /// Whether the system can show this device's pictures from where they are.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn shows_pictures(&self) -> bool {
+        self.0.parts.pictures && self.0.owned.is_some()
+    }
+
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn picture_ring(&self) -> Option<forge_gpu_picture::Ring> {
+        let owned = self.0.owned.as_ref().filter(|_| self.0.parts.pictures)?;
+        // SAFETY: the device was made from this instance with the extensions, and [`crate::pictures::Pictures`] frees the ring before it.
+        unsafe {
+            forge_gpu_picture::Ring::new(&owned.instance, self.0.parts.physical, &self.0.device)
+        }
+    }
+
+    pub(crate) fn lock_queue(&self) -> std::sync::MutexGuard<'_, ()> {
         // The lock protects no data, so a panic of somebody who held it left nothing half done.
         self.0.parts.lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1328,6 +1356,8 @@ pub(crate) struct Recorder {
     number: u64,
     /// Whether passes were measured when it began.
     measures: bool,
+    /// Semaphores of the pictures that the system shows, to wait for and to signal. Their ring outlives the submission.
+    outside: [Option<vk::Semaphore>; 2],
 }
 
 /// The number of the next [`Recorder`].
@@ -1405,8 +1435,14 @@ impl Recorder {
     /// A recorder whose command buffer was begun.
     fn begun(used: Used, commands: vk::CommandBuffer) -> Recorder {
         let measures = used.gpu.measuring();
-        let mut recorder =
-            Recorder { used, commands, has_compute: false, number: next_number(), measures };
+        let mut recorder = Recorder {
+            used,
+            commands,
+            has_compute: false,
+            number: next_number(),
+            measures,
+            outside: [None; 2],
+        };
         recorder.mark("start");
         recorder
     }
@@ -1563,6 +1599,22 @@ impl Recorder {
             vk::AccessFlags::SHADER_WRITE,
             vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
         );
+    }
+
+    /// Copies a tightly packed picture for the system to show. The submission waits for the last use of its place, and signals that it is done.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn copy_to_picture(
+        &mut self,
+        buffer: &Arc<Buffer>,
+        ring: &forge_gpu_picture::Ring,
+        target: &forge_gpu_picture::Target,
+    ) -> Result<(), Error> {
+        self.keep(buffer)?;
+        self.compute_to_transfer_barrier();
+        // SAFETY: the commands are being recorded, the ring is this device's, and the buffer is kept and has the whole picture.
+        unsafe { ring.copy_buffer(self.commands, target, buffer.buffer, 0, target.size.0) };
+        self.outside = [target.wait, target.signal];
+        Ok(())
     }
 
     /// Synchronizes prior compute passes with upcoming buffer copies, if any compute ran since the last transfer barrier.
@@ -1988,12 +2040,13 @@ impl Recorder {
         self.mark("rest");
         let gpu = self.used.gpu.clone();
         let commands = [self.commands];
-        let waits: Vec<_> = self.used.waits.iter().map(|s| s.semaphore).collect();
+        let [wait, signal] = self.outside;
+        let waits: Vec<_> = self.used.waits.iter().map(|s| s.semaphore).chain(wait).collect();
         let stages = vec![
             vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
             waits.len()
         ];
-        let signals: Vec<_> = self.used.signals.iter().map(|s| s.semaphore).collect();
+        let signals: Vec<_> = self.used.signals.iter().map(|s| s.semaphore).chain(signal).collect();
         let info = [vk::SubmitInfo::default()
             .command_buffers(&commands)
             .wait_semaphores(&waits)

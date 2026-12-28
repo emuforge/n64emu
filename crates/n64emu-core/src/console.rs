@@ -351,6 +351,28 @@ impl Console {
         self.machine.shared_picture(scaled, follows)
     }
 
+    /// Whether the system can show the GPU's pictures from where they are ([`Console::show_picture`]).
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    #[must_use]
+    pub fn shows_pictures(&self) -> bool {
+        crate::parts::Rdp::shows_pictures(&self.machine.bus.rcp.memory.rdp)
+    }
+
+    /// **Without waiting, and with no copy through the host's memory:** starts the picture of the frame that ended last in an image that
+    /// Android or macOS shows from where it is, `scaled` and woven as [`Console::shared_picture`] says. On Android it is this frame's, with a
+    /// fence that says when the GPU is done. On macOS it is the one that the call before started. **It changes nothing exact.**
+    ///
+    /// # Errors
+    /// As [`Console::run_frame`].
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub fn show_picture(
+        &mut self,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<crate::GpuPicture, String> {
+        self.machine.show_picture(scaled, follows)
+    }
+
     /// Starts this frame's picture into a 3-slot linear DMA-BUF ring without blocking on the GPU
     /// and passes the completed previous frame (plus slot wait barriers) to `f`.
     ///

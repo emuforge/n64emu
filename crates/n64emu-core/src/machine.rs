@@ -443,6 +443,35 @@ impl<P: Parts> Machine<P> {
         }
     }
 
+    /// As [`Machine::previous_picture`], in an image that the system shows ([`crate::Console::show_picture`]).
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn show_picture(
+        &mut self,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<crate::GpuPicture, String> {
+        self.check()?;
+        let rcp = &mut self.bus.rcp;
+        if rcp.devices.vi.on() {
+            rcp.memory.hand_over();
+            rcp.memory.counts.pictures += 1;
+        }
+        let (mut registers, field) = rcp.devices.vi.for_picture();
+        filter_vi(&mut registers, self.vi_filter);
+        if let Some(why) = rcp.memory.error() {
+            return Err(why.to_string());
+        }
+        let before = rcp.memory.rdp.waited_nanos();
+        let shown = rcp.memory.rdp.show_picture(&registers, field, scaled, follows);
+        let waited = rcp.memory.rdp.waited_nanos().saturating_sub(before);
+        rcp.memory.counts.picture_nanos += waited;
+        rcp.memory.picture_started = None;
+        if let Err(why) = &shown {
+            rcp.memory.fail(why.clone());
+        }
+        shown
+    }
+
     /// Starts this frame's picture into a 3-slot linear DMA-BUF ring and hands the completed
     /// previous frame to `f` via [`crate::DmabufEvent`].
     #[cfg(unix)]

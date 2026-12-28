@@ -88,6 +88,11 @@ pub(crate) struct Device {
     pub largest_image: u32,
     #[cfg(unix)]
     pub external: Option<super::external::External>,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    physical: vk::PhysicalDevice,
+    /// Whether what [`forge_gpu_picture`] needs is on.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub shows_pictures: bool,
 }
 
 impl std::fmt::Debug for Device {
@@ -261,6 +266,13 @@ impl Device {
         if let Some(external) = &external {
             names.extend(external.extensions().iter().map(|n| n.as_ptr()));
         }
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let shows_pictures =
+            forge_gpu_picture::extensions(|n| has(&extensions, n)).is_some_and(|needed| {
+                let there = external.as_ref().map(|e| e.extensions()).unwrap_or_default();
+                names.extend(needed.iter().filter(|n| !there.contains(n)).map(|n| n.as_ptr()));
+                true
+            });
 
         let enabled = vk::PhysicalDeviceFeatures::default()
             .dual_src_blend(true)
@@ -288,6 +300,10 @@ impl Device {
         Ok(Arc::new(Device {
             #[cfg(unix)]
             external: external.map(|e| e.load(&instance, &raw)),
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            physical,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            shows_pictures,
             raw,
             instance,
             _entry: entry,
@@ -306,6 +322,16 @@ impl Device {
             textures,
             largest_image,
         }))
+    }
+
+    /// The ring of the pictures that the system shows from where they are.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub fn picture_ring(&self) -> Option<forge_gpu_picture::Ring> {
+        if !self.shows_pictures {
+            return None;
+        }
+        // SAFETY: the device was made from this instance with the extensions, and [`super::pictures::Pictures`] frees the ring before it.
+        unsafe { forge_gpu_picture::Ring::new(&self.instance, self.physical, &self.raw) }
     }
 
     pub fn wait_idle(&self) {
@@ -1119,6 +1145,19 @@ impl Commands {
     /// The host can read what was copied, once the commands are done.
     pub fn finish_copy_to_host(&self) {
         self.after_copies(vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
+    }
+
+    /// Copies the picture that was copied into a buffer, tightly packed, to where the system shows it.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub fn copy_to_picture(
+        &self,
+        buffer: &HostBuffer,
+        ring: &forge_gpu_picture::Ring,
+        target: &forge_gpu_picture::Target,
+    ) {
+        self.after_copies(vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_READ);
+        // SAFETY: the commands are being recorded, outside of a pass, and the buffer has the whole picture.
+        unsafe { ring.copy_buffer(self.raw, target, buffer.raw, 0, target.size.0) };
     }
 
     /// Later copies into a buffer come after those before.

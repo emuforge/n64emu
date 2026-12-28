@@ -765,12 +765,13 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "forge-app"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 dependencies = [
  "android-activity",
  "block2 0.6.2",
  "cpal",
  "forge-disc",
+ "forge-gpu-picture",
  "forge-menu",
  "forge-pulse",
  "forge-state",
@@ -782,6 +783,7 @@ dependencies = [
  "jiff",
  "jni 0.21.1",
  "jpeg-encoder",
+ "libc",
  "log",
  "ndk",
  "objc2 0.6.5",
@@ -790,6 +792,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-game-controller",
+ "objc2-io-surface",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-ui-kit 0.3.2",
@@ -804,7 +807,7 @@ dependencies = [
 [[package]]
 name = "forge-c"
 version = "0.2.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -818,7 +821,7 @@ dependencies = [
 [[package]]
 name = "forge-disc"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 dependencies = [
  "chd",
  "crc32fast",
@@ -829,22 +832,30 @@ dependencies = [
 [[package]]
 name = "forge-extra-aa"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 
 [[package]]
 name = "forge-extra-overscan"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 
 [[package]]
 name = "forge-extra-speed"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
+
+[[package]]
+name = "forge-gpu-picture"
+version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
+dependencies = [
+ "ash",
+]
 
 [[package]]
 name = "forge-jit-memory"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 dependencies = [
  "libc",
 ]
@@ -852,7 +863,7 @@ dependencies = [
 [[package]]
 name = "forge-lab"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 dependencies = [
  "serde",
  "serde_json",
@@ -862,7 +873,7 @@ dependencies = [
 [[package]]
 name = "forge-libretro"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -875,12 +886,12 @@ dependencies = [
 [[package]]
 name = "forge-menu"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 
 [[package]]
 name = "forge-pulse"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 dependencies = [
  "log",
  "pulseaudio",
@@ -889,12 +900,12 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 
 [[package]]
 name = "forge-sweep"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 dependencies = [
  "forge-lab",
  "jpeg-encoder",
@@ -905,7 +916,7 @@ dependencies = [
 [[package]]
 name = "forge-zip"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=11fa819b1b571f3ddeb5538d43ac0fa665999967#11fa819b1b571f3ddeb5538d43ac0fa665999967"
+source = "git+https://github.com/emuforge/forge?rev=202d74bdee384ea30d54351445f877d45c6a10e9#202d74bdee384ea30d54351445f877d45c6a10e9"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1544,6 +1555,7 @@ name = "n64-rdp"
 version = "0.2.1"
 dependencies = [
  "ash",
+ "forge-gpu-picture",
  "forge-state",
 ]
 
@@ -1552,6 +1564,7 @@ name = "n64-rdp-raster"
 version = "0.2.1"
 dependencies = [
  "ash",
+ "forge-gpu-picture",
  "n64-rdp",
 ]
 
@@ -1609,6 +1622,7 @@ dependencies = [
 name = "n64emu-core"
 version = "0.2.1"
 dependencies = [
+ "forge-gpu-picture",
  "forge-state",
  "n64-cart",
  "n64-jit",
@@ -2030,6 +2044,7 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]

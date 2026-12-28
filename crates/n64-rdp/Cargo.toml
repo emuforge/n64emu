@@ -16,3 +16,6 @@ workspace = true
 # Vulkan: its types, and how its functions are found when the crate runs.
 ash = "0.38.0"
 forge-state.workspace = true
+
+[target.'cfg(any(target_os = "android", target_os = "macos"))'.dependencies]
+forge-gpu-picture.workspace = true

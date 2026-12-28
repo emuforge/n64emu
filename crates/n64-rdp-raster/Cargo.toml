@@ -17,3 +17,6 @@ workspace = true
 ash = "0.38.0"
 # Only its public types: what a picture, an error and a shared buffer are.
 n64-rdp.workspace = true
+
+[target.'cfg(any(target_os = "android", target_os = "macos"))'.dependencies]
+forge-gpu-picture.workspace = true

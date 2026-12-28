@@ -82,6 +82,32 @@ pub(crate) struct Prepared {
     pub(crate) woven: Picture,
 }
 
+/// How the next picture is woven (as [`Prepared::weave`]), and its shape then. `last` gets room for this field's rows.
+pub(crate) fn weave(
+    gpu: &Gpu,
+    last: &mut Option<Arc<Buffer>>,
+    last_field: &mut Option<Picture>,
+    picture: Picture,
+    follows: bool,
+) -> Result<(u32, Picture), Error> {
+    let Some(field) = picture.field else {
+        *last_field = None;
+        return Ok((0, picture));
+    };
+    let other = match field {
+        Parity::Even => Parity::Odd,
+        Parity::Odd => Parity::Even,
+    };
+    let size = picture.width as usize * picture.height as usize * 4;
+    let room = last.as_ref().is_some_and(|last| last.size() >= size);
+    let fits = follows && room && *last_field == Some(Picture { field: Some(other), ..picture });
+    if !room {
+        *last = Some(gpu.buffer(size.next_power_of_two(), false)?);
+    }
+    *last_field = Some(picture);
+    Ok((if fits { 1 } else { 2 }, Picture { height: picture.height * 2, ..picture }))
+}
+
 /// Number of linear DMA-BUF ring slots: GPU renders frame `N` into one slot while the host
 /// encoder reads frame `N-1` from another, and the third stays ready for frame `N+1`.
 const DMABUF_SLOTS: usize = 3;
@@ -186,28 +212,8 @@ impl DmabufState {
         let id = slot.id;
         let buf = slot.exported.buffer.clone();
 
-        let (weave, woven) = match picture.field {
-            None => {
-                self.last_field = None;
-                (0, picture)
-            }
-            Some(field) => {
-                let other = match field {
-                    Parity::Even => Parity::Odd,
-                    Parity::Odd => Parity::Even,
-                };
-                let size = picture.width as usize * picture.height as usize * 4;
-                let room = self.last.as_ref().is_some_and(|last| last.size() >= size);
-                let fits = follows
-                    && room
-                    && self.last_field == Some(Picture { field: Some(other), ..picture });
-                if !room {
-                    self.last = Some(self.gpu.buffer(size.next_power_of_two(), false)?);
-                }
-                self.last_field = Some(picture);
-                (if fits { 1 } else { 2 }, Picture { height: picture.height * 2, ..picture })
-            }
-        };
+        let (weave, woven) =
+            weave(&self.gpu, &mut self.last, &mut self.last_field, picture, follows)?;
         let last = self.last.clone().unwrap_or_else(|| buf.clone());
         Ok((idx, id, Prepared { buffer: buf, last, weave, row_pixels, woven }))
     }

@@ -180,6 +180,11 @@ buttons in the core's order, and the stick from forge's axes), the core's settin
 console is made once,** with the game's save (which keeps the security chip that a trial found) and each port's Controller Pak, which forge keeps as the
 player's own. Rumble, the reset button and plugged controllers go to the core's own calls. [The status](status.md#the-app) says what is still open.
 
+**Android and macOS show the picture from where it is.** The RDP, or the renderer of the mode Fast, copies it on the GPU into one of four
+images that the system can show (`forge-gpu-picture`: an `AHardwareBuffer` with fences, or an `IOSurface`; `Console::show_picture`). On Android
+it is this frame's. On macOS, which has no fence for it, it is the one before, so the core does not wait. The rest of this section is for the
+other systems, and for a picture that an option of the app changes on the CPU.
+
 **The picture is not copied on its way to the screen.** When the RDP's GPU is the one that forge-app's OpenGL draws with (the same device and
 driver UUIDs), the RDP writes each picture into one of three buffers whose memory it exports (`VK_KHR_external_memory_fd`), and OpenGL reads it
 as a texture buffer (`GL_EXT_memory_object_fd`); two exported semaphores of each buffer say when the RDP is done with it and when OpenGL is.

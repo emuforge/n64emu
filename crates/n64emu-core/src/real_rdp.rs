@@ -552,6 +552,8 @@ impl parts::Rdp for RealRdp {
         let state = self.rdp.save(&mut self.rdram);
         raster.restart(self.note(state)?.tmem());
         self.raster = Some(Box::new(raster));
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        self.rdp.stop_pictures();
         self.raster_started = false;
         let exact = self.rdp.set_render_scale(1);
         self.note(exact)?;
@@ -621,6 +623,44 @@ impl parts::Rdp for RealRdp {
             offset: shown.offset,
         });
         Ok(crate::SharedFrame { buffers, picture })
+    }
+
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn shows_pictures(&self) -> bool {
+        match &self.raster {
+            Some(raster) => raster.shows_pictures(),
+            None => self.rdp.shows_pictures(),
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn show_picture(
+        &mut self,
+        registers: &[u32; 14],
+        field: u64,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<crate::GpuPicture, String> {
+        self.failed()?;
+        let vi = ViRegisters(*registers);
+        let raster =
+            self.with_raster(|raster, memory| raster.show_picture(&vi, field, memory, follows));
+        let shown = match raster {
+            Some(shown) => shown,
+            None => {
+                let shown = self.rdp.show_picture(&vi, field, &mut self.rdram, scaled, follows);
+                self.note(shown)?
+            }
+        };
+        Ok(match shown {
+            n64_rdp::Shown::New(_, shape) if shape.width == 0 || shape.height == 0 => {
+                crate::GpuPicture::Blank
+            }
+            n64_rdp::Shown::New(frame, shape) => crate::GpuPicture::New(frame, picture(shape)),
+            n64_rdp::Shown::Same => crate::GpuPicture::Same,
+            n64_rdp::Shown::Blank => crate::GpuPicture::Blank,
+            n64_rdp::Shown::Gone(why) => crate::GpuPicture::Gone(why),
+        })
     }
 
     #[cfg(unix)]

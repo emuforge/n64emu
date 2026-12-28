@@ -181,6 +181,20 @@ pub enum DmabufEvent {
 #[cfg(unix)]
 pub use n64_rdp::SharedBuffer;
 
+/// What [`Console::show_picture`] gives.
+#[cfg(any(target_os = "android", target_os = "macos"))]
+#[derive(Debug)]
+pub enum GpuPicture {
+    /// A picture for the system to show, and what it is: **woven,** as in [`SharedPicture::picture`].
+    New(forge_gpu_picture::Frame, Picture),
+    /// There is no new one, and the one before it stays.
+    Same,
+    /// The VI shows nothing.
+    Blank,
+    /// The GPU cannot give its pictures so, and why. The console goes on, and gives pixels.
+    Gone(String),
+}
+
 /// What [`Console::picture`] gave.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Picture {

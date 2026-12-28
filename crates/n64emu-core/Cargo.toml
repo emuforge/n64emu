@@ -26,3 +26,5 @@ n64-rsp-jit.workspace = true
 n64-vr4300.workspace = true
 n64-vr4300-jit.workspace = true
 
+[target.'cfg(any(target_os = "android", target_os = "macos"))'.dependencies]
+forge-gpu-picture.workspace = true

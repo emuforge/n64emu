@@ -200,6 +200,8 @@ pub(crate) struct Game {
     /// Whether the pictures are shared with forge-app's OpenGL.
     #[cfg_attr(not(unix), allow(dead_code))]
     sharing: Sharing,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: forge_app::gpu_picture::GpuPictures,
     /// The last picture's width for its height ([`App::square`]).
     shape: f64,
     /// The reset button is let go after the next frame.
@@ -386,6 +388,8 @@ impl Game {
             scale: 1,
             raster: false,
             sharing: Sharing::Unknown,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures: forge_app::gpu_picture::GpuPictures::default(),
             shape: 4.0 / 3.0,
             let_go: false,
             hot: None,
@@ -586,6 +590,35 @@ impl Game {
             }
         };
         self.sharing == Sharing::On
+    }
+
+    /// Shows the GPU's picture from where it is. It says whether it could; when it cannot, pictures go another way from then on.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn present_picture(&mut self, screen: &mut Screen<'_>, follows: bool) -> Result<bool, String> {
+        use n64emu_core::GpuPicture;
+        let failed = match self.console.show_picture(self.scaled(), follows)? {
+            GpuPicture::New(frame, mut field) => {
+                if field.field.is_some() {
+                    field.height /= 2;
+                }
+                self.shape = shape(&field);
+                self.pictures.show(screen, frame).err()
+            }
+            GpuPicture::Same => None,
+            GpuPicture::Blank => {
+                self.shape = 4.0 / 3.0;
+                screen.pixels(4, 3).copy_from_slice(&[0, 0, 0, 255].repeat(12));
+                None
+            }
+            GpuPicture::Gone(why) => {
+                self.pictures.give_up(screen);
+                Some(why)
+            }
+        };
+        if let Some(why) = &failed {
+            log::warn!(target: "video", "the RDP's pictures are no longer shown from the GPU: {why}");
+        }
+        Ok(failed.is_none())
     }
 
     /// Presents this frame directly via a 3-slot linear DMA-BUF ring for zero-copy streaming hosts.
@@ -864,6 +897,14 @@ impl App for Game {
         let follows = !std::mem::take(&mut self.forgot)
             && !self.bob_deinterlace()
             && of_frame.wrapping_add(1) == self.frame;
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        if !self.needs_cpu_post()
+            && self.pictures.wanted(screen)
+            && self.console.shows_pictures()
+            && self.present_picture(screen, follows)?
+        {
+            return Ok(());
+        }
         #[cfg(unix)]
         if !self.needs_cpu_post()
             && self.sharing != Sharing::Off

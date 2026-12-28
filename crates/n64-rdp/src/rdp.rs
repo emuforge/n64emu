@@ -91,6 +91,9 @@ pub struct Rdp {
     /// Linear DMA-BUF export buffer for zero-copy streaming hosts. No part of the state.
     #[cfg(unix)]
     dmabuf: Option<crate::share::DmabufState>,
+    /// Pictures that the system shows from where they are. No part of the state.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: Option<crate::pictures::Pictures>,
     /// The number of the next shared buffer, so that none is used twice.
     #[cfg(unix)]
     next_shared: u32,
@@ -174,6 +177,8 @@ impl Rdp {
             sharing: None,
             #[cfg(unix)]
             dmabuf: None,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures: None,
             #[cfg(unix)]
             next_shared: 0,
             failed: None,
@@ -685,6 +690,115 @@ impl Rdp {
             stride: prev.stride,
             offset: 0,
         }))
+    }
+
+    /// Whether the system can show the GPU's pictures from where they are ([`Rdp::show_picture`]).
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    #[must_use]
+    pub fn shows_pictures(&self) -> bool {
+        self.renderer.gpu().shows_pictures()
+    }
+
+    /// Starts this frame's picture as [`Rdp::shared_picture`] does, in an image that Android or macOS shows from where it is, without waiting
+    /// for the GPU. On Android it is given at once, with a fence that says when it is done. On macOS the one that the call before
+    /// started is given.
+    ///
+    /// # Errors
+    /// As [`Rdp::picture`]. What only stops such pictures is [`crate::Shown::Gone`].
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub fn show_picture(
+        &mut self,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<crate::Shown, Error> {
+        self.check(memory)?;
+        let mut pictures = match self.pictures.take() {
+            Some(pictures) => pictures,
+            None => match crate::pictures::Pictures::new(self.renderer.gpu()) {
+                Ok(pictures) => pictures,
+                Err(why) => return Ok(crate::Shown::Gone(why)),
+            },
+        };
+        let result = self.show_one(&mut pictures, registers, field, memory, scaled, follows);
+        self.pictures = Some(pictures);
+        self.keep(result)
+    }
+
+    /// Lets go of what [`Rdp::show_picture`] keeps. Pictures that are shown stay.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub fn stop_pictures(&mut self) {
+        self.pictures = None;
+    }
+
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn show_one(
+        &mut self,
+        pictures: &mut crate::pictures::Pictures,
+        registers: &ViRegisters,
+        field: u64,
+        memory: &mut Rdram,
+        scaled: bool,
+        follows: bool,
+    ) -> Result<crate::Shown, Error> {
+        use crate::Shown;
+        if self.renderer.copy_all {
+            self.finish(memory)?;
+        } else {
+            self.send(memory)?;
+        }
+        #[cfg(target_os = "macos")]
+        let before = pictures.finish(&mut self.renderer)?;
+        #[cfg(target_os = "android")]
+        let before = Shown::Same;
+        if matches!(before, Shown::Gone(_)) {
+            return Ok(before);
+        }
+        let Some(picture) = Vi::shape(&self.renderer, registers, scaled) else {
+            pictures.last_field = None;
+            return Ok(if matches!(before, Shown::Same) { Shown::Blank } else { before });
+        };
+        let (weave, woven) = crate::share::weave(
+            self.renderer.gpu(),
+            &mut pictures.last,
+            &mut pictures.last_field,
+            picture,
+            follows,
+        )?;
+        let target = match pictures.begin(woven) {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                pictures.last_field = None;
+                return Ok(before);
+            }
+            Err(why) => return Ok(Shown::Gone(why)),
+        };
+        let out = pictures.out(woven.width as usize * woven.height as usize * 4)?;
+        let last = pictures.last.clone().unwrap_or_else(|| out.clone());
+        let written = &self.written_bytes;
+        self.renderer.profile.enter();
+        let row_pixels = woven.width as i32;
+        let to = Out::Dmabuf(crate::vi::DmabufOut { buffer: &out, last: &last, weave, row_pixels });
+        let result =
+            self.vi.start(&mut self.renderer, (registers, field), memory, scaled, to, written);
+        self.renderer.profile.exit(Work::Picture);
+        result?;
+        let mut recorder = self.renderer.recorder()?;
+        recorder.copy_to_picture(&out, &pictures.ring, &target)?;
+        self.renderer.give_back(recorder);
+        self.renderer.submit()?;
+        #[cfg(target_os = "macos")]
+        {
+            pictures.started = Some((target, woven));
+            Ok(before)
+        }
+        #[cfg(target_os = "android")]
+        Ok(match pictures.ring.finish(target) {
+            Ok(frame) => Shown::New(frame, woven),
+            Err(why) => Shown::Gone(why),
+        })
     }
 
     /// Sets the scale of the upscaled picture, an extra beside the exact one: 1 (none, at power-on), 2 or 4. **Nothing exact changes:** RDRAM,

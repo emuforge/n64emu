@@ -18,6 +18,8 @@
 mod batch;
 mod compile;
 mod memory;
+#[cfg(any(target_os = "android", target_os = "macos"))]
+mod pictures;
 mod rdp;
 mod renderer;
 mod shaders;
@@ -28,6 +30,8 @@ mod vulkan;
 
 pub use batch::Overlaps;
 pub use memory::{Memory, PAGE, Rdram};
+#[cfg(any(target_os = "android", target_os = "macos"))]
+pub use pictures::Shown;
 pub use rdp::{Rdp, RdpState};
 use renderer::Why;
 #[cfg(unix)]

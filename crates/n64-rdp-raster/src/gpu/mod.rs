@@ -6,6 +6,8 @@
 
 #[cfg(unix)]
 mod external;
+#[cfg(any(target_os = "android", target_os = "macos"))]
+mod pictures;
 mod pipelines;
 #[cfg(unix)]
 mod share;
@@ -193,6 +195,8 @@ pub(crate) struct Renderer {
     spare: Vec<HostBuffer>,
     #[cfg(unix)]
     sharing: share::Sharing,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    system: Option<pictures::Pictures>,
     open: Option<Batch>,
     running: Vec<(u64, Batch)>,
     free: Vec<Batch>,
@@ -283,6 +287,8 @@ impl Renderer {
             spare: Vec::new(),
             #[cfg(unix)]
             sharing: share::Sharing::default(),
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            system: None,
             open: None,
             running: Vec::new(),
             free: Vec::new(),

@@ -393,6 +393,22 @@ pub(crate) trait Rdp: Kept {
     ) -> Result<(), String> {
         Err("there is no GPU to export DMA-BUF pictures from".into())
     }
+    /// Whether the system can show the GPU's pictures from where they are.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn shows_pictures(&self) -> bool {
+        false
+    }
+    /// Starts this frame's picture in an image that the system shows from where it is ([`crate::Console::show_picture`]).
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn show_picture(
+        &mut self,
+        _registers: &[u32; 14],
+        _field: u64,
+        _scaled: bool,
+        _follows: bool,
+    ) -> Result<crate::GpuPicture, String> {
+        Ok(crate::GpuPicture::Gone("there is no GPU".into()))
+    }
     /// **For developers:** measures the GPU's time in each pass, or stops.
     fn time_passes(&mut self, _on: bool) {}
     /// What was measured: name, milliseconds, how often.

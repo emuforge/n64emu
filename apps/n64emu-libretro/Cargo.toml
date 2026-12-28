@@ -28,5 +28,5 @@ n64emu = { path = "../n64emu", default-features = false, features = [
     "hd_textures",
 ] }
 n64-cart.workspace = true
-forge-c = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
-forge-libretro = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "202d74bdee384ea30d54351445f877d45c6a10e9" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "202d74bdee384ea30d54351445f877d45c6a10e9" }
