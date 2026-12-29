@@ -11,7 +11,7 @@ export const N64R_HEADER_BYTES = 80;
 export const N64R_TARGET_BYTES = 16;
 export const N64R_DRAW_OP_BYTES = 112;
 export const N64R_VERTEX_BYTES = 48;
-export const TMEM_CACHE_SLOTS = 256;
+export const TMEM_CACHE_SLOTS = 1024;
 export const TMEM_BYTES = 4096;
 
 export const N64R_FLAG_VI_BLANK = 1 << 0;
@@ -27,6 +27,7 @@ const OP_CLEAR_DEPTH = 1;
 const DRAW_FLAG_Z_COMPARE = 1 << 6;
 const DRAW_FLAG_Z_UPDATE = 1 << 7;
 const DRAW_FLAG_ALPHA_BLEND = 1 << 10;
+const DRAW_FLAG_FB_TEX0 = 1 << 15;
 
 /**
  * Parses an `"N64R"` binary frame packet into zero-copy views over the underlying ArrayBuffer.
@@ -165,13 +166,15 @@ struct DrawOp {
   tile1_3: u32,
   om_hi: u32,
   om_lo: u32,
-  _r0: u32,
-  _r1: u32,
+  fb_tex_target_idx: u32,
+  fb_tex_origin: u32,
 };
 
 @group(0) @binding(0) var<uniform> u_frame: FrameUniforms;
 @group(0) @binding(1) var<storage, read> tmem_cache: array<u32>;
 @group(0) @binding(2) var<storage, read> draw_ops: array<DrawOp>;
+@group(0) @binding(3) var fb_tex: texture_2d<f32>;
+@group(0) @binding(4) var fb_samp: sampler;
 
 struct VsIn {
   @location(0) pos_z: vec4<f32>,
@@ -353,7 +356,7 @@ fn shift_st(coord: f32, shift: u32) -> f32 {
 }
 
 fn sample_tile(slot: u32, t0: u32, t1: u32, t2: u32, t3: u32, s_in: f32, t_in: f32, bilerp: bool, tlut_en: bool, tlut_ia16: bool) -> vec4<f32> {
-  if (slot >= 256u) {
+  if (slot >= 1024u) {
     return vec4<f32>(1.0);
   }
   let shift_s = (t1 >> 6u) & 0xFu;
@@ -381,6 +384,29 @@ fn sample_tile(slot: u32, t0: u32, t1: u32, t2: u32, t3: u32, s_in: f32, t_in: f
     let c11 = fetch_texel(slot, t0, t1, t2, t3, iu + 1i, iv + 1i, tlut_en, tlut_ia16);
     return c11 + (1.0 - fx) * (c01 - c11) + (1.0 - fy) * (c10 - c11);
   }
+}
+
+fn sample_fb_tile(t1: u32, t2: u32, t3: u32, fb_origin: u32, s_in: f32, t_in: f32) -> vec4<f32> {
+  let shift_s = (t1 >> 6u) & 0xFu;
+  let shift_t = (t1 >> 16u) & 0xFu;
+  let uls = f32(t2 & 0xFFFu) * 0.25;
+  let ult = f32((t2 >> 16u) & 0xFFFu) * 0.25;
+  let lrs = f32(t3 & 0xFFFu) * 0.25;
+  let lrt = f32((t3 >> 16u) & 0xFFFu) * 0.25;
+  var u = shift_st(s_in, shift_s) - uls;
+  var v = shift_st(t_in, shift_t) - ult;
+  if (lrs > uls) {
+    u = clamp(u, 0.0, lrs - uls);
+  }
+  if (lrt > ult) {
+    v = clamp(v, 0.0, lrt - ult);
+  }
+  let src_x = f32(fb_origin & 0xFFFFu);
+  let src_y = f32(fb_origin >> 16u);
+  let fb_1x = max(vec2<f32>(textureDimensions(fb_tex, 0)) / max(u_frame.scale, 1.0), vec2<f32>(1.0));
+  let uv = clamp((vec2<f32>(src_x + u + 0.5, src_y + v + 0.5)) / fb_1x, vec2<f32>(0.0), vec2<f32>(1.0));
+  let c = textureSampleLevel(fb_tex, fb_samp, uv, 0.0);
+  return vec4<f32>(c.rgb, 1.0);
 }
 
 fn cc_rgb_a(sel: u32, comb: vec4<f32>, t0: vec4<f32>, t1: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, noise: f32) -> vec3<f32> {
@@ -495,7 +521,11 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   var tex0 = vec4<f32>(1.0);
   var tex1 = vec4<f32>(1.0);
   if (textured) {
-    tex0 = sample_tile(op.tmem_slot, op.tile0_0, op.tile0_1, op.tile0_2, op.tile0_3, s, t, bilerp, tlut_en, tlut_ia16);
+    if ((op.flags & (1u << 15u)) != 0u) {
+      tex0 = sample_fb_tile(op.tile0_1, op.tile0_2, op.tile0_3, op.fb_tex_origin, s, t);
+    } else {
+      tex0 = sample_tile(op.tmem_slot, op.tile0_0, op.tile0_1, op.tile0_2, op.tile0_3, s, t, bilerp, tlut_en, tlut_ia16);
+    }
     if (use_tile1) {
       tex1 = sample_tile(op.tmem_slot, op.tile1_0, op.tile1_1, op.tile1_2, op.tile1_3, s, t, bilerp, tlut_en, tlut_ia16);
     }
@@ -578,7 +608,7 @@ struct PresentUniforms {
   fxaa: u32,
   _pad: u32,
   uv_scale: vec2<f32>,
-  _pad2: vec2<f32>,
+  uv_offset: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_pres: PresentUniforms;
@@ -650,7 +680,7 @@ fn fs_present(inp: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, 1.0);
   }
   if (u_pres.mode == 1u) {
-    let rgb = sample_fxaa(inp.uv * u_pres.uv_scale);
+    let rgb = sample_fxaa(inp.uv * u_pres.uv_scale + u_pres.uv_offset);
     return vec4<f32>(rgb, 1.0);
   }
   let x = min(u32(inp.uv.x * f32(u_pres.vi_w)), max(u_pres.vi_w, 1u) - 1u);
@@ -711,11 +741,26 @@ class WebGpuN64Renderer {
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     });
 
+    this._sampler = dev.createSampler({ magFilter: "linear", minFilter: "linear" });
+    this._dummyTex = dev.createTexture({
+      size: [1, 1],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this._dummyView = this._dummyTex.createView();
+    this._fbCopyTex = null;
+    this._fbCopyView = null;
+    this._fbCopyW = 0;
+    this._fbCopyH = 0;
+    this._fbBgCache = new Map();
+
     this._rdpBgl = dev.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
         { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
       ],
     });
     this._rdpLayout = dev.createPipelineLayout({ bindGroupLayouts: [this._rdpBgl] });
@@ -730,13 +775,6 @@ class WebGpuN64Renderer {
       size: this._rdramFbCap,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    this._sampler = dev.createSampler({ magFilter: "linear", minFilter: "linear" });
-    this._dummyTex = dev.createTexture({
-      size: [1, 1],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-    this._dummyView = this._dummyTex.createView();
 
     this._presBgl = dev.createBindGroupLayout({
       entries: [
@@ -845,18 +883,51 @@ class WebGpuN64Renderer {
   }
 
   _rebuildRdpBindGroup() {
-    this._rdpBg = this._device.createBindGroup({
-      layout: this._rdpBgl,
-      entries: [
-        { binding: 0, resource: { buffer: this._frameUniformBuf } },
-        { binding: 1, resource: { buffer: this._tmemBuf } },
-        { binding: 2, resource: { buffer: this._drawOpsBuf } },
-      ],
+    this._fbBgCache.clear();
+    this._rdpBg = this._makeRdpBindGroup(this._dummyView);
+  }
+
+  _makeRdpBindGroup(fbView) {
+    let bg = this._fbBgCache.get(fbView);
+    if (!bg) {
+      bg = this._device.createBindGroup({
+        layout: this._rdpBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this._frameUniformBuf } },
+          { binding: 1, resource: { buffer: this._tmemBuf } },
+          { binding: 2, resource: { buffer: this._drawOpsBuf } },
+          { binding: 3, resource: fbView },
+          { binding: 4, resource: this._sampler },
+        ],
+      });
+      this._fbBgCache.set(fbView, bg);
+    }
+    return bg;
+  }
+
+  _ensureFbCopy(w, h) {
+    if (this._fbCopyTex && this._fbCopyW === w && this._fbCopyH === h) return this._fbCopyTex;
+    if (this._fbCopyTex) {
+      this._fbBgCache.delete(this._fbCopyView);
+      this._fbCopyTex.destroy();
+    }
+    this._fbCopyW = w;
+    this._fbCopyH = h;
+    this._fbCopyTex = this._device.createTexture({
+      size: [w, h],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
+    this._fbCopyView = this._fbCopyTex.createView();
+    return this._fbCopyTex;
   }
 
   _resetTargets() {
-    for (const t of this._targets.values()) t.tex.destroy();
+    for (const t of this._targets.values()) {
+      this._fbBgCache.delete(t.view);
+      t.tex.destroy();
+      if (t.depthTex) t.depthTex.destroy();
+    }
     this._targets.clear();
   }
 
@@ -880,11 +951,18 @@ class WebGpuN64Renderer {
     if (entry && entry.pw === pw && entry.ph === ph) {
       return entry;
     }
-    if (entry) entry.tex.destroy();
+    if (entry) {
+      this._fbBgCache.delete(entry.view);
+      entry.tex.destroy();
+      if (entry.depthTex) entry.depthTex.destroy();
+    }
     const tex = this._device.createTexture({
       size: [pw, ph],
       format: "rgba8unorm",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      usage:
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_SRC,
     });
     entry = { dramAddr, w1x, h1x, pw, ph, tex, view: tex.createView(), cleared: false };
     this._targets.set(dramAddr, entry);
@@ -991,12 +1069,15 @@ class WebGpuN64Renderer {
     // targets with different dimensions occur in one frame we flush per target dimension change.
     let activeEnc = enc;
 
+    let curBg = null;
+
     const flushAndBegin = (target) => {
       if (pass && curTarget === target) return;
       if (pass) {
         pass.end();
         pass = null;
         curPipe = null;
+        curBg = null;
       }
       if (curTarget && (curTarget.w1x !== target.w1x || curTarget.h1x !== target.h1x) && uniformNeedsSubmit) {
         dev.queue.submit([activeEnc.finish()]);
@@ -1030,6 +1111,7 @@ class WebGpuN64Renderer {
         },
       });
       pass.setBindGroup(0, this._rdpBg);
+      curBg = this._rdpBg;
       pass.setVertexBuffer(0, this._vertsBuf);
       pass.setViewport(0, 0, target.pw, target.ph, 0, 1);
       curTarget = target;
@@ -1044,6 +1126,7 @@ class WebGpuN64Renderer {
       const flags = ops[base + 5];
       const sc0 = ops[base + 6];
       const sc1 = ops[base + 7];
+      const fbTexIdx = ops[base + 26];
 
       let target = null;
       if (opKind === OP_CLEAR_DEPTH) {
@@ -1065,7 +1148,37 @@ class WebGpuN64Renderer {
         activeColorTarget = target;
       }
 
+      // If sampling from a GPU color framebuffer (e.g. MK64 jumbotron), resolve source texture
+      // before opening/continuing the pass (copying to scratch if reading the active target).
+      let wantBg = this._rdpBg;
+      if (opKind !== OP_CLEAR_DEPTH && (flags & DRAW_FLAG_FB_TEX0) !== 0) {
+        const srcFb = frameTargets[fbTexIdx];
+        if (srcFb) {
+          if (srcFb === target) {
+            if (pass) {
+              pass.end();
+              pass = null;
+              curPipe = null;
+              curBg = null;
+            }
+            const dstCopy = this._ensureFbCopy(srcFb.pw, srcFb.ph);
+            activeEnc.copyTextureToTexture(
+              { texture: srcFb.tex },
+              { texture: dstCopy },
+              [srcFb.pw, srcFb.ph, 1],
+            );
+            wantBg = this._makeRdpBindGroup(this._fbCopyView);
+          } else {
+            wantBg = this._makeRdpBindGroup(srcFb.view);
+          }
+        }
+      }
+
       flushAndBegin(target);
+      if (wantBg !== curBg) {
+        pass.setBindGroup(0, wantBg);
+        curBg = wantBg;
+      }
 
       const sx0 = Math.max(0, Math.min(target.pw, (sc0 & 0xFFFF) * p.scale));
       const sy0 = Math.max(0, Math.min(target.ph, (sc0 >>> 16) * p.scale));
@@ -1106,6 +1219,7 @@ class WebGpuN64Renderer {
     let srcView = this._dummyView;
     let uvScaleX = 1.0;
     let uvScaleY = 1.0;
+    let uvOffY = 0.0;
     if (!p.viBlank) {
       if (p.viFromRdram && p.rdramFb && p.rdramFb.byteLength > 0) {
         presMode = p.vi32bpp ? 3 : 2;
@@ -1123,8 +1237,12 @@ class WebGpuN64Renderer {
         if (viTarget) {
           presMode = 1;
           srcView = viTarget.view;
+          const bpp = p.vi32bpp ? 4 : 2;
+          const rowBytes = Math.max(1, p.viStride * bpp);
+          const yOff = Math.floor(Math.max(0, p.viOrigin - viTarget.dramAddr) / rowBytes);
+          uvOffY = Math.min(0.25, yOff / Math.max(1, viTarget.h1x));
           uvScaleX = Math.min(1.0, p.viWidth / Math.max(1, viTarget.w1x));
-          uvScaleY = Math.min(1.0, p.viHeight / Math.max(1, viTarget.h1x));
+          uvScaleY = Math.min(1.0 - uvOffY, p.viHeight / Math.max(1, viTarget.h1x));
         }
       }
     }
@@ -1133,7 +1251,7 @@ class WebGpuN64Renderer {
     new Uint32Array(presData, 0, 8).set([
       presMode, p.viWidth, p.viHeight, p.viStride, p.outW, p.outH, p.fxaa ? 1 : 0, 0,
     ]);
-    new Float32Array(presData, 32, 4).set([uvScaleX, uvScaleY, 0, 0]);
+    new Float32Array(presData, 32, 4).set([uvScaleX, uvScaleY, 0, uvOffY]);
     dev.queue.writeBuffer(this._presUniformBuf, 0, presData);
     const presBg = dev.createBindGroup({
       layout: this._presBgl,
@@ -1194,6 +1312,8 @@ class WebGpuN64Renderer {
       if (b) b.destroy();
     }
     if (this._dummyTex) this._dummyTex.destroy();
+    if (this._fbCopyTex) this._fbCopyTex.destroy();
+    this._fbBgCache.clear();
   }
 }
 
@@ -1244,6 +1364,8 @@ precision highp int;
 precision highp usampler2D;
 
 uniform usampler2D u_tmem;
+uniform sampler2D u_fb_tex;
+uniform float u_scale;
 uniform uvec4 u_op[7];
 
 in vec4 v_color;
@@ -1388,7 +1510,7 @@ float shift_st(float coord, uint shift) {
 }
 
 vec4 sample_tile(uint slot, uvec4 tile, float s_in, float t_in, bool bilerp, bool tlut_en, bool tlut_ia16) {
-  if (slot >= 256u) return vec4(1.0);
+  if (slot >= 1024u) return vec4(1.0);
   uint shift_s = (tile.y >> 6u) & 0xFu;
   uint shift_t = (tile.y >> 16u) & 0xFu;
   float uls = float(tile.z & 0xFFFu) * 0.25;
@@ -1412,6 +1534,26 @@ vec4 sample_tile(uint slot, uvec4 tile, float s_in, float t_in, bool bilerp, boo
     vec4 c11 = fetch_texel(slot, tile, iu + 1, iv + 1, tlut_en, tlut_ia16);
     return c11 + (1.0 - fx) * (c01 - c11) + (1.0 - fy) * (c10 - c11);
   }
+}
+
+vec4 sample_fb_tile(uvec4 tile, uint fb_origin, float s_in, float t_in) {
+  uint shift_s = (tile.y >> 6u) & 0xFu;
+  uint shift_t = (tile.y >> 16u) & 0xFu;
+  float uls = float(tile.z & 0xFFFu) * 0.25;
+  float ult = float((tile.z >> 16u) & 0xFFFu) * 0.25;
+  float lrs = float(tile.w & 0xFFFu) * 0.25;
+  float lrt = float((tile.w >> 16u) & 0xFFFu) * 0.25;
+  float u = shift_st(s_in, shift_s) - uls;
+  float v = shift_st(t_in, shift_t) - ult;
+  if (lrs > uls) u = clamp(u, 0.0, lrs - uls);
+  if (lrt > ult) v = clamp(v, 0.0, lrt - ult);
+  float src_x = float(fb_origin & 0xFFFFu);
+  float src_y = float(fb_origin >> 16u);
+  vec2 fb_1x = max(vec2(textureSize(u_fb_tex, 0)) / max(u_scale, 1.0), vec2(1.0));
+  vec2 uv = clamp(vec2(src_x + u + 0.5, src_y + v + 0.5) / fb_1x, vec2(0.0), vec2(1.0));
+  // WebGL2 FBO textures are bottom-up (y=0 at top of N64 target is v=1.0).
+  vec4 c = texture(u_fb_tex, vec2(uv.x, 1.0 - uv.y));
+  return vec4(c.rgb, 1.0);
 }
 
 vec3 cc_rgb_a(uint sel, vec4 comb, vec4 t0, vec4 t1, vec4 prim, vec4 shade, vec4 env, float noise) {
@@ -1517,7 +1659,11 @@ void main() {
   vec4 tex0 = vec4(1.0);
   vec4 tex1 = vec4(1.0);
   if (textured) {
-    tex0 = sample_tile(tmem_slot, u_op[4], s, t, bilerp, tlut_en, tlut_ia16);
+    if ((flags & (1u << 15u)) != 0u) {
+      tex0 = sample_fb_tile(u_op[4], u_op[6].w, s, t);
+    } else {
+      tex0 = sample_tile(tmem_slot, u_op[4], s, t, bilerp, tlut_en, tlut_ia16);
+    }
     if (use_tile1) {
       tex1 = sample_tile(tmem_slot, u_op[5], s, t, bilerp, tlut_en, tlut_ia16);
     }
@@ -1599,6 +1745,7 @@ uniform sampler2D u_tex;
 uniform int u_mode; // 0 = blank, 1 = GPU target (GL bottom-up matches screen), 2 = RDRAM RGBA8 (top-down)
 uniform int u_fxaa;
 uniform vec2 u_uv_scale;
+uniform vec2 u_uv_offset;
 
 in vec2 v_uv;
 out vec4 fragColor;
@@ -1637,7 +1784,7 @@ void main() {
   }
   vec2 uv = (u_mode == 2)
     ? vec2(v_uv.x, 1.0 - v_uv.y)
-    : vec2(v_uv.x * u_uv_scale.x, 1.0 - (1.0 - v_uv.y) * u_uv_scale.y);
+    : vec2(v_uv.x * u_uv_scale.x + u_uv_offset.x, 1.0 - ((1.0 - v_uv.y) * u_uv_scale.y + u_uv_offset.y));
   fragColor = vec4(sample_fxaa(uv), 1.0);
 }
 `;
@@ -1682,14 +1829,26 @@ class WebGl2N64Renderer {
     this._locTargetSize = gl.getUniformLocation(this._progRdp, "u_target_size");
     this._locOp = gl.getUniformLocation(this._progRdp, "u_op");
     this._locTmem = gl.getUniformLocation(this._progRdp, "u_tmem");
+    this._locFbTex = gl.getUniformLocation(this._progRdp, "u_fb_tex");
+    this._locScale = gl.getUniformLocation(this._progRdp, "u_scale");
 
     this._progPres = compileGlProgram(gl, GLSL_PRES_VS, GLSL_PRES_FS);
     this._locPresTex = gl.getUniformLocation(this._progPres, "u_tex");
     this._locPresMode = gl.getUniformLocation(this._progPres, "u_mode");
     this._locPresFxaa = gl.getUniformLocation(this._progPres, "u_fxaa");
     this._locPresUvScale = gl.getUniformLocation(this._progPres, "u_uv_scale");
+    this._locPresUvOffset = gl.getUniformLocation(this._progPres, "u_uv_offset");
 
-    // 1024 x 256 R32UI texture holding all 256 x 4 KiB TMEM cache slots (1 row per slot).
+    this._fbCopyTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this._fbCopyTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this._fbCopyW = 0;
+    this._fbCopyH = 0;
+
+    // 1024 x 1024 R32UI texture holding all 1024 x 4 KiB TMEM cache slots (1 row per slot).
     this._tmemTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this._tmemTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -1828,6 +1987,8 @@ class WebGl2N64Renderer {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this._tmemTex);
       gl.uniform1i(this._locTmem, 0);
+      gl.uniform1i(this._locFbTex, 1);
+      gl.uniform1f(this._locScale, p.scale);
       gl.bindVertexArray(this._vao);
       gl.enable(gl.SCISSOR_TEST);
       gl.enable(gl.DEPTH_TEST);
@@ -1894,6 +2055,26 @@ class WebGl2N64Renderer {
           }
         }
 
+        if (opKind !== OP_CLEAR_DEPTH && (flags & DRAW_FLAG_FB_TEX0) !== 0) {
+          const srcFb = frameTargets[ops[base + 26]];
+          if (srcFb) {
+            gl.activeTexture(gl.TEXTURE1);
+            if (srcFb === target) {
+              gl.bindTexture(gl.TEXTURE_2D, this._fbCopyTex);
+              if (this._fbCopyW !== srcFb.pw || this._fbCopyH !== srcFb.ph) {
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, srcFb.pw, srcFb.ph, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                this._fbCopyW = srcFb.pw;
+                this._fbCopyH = srcFb.ph;
+              }
+              gl.disable(gl.SCISSOR_TEST);
+              gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, srcFb.pw, srcFb.ph);
+              gl.enable(gl.SCISSOR_TEST);
+            } else {
+              gl.bindTexture(gl.TEXTURE_2D, srcFb.tex);
+            }
+          }
+        }
+
         gl.uniform4uiv(this._locOp, ops.subarray(base, base + 28));
         gl.drawArrays(gl.TRIANGLES, firstVertex, vertexCount);
       }
@@ -1914,6 +2095,7 @@ class WebGl2N64Renderer {
     let srcTex = this._rdramTex;
     let uvScaleX = 1.0;
     let uvScaleY = 1.0;
+    let uvOffY = 0.0;
     if (!p.viBlank) {
       if (p.viFromRdram && p.rdramFb && p.rdramFb.byteLength > 0 && p.viWidth > 0 && p.viHeight > 0) {
         presMode = 2;
@@ -1975,8 +2157,12 @@ class WebGl2N64Renderer {
         if (viTarget) {
           presMode = 1;
           srcTex = viTarget.tex;
+          const bpp = p.vi32bpp ? 4 : 2;
+          const rowBytes = Math.max(1, p.viStride * bpp);
+          const yOff = Math.floor(Math.max(0, p.viOrigin - viTarget.dramAddr) / rowBytes);
+          uvOffY = Math.min(0.25, yOff / Math.max(1, viTarget.h1x));
           uvScaleX = Math.min(1.0, p.viWidth / Math.max(1, viTarget.w1x));
-          uvScaleY = Math.min(1.0, p.viHeight / Math.max(1, viTarget.h1x));
+          uvScaleY = Math.min(1.0 - uvOffY, p.viHeight / Math.max(1, viTarget.h1x));
         }
       }
     }
@@ -1987,6 +2173,7 @@ class WebGl2N64Renderer {
     gl.uniform1i(this._locPresMode, presMode);
     gl.uniform1i(this._locPresFxaa, p.fxaa ? 1 : 0);
     gl.uniform2f(this._locPresUvScale, uvScaleX, uvScaleY);
+    gl.uniform2f(this._locPresUvOffset, 0.0, uvOffY);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, srcTex);
     gl.uniform1i(this._locPresTex, 0);
@@ -2012,6 +2199,7 @@ class WebGl2N64Renderer {
     if (this._progPres) gl.deleteProgram(this._progPres);
     if (this._tmemTex) gl.deleteTexture(this._tmemTex);
     if (this._rdramTex) gl.deleteTexture(this._rdramTex);
+    if (this._fbCopyTex) gl.deleteTexture(this._fbCopyTex);
     if (this._vbo) gl.deleteBuffer(this._vbo);
     if (this._vao) gl.deleteVertexArray(this._vao);
     if (this._emptyVao) gl.deleteVertexArray(this._emptyVao);

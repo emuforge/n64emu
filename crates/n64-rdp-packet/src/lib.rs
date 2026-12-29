@@ -28,8 +28,9 @@ pub const N64R_TARGET_BYTES: usize = 16;
 pub const N64R_DRAW_OP_BYTES: usize = 112;
 /// Size in bytes of one serialized vertex (`12 x f32`).
 pub const N64R_VERTEX_BYTES: usize = 48;
-/// Number of 4 KiB TMEM slots cached on the host GPU.
-pub const TMEM_CACHE_SLOTS: usize = 256;
+/// Number of 4 KiB TMEM slots cached on the host GPU (sized to avoid intra-frame eviction on
+/// strip-heavy 2D screens such as Mario Kart 64's splash and menus).
+pub const TMEM_CACHE_SLOTS: usize = 1024;
 
 /// Packet flag: VI display is blank/disabled.
 pub const N64R_FLAG_VI_BLANK: u32 = 1 << 0;
@@ -60,6 +61,7 @@ const DRAW_FLAG_FOG_EN: u32 = 1 << 11;
 const DRAW_FLAG_USE_PRIM_Z: u32 = 1 << 12;
 const DRAW_FLAG_TEXTURED: u32 = 1 << 13;
 const DRAW_FLAG_USE_TILE1: u32 = 1 << 14;
+const DRAW_FLAG_FB_TEX0: u32 = 1 << 15;
 
 /// Active VI scanout geometry derived from the 14 VI registers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -183,12 +185,24 @@ struct DrawOp {
     tile1: [u32; 4],
     om_hi: u32,
     om_lo: u32,
+    fb_tex_target_idx: u32,
+    fb_tex_origin: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FbTexRef {
+    tmem_base: u16,
+    tmem_end: u16,
+    fb_addr: u32,
+    src_x: u32,
+    src_y: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct TmemCacheEntry {
     hash: u64,
     last_used: u64,
+    used_frame: u64,
     valid: bool,
 }
 
@@ -327,13 +341,18 @@ pub struct PacketRdp {
 
     // Track which framebuffer RDRAM addresses received RDP draws vs CPU RDRAM writes.
     rdp_drawn_addrs: Vec<u32>,
+    // Known GPU color framebuffers (for GPU-side framebuffer-as-texture effects like MK64 jumbotron).
+    known_fbs: Vec<TargetDesc>,
+    // Active TMEM ranges populated from a GPU color framebuffer instead of CPU RDRAM.
+    fb_tex_refs: Vec<FbTexRef>,
     // Track known Z-buffer RDRAM addresses so FillRect clears targeting Z become GPU depth clears.
     z_addrs: Vec<u32>,
     last_frame_z_addr: u32,
 
-    // 256-slot content-hashed 4 KiB TMEM cache mirrored on the browser GPU.
+    // 1024-slot content-hashed 4 KiB TMEM cache mirrored on the browser GPU.
     tmem_cache: Box<[TmemCacheEntry; TMEM_CACHE_SLOTS]>,
     tmem_tick: u64,
+    frame_gen: u64,
     tmem_dirty: bool,
     cached_tmem_hash: u64,
 
@@ -414,6 +433,8 @@ impl PacketRdp {
             fxaa: false,
             reset_targets_flag: true,
             rdp_drawn_addrs: Vec::with_capacity(8),
+            known_fbs: Vec::with_capacity(16),
+            fb_tex_refs: Vec::with_capacity(8),
             z_addrs: Vec::with_capacity(4),
             last_frame_z_addr: 0xFFFF_FFFF,
             tmem_cache: vec![TmemCacheEntry::default(); TMEM_CACHE_SLOTS]
@@ -421,6 +442,7 @@ impl PacketRdp {
                 .try_into()
                 .unwrap(),
             tmem_tick: 1,
+            frame_gen: 1,
             tmem_dirty: true,
             cached_tmem_hash: 0,
             tmem_uploads: Vec::with_capacity(64),
@@ -522,6 +544,8 @@ impl PacketRdp {
         self.reset_targets_flag = true;
         self.invalidate_tmem_cache();
         self.rdp_drawn_addrs.clear();
+        self.known_fbs.clear();
+        self.fb_tex_refs.clear();
         self.z_addrs.clear();
         self.clear_frame_queues();
     }
@@ -545,25 +569,35 @@ impl PacketRdp {
         for (i, entry) in self.tmem_cache.iter_mut().enumerate() {
             if entry.valid && entry.hash == hash {
                 entry.last_used = tick;
+                entry.used_frame = self.frame_gen;
                 return i as u32;
             }
         }
 
-        // Evict invalid or least-recently-used slot.
-        let mut victim = 0usize;
-        let mut oldest = u64::MAX;
+        // Evict an invalid slot first, then prefer the oldest slot NOT used in the current frame
+        // so intra-frame TMEM uploads never overwrite a slot referenced by an earlier draw op.
+        let mut victim = None;
+        let mut oldest_prev = u64::MAX;
+        let mut oldest_any = u64::MAX;
+        let mut victim_any = 0usize;
         for (i, entry) in self.tmem_cache.iter().enumerate() {
             if !entry.valid {
-                victim = i;
+                victim = Some(i);
                 break;
             }
-            if entry.last_used < oldest {
-                oldest = entry.last_used;
-                victim = i;
+            if entry.used_frame < self.frame_gen && entry.last_used < oldest_prev {
+                oldest_prev = entry.last_used;
+                victim = Some(i);
+            }
+            if entry.last_used < oldest_any {
+                oldest_any = entry.last_used;
+                victim_any = i;
             }
         }
+        let victim = victim.unwrap_or(victim_any);
 
-        self.tmem_cache[victim] = TmemCacheEntry { hash, last_used: tick, valid: true };
+        self.tmem_cache[victim] =
+            TmemCacheEntry { hash, last_used: tick, used_frame: self.frame_gen, valid: true };
         let mut copy: Box<[u8; 4096]> = vec![0u8; 4096].into_boxed_slice().try_into().unwrap();
         copy.copy_from_slice(&self.regs.tmem[..]);
         self.tmem_uploads.push(TmemUpload { slot: victim as u32, data: copy });
@@ -585,13 +619,69 @@ impl PacketRdp {
         idx
     }
 
-    fn note_rdp_drawn(&mut self, addr: u32) {
+    fn note_rdp_drawn(&mut self, addr: u32, width: u32, height: u32, format_size: u32) {
         if !self.rdp_drawn_addrs.contains(&addr) {
             if self.rdp_drawn_addrs.len() >= 16 {
                 self.rdp_drawn_addrs.remove(0);
             }
             self.rdp_drawn_addrs.push(addr);
         }
+        if let Some(fb) = self.known_fbs.iter_mut().find(|fb| fb.dram_addr == addr) {
+            fb.width = fb.width.max(width);
+            fb.height = fb.height.max(height);
+            fb.format_size = format_size;
+        } else {
+            if self.known_fbs.len() >= 16 {
+                self.known_fbs.remove(0);
+            }
+            self.known_fbs.push(TargetDesc { dram_addr: addr, width, height, format_size });
+        }
+    }
+
+    /// Finds a previously RDP-drawn GPU color framebuffer containing `tex_addr`.
+    fn find_known_fb(&self, tex_addr: u32) -> Option<(TargetDesc, u32, u32)> {
+        for &fb in self.known_fbs.iter().rev() {
+            let bpp = if ((fb.format_size >> 4) & 3) == 3 { 4u32 } else { 2u32 };
+            let fb_bytes = fb.width.saturating_mul(fb.height).saturating_mul(bpp);
+            if tex_addr >= fb.dram_addr && tex_addr < fb.dram_addr.saturating_add(fb_bytes) {
+                let px_off = (tex_addr - fb.dram_addr) / bpp;
+                let base_y = px_off / fb.width.max(1);
+                let base_x = px_off % fb.width.max(1);
+                return Some((fb, base_x, base_y));
+            }
+        }
+        None
+    }
+
+    fn clear_fb_tex_range(&mut self, tmem_base: u16, tmem_end: u16) {
+        self.fb_tex_refs.retain(|r| r.tmem_end <= tmem_base || r.tmem_base >= tmem_end);
+    }
+
+    fn record_fb_tex_ref(
+        &mut self,
+        tmem_base: u16,
+        tmem_end: u16,
+        fb_addr: u32,
+        src_x: u32,
+        src_y: u32,
+    ) {
+        self.clear_fb_tex_range(tmem_base, tmem_end);
+        self.fb_tex_refs.push(FbTexRef { tmem_base, tmem_end, fb_addr, src_x, src_y });
+    }
+
+    /// Resolves a GPU framebuffer texture reference for `tile`, interning its source target.
+    fn resolve_fb_tex0(&mut self, tile: &Tile) -> Option<(u32, u32)> {
+        let base = tile.tmem.saturating_mul(8);
+        let found = self
+            .fb_tex_refs
+            .iter()
+            .rev()
+            .find(|r| base >= r.tmem_base && base < r.tmem_end)
+            .copied()?;
+        let fb = self.known_fbs.iter().find(|f| f.dram_addr == found.fb_addr).copied()?;
+        let fb_target_idx = self.intern_target(fb.dram_addr, fb.width, fb.height, fb.format_size);
+        let origin = (found.src_x & 0xFFFF) | ((found.src_y & 0xFFFF) << 16);
+        Some((fb_target_idx, origin))
     }
 
     fn note_z_addr(&mut self, addr: u32) {
@@ -624,7 +714,6 @@ impl PacketRdp {
         let z_compare = (om_lo & (1 << 4)) != 0;
         let z_update = (om_lo & (1 << 5)) != 0;
         let z_mode = (om_lo >> 10) & 3;
-        let cvg_x_alpha = (om_lo & (1 << 12)) != 0;
         let alpha_cvg_sel = (om_lo & (1 << 13)) != 0;
         let force_blend = (om_lo & (1 << 14)) != 0;
 
@@ -651,9 +740,10 @@ impl PacketRdp {
             && (force_blend || z_mode == 2 || !alpha_cvg_sel)
             && (active_a == 0 || active_a == 1 || active_a == 2);
 
-        // Alpha cutout: explicit alpha_compare_en, or cvg_x_alpha cutout (e.g. trees/fences/HUD text),
-        // or COPY mode (which always discards alpha == 0).
-        let alpha_compare = alpha_compare_en || cvg_x_alpha || cycle_type == 2;
+        // Alpha cutout: only enable threshold alpha compare when `alpha_compare_en` (`om_lo & 1`)
+        // is actually set; `cvg_x_alpha` without `alpha_compare_en` is handled separately in the
+        // shader without reading a potentially stale `blend_color.a`.
+        let alpha_compare = alpha_compare_en;
 
         // Detect whether the combiner references TEXEL1 in 2-cycle mode.
         let use_tile1 = cycle_type == 1 && combiner_uses_tex1(self.regs.cc_hi, self.regs.cc_lo);
@@ -747,6 +837,22 @@ impl PacketRdp {
         let tmem_base = usize::from(tile.tmem) * 8;
         let line_bytes = usize::from(tile.line) * 8;
         let size = self.regs.tex_size;
+
+        // Track GPU framebuffer-as-texture loads (e.g. Mario Kart 64 jumbotron, OOT pause screen).
+        let tmem_span = ((y1 - y0 + 1) * line_bytes.max(8)).min(4096);
+        let tmem_end = (tmem_base + tmem_span).min(4096) as u16;
+        if let Some((fb, base_x, base_y)) = self.find_known_fb(tex_addr as u32) {
+            self.record_fb_tex_ref(
+                tmem_base as u16,
+                tmem_end,
+                fb.dram_addr,
+                base_x + x0 as u32,
+                base_y + y0 as u32,
+            );
+        } else {
+            self.clear_fb_tex_range(tmem_base as u16, tmem_end);
+        }
+
         let rdram = &self.bytes;
         let rdram_len = rdram.len();
 
@@ -834,6 +940,18 @@ impl PacketRdp {
             _ => 0,
         };
         let qwords = bytes_len.div_ceil(8).min(512);
+        let tmem_end = (tmem_base + qwords * 8).min(4096) as u16;
+        if let Some((fb, base_x, base_y)) = self.find_known_fb(tex_addr as u32) {
+            self.record_fb_tex_ref(
+                tmem_base as u16,
+                tmem_end,
+                fb.dram_addr,
+                base_x + uls as u32,
+                base_y + ult as u32,
+            );
+        } else {
+            self.clear_fb_tex_range(tmem_base as u16, tmem_end);
+        }
         let start_byte = match size {
             0 => tex_addr + (ult * tex_w + uls) / 2,
             1 => tex_addr + (ult * tex_w + uls),
@@ -914,14 +1032,23 @@ impl PacketRdp {
     }
 
     fn exec_fill_rect(&mut self, w0: u64) {
-        let xl = ((w0 >> 44) & 0xFFF) as f32 / 4.0;
-        let yl = ((w0 >> 32) & 0xFFF) as f32 / 4.0;
-        let xh = ((w0 >> 12) & 0xFFF) as f32 / 4.0;
-        let yh = (w0 & 0xFFF) as f32 / 4.0;
+        let xl_raw = ((w0 >> 44) & 0xFFF) as u32;
+        let yl_raw = ((w0 >> 32) & 0xFFF) as u32;
+        let xh_raw = ((w0 >> 12) & 0xFFF) as u32;
+        let yh_raw = (w0 & 0xFFF) as u32;
 
         let cycle_type = (self.regs.om_hi >> 20) & 3;
-        let (x0, y0) = (xh, yh);
-        let (x1, y1) = if cycle_type >= 2 { (xl + 1.0, yl + 1.0) } else { (xl, yl) };
+        let (x0, y0, x1, y1) = if cycle_type >= 2 {
+            // COPY and FILL ignore the 2 fractional bits and are inclusive of xl/yl.
+            (
+                (xh_raw >> 2) as f32,
+                (yh_raw >> 2) as f32,
+                ((xl_raw >> 2) + 1) as f32,
+                ((yl_raw >> 2) + 1) as f32,
+            )
+        } else {
+            (xh_raw as f32 / 4.0, yh_raw as f32 / 4.0, xl_raw as f32 / 4.0, yl_raw as f32 / 4.0)
+        };
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -943,7 +1070,7 @@ impl PacketRdp {
             self.note_z_addr(target_addr);
             (OP_CLEAR_DEPTH, u32::MAX)
         } else {
-            self.note_rdp_drawn(target_addr);
+            self.note_rdp_drawn(target_addr, width, height_est, format_size);
             (OP_DRAW_TRIS, self.intern_target(target_addr, width, height_est, format_size))
         };
 
@@ -984,35 +1111,70 @@ impl PacketRdp {
             tile1: [0; 4],
             om_hi: self.regs.om_hi,
             om_lo: self.regs.om_lo,
+            fb_tex_target_idx: u32::MAX,
+            fb_tex_origin: 0,
         });
     }
 
     fn exec_tex_rect(&mut self, w0: u64, w1: u64, flip: bool) {
-        let xl = ((w0 >> 44) & 0xFFF) as f32 / 4.0;
-        let yl = ((w0 >> 32) & 0xFFF) as f32 / 4.0;
+        let xl_raw = ((w0 >> 44) & 0xFFF) as u32;
+        let yl_raw = ((w0 >> 32) & 0xFFF) as u32;
         let tile_idx = ((w0 >> 24) & 7) as usize;
-        let xh = ((w0 >> 12) & 0xFFF) as f32 / 4.0;
-        let yh = (w0 & 0xFFF) as f32 / 4.0;
+        let xh_raw = ((w0 >> 12) & 0xFFF) as u32;
+        let yh_raw = (w0 & 0xFFF) as u32;
 
-        let s0 = sign_extend(w1 >> 48, 16) as f32 / 32.0;
-        let t0 = sign_extend(w1 >> 32, 16) as f32 / 32.0;
+        let s0_raw = sign_extend(w1 >> 48, 16) as f32 / 32.0;
+        let t0_raw = sign_extend(w1 >> 32, 16) as f32 / 32.0;
         let dsdx_raw = sign_extend(w1 >> 16, 16) as f32 / 1024.0;
         let dtdy = sign_extend(w1, 16) as f32 / 1024.0;
 
         let cycle_type = (self.regs.om_hi >> 20) & 3;
-        let (x0, y0) = (xh, yh);
-        let (x1, y1, dsdx) = if cycle_type >= 2 {
-            // In COPY mode, hardware copies 4 texels per clock so dsdx is 4x larger and xl/yl are inclusive.
-            (xl + 1.0, yl + 1.0, dsdx_raw / 4.0)
+        let (x0, y0, x1, y1, dsdx) = if cycle_type >= 2 {
+            // In COPY mode, hardware ignores the 2 fractional bits, xl/yl are inclusive, and dsdx is 4x.
+            (
+                (xh_raw >> 2) as f32,
+                (yh_raw >> 2) as f32,
+                ((xl_raw >> 2) + 1) as f32,
+                ((yl_raw >> 2) + 1) as f32,
+                dsdx_raw / 4.0,
+            )
         } else {
-            (xl, yl, dsdx_raw)
+            (
+                xh_raw as f32 / 4.0,
+                yh_raw as f32 / 4.0,
+                xl_raw as f32 / 4.0,
+                yl_raw as f32 / 4.0,
+                dsdx_raw,
+            )
         };
         if x1 <= x0 || y1 <= y0 {
             return;
         }
 
+        // Exact 1:1 2D pixel-aligned TexRects (e.g. Mario Kart 64 2-px splash strips, HUD tiles,
+        // bitmap fonts) evaluate at integer texel centers (fx=0, fy=0) on real 1x N64 hardware.
+        // Keeping them point-sampled prevents bilinear wrap bleed / black lines across tile seams
+        // at both 1x and upscaled 2x/4x resolutions.
+        let is_exact_1to1 = !flip
+            && (dsdx - 1.0).abs() < 1e-4
+            && (dtdy - 1.0).abs() < 1e-4
+            && (x0 - x0.floor()).abs() < 1e-4
+            && (y0 - y0.floor()).abs() < 1e-4;
+
+        let (mut flags, _) = self.current_draw_flags(true, false);
+        if is_exact_1to1 {
+            flags &= !DRAW_FLAG_BILERP;
+        }
+
         let w = x1 - x0;
         let h = y1 - y0;
+        // For bilinear scaled/flipped TexRects, align GPU pixel center (+0.5) to N64 top-left (s0, t0).
+        let bilerp_active = (flags & DRAW_FLAG_BILERP) != 0 && cycle_type < 2;
+        let (s0, t0) = if bilerp_active {
+            (s0_raw - 0.5 * dsdx, t0_raw - 0.5 * dtdy)
+        } else {
+            (s0_raw, t0_raw)
+        };
         let (s_tl, t_tl, s_tr, t_tr, s_bl, t_bl, s_br, t_br) = if flip {
             let s1 = s0 + h * dsdx;
             let t1 = t0 + w * dtdy;
@@ -1024,13 +1186,23 @@ impl PacketRdp {
         };
 
         let target_addr = self.regs.color_addr & 0x00FF_FFFF;
-        self.note_rdp_drawn(target_addr);
         let height_est = (self.regs.scissor_yl >> 2).max(240) as u32;
         let width = u32::from(self.regs.color_width).max(1);
         let format_size =
             u32::from(self.regs.color_format) | (u32::from(self.regs.color_size) << 4);
+        self.note_rdp_drawn(target_addr, width, height_est, format_size);
         let target_idx = self.intern_target(target_addr, width, height_est, format_size);
-        let tmem_slot = self.intern_tmem_slot();
+
+        let tile0_desc = self.regs.tiles[tile_idx];
+        let (fb_tex_target_idx, fb_tex_origin) =
+            if let Some((fb_idx, origin)) = self.resolve_fb_tex0(&tile0_desc) {
+                flags |= DRAW_FLAG_FB_TEX0;
+                (fb_idx, origin)
+            } else {
+                (u32::MAX, 0)
+            };
+        let tmem_slot =
+            if (flags & DRAW_FLAG_FB_TEX0) != 0 { u32::MAX } else { self.intern_tmem_slot() };
 
         let first_vertex = (self.verts.len() / 12) as u32;
         let z = f32::from(self.regs.prim_z & 0x7FFF) / 32768.0;
@@ -1043,9 +1215,8 @@ impl PacketRdp {
         self.push_vertex(x1, y1, z, rgba, [s_br, t_br, 1.0]);
         self.push_vertex(x0, y1, z, rgba, [s_bl, t_bl, 1.0]);
 
-        let (flags, _) = self.current_draw_flags(true, false);
         let (sc0, sc1) = self.current_scissor_packed();
-        let tile0 = self.regs.tiles[tile_idx].pack();
+        let tile0 = tile0_desc.pack();
         let tile1 = self.regs.tiles[(tile_idx + 1) & 7].pack();
 
         self.draw_ops.push(DrawOp {
@@ -1070,6 +1241,8 @@ impl PacketRdp {
             tile1,
             om_hi: self.regs.om_hi,
             om_lo: self.regs.om_lo,
+            fb_tex_target_idx,
+            fb_tex_origin,
         });
     }
 
@@ -1172,14 +1345,18 @@ impl PacketRdp {
 
         let first_vertex = (self.verts.len() / 12) as u32;
 
+        // Snap reconstructed corners onto the RSP's quarter-pixel grid so adjacent triangles that
+        // compute a shared corner from different edge slopes meet without subpixel cracks.
+        let snap_q = |x: f32| -> f32 { (x * 4.0).round() * 0.25 };
+
         // Upper trapezoid: yh .. ym (edges xh..xm, both backed up to yh_floor by the RDP).
         if ym > yh {
             let dy_top = yh - yh_floor;
             let dy_mid = ym - yh_floor;
-            let xh_top = xh + dx_hdy * dy_top;
-            let xm_top = xm + dx_mdy * dy_top;
-            let xh_mid = xh + dx_hdy * dy_mid;
-            let xm_mid = xm + dx_mdy * dy_mid;
+            let xh_top = snap_q(xh + dx_hdy * dy_top);
+            let xm_top = snap_q(xm + dx_mdy * dy_top);
+            let xh_mid = snap_q(xh + dx_hdy * dy_mid);
+            let xm_mid = snap_q(xm + dx_mdy * dy_mid);
 
             let (z00, c00, u00) = eval_vert(xh_top, yh);
             let (z01, c01, u01) = eval_vert(xm_top, yh);
@@ -1203,10 +1380,10 @@ impl PacketRdp {
             let dy_mid = ym - yh_floor;
             let dy_bot = yl - yh_floor;
             let dy_lo = yl - ym;
-            let xh_mid = xh + dx_hdy * dy_mid;
-            let xl_mid = xl;
-            let xh_bot = xh + dx_hdy * dy_bot;
-            let xl_bot = xl + dx_ldy * dy_lo;
+            let xh_mid = snap_q(xh + dx_hdy * dy_mid);
+            let xl_mid = snap_q(xl);
+            let xh_bot = snap_q(xh + dx_hdy * dy_bot);
+            let xl_bot = snap_q(xl + dx_ldy * dy_lo);
 
             let (z00, c00, u00) = eval_vert(xh_mid, ym);
             let (z01, c01, u01) = eval_vert(xl_mid, ym);
@@ -1231,17 +1408,33 @@ impl PacketRdp {
         }
 
         let target_addr = self.regs.color_addr & 0x00FF_FFFF;
-        self.note_rdp_drawn(target_addr);
         let height_est = (self.regs.scissor_yl >> 2).max(240) as u32;
         let width = u32::from(self.regs.color_width).max(1);
         let format_size =
             u32::from(self.regs.color_format) | (u32::from(self.regs.color_size) << 4);
+        self.note_rdp_drawn(target_addr, width, height_est, format_size);
         let target_idx = self.intern_target(target_addr, width, height_est, format_size);
-        let tmem_slot = if has_tex { self.intern_tmem_slot() } else { u32::MAX };
 
-        let (flags, _) = self.current_draw_flags(has_tex, has_tex);
+        let (mut flags, _) = self.current_draw_flags(has_tex, has_tex);
+        let tile0_desc = self.regs.tiles[tile_idx];
+        let (fb_tex_target_idx, fb_tex_origin) = if has_tex {
+            if let Some((fb_idx, origin)) = self.resolve_fb_tex0(&tile0_desc) {
+                flags |= DRAW_FLAG_FB_TEX0;
+                (fb_idx, origin)
+            } else {
+                (u32::MAX, 0)
+            }
+        } else {
+            (u32::MAX, 0)
+        };
+        let tmem_slot = if has_tex && (flags & DRAW_FLAG_FB_TEX0) == 0 {
+            self.intern_tmem_slot()
+        } else {
+            u32::MAX
+        };
+
         let (sc0, sc1) = self.current_scissor_packed();
-        let tile0 = self.regs.tiles[tile_idx].pack();
+        let tile0 = tile0_desc.pack();
         let tile1 = self.regs.tiles[(tile_idx + 1) & 7].pack();
 
         let op = DrawOp {
@@ -1266,6 +1459,8 @@ impl PacketRdp {
             tile1,
             om_hi: self.regs.om_hi,
             om_lo: self.regs.om_lo,
+            fb_tex_target_idx,
+            fb_tex_origin,
         };
 
         // Coalesce consecutive triangles with identical RDP pipeline state & tiles!
@@ -1288,6 +1483,8 @@ impl PacketRdp {
             && prev.tile1 == op.tile1
             && prev.om_hi == op.om_hi
             && prev.om_lo == op.om_lo
+            && prev.fb_tex_target_idx == op.fb_tex_target_idx
+            && prev.fb_tex_origin == op.fb_tex_origin
             && prev.first_vertex + prev.vertex_count == op.first_vertex
         {
             prev.vertex_count += op.vertex_count;
@@ -1587,8 +1784,8 @@ impl PacketRdp {
                 op.tile1[3],
                 op.om_hi,
                 op.om_lo,
-                0,
-                0,
+                op.fb_tex_target_idx,
+                op.fb_tex_origin,
             ];
             for w in words {
                 out.extend_from_slice(&w.to_le_bytes());
@@ -1609,6 +1806,7 @@ impl PacketRdp {
         }
 
         self.clear_frame_queues();
+        self.frame_gen = self.frame_gen.wrapping_add(1);
         (out_w, out_h)
     }
 }
