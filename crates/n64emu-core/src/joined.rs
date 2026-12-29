@@ -15,6 +15,8 @@ use n64_vr4300::Vr4300;
 
 pub use n64_pif::boot::Unknown;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::real_rdp::{self, RealRdp};
 use crate::{
     BUTTONS, Counter, Graphics, Options, Pad, Pak, Region, StartError,
     bus::{self, Bus},
@@ -27,7 +29,6 @@ use crate::{
     },
     pi::Domain,
     rcp::Rcp,
-    real_rdp::{self, RealRdp},
     settings::{CIC, OWN_START, SAVE},
     timing, trial,
 };
@@ -44,8 +45,11 @@ impl<D: Rdp> Parts for Real<D> {
 }
 
 /// The one that a front end gets.
-#[cfg(not(test))]
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
 pub(crate) type Joined = Real<RealRdp>;
+/// On `wasm32`, the console uses the zero-import `"N64R"` packet RDP for WebGPU / WebGL2 hosts.
+#[cfg(all(not(test), target_arch = "wasm32"))]
+pub(crate) type Joined = Real<crate::packet_rdp::PacketRdp>;
 /// **The core's own tests have the stand-in,** so that they need no GPU. Those of the real RDP make it with [`start`] themselves.
 #[cfg(test)]
 pub(crate) type Joined = Real<NoRdp>;
@@ -62,6 +66,7 @@ impl MadeRdp for NoRdp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl MadeRdp for RealRdp {
     fn make(graphics: &Graphics, size: u32) -> Result<Self, String> {
         Self::new(real_rdp::open(graphics)?, size)
@@ -278,7 +283,12 @@ fn cic(value: usize) -> Option<Cic> {
 pub(crate) struct Cpu {
     pub(crate) processor: Box<Vr4300>,
     /// Optional fast HLE direct-RDRAM dynarec (active when `cpu_hle` setting is on, in no saved state).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fastmem: Option<n64_vr4300_jit::FastmemJit>,
+    /// Portable direct-RDRAM fast HLE interpreter (used on hosts without a native dynarec, e.g. `wasm32`).
+    pub(crate) fast_hle: bool,
+    /// Counter-factor cycles per instruction for the portable fast HLE interpreter (default `2`).
+    pub(crate) count_per_op: u32,
     frozen: bool,
     /// **For developers:** the exceptions that it took, while this is there. It is in no state.
     pub(crate) watch: Option<Vec<Exception>>,
@@ -294,7 +304,10 @@ impl Default for Cpu {
     fn default() -> Self {
         Self {
             processor: Box::new(Vr4300::new()),
+            #[cfg(not(target_arch = "wasm32"))]
             fastmem: None,
+            fast_hle: false,
+            count_per_op: 2,
             frozen: false,
             watch: None,
             statuses: Vec::new(),
@@ -457,6 +470,7 @@ impl parts::Kept for Cpu {
     fn replace(&mut self, read: ReadCpu) -> Result<(), String> {
         self.processor = read.processor;
         self.frozen = read.frozen;
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(fastmem) = self.fastmem.as_mut() {
             fastmem.forget();
         }
@@ -484,6 +498,7 @@ impl<P: Parts> Processor<P> for Cpu {
             let status = n64_vr4300::register::STATUS;
             self.processor.set_system(status, self.processor.system(status) | 1 << 20);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(fastmem) = self.fastmem.as_mut() {
             fastmem.forget();
         }
@@ -497,8 +512,15 @@ impl<P: Parts> Processor<P> for Cpu {
         }
         if self.watch.is_some() || !self.stop_at.is_empty() {
             self.run_watched(bus);
-        } else if let Some(fastmem) = self.fastmem.as_mut() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(fastmem) = self.fastmem.as_mut() {
             fastmem.run(&mut self.processor, bus, u64::MAX);
+            return;
+        }
+        if self.fast_hle {
+            self.processor.run_fast_hle(bus, u64::MAX, self.count_per_op);
         } else {
             self.processor.run(bus, u64::MAX);
         }
@@ -603,6 +625,9 @@ impl<P: Parts> n64_vr4300::Bus for Bus<P> {
     }
     fn fastmem_rdram(&mut self) -> Option<(*mut u8, u32)> {
         Self::fastmem_rdram(self)
+    }
+    fn fastmem_rdram_slice(&mut self) -> Option<&mut [u8]> {
+        Self::fastmem_rdram_slice(self)
     }
     fn fastmem_prepare_rdp(&mut self) {
         Self::fastmem_prepare_rdp(self);

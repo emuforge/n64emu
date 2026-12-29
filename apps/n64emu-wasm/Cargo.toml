@@ -1,0 +1,21 @@
+[package]
+name = "n64emu-wasm"
+description = "n64emu as a WebAssembly core: forge's Wasm adapter over n64emu's core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "n64emu_wasm"
+crate-type = ["cdylib"]
+
+[dependencies]
+forge-wasm.workspace = true
+n64emu = { path = "../n64emu", default-features = false, features = ["vi_filters", "speed", "aa", "overscan", "widescreen"] }

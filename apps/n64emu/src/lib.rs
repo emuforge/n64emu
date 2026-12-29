@@ -398,6 +398,7 @@ pub fn core() -> Core {
 
 /// What the desktop knows the app by: its id, its icon and its desktop entry (forge-app's
 /// `desktop`). A front end can show the icon too.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
     id: "n64emu",
     icon: Some(include_bytes!("../../../packaging/linux/n64emu.png")),
@@ -405,7 +406,7 @@ pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
 };
 
 /// Does all that the desktop app does.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub fn main() -> std::process::ExitCode {
     forge_app::desktop::set(DESKTOP);
     forge_app::standalone::main(core().emulator)

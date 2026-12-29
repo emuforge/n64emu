@@ -12,7 +12,7 @@ time and draws nothing (`NoRdp`), so that they need no GPU.
 | Crate | What it is | What it needs from outside |
 |---|---|---|
 | `crates/n64-fpu` | the arithmetic of the processor's floating point unit | nothing. It has no state and no time |
-| `crates/n64-vr4300` | the processor, with its caches, TLB and timer | a bus for what leaves the caches |
+| `crates/n64-vr4300` | the processor, with its caches, TLB, timer, and a portable direct-RDRAM fast HLE interpreter (`fast_hle.rs`, `#![forbid(unsafe_code)]`) for hosts without a native dynarec such as WebAssembly | a bus for what leaves the caches (and an optional direct RDRAM slice for fast HLE) |
 | `crates/n64-vr4300-jit` | optional fast HLE x86-64 dynarec for the processor (direct RDRAM, inline SSE2 FPU, 4 KB dirty page tracking), used when `CPU mode` is `Fast (HLE)` on x86-64 Unix hosts | `n64-vr4300` and a contiguous RDRAM pointer on the bus |
 | `crates/n64-rsp` | the RSP with its memories, registers and DMA. **Its inside is a port** | RDRAM, the RDP's registers and its interrupt |
 | `crates/n64-rsp-jit` | the RSP's recompiler: one unit of machine code for each microcode. It is written by the RSP's port, from `n64-rsp`'s rules | `n64-jit`, and `n64-rsp` for every step that uses the rest of the console |
@@ -20,11 +20,13 @@ time and draws nothing (`NoRdp`), so that they need no GPU.
 | `crates/n64-jit` | the Cranelift recompiler framework used by `n64-rsp-jit`: the code heap, the dispatcher, the code cache, the list of hot code, and calls back into Rust | a front end, which says what to compile and how its exits are found |
 | `crates/n64-rdp` | the RDP and the VI's filters, on Vulkan. **Its inside is a port** | commands, RDRAM and the VI's registers |
 | `crates/n64-rdp-raster` | the pictures of `RDP mode` `Fast (HLE)`, drawn with the GPU's triangle hardware. **Its inside is a port** | the commands that `n64-rdp` gets, a view of RDRAM, and the VI's registers |
+| `crates/n64-rdp-packet` | clean-room zero-import `"N64R"` RDP command-packet backend (`#![forbid(unsafe_code)]`, MPL-2.0) for WebAssembly hosts, with 256-slot content-hashed 4 KiB TMEM cache and 1x RDRAM VI scanout fallback | 64-bit RDP commands, RDRAM, and VI registers |
 | `crates/n64-cart` | cartridges: file formats, and ROM, SRAM and FlashRAM on the parallel bus | the game's file |
 | `crates/n64-pif` | the PIF: the joybus with controllers, paks, EEPROM and the clock, the CIC, and the state in which a game starts | the buttons, and the player's time |
 | `crates/n64emu-core` | the console: time, the bus, RDRAM and its timing, MI, PI, SI, AI, VI, RI, the RDP's command interface, frames, states and saves, and all that joins the parts | a game and the buttons |
 | `apps/n64emu` | the standalone app: forge's `forge-app`, with a thin layer that turns its input, settings, saves and states into the core's | a game's file, a window, sound and gamepads |
 | `apps/n64emu-libretro` | n64emu as a libretro core: one line, which gives forge's adapter the app's core | a libretro front end |
+| `apps/n64emu-wasm` | zero-import WebAssembly core (`forge-wasm`) plus `n64emu-gpu.mjs` WebGPU (WGSL) and WebGL2 (GLSL ES 3.00) `"N64R"` renderer plugin | a browser or WebAssembly host |
 | `apps/n64emu-lab` | the compatibility lab: forge's `forge-sweep`, with how a game is known and how its buttons are pressed | the games in its list |
 | `apps/n64emu-dev` | runs the core for developers, without a window, and prints numbers: how a game starts, what the RCP does, stops, and hashes of each frame and its picture | a game's file |
 

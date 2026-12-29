@@ -675,6 +675,15 @@ impl<P: Parts> Bus<P> {
         memory.fastmem_rdram(&devices.bank)
     }
 
+    /// Exposes a safe mutable slice to straight plain RDRAM for the portable fast HLE interpreter.
+    pub(crate) fn fastmem_rdram_slice(&mut self) -> Option<&mut [u8]> {
+        if !self.rcp.devices.mi.plain() {
+            return None;
+        }
+        let Rcp { memory, devices, .. } = &mut self.rcp;
+        memory.fastmem_rdram_slice(&devices.bank)
+    }
+
     /// Ensures the RDP has finished any pending RDRAM writes before fast HLE CPU accesses RDRAM.
     #[inline]
     pub(crate) fn fastmem_prepare_rdp(&mut self) {

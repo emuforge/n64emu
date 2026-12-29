@@ -785,6 +785,20 @@ impl<R: Rdp> Memory<R> {
         if bytes.len() == self.size as usize { Some((bytes.as_mut_ptr(), self.size)) } else { None }
     }
 
+    /// Exposes a safe mutable slice to straight RDRAM for the portable fast HLE interpreter,
+    /// finishing any pending RDP work first.
+    pub(crate) fn fastmem_rdram_slice(&mut self, bank: &Bank) -> Option<&mut [u8]> {
+        if !bank.chips.straight() {
+            return None;
+        }
+        if !self.quiet || !self.started.is_empty() {
+            self.finish();
+        }
+        let size = self.size;
+        let bytes = self.rdp.write(0..size);
+        (bytes.len() == size as usize).then_some(bytes)
+    }
+
     /// Ensures the RDP has finished any pending RDRAM writes (used by lockstep verification).
     #[inline]
     pub(crate) fn fastmem_prepare_rdp(&mut self) {

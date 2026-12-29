@@ -18,6 +18,7 @@ forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "b70174f3
 forge-state = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 # Memory that the recompilers' code is written to and run from.
 forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 n64-cart = { path = "crates/n64-cart" }
 n64-fpu = { path = "crates/n64-fpu" }
 n64-pif = { path = "crates/n64-pif" }
@@ -29,6 +30,8 @@ n64-rsp = { path = "crates/n64-rsp" }
 n64-rsp-hle = { path = "crates/n64-rsp-hle" }
 n64-rsp-jit = { path = "crates/n64-rsp-jit" }
 n64-rdp = { path = "crates/n64-rdp" }
+# Clean-room zero-import N64R GPU command-packet backend for WebGPU/WebGL2 WebAssembly hosts.
+n64-rdp-packet = { path = "crates/n64-rdp-packet" }
 # The same commands drawn with the GPU's triangle hardware, for the RDP mode Fast.
 n64-rdp-raster = { path = "crates/n64-rdp-raster" }
 # The recompilers' framework, on Cranelift (Apache-2.0 WITH LLVM-exception).
@@ -49,3 +52,19 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
+
+[patch."https://github.com/emuforge/forge"]
+forge-app = { path = "../forge/crates/forge-app" }
+forge-c = { path = "../forge/crates/forge-c" }
+forge-disc = { path = "../forge/crates/forge-disc" }
+forge-extra-aa = { path = "../forge/crates/forge-extra-aa" }
+forge-extra-overscan = { path = "../forge/crates/forge-extra-overscan" }
+forge-extra-speed = { path = "../forge/crates/forge-extra-speed" }
+forge-gpu-picture = { path = "../forge/crates/forge-gpu-picture" }
+forge-jit-memory = { path = "../forge/crates/forge-jit-memory" }
+forge-libretro = { path = "../forge/crates/forge-libretro" }
+forge-menu = { path = "../forge/crates/forge-menu" }
+forge-state = { path = "../forge/crates/forge-state" }
+forge-sweep = { path = "../forge/crates/forge-sweep" }
+forge-wasm = { path = "../forge/crates/forge-wasm" }
+forge-zip = { path = "../forge/crates/forge-zip" }

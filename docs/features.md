@@ -9,7 +9,7 @@ and emulates Nintendo 64 hardware. **State** is *done*, *started*, *planned*, *t
 
 | Feature | State |
 |---|---|
-| Standard wrapping: standalone, `--core`, `--control`, `forge-c` v0.2 C API, and libretro | started: standalone, `--core`, and `--control` in `apps/n64emu`; dual-exported libretro + `forge-c` v0.2 in `apps/n64emu-libretro` ([Using n64emu](using.md#in-a-libretro-front-end)). No WebAssembly target (`n64-rdp` requires Vulkan 1.1) |
+| Standard wrapping: standalone, `--core`, `--control`, `forge-c` v0.2 C API, libretro, and WebAssembly | done: standalone, `--core`, and `--control` in `apps/n64emu`; dual-exported libretro + `forge-c` v0.2 in `apps/n64emu-libretro` ([Using n64emu](using.md#in-a-libretro-front-end)); zero-import WebAssembly core with WebGPU / WebGL2 `"N64R"` GPU acceleration in `apps/n64emu-wasm` |
 | Game loading from command line, file picker, and ZIP archives | done (via `forge-app`) |
 | Menu overlay: pause, savestates, controls, settings, reset, and quit | done (via `forge-app`) |
 | Window and fullscreen, aspect ratio, integer scaling, VSync, FPS counter, screenshots | done (via `forge-app`) |
@@ -20,12 +20,12 @@ and emulates Nintendo 64 hardware. **State** is *done*, *started*, *planned*, *t
 | Ten savestate slots with thumbnails and `--state` boot | done: 16-section versioned `forge-state` format ([Savestates](savestates.md)) |
 | Persistent settings applied live or on reset | done (see [Settings](using.md#settings)) |
 | Fast forward and rewind | started: fast forward (`Tab`) works in standalone; interactive rewind buffer in `forge-app` is planned |
-| Render scale (3D console) | done: `1x`, `2x`, and `4x` side-by-side upscaling in `n64-rdp` ([The RDP](hw/rdp.md)) |
-| Anti-aliasing and anisotropic filtering | started: post-process FXAA done (`forge-extra-aa`); anisotropic filtering is not directly applicable to accurate RDP texel fetch |
+| Render scale (3D console) | done: `1x`, `2x`, and `4x` side-by-side upscaling in `n64-rdp` ([The RDP](hw/rdp.md)) and live `1x`, `2x`, `4x` WebGPU / WebGL2 upscaling in `apps/n64emu-wasm` |
+| Anti-aliasing and anisotropic filtering | started: post-process FXAA done (`forge-extra-aa`, plus WebGPU / WebGL2 FXAA in `n64emu-gpu.mjs`); anisotropic filtering is not directly applicable to accurate RDP texel fetch |
 | Rumble | done: Rumble Pak with `forge-app` rumble setting (pauses while menu is open) |
-| CPU and RSP execution mode selection | done: independent live `CPU mode` (`Accurate` / `Fast (HLE)` via `n64-vr4300-jit` on x86-64 Unix) and `RSP mode` (`Accurate` / `Fast (HLE)` via `n64-rsp-hle` with automatic LLE fallback) |
-| RDP mode selection | done: `Accurate` (`n64-rdp`) and `Fast (HLE)` (`n64-rdp-raster`), which changes while a game runs |
-| Host performance profile | started: mobile (Android, iOS) and low-powered systems (no discrete Vulkan GPU or <= 4 hardware threads) default `CPU mode`, `RSP mode`, and `RDP mode` to `Fast (HLE)` |
+| CPU and RSP execution mode selection | done: independent live `CPU mode` (`Accurate` / `Fast (HLE)` via `n64-vr4300-jit` on x86-64 Unix or portable direct-RDRAM fast HLE interpreter in `n64-vr4300` on WebAssembly) and `RSP mode` (`Accurate` / `Fast (HLE)` via `n64-rsp-hle` with automatic LLE fallback) |
+| RDP mode selection | done: `Accurate` (`n64-rdp`) and `Fast (HLE)` (`n64-rdp-raster` on native Vulkan; clean-room `n64-rdp-packet` `"N64R"` backend on WebAssembly), which changes while a game runs |
+| Host performance profile | started: mobile (Android, iOS), WebAssembly, and low-powered systems (no discrete Vulkan GPU or <= 4 hardware threads) default `CPU mode`, `RSP mode`, and `RDP mode` to `Fast (HLE)` |
 | Streaming from a server | done: `n64-rdp` hands a streaming host (`emuserver-session`) each frame as a Linux dmabuf (`forge-c` 0.4 `show_dmabuf`), at any render scale, which it encodes without reading pixels back |
 
 ## The console's hardware

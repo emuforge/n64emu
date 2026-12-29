@@ -435,6 +435,20 @@ pub(crate) trait Rdp: Kept {
     }
     /// Compiles the shaders of such a list ahead. It changes no result.
     fn compile_ahead(&mut self, _list: &[u8]) {}
+    /// Output `(width, height)` for an `"N64R"` GPU command packet, when backed by `PacketRdp`.
+    fn gpu_packet_size(&self, _registers: &[u32; 14]) -> Option<(u32, u32)> {
+        None
+    }
+    /// Serializes this frame's `"N64R"` GPU command packet into `out`, returning `(width, height)`.
+    fn write_gpu_packet(
+        &mut self,
+        _registers: &[u32; 14],
+        _out: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        None
+    }
+    /// Enables or disables FXAA in GPU command-packet presentation, when supported.
+    fn set_fxaa(&mut self, _on: bool) {}
 }
 
 /// What is on the parallel bus.

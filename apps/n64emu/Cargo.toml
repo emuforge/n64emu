@@ -22,6 +22,7 @@ forge-state.workspace = true
 # forge-app's own, for its log.
 log = "0.4.29"
 n64-cart.workspace = true
+n64-rdp-packet.workspace = true
 n64emu-core = { path = "../../crates/n64emu-core" }
 n64emu-hd-textures = { path = "../../extras/hd-textures", optional = true }
 

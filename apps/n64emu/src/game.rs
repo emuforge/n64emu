@@ -20,9 +20,12 @@
 //!   so that a short run does not make it smaller.
 
 use forge_app::clock::local_time;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
-use forge_app::files::{game_id, replace};
+use forge_app::files::game_id;
+#[cfg(not(target_arch = "wasm32"))]
+use forge_app::files::replace;
 use forge_app::screen::Screen;
 #[cfg(unix)]
 use forge_app::screen::{
@@ -179,8 +182,9 @@ enum Sharing {
 
 /// A game in the console, as forge-app has it.
 pub(crate) struct Game {
-    /// The game's data in the console's byte order. Its id is made from it.
-    data: Vec<u8>,
+    /// Cached SHA-1 game id computed from the big-endian ROM bytes (avoids keeping a duplicate
+    /// up-to-64 MiB ROM copy in memory).
+    id: String,
     pub(crate) console: Console,
     /// What [`App::battery`] gives, and the number of changes that it is from.
     battery: Vec<u8>,
@@ -207,8 +211,10 @@ pub(crate) struct Game {
     /// The reset button is let go after the next frame.
     let_go: bool,
     /// Where the game's hot code is kept, and the bytes that were read from there.
+    #[cfg(not(target_arch = "wasm32"))]
     hot: Option<(PathBuf, Vec<u8>)>,
     /// Where the RDP's list of shaders is kept, and the bytes that were read from there.
+    #[cfg(not(target_arch = "wasm32"))]
     shaders: Option<(PathBuf, Vec<u8>)>,
     /// Whether host gamepad rumble output is enabled by the app.
     rumble_allowed: bool,
@@ -265,18 +271,24 @@ impl Game {
                 let _ = game.console.set_port_pak(port, 0);
             }
         }
-        match start.folder(HOT) {
-            Ok(folder) => game.read_hot(hot_path(&folder, &id)),
-            Err(why) => log::warn!(target: "core", "the hot code is not kept: {why}"),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match start.folder(HOT) {
+                Ok(folder) => game.read_hot(hot_path(&folder, &id)),
+                Err(why) => log::warn!(target: "core", "the hot code is not kept: {why}"),
+            }
+            match start.folder(SHADERS) {
+                Ok(folder) => game.read_shaders(shaders_path(&folder, &id)),
+                Err(why) => log::warn!(target: "core", "the shaders are not kept: {why}"),
+            }
         }
-        match start.folder(SHADERS) {
-            Ok(folder) => game.read_shaders(shaders_path(&folder, &id)),
-            Err(why) => log::warn!(target: "core", "the shaders are not kept: {why}"),
-        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = id;
         Ok(game)
     }
 
     /// Gives the console the hot code in this file, if it is there, and keeps where it is for [`Game::write_hot`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_hot(&mut self, path: PathBuf) {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) if self.console.use_hot_code(&bytes) => bytes,
@@ -294,6 +306,7 @@ impl Game {
     }
 
     /// Writes the console's hot code to the file that it was read from, if it changed.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn write_hot(&mut self) {
         let Some((path, before)) = &mut self.hot else { return };
         let now = self.console.hot_code();
@@ -309,6 +322,7 @@ impl Game {
     }
 
     /// Compiles the RDP's shaders in this file ahead, if it is there, and keeps where it is for [`Game::write_shaders`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_shaders(&mut self, path: PathBuf) {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -325,6 +339,7 @@ impl Game {
     }
 
     /// Writes the RDP's list of shaders to the file that it was read from, if it changed and is not shorter.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn write_shaders(&mut self) {
         let Some((path, before)) = &mut self.shaders else { return };
         let now = self.console.shader_list();
@@ -346,7 +361,11 @@ impl Game {
         mut options: Options,
         start: &Start,
     ) -> Result<Box<Self>, String> {
+        let id = if options.game.is_empty() { game_id(&data) } else { options.game.clone() };
         let battery = start.battery(&data)?;
+        // Drop the temporary big-endian ROM copy before constructing the console to avoid holding
+        // two full ROM copies (up to 64 MiB each) in memory simultaneously.
+        drop(data);
         let mut paks: [Option<Vec<u8>>; 4] = Default::default();
         for (port, pak) in paks.iter_mut().enumerate() {
             *pak = start.card(port)?;
@@ -375,7 +394,7 @@ impl Game {
         let (cic, by) = console.cic();
         log::info!(target: "core", "security chip {} ({by:?})", cic.name(console.region().into()));
         Ok(Box::new(Self {
-            data,
+            id,
             battery: console.battery(),
             changes: console.battery_changes(),
             console,
@@ -392,7 +411,9 @@ impl Game {
             pictures: forge_app::gpu_picture::GpuPictures::default(),
             shape: 4.0 / 3.0,
             let_go: false,
+            #[cfg(not(target_arch = "wasm32"))]
             hot: None,
+            #[cfg(not(target_arch = "wasm32"))]
             shaders: None,
             rumble_allowed: true,
             stick_deadzone: DEFAULT_STICK_DEADZONE,
@@ -445,6 +466,7 @@ impl Game {
     }
 
     /// Applies one live setting by its index in [`crate::settings`].
+    #[allow(clippy::needless_return)]
     fn apply_setting(&mut self, setting: usize, value: i32) {
         if setting == SCALE {
             self.set_scale(value);
@@ -770,21 +792,26 @@ impl Game {
 }
 
 /// The folder of the data folder that has the lists of the RDP's shaders ([`Start::folder`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SHADERS: &str = "shaders";
 
 /// The folder of the data folder that has the hot code ([`Start::folder`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const HOT: &str = "hot";
 
 /// **Where a game's list of the RDP's shaders is kept** in its folder ([`SHADERS`]): `<game id>.shaders`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn shaders_path(folder: &Path, id: &str) -> PathBuf {
     folder.join(format!("{id}.shaders"))
 }
 
 /// **Where a game's hot code is kept** in its folder ([`HOT`]): `<game id>.hot`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn hot_path(folder: &Path, id: &str) -> PathBuf {
     folder.join(format!("{id}.hot"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Game {
     /// The hot code is kept when the game is closed.
     fn drop(&mut self) {
@@ -822,7 +849,11 @@ pub(crate) fn options(settings: &[i32]) -> Options {
 
 impl App for Game {
     fn data(&self) -> Vec<u8> {
-        self.data.clone()
+        Vec::new()
+    }
+
+    fn game_id(&self) -> Option<String> {
+        Some(self.id.clone())
     }
 
     fn about(&self) -> (&'static str, String) {
@@ -893,6 +924,16 @@ impl App for Game {
     /// for it, so the console does not wait for it. It is the same picture that the frame before gave.
     /// **It is not copied** where the RDP's GPU is OpenGL's ([`Console::shared_picture`](n64emu_core::Console::shared_picture)).
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        if screen.accepts_gpu_packet(n64_rdp_packet::N64R_FORMAT)
+            && let Some(size) = self.console.gpu_packet_size()
+            && let Some(buf) = screen.gpu_packet(n64_rdp_packet::N64R_FORMAT, size)
+        {
+            #[cfg(feature = "aa")]
+            self.console.set_packet_fxaa(self.aa.is_fxaa());
+            self.console.write_gpu_packet(buf);
+            self.shape = 4.0 / 3.0;
+            return Ok(());
+        }
         let of_frame = std::mem::replace(&mut self.picture_frame, self.frame);
         let follows = !std::mem::take(&mut self.forgot)
             && !self.bob_deinterlace()

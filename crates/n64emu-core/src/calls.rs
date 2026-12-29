@@ -30,7 +30,47 @@
 
 use std::collections::HashMap;
 
+#[cfg(not(target_arch = "wasm32"))]
 use n64_jit::CallStats;
+
+#[cfg(target_arch = "wasm32")]
+/// Call-length histogram matching `n64_jit::CallStats` when `n64-jit` is omitted on `wasm32`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallStats {
+    /// Calls.
+    pub calls: u64,
+    /// Cycles in all, in the part's own cycles.
+    pub cycles: u64,
+    /// Calls by the cycles that each ran: `[0]` for 0, `[n]` for `2^(n-1)` up to `2^n - 1`.
+    pub by_length: [u64; 24],
+}
+
+#[cfg(target_arch = "wasm32")]
+impl CallStats {
+    /// Counts a call that ran these cycles.
+    pub fn add(&mut self, cycles: u64) {
+        self.calls += 1;
+        self.cycles += cycles;
+        let bucket = (u64::BITS - cycles.leading_zeros()) as usize;
+        self.by_length[bucket.min(self.by_length.len() - 1)] += 1;
+    }
+
+    /// Cycles per call, on average; 0 with no calls.
+    #[must_use]
+    pub fn mean(&self) -> f64 {
+        if self.calls == 0 { 0.0 } else { self.cycles as f64 / self.calls as f64 }
+    }
+
+    /// What was counted since `before`.
+    #[must_use]
+    pub fn since(&self, before: &Self) -> Self {
+        let mut by_length = self.by_length;
+        for (now, then) in by_length.iter_mut().zip(before.by_length) {
+            *now -= then;
+        }
+        Self { calls: self.calls - before.calls, cycles: self.cycles - before.cycles, by_length }
+    }
+}
 
 use crate::time::Event;
 

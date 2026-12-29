@@ -1,0 +1,1708 @@
+//! Clean-room zero-import `N64R` RDP command-packet backend for Nintendo 64 WebGPU / WebGL2 hosts.
+//!
+//! Written from public Nintendo 64 RDP documentation (US Patent 6,331,856 Appendix A and n64brew
+//! RDP / VI hardware specifications). Parses the 64-bit RDP command stream directly, executes
+//! 4 KiB TMEM loads (`LoadTile`, `LoadBlock`, `LoadTlut`) synchronously from RDRAM into a
+//! content-hashed 256-slot TMEM cache, reconstructs screen-space trapezoids/triangles and
+//! rectangles with exact perspective `(S/W, T/W, 1/W)` and depth coordinates, and serializes a
+//! compact 4-byte-aligned `"N64R"` frame packet for browser WebGPU / WebGL2 execution.
+//!
+//! Also provides a CPU 1x VI scanout fallback from RDRAM when CPU-drawn framebuffers or software
+//! presentation are active.
+
+#![forbid(unsafe_code)]
+
+use std::ops::Range;
+
+use forge_state::{StateIo, Stateful};
+
+/// FourCC format tag advertised to `forge-app` / `forge-wasm` hosts (`"N64R"`).
+pub const N64R_FORMAT: [u8; 4] = *b"N64R";
+/// Binary wire version of the `N64R` packet layout.
+pub const N64R_VERSION: u32 = 1;
+/// Fixed packet header size in bytes (`20 x u32`).
+pub const N64R_HEADER_BYTES: usize = 80;
+/// Size in bytes of one serialized framebuffer target descriptor (`4 x u32`).
+pub const N64R_TARGET_BYTES: usize = 16;
+/// Size in bytes of one serialized draw op descriptor (`28 x u32`).
+pub const N64R_DRAW_OP_BYTES: usize = 112;
+/// Size in bytes of one serialized vertex (`12 x f32`).
+pub const N64R_VERTEX_BYTES: usize = 48;
+/// Number of 4 KiB TMEM slots cached on the host GPU.
+pub const TMEM_CACHE_SLOTS: usize = 256;
+
+/// Packet flag: VI display is blank/disabled.
+pub const N64R_FLAG_VI_BLANK: u32 = 1 << 0;
+/// Packet flag: VI scanout reads 1x CPU-written RDRAM framebuffer appended to this packet.
+pub const N64R_FLAG_VI_FROM_RDRAM: u32 = 1 << 1;
+/// Packet flag: VI color format is 32-bit RGBA8888 (otherwise 16-bit RGBA5551).
+pub const N64R_FLAG_VI_32BPP: u32 = 1 << 2;
+/// Packet flag: VI interlaced mode active.
+pub const N64R_FLAG_VI_INTERLACED: u32 = 1 << 3;
+/// Packet flag: clear cached GPU framebuffers and TMEM slots before running this packet.
+pub const N64R_FLAG_RESET_TARGETS: u32 = 1 << 4;
+/// Packet flag: post-process FXAA enabled.
+pub const N64R_FLAG_FXAA: u32 = 1 << 5;
+
+const OP_DRAW_TRIS: u32 = 0;
+const OP_CLEAR_DEPTH: u32 = 1;
+
+const DRAW_FLAG_PERSP_TEX: u32 = 1 << 2;
+const DRAW_FLAG_TLUT_EN: u32 = 1 << 3;
+const DRAW_FLAG_TLUT_IA16: u32 = 1 << 4;
+const DRAW_FLAG_BILERP: u32 = 1 << 5;
+const DRAW_FLAG_Z_COMPARE: u32 = 1 << 6;
+const DRAW_FLAG_Z_UPDATE: u32 = 1 << 7;
+const DRAW_FLAG_Z_DECAL: u32 = 1 << 8;
+const DRAW_FLAG_ALPHA_COMPARE: u32 = 1 << 9;
+const DRAW_FLAG_ALPHA_BLEND: u32 = 1 << 10;
+const DRAW_FLAG_FOG_EN: u32 = 1 << 11;
+const DRAW_FLAG_USE_PRIM_Z: u32 = 1 << 12;
+const DRAW_FLAG_TEXTURED: u32 = 1 << 13;
+const DRAW_FLAG_USE_TILE1: u32 = 1 << 14;
+
+/// Active VI scanout geometry derived from the 14 VI registers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViScanout {
+    /// True if VI output is disabled or blank.
+    pub blank: bool,
+    /// True if 32-bit RGBA8888; false if 16-bit RGBA5551.
+    pub bpp32: bool,
+    /// True if interlaced.
+    pub interlaced: bool,
+    /// RDRAM byte address of displayed framebuffer (`VI_ORIGIN & 0x00FF_FFFF`).
+    pub origin: u32,
+    /// Framebuffer row stride in pixels (`VI_WIDTH & 0xFFF`).
+    pub stride: u32,
+    /// Active visible width in 1x pixels.
+    pub width: u32,
+    /// Active visible height in 1x pixels.
+    pub height: u32,
+}
+
+impl ViScanout {
+    /// Decodes VI scanout dimensions and format from the 14 VI registers.
+    #[must_use]
+    pub fn from_registers(regs: &[u32; 14]) -> Self {
+        let status = regs[0];
+        let color_type = status & 3;
+        let stride = regs[2] & 0xFFF;
+        if color_type < 2 || stride == 0 {
+            return Self { blank: true, ..Self::default() };
+        }
+        let bpp32 = color_type == 3;
+        let interlaced = (status & 0x40) != 0;
+        let origin = regs[1] & 0x00FF_FFFF;
+
+        let h_start = (regs[9] >> 16) & 0x3FF;
+        let h_end = regs[9] & 0x3FF;
+        let v_start = (regs[10] >> 16) & 0x3FF;
+        let v_end = regs[10] & 0x3FF;
+        let x_scale = regs[12] & 0xFFF;
+        let y_scale = regs[13] & 0xFFF;
+
+        let h_vis = h_end.saturating_sub(h_start);
+        let v_vis = v_end.saturating_sub(v_start) / 2;
+        if h_vis == 0 || v_vis == 0 || x_scale == 0 || y_scale == 0 {
+            return Self { blank: true, ..Self::default() };
+        }
+
+        let width = ((h_vis * x_scale) >> 10).clamp(1, 640);
+        let height = ((v_vis * y_scale) >> 10).clamp(1, 480);
+        Self { blank: false, bpp32, interlaced, origin, stride, width, height }
+    }
+}
+
+/// One of the 8 RDP tile descriptors (`SetTile` + `SetTileSize`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tile {
+    format: u8,
+    size: u8,
+    line: u16,
+    tmem: u16,
+    palette: u8,
+    cm_t: u8,
+    mask_t: u8,
+    shift_t: u8,
+    cm_s: u8,
+    mask_s: u8,
+    shift_s: u8,
+    uls: u16,
+    ult: u16,
+    lrs: u16,
+    lrt: u16,
+}
+
+impl Tile {
+    fn pack(&self) -> [u32; 4] {
+        let w0 = u32::from(self.format & 7)
+            | (u32::from(self.size & 3) << 3)
+            | (u32::from(self.line & 0x1FF) << 5)
+            | (u32::from(self.tmem & 0x1FF) << 14)
+            | (u32::from(self.palette & 0xF) << 23);
+        let w1 = u32::from(self.cm_s & 3)
+            | (u32::from(self.mask_s & 0xF) << 2)
+            | (u32::from(self.shift_s & 0xF) << 6)
+            | (u32::from(self.cm_t & 3) << 10)
+            | (u32::from(self.mask_t & 0xF) << 12)
+            | (u32::from(self.shift_t & 0xF) << 16);
+        let w2 = u32::from(self.uls & 0xFFF) | (u32::from(self.ult & 0xFFF) << 16);
+        let w3 = u32::from(self.lrs & 0xFFF) | (u32::from(self.lrt & 0xFFF) << 16);
+        [w0, w1, w2, w3]
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TargetDesc {
+    dram_addr: u32,
+    width: u32,
+    height: u32,
+    format_size: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DrawOp {
+    op_kind: u32,
+    target_idx: u32,
+    target_addr: u32,
+    first_vertex: u32,
+    vertex_count: u32,
+    tmem_slot: u32,
+    flags: u32,
+    scissor_xy0: u32,
+    scissor_xy1: u32,
+    cc_hi: u32,
+    cc_lo: u32,
+    env_color: u32,
+    prim_color: u32,
+    blend_color: u32,
+    fog_color: u32,
+    fill_color: u32,
+    prim_lod_z: u32,
+    tile0: [u32; 4],
+    tile1: [u32; 4],
+    om_hi: u32,
+    om_lo: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TmemCacheEntry {
+    hash: u64,
+    last_used: u64,
+    valid: bool,
+}
+
+struct TmemUpload {
+    slot: u32,
+    data: Box<[u8; 4096]>,
+}
+
+/// RDP command-list registers and 4 KiB TMEM state persisted cleanly across savestates.
+#[derive(Clone, Debug)]
+struct RdpRegs {
+    color_format: u8,
+    color_size: u8,
+    color_width: u16,
+    color_addr: u32,
+    z_addr: u32,
+    tex_format: u8,
+    tex_size: u8,
+    tex_width: u16,
+    tex_addr: u32,
+    cc_hi: u32,
+    cc_lo: u32,
+    om_hi: u32,
+    om_lo: u32,
+    env_color: u32,
+    prim_color: u32,
+    prim_lod_frac: u8,
+    prim_min_level: u8,
+    blend_color: u32,
+    fog_color: u32,
+    fill_color: u32,
+    prim_z: u16,
+    prim_dz: u16,
+    scissor_xh: u16,
+    scissor_yh: u16,
+    scissor_xl: u16,
+    scissor_yl: u16,
+    tiles: [Tile; 8],
+    tmem: Box<[u8; 4096]>,
+}
+
+impl Default for RdpRegs {
+    fn default() -> Self {
+        Self {
+            color_format: 0,
+            color_size: 2,
+            color_width: 320,
+            color_addr: 0,
+            z_addr: 0xFFFF_FFFF,
+            tex_format: 0,
+            tex_size: 2,
+            tex_width: 1,
+            tex_addr: 0,
+            cc_hi: 0,
+            cc_lo: 0,
+            om_hi: 0,
+            om_lo: 0,
+            env_color: 0,
+            prim_color: 0xFFFF_FFFF,
+            prim_lod_frac: 0,
+            prim_min_level: 0,
+            blend_color: 0,
+            fog_color: 0,
+            fill_color: 0,
+            prim_z: 0,
+            prim_dz: 0,
+            scissor_xh: 0,
+            scissor_yh: 0,
+            scissor_xl: 320 << 2,
+            scissor_yl: 240 << 2,
+            tiles: [Tile::default(); 8],
+            tmem: vec![0u8; 4096].into_boxed_slice().try_into().unwrap(),
+        }
+    }
+}
+
+impl RdpRegs {
+    fn state_io(&mut self, io: &mut StateIo) {
+        io.section(*b"PRDP", 1, |io, _| {
+            self.color_format.state(io);
+            self.color_size.state(io);
+            self.color_width.state(io);
+            self.color_addr.state(io);
+            self.z_addr.state(io);
+            self.tex_format.state(io);
+            self.tex_size.state(io);
+            self.tex_width.state(io);
+            self.tex_addr.state(io);
+            self.cc_hi.state(io);
+            self.cc_lo.state(io);
+            self.om_hi.state(io);
+            self.om_lo.state(io);
+            self.env_color.state(io);
+            self.prim_color.state(io);
+            self.prim_lod_frac.state(io);
+            self.prim_min_level.state(io);
+            self.blend_color.state(io);
+            self.fog_color.state(io);
+            self.fill_color.state(io);
+            self.prim_z.state(io);
+            self.prim_dz.state(io);
+            self.scissor_xh.state(io);
+            self.scissor_yh.state(io);
+            self.scissor_xl.state(io);
+            self.scissor_yl.state(io);
+            for t in &mut self.tiles {
+                t.format.state(io);
+                t.size.state(io);
+                t.line.state(io);
+                t.tmem.state(io);
+                t.palette.state(io);
+                t.cm_t.state(io);
+                t.mask_t.state(io);
+                t.shift_t.state(io);
+                t.cm_s.state(io);
+                t.mask_s.state(io);
+                t.shift_s.state(io);
+                t.uls.state(io);
+                t.ult.state(io);
+                t.lrs.state(io);
+                t.lrt.state(io);
+            }
+            io.bytes(&mut self.tmem[..]);
+        });
+    }
+}
+
+/// Clean-room zero-import Nintendo 64 RDP backend emitting `"N64R"` command packets.
+pub struct PacketRdp {
+    bytes: Vec<u8>,
+    ninth: Vec<u8>,
+    regs: RdpRegs,
+    scale: u32,
+    fxaa: bool,
+    reset_targets_flag: bool,
+
+    // Track which framebuffer RDRAM addresses received RDP draws vs CPU RDRAM writes.
+    rdp_drawn_addrs: Vec<u32>,
+    // Track known Z-buffer RDRAM addresses so FillRect clears targeting Z become GPU depth clears.
+    z_addrs: Vec<u32>,
+    last_frame_z_addr: u32,
+
+    // 256-slot content-hashed 4 KiB TMEM cache mirrored on the browser GPU.
+    tmem_cache: Box<[TmemCacheEntry; TMEM_CACHE_SLOTS]>,
+    tmem_tick: u64,
+    tmem_dirty: bool,
+    cached_tmem_hash: u64,
+
+    // Per-frame packet recording queues (flushed on `write_packet`).
+    tmem_uploads: Vec<TmemUpload>,
+    targets: Vec<TargetDesc>,
+    draw_ops: Vec<DrawOp>,
+    verts: Vec<f32>,
+}
+
+/// Savestate payload for [`PacketRdp`] (RDRAM bytes are saved by `n64emu-core`).
+pub struct PacketRdpState {
+    ninth: Vec<u8>,
+    regs: RdpRegs,
+}
+
+impl std::fmt::Debug for PacketRdp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PacketRdp")
+            .field("rdram_bytes", &self.bytes.len())
+            .field("scale", &self.scale)
+            .field("fxaa", &self.fxaa)
+            .field("queued_ops", &self.draw_ops.len())
+            .finish()
+    }
+}
+
+#[inline]
+fn sign_extend(val: u64, bits: u32) -> i32 {
+    let shift = 64 - bits;
+    ((val << shift) as i64 >> shift) as i32
+}
+
+#[inline]
+fn fxhash_tmem(tmem: &[u8; 4096]) -> u64 {
+    let mut h: u64 = 0x517C_C1B7_2722_0A95;
+    for chunk in tmem.as_chunks::<8>().0 {
+        let k = u64::from_le_bytes(*chunk);
+        h = (h.rotate_left(5) ^ k).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    h
+}
+
+#[inline]
+fn rgba5551_to_rgba8(px: u16) -> u32 {
+    let r5 = (px >> 11) & 31;
+    let g5 = (px >> 6) & 31;
+    let b5 = (px >> 1) & 31;
+    let a = if (px & 1) != 0 { 0xFFu32 } else { 0u32 };
+    let r8 = u32::from((r5 << 3) | (r5 >> 2));
+    let g8 = u32::from((g5 << 3) | (g5 >> 2));
+    let b8 = u32::from((b5 << 3) | (b5 >> 2));
+    (r8 << 24) | (g8 << 16) | (b8 << 8) | a
+}
+
+/// Returns the number of 64-bit words in the RDP command starting with `first`
+/// (US Patent 6,331,856 Appendix A).
+#[must_use]
+pub const fn command_length(first: u64) -> usize {
+    let command = ((first >> 56) & 0x3F) as usize;
+    match command {
+        0x08..=0x0F => 4 + ((command >> 2) & 1) * 8 + ((command >> 1) & 1) * 8 + (command & 1) * 2,
+        0x24 | 0x25 => 2,
+        _ => 1,
+    }
+}
+
+impl PacketRdp {
+    /// Creates a new `N64R` packet RDP with `size` bytes of RDRAM.
+    #[must_use]
+    pub fn new(size: u32) -> Self {
+        let size = size as usize;
+        Self {
+            bytes: vec![0; size],
+            ninth: vec![0xF; size / 4],
+            regs: RdpRegs::default(),
+            scale: 1,
+            fxaa: false,
+            reset_targets_flag: true,
+            rdp_drawn_addrs: Vec::with_capacity(8),
+            z_addrs: Vec::with_capacity(4),
+            last_frame_z_addr: 0xFFFF_FFFF,
+            tmem_cache: vec![TmemCacheEntry::default(); TMEM_CACHE_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            tmem_tick: 1,
+            tmem_dirty: true,
+            cached_tmem_hash: 0,
+            tmem_uploads: Vec::with_capacity(64),
+            targets: Vec::with_capacity(8),
+            draw_ops: Vec::with_capacity(512),
+            verts: Vec::with_capacity(4096 * 12),
+        }
+    }
+
+    /// Returns the RDRAM slice.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Returns a mutable RDRAM sub-slice and marks overlapping GPU framebuffers as CPU-modified.
+    pub fn write(&mut self, range: Range<u32>) -> &mut [u8] {
+        // If CPU writes substantially into a tracked RDP color framebuffer (e.g. PI DMA FMV or
+        // CPU splash overwrite), mark it CPU-owned. Ignore whole-RDRAM borrows used by fastmem.
+        let span = range.end.saturating_sub(range.start);
+        if span >= 4096 && (span as usize) < self.bytes.len() && !self.rdp_drawn_addrs.is_empty() {
+            self.rdp_drawn_addrs.retain(|&addr| {
+                let fb_end = addr.saturating_add(320 * 240 * 2);
+                !(range.start < fb_end && range.end > addr)
+            });
+        }
+        let start = range.start as usize;
+        let end = (range.end as usize).min(self.bytes.len());
+        if start <= end { &mut self.bytes[start..end] } else { &mut [] }
+    }
+
+    /// Returns the ninth bits for the 4-byte word at `address`.
+    #[must_use]
+    pub fn ninth(&self, address: u32) -> u8 {
+        self.ninth.get((address as usize) / 4).copied().unwrap_or(0)
+    }
+
+    /// Sets the ninth bits for the 4-byte word at `address`.
+    pub fn set_ninth(&mut self, address: u32, bits: u8) {
+        if let Some(slot) = self.ninth.get_mut((address as usize) / 4) {
+            *slot = bits;
+        }
+    }
+
+    /// Sets the internal render scale (`1..=8`).
+    pub fn set_render_scale(&mut self, scale: u32) {
+        let clamped = scale.clamp(1, 8);
+        if clamped != self.scale {
+            self.scale = clamped;
+            self.reset_targets_flag = true;
+            self.invalidate_tmem_cache();
+        }
+    }
+
+    /// Returns the active render scale.
+    #[must_use]
+    pub const fn render_scale(&self) -> u32 {
+        self.scale
+    }
+
+    /// Enables or disables FXAA in the browser presentation pass.
+    pub fn set_fxaa(&mut self, on: bool) {
+        self.fxaa = on;
+    }
+
+    /// Requests full GPU target + TMEM cache re-sync (e.g. after browser GPU context recreate).
+    pub fn request_full_sync(&mut self) {
+        self.reset_targets_flag = true;
+        self.invalidate_tmem_cache();
+    }
+
+    fn invalidate_tmem_cache(&mut self) {
+        for e in self.tmem_cache.iter_mut() {
+            e.valid = false;
+        }
+        self.tmem_dirty = true;
+    }
+
+    /// Serializes RDP register/TMEM/ninth-bit state.
+    pub fn save_state(&mut self, io: &mut StateIo) {
+        io.section(*b"NR9B", 1, |io, _| io.bytes(&mut self.ninth));
+        self.regs.state_io(io);
+    }
+
+    /// Reads savestate into an isolated [`PacketRdpState`].
+    #[must_use]
+    pub fn read_state(&self, io: &mut StateIo) -> PacketRdpState {
+        let mut ninth = vec![0u8; self.ninth.len()];
+        io.section(*b"NR9B", 1, |io, _| io.bytes(&mut ninth));
+        let mut regs = RdpRegs::default();
+        regs.state_io(io);
+        PacketRdpState { ninth, regs }
+    }
+
+    /// Applies a validated [`PacketRdpState`] and resets GPU caches cleanly.
+    pub fn replace_state(&mut self, read: PacketRdpState) {
+        self.ninth = read.ninth;
+        self.regs = read.regs;
+        self.reset_targets_flag = true;
+        self.invalidate_tmem_cache();
+        self.rdp_drawn_addrs.clear();
+        self.z_addrs.clear();
+        self.clear_frame_queues();
+    }
+
+    fn clear_frame_queues(&mut self) {
+        self.tmem_uploads.clear();
+        self.targets.clear();
+        self.draw_ops.clear();
+        self.verts.clear();
+    }
+
+    fn intern_tmem_slot(&mut self) -> u32 {
+        if self.tmem_dirty {
+            self.cached_tmem_hash = fxhash_tmem(&self.regs.tmem);
+            self.tmem_dirty = false;
+        }
+        let hash = self.cached_tmem_hash;
+        self.tmem_tick = self.tmem_tick.wrapping_add(1);
+        let tick = self.tmem_tick;
+
+        for (i, entry) in self.tmem_cache.iter_mut().enumerate() {
+            if entry.valid && entry.hash == hash {
+                entry.last_used = tick;
+                return i as u32;
+            }
+        }
+
+        // Evict invalid or least-recently-used slot.
+        let mut victim = 0usize;
+        let mut oldest = u64::MAX;
+        for (i, entry) in self.tmem_cache.iter().enumerate() {
+            if !entry.valid {
+                victim = i;
+                break;
+            }
+            if entry.last_used < oldest {
+                oldest = entry.last_used;
+                victim = i;
+            }
+        }
+
+        self.tmem_cache[victim] = TmemCacheEntry { hash, last_used: tick, valid: true };
+        let mut copy: Box<[u8; 4096]> = vec![0u8; 4096].into_boxed_slice().try_into().unwrap();
+        copy.copy_from_slice(&self.regs.tmem[..]);
+        self.tmem_uploads.push(TmemUpload { slot: victim as u32, data: copy });
+        victim as u32
+    }
+
+    fn intern_target(&mut self, addr: u32, width: u32, height: u32, format_size: u32) -> u32 {
+        let w = width.clamp(1, 1024);
+        let h = height.clamp(1, 1024);
+        if let Some((idx, t)) =
+            self.targets.iter_mut().enumerate().find(|(_, t)| t.dram_addr == addr)
+        {
+            t.width = t.width.max(w);
+            t.height = t.height.max(h);
+            return idx as u32;
+        }
+        let idx = self.targets.len() as u32;
+        self.targets.push(TargetDesc { dram_addr: addr, width: w, height: h, format_size });
+        idx
+    }
+
+    fn note_rdp_drawn(&mut self, addr: u32) {
+        if !self.rdp_drawn_addrs.contains(&addr) {
+            if self.rdp_drawn_addrs.len() >= 16 {
+                self.rdp_drawn_addrs.remove(0);
+            }
+            self.rdp_drawn_addrs.push(addr);
+        }
+    }
+
+    fn note_z_addr(&mut self, addr: u32) {
+        self.last_frame_z_addr = addr;
+        if !self.z_addrs.contains(&addr) {
+            if self.z_addrs.len() >= 8 {
+                self.z_addrs.remove(0);
+            }
+            self.z_addrs.push(addr);
+        }
+    }
+
+    fn push_vertex(&mut self, x: f32, y: f32, z: f32, rgba: [f32; 4], stw: [f32; 3]) {
+        self.verts.extend_from_slice(&[
+            x, y, z, 1.0, rgba[0], rgba[1], rgba[2], rgba[3], stw[0], stw[1], stw[2], 0.0,
+        ]);
+    }
+
+    /// Computes draw state flags from current `SetOtherModes` and `SetCombineMode`.
+    fn current_draw_flags(&self, textured: bool, force_persp: bool) -> (u32, bool) {
+        let om_hi = self.regs.om_hi;
+        let om_lo = self.regs.om_lo;
+        let cycle_type = (om_hi >> 20) & 3;
+        let persp_tex = force_persp && ((om_hi & (1 << 19)) != 0);
+        let tlut_en = (om_hi & (1 << 15)) != 0;
+        let tlut_ia16 = (om_hi & (1 << 14)) != 0;
+        let sample_type = (om_hi & (1 << 13)) != 0;
+        let alpha_compare_en = (om_lo & 1) != 0;
+        let z_source_sel = (om_lo & (1 << 2)) != 0;
+        let z_compare = (om_lo & (1 << 4)) != 0;
+        let z_update = (om_lo & (1 << 5)) != 0;
+        let z_mode = (om_lo >> 10) & 3;
+        let cvg_x_alpha = (om_lo & (1 << 12)) != 0;
+        let alpha_cvg_sel = (om_lo & (1 << 13)) != 0;
+        let force_blend = (om_lo & (1 << 14)) != 0;
+
+        // Decode blender inputs for cycle 0 and cycle 1 (US Patent 6,331,856 SetOtherModes).
+        let p0 = (om_lo >> 30) & 3;
+        let p1 = (om_lo >> 28) & 3;
+        let a0 = (om_lo >> 26) & 3;
+        let a1 = (om_lo >> 24) & 3;
+        let m0 = (om_lo >> 22) & 3;
+        let m1 = (om_lo >> 20) & 3;
+        let b0 = (om_lo >> 18) & 3;
+        let b1 = (om_lo >> 16) & 3;
+
+        // Fog is active in 2-cycle mode when cycle 0 blender mixes IN (0) and FOG (2) using SHADE_ALPHA (2) / FOG_ALPHA (1).
+        let fog_en = cycle_type == 1 && ((p0 == 2 && m0 == 0) || (p0 == 0 && m0 == 2));
+
+        // Translucent alpha blending into framebuffer: active blender cycle mixes IN (0) with MEM (1)
+        // using IN_ALPHA (0) and (1 - A) (0) when `force_blend` or `z_mode == 2` (XLU) or `!alpha_cvg_sel`.
+        let (active_p, active_a, active_m, active_b) =
+            if cycle_type == 1 { (p1, a1, m1, b1) } else { (p0, a0, m0, b0) };
+        let blender_reads_mem = active_m == 1 && active_p == 0 && active_b == 0;
+        let alpha_blend = cycle_type < 2
+            && blender_reads_mem
+            && (force_blend || z_mode == 2 || !alpha_cvg_sel)
+            && (active_a == 0 || active_a == 1 || active_a == 2);
+
+        // Alpha cutout: explicit alpha_compare_en, or cvg_x_alpha cutout (e.g. trees/fences/HUD text),
+        // or COPY mode (which always discards alpha == 0).
+        let alpha_compare = alpha_compare_en || cvg_x_alpha || cycle_type == 2;
+
+        // Detect whether the combiner references TEXEL1 in 2-cycle mode.
+        let use_tile1 = cycle_type == 1 && combiner_uses_tex1(self.regs.cc_hi, self.regs.cc_lo);
+
+        let mut flags = cycle_type & 3;
+        if persp_tex {
+            flags |= DRAW_FLAG_PERSP_TEX;
+        }
+        if tlut_en {
+            flags |= DRAW_FLAG_TLUT_EN;
+        }
+        if tlut_ia16 {
+            flags |= DRAW_FLAG_TLUT_IA16;
+        }
+        if sample_type {
+            flags |= DRAW_FLAG_BILERP;
+        }
+        if z_compare && cycle_type < 2 {
+            flags |= DRAW_FLAG_Z_COMPARE;
+        }
+        if z_update && cycle_type < 2 {
+            flags |= DRAW_FLAG_Z_UPDATE;
+        }
+        if z_mode == 3 && cycle_type < 2 {
+            flags |= DRAW_FLAG_Z_DECAL;
+        }
+        if alpha_compare {
+            flags |= DRAW_FLAG_ALPHA_COMPARE;
+        }
+        if alpha_blend {
+            flags |= DRAW_FLAG_ALPHA_BLEND;
+        }
+        if fog_en {
+            flags |= DRAW_FLAG_FOG_EN;
+        }
+        if z_source_sel {
+            flags |= DRAW_FLAG_USE_PRIM_Z;
+        }
+        if textured {
+            flags |= DRAW_FLAG_TEXTURED;
+        }
+        if use_tile1 {
+            flags |= DRAW_FLAG_USE_TILE1;
+        }
+        (flags, use_tile1)
+    }
+
+    fn current_scissor_packed(&self) -> (u32, u32) {
+        let x0 = u32::from(self.regs.scissor_xh >> 2);
+        let y0 = u32::from(self.regs.scissor_yh >> 2);
+        let x1 = u32::from(self.regs.scissor_xl >> 2);
+        let y1 = u32::from(self.regs.scissor_yl >> 2);
+        (x0 | (y0 << 16), x1 | (y1 << 16))
+    }
+
+    fn decode_fill_color_rgba8(&self) -> u32 {
+        match self.regs.color_size {
+            3 => self.regs.fill_color,
+            2 => rgba5551_to_rgba8((self.regs.fill_color >> 16) as u16),
+            1 => {
+                let c = (self.regs.fill_color >> 24) & 0xFF;
+                (c << 24) | (c << 16) | (c << 8) | 0xFF
+            }
+            _ => 0x0000_00FF,
+        }
+    }
+
+    fn exec_load_tile(&mut self, w0: u64) {
+        let uls = ((w0 >> 44) & 0xFFF) as usize;
+        let ult = ((w0 >> 32) & 0xFFF) as usize;
+        let tile_idx = ((w0 >> 24) & 7) as usize;
+        let lrs = ((w0 >> 12) & 0xFFF) as usize;
+        let lrt = (w0 & 0xFFF) as usize;
+
+        let t = &mut self.regs.tiles[tile_idx];
+        t.uls = uls as u16;
+        t.ult = ult as u16;
+        t.lrs = lrs as u16;
+        t.lrt = lrt as u16;
+
+        let tile = *t;
+        let x0 = uls >> 2;
+        let y0 = ult >> 2;
+        let x1 = lrs >> 2;
+        let y1 = lrt >> 2;
+        if x1 < x0 || y1 < y0 {
+            return;
+        }
+        let tex_w = usize::from(self.regs.tex_width).max(1);
+        let tex_addr = (self.regs.tex_addr & 0x00FF_FFFF) as usize;
+        let tmem_base = usize::from(tile.tmem) * 8;
+        let line_bytes = usize::from(tile.line) * 8;
+        let size = self.regs.tex_size;
+        let rdram = &self.bytes;
+        let rdram_len = rdram.len();
+
+        for row in 0..=(y1 - y0) {
+            let src_y = y0 + row;
+            let tmem_row = tmem_base + row * line_bytes;
+            let xor = (row & 1) << 2;
+
+            match size {
+                // 4-bit texels
+                0 => {
+                    let count = (x1 - x0 + 1).div_ceil(2);
+                    for bi in 0..count {
+                        let sx = x0 + bi * 2;
+                        let dram = tex_addr + (src_y * tex_w + sx) / 2;
+                        let byte = if dram < rdram_len { rdram[dram] } else { 0 };
+                        let dst = (tmem_row + bi) ^ xor;
+                        self.regs.tmem[dst & 0xFFF] = byte;
+                    }
+                }
+                // 8-bit texels
+                1 => {
+                    for dx in 0..=(x1 - x0) {
+                        let dram = tex_addr + src_y * tex_w + (x0 + dx);
+                        let byte = if dram < rdram_len { rdram[dram] } else { 0 };
+                        let dst = (tmem_row + dx) ^ xor;
+                        self.regs.tmem[dst & 0xFFF] = byte;
+                    }
+                }
+                // 16-bit texels
+                2 => {
+                    for dx in 0..=(x1 - x0) {
+                        let dram = tex_addr + (src_y * tex_w + (x0 + dx)) * 2;
+                        let b0 = if dram < rdram_len { rdram[dram] } else { 0 };
+                        let b1 = if dram + 1 < rdram_len { rdram[dram + 1] } else { 0 };
+                        let dst = (tmem_row + dx * 2) ^ xor;
+                        self.regs.tmem[dst & 0xFFF] = b0;
+                        self.regs.tmem[(dst + 1) & 0xFFF] = b1;
+                    }
+                }
+                // 32-bit RGBA32 (split RG in low 2 KiB, BA in high 2 KiB)
+                3 => {
+                    for dx in 0..=(x1 - x0) {
+                        let dram = tex_addr + (src_y * tex_w + (x0 + dx)) * 4;
+                        let r = if dram < rdram_len { rdram[dram] } else { 0 };
+                        let g = if dram + 1 < rdram_len { rdram[dram + 1] } else { 0 };
+                        let b = if dram + 2 < rdram_len { rdram[dram + 2] } else { 0 };
+                        let a = if dram + 3 < rdram_len { rdram[dram + 3] } else { 0 };
+                        let lo = ((tmem_row + dx * 2) ^ xor) & 0x7FF;
+                        self.regs.tmem[lo] = r;
+                        self.regs.tmem[(lo + 1) & 0x7FF] = g;
+                        self.regs.tmem[0x800 | lo] = b;
+                        self.regs.tmem[0x800 | ((lo + 1) & 0x7FF)] = a;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.tmem_dirty = true;
+    }
+
+    fn exec_load_block(&mut self, w0: u64) {
+        let uls = ((w0 >> 44) & 0xFFF) as usize;
+        let ult = ((w0 >> 32) & 0xFFF) as usize;
+        let tile_idx = ((w0 >> 24) & 7) as usize;
+        let lrs = ((w0 >> 12) & 0xFFF) as usize;
+        let dxt = (w0 & 0xFFF) as usize;
+
+        let t = &mut self.regs.tiles[tile_idx];
+        t.uls = uls as u16;
+        t.ult = ult as u16;
+        t.lrs = lrs as u16;
+        t.lrt = dxt as u16;
+
+        let tmem_base = usize::from(t.tmem) * 8;
+        let size = self.regs.tex_size;
+        let tex_w = usize::from(self.regs.tex_width).max(1);
+        let tex_addr = (self.regs.tex_addr & 0x00FF_FFFF) as usize;
+        let count_texels = lrs.saturating_sub(uls) + 1;
+        let bytes_len = match size {
+            0 => count_texels.div_ceil(2),
+            1 => count_texels,
+            2 => count_texels * 2,
+            3 => count_texels * 4,
+            _ => 0,
+        };
+        let qwords = bytes_len.div_ceil(8).min(512);
+        let start_byte = match size {
+            0 => tex_addr + (ult * tex_w + uls) / 2,
+            1 => tex_addr + (ult * tex_w + uls),
+            2 => tex_addr + (ult * tex_w + uls) * 2,
+            3 => tex_addr + (ult * tex_w + uls) * 4,
+            _ => tex_addr,
+        };
+
+        let rdram = &self.bytes;
+        let rdram_len = rdram.len();
+        let mut t_acc = 0usize;
+
+        for q in 0..qwords {
+            let odd = (t_acc >> 11) & 1;
+            let xor = odd << 2;
+            let src = start_byte + q * 8;
+            if size == 3 {
+                // RGBA32: 2 texels (8 bytes) -> 4 bytes RG in low TMEM, 4 bytes BA in high TMEM.
+                let dst_lo = (tmem_base + q * 4) & 0x7FF;
+                for i in 0..2 {
+                    let s = src + i * 4;
+                    let r = if s < rdram_len { rdram[s] } else { 0 };
+                    let g = if s + 1 < rdram_len { rdram[s + 1] } else { 0 };
+                    let b = if s + 2 < rdram_len { rdram[s + 2] } else { 0 };
+                    let a = if s + 3 < rdram_len { rdram[s + 3] } else { 0 };
+                    let d = (dst_lo + i * 2) ^ xor;
+                    self.regs.tmem[d & 0x7FF] = r;
+                    self.regs.tmem[(d + 1) & 0x7FF] = g;
+                    self.regs.tmem[0x800 | (d & 0x7FF)] = b;
+                    self.regs.tmem[0x800 | ((d + 1) & 0x7FF)] = a;
+                }
+            } else {
+                let dst_base = tmem_base + q * 8;
+                for b_i in 0..8 {
+                    let byte = if src + b_i < rdram_len { rdram[src + b_i] } else { 0 };
+                    let dst = (dst_base + b_i) ^ xor;
+                    self.regs.tmem[dst & 0xFFF] = byte;
+                }
+            }
+            t_acc = t_acc.wrapping_add(dxt);
+        }
+        self.tmem_dirty = true;
+    }
+
+    fn exec_load_tlut(&mut self, w0: u64) {
+        let uls = ((w0 >> 44) & 0xFFF) as usize;
+        let ult = ((w0 >> 32) & 0xFFF) as usize;
+        let tile_idx = ((w0 >> 24) & 7) as usize;
+        let lrs = ((w0 >> 12) & 0xFFF) as usize;
+        let lrt = (w0 & 0xFFF) as usize;
+
+        let t = &mut self.regs.tiles[tile_idx];
+        t.uls = uls as u16;
+        t.ult = ult as u16;
+        t.lrs = lrs as u16;
+        t.lrt = lrt as u16;
+
+        let tmem_base = usize::from(t.tmem) * 8;
+        let count = ((lrs >> 2).saturating_sub(uls >> 2) + 1).min(256);
+        let tex_addr = (self.regs.tex_addr & 0x00FF_FFFF) as usize;
+        let tex_w = usize::from(self.regs.tex_width).max(1);
+        let start = tex_addr + ((ult >> 2) * tex_w + (uls >> 2)) * 2;
+        let rdram = &self.bytes;
+        let rdram_len = rdram.len();
+
+        for i in 0..count {
+            let src = start + i * 2;
+            let hi = if src < rdram_len { rdram[src] } else { 0 };
+            let lo = if src + 1 < rdram_len { rdram[src + 1] } else { 0 };
+            // N64 LoadTlut replicates each 16-bit entry across all 4 halfwords of its 64-bit TMEM quadword.
+            let dst = (tmem_base + i * 8) & 0xFF8;
+            for rep in 0..4 {
+                self.regs.tmem[dst + rep * 2] = hi;
+                self.regs.tmem[dst + rep * 2 + 1] = lo;
+            }
+        }
+        self.tmem_dirty = true;
+    }
+
+    fn exec_fill_rect(&mut self, w0: u64) {
+        let xl = ((w0 >> 44) & 0xFFF) as f32 / 4.0;
+        let yl = ((w0 >> 32) & 0xFFF) as f32 / 4.0;
+        let xh = ((w0 >> 12) & 0xFFF) as f32 / 4.0;
+        let yh = (w0 & 0xFFF) as f32 / 4.0;
+
+        let cycle_type = (self.regs.om_hi >> 20) & 3;
+        let (x0, y0) = (xh, yh);
+        let (x1, y1) = if cycle_type >= 2 { (xl + 1.0, yl + 1.0) } else { (xl, yl) };
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+
+        let target_addr = self.regs.color_addr & 0x00FF_FFFF;
+        let is_z_clear = cycle_type == 3
+            && (target_addr == self.regs.z_addr
+                || self.z_addrs.contains(&target_addr)
+                || (self.regs.color_size == 2
+                    && (self.regs.fill_color == 0xFFFC_FFFC
+                        || self.regs.fill_color == 0xFFFE_FFFE)));
+
+        let height_est = (self.regs.scissor_yl >> 2).max(240) as u32;
+        let width = u32::from(self.regs.color_width).max(1);
+        let format_size =
+            u32::from(self.regs.color_format) | (u32::from(self.regs.color_size) << 4);
+
+        let (op_kind, target_idx) = if is_z_clear {
+            self.note_z_addr(target_addr);
+            (OP_CLEAR_DEPTH, u32::MAX)
+        } else {
+            self.note_rdp_drawn(target_addr);
+            (OP_DRAW_TRIS, self.intern_target(target_addr, width, height_est, format_size))
+        };
+
+        let first_vertex = (self.verts.len() / 12) as u32;
+        let z = f32::from(self.regs.prim_z & 0x7FFF) / 32768.0;
+        let rgba = [1.0, 1.0, 1.0, 1.0];
+        let stw = [0.0, 0.0, 1.0];
+
+        self.push_vertex(x0, y0, z, rgba, stw);
+        self.push_vertex(x1, y0, z, rgba, stw);
+        self.push_vertex(x0, y1, z, rgba, stw);
+        self.push_vertex(x1, y0, z, rgba, stw);
+        self.push_vertex(x1, y1, z, rgba, stw);
+        self.push_vertex(x0, y1, z, rgba, stw);
+
+        let (flags, _) = self.current_draw_flags(false, false);
+        let (sc0, sc1) = self.current_scissor_packed();
+
+        self.draw_ops.push(DrawOp {
+            op_kind,
+            target_idx,
+            target_addr,
+            first_vertex,
+            vertex_count: 6,
+            tmem_slot: u32::MAX,
+            flags,
+            scissor_xy0: sc0,
+            scissor_xy1: sc1,
+            cc_hi: self.regs.cc_hi,
+            cc_lo: self.regs.cc_lo,
+            env_color: self.regs.env_color,
+            prim_color: self.regs.prim_color,
+            blend_color: self.regs.blend_color,
+            fog_color: self.regs.fog_color,
+            fill_color: self.decode_fill_color_rgba8(),
+            prim_lod_z: u32::from(self.regs.prim_lod_frac) | (u32::from(self.regs.prim_z) << 16),
+            tile0: [0; 4],
+            tile1: [0; 4],
+            om_hi: self.regs.om_hi,
+            om_lo: self.regs.om_lo,
+        });
+    }
+
+    fn exec_tex_rect(&mut self, w0: u64, w1: u64, flip: bool) {
+        let xl = ((w0 >> 44) & 0xFFF) as f32 / 4.0;
+        let yl = ((w0 >> 32) & 0xFFF) as f32 / 4.0;
+        let tile_idx = ((w0 >> 24) & 7) as usize;
+        let xh = ((w0 >> 12) & 0xFFF) as f32 / 4.0;
+        let yh = (w0 & 0xFFF) as f32 / 4.0;
+
+        let s0 = sign_extend(w1 >> 48, 16) as f32 / 32.0;
+        let t0 = sign_extend(w1 >> 32, 16) as f32 / 32.0;
+        let dsdx_raw = sign_extend(w1 >> 16, 16) as f32 / 1024.0;
+        let dtdy = sign_extend(w1, 16) as f32 / 1024.0;
+
+        let cycle_type = (self.regs.om_hi >> 20) & 3;
+        let (x0, y0) = (xh, yh);
+        let (x1, y1, dsdx) = if cycle_type >= 2 {
+            // In COPY mode, hardware copies 4 texels per clock so dsdx is 4x larger and xl/yl are inclusive.
+            (xl + 1.0, yl + 1.0, dsdx_raw / 4.0)
+        } else {
+            (xl, yl, dsdx_raw)
+        };
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let (s_tl, t_tl, s_tr, t_tr, s_bl, t_bl, s_br, t_br) = if flip {
+            let s1 = s0 + h * dsdx;
+            let t1 = t0 + w * dtdy;
+            (s0, t0, s0, t1, s1, t0, s1, t1)
+        } else {
+            let s1 = s0 + w * dsdx;
+            let t1 = t0 + h * dtdy;
+            (s0, t0, s1, t0, s0, t1, s1, t1)
+        };
+
+        let target_addr = self.regs.color_addr & 0x00FF_FFFF;
+        self.note_rdp_drawn(target_addr);
+        let height_est = (self.regs.scissor_yl >> 2).max(240) as u32;
+        let width = u32::from(self.regs.color_width).max(1);
+        let format_size =
+            u32::from(self.regs.color_format) | (u32::from(self.regs.color_size) << 4);
+        let target_idx = self.intern_target(target_addr, width, height_est, format_size);
+        let tmem_slot = self.intern_tmem_slot();
+
+        let first_vertex = (self.verts.len() / 12) as u32;
+        let z = f32::from(self.regs.prim_z & 0x7FFF) / 32768.0;
+        let rgba = [1.0, 1.0, 1.0, 1.0];
+
+        self.push_vertex(x0, y0, z, rgba, [s_tl, t_tl, 1.0]);
+        self.push_vertex(x1, y0, z, rgba, [s_tr, t_tr, 1.0]);
+        self.push_vertex(x0, y1, z, rgba, [s_bl, t_bl, 1.0]);
+        self.push_vertex(x1, y0, z, rgba, [s_tr, t_tr, 1.0]);
+        self.push_vertex(x1, y1, z, rgba, [s_br, t_br, 1.0]);
+        self.push_vertex(x0, y1, z, rgba, [s_bl, t_bl, 1.0]);
+
+        let (flags, _) = self.current_draw_flags(true, false);
+        let (sc0, sc1) = self.current_scissor_packed();
+        let tile0 = self.regs.tiles[tile_idx].pack();
+        let tile1 = self.regs.tiles[(tile_idx + 1) & 7].pack();
+
+        self.draw_ops.push(DrawOp {
+            op_kind: OP_DRAW_TRIS,
+            target_idx,
+            target_addr,
+            first_vertex,
+            vertex_count: 6,
+            tmem_slot,
+            flags,
+            scissor_xy0: sc0,
+            scissor_xy1: sc1,
+            cc_hi: self.regs.cc_hi,
+            cc_lo: self.regs.cc_lo,
+            env_color: self.regs.env_color,
+            prim_color: self.regs.prim_color,
+            blend_color: self.regs.blend_color,
+            fog_color: self.regs.fog_color,
+            fill_color: self.decode_fill_color_rgba8(),
+            prim_lod_z: u32::from(self.regs.prim_lod_frac) | (u32::from(self.regs.prim_z) << 16),
+            tile0,
+            tile1,
+            om_hi: self.regs.om_hi,
+            om_lo: self.regs.om_lo,
+        });
+    }
+
+    fn exec_triangle(&mut self, words: &[u64]) {
+        let w0 = words[0];
+        let cmd = ((w0 >> 56) & 0x3F) as u8;
+        let has_shade = (cmd & 4) != 0;
+        let has_tex = (cmd & 2) != 0;
+        let has_z = (cmd & 1) != 0;
+
+        let tile_idx = ((w0 >> 48) & 7) as usize;
+        let yl = sign_extend(w0 >> 32, 14) as f32 / 4.0;
+        let ym = sign_extend(w0 >> 16, 14) as f32 / 4.0;
+        let yh = sign_extend(w0, 14) as f32 / 4.0;
+        if yl <= yh {
+            return;
+        }
+
+        let xl = ((words[1] >> 32) as u32 as i32) as f32 / 65536.0;
+        let dx_ldy = (words[1] as u32 as i32) as f32 / 65536.0;
+        let xh = ((words[2] >> 32) as u32 as i32) as f32 / 65536.0;
+        let dx_hdy = (words[2] as u32 as i32) as f32 / 65536.0;
+        let xm = ((words[3] >> 32) as u32 as i32) as f32 / 65536.0;
+        let dx_mdy = (words[3] as u32 as i32) as f32 / 65536.0;
+
+        let mut off = 4usize;
+
+        // Shade coefficients (16.16 fixed point split across integer & fractional words).
+        let (mut r0, mut g0, mut b0, mut a0) = (255.0f32, 255.0f32, 255.0f32, 255.0f32);
+        let (mut drdx, mut dgdx, mut dbdx, mut dadx) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let (mut drde, mut dgde, mut dbde, mut dade) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        if has_shade && off + 8 <= words.len() {
+            let combine = |hi: u64, lo: u64, shift: u32| -> f32 {
+                let int_p = ((hi >> shift) & 0xFFFF) as u16 as i16 as i32;
+                let frac_p = ((lo >> shift) & 0xFFFF) as u16 as i32;
+                ((int_p << 16) | frac_p) as f32 / 65536.0
+            };
+            r0 = combine(words[off], words[off + 2], 48);
+            g0 = combine(words[off], words[off + 2], 32);
+            b0 = combine(words[off], words[off + 2], 16);
+            a0 = combine(words[off], words[off + 2], 0);
+            drdx = combine(words[off + 1], words[off + 3], 48);
+            dgdx = combine(words[off + 1], words[off + 3], 32);
+            dbdx = combine(words[off + 1], words[off + 3], 16);
+            dadx = combine(words[off + 1], words[off + 3], 0);
+            drde = combine(words[off + 4], words[off + 6], 48);
+            dgde = combine(words[off + 4], words[off + 6], 32);
+            dbde = combine(words[off + 4], words[off + 6], 16);
+            dade = combine(words[off + 4], words[off + 6], 0);
+            off += 8;
+        }
+
+        // Texture (S, T, W) coefficients (16.16 fixed point; S/T are in 10.5 texel units -> / 32.0).
+        let (mut s0, mut t0, mut w_base) = (0.0f32, 0.0f32, 32768.0f32);
+        let (mut dsdx, mut dtdx, mut dwdx) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut dsde, mut dtde, mut dwde) = (0.0f32, 0.0f32, 0.0f32);
+        if has_tex && off + 8 <= words.len() {
+            let combine = |hi: u64, lo: u64, shift: u32| -> f32 {
+                let int_p = ((hi >> shift) & 0xFFFF) as u16 as i16 as i32;
+                let frac_p = ((lo >> shift) & 0xFFFF) as u16 as i32;
+                ((int_p << 16) | frac_p) as f32 / 65536.0
+            };
+            s0 = combine(words[off], words[off + 2], 48) / 32.0;
+            t0 = combine(words[off], words[off + 2], 32) / 32.0;
+            w_base = combine(words[off], words[off + 2], 16);
+            dsdx = combine(words[off + 1], words[off + 3], 48) / 32.0;
+            dtdx = combine(words[off + 1], words[off + 3], 32) / 32.0;
+            dwdx = combine(words[off + 1], words[off + 3], 16);
+            dsde = combine(words[off + 4], words[off + 6], 48) / 32.0;
+            dtde = combine(words[off + 4], words[off + 6], 32) / 32.0;
+            dwde = combine(words[off + 4], words[off + 6], 16);
+            off += 8;
+        }
+
+        // Depth coefficients (15.16 signed fixed point -> normalized / 32768.0).
+        let mut z0 = f32::from(self.regs.prim_z & 0x7FFF) / 32768.0;
+        let (mut dzdx, mut dzde) = (0.0f32, 0.0f32);
+        if has_z && off + 2 <= words.len() {
+            z0 = ((words[off] >> 32) as u32 as i32) as f32 / (65536.0 * 32768.0);
+            dzdx = (words[off] as u32 as i32) as f32 / (65536.0 * 32768.0);
+            dzde = ((words[off + 1] >> 32) as u32 as i32) as f32 / (65536.0 * 32768.0);
+        }
+
+        let yh_floor = yh.floor();
+
+        let eval_vert = |x: f32, y: f32| -> (f32, [f32; 4], [f32; 3]) {
+            let dy = y - yh_floor;
+            let x_maj = xh + dx_hdy * dy;
+            let dx = x - x_maj;
+            let r = (r0 + drde * dy + drdx * dx) / 255.0;
+            let g = (g0 + dgde * dy + dgdx * dx) / 255.0;
+            let b = (b0 + dbde * dy + dbdx * dx) / 255.0;
+            let a = (a0 + dade * dy + dadx * dx) / 255.0;
+            let s = s0 + dsde * dy + dsdx * dx;
+            let t = t0 + dtde * dy + dtdx * dx;
+            let w = (w_base + dwde * dy + dwdx * dx) / 32768.0;
+            let z = (z0 + dzde * dy + dzdx * dx).clamp(0.0, 1.0);
+            (z, [r, g, b, a], [s, t, w])
+        };
+
+        let first_vertex = (self.verts.len() / 12) as u32;
+
+        // Upper trapezoid: yh .. ym (edges xh..xm, both backed up to yh_floor by the RDP).
+        if ym > yh {
+            let dy_top = yh - yh_floor;
+            let dy_mid = ym - yh_floor;
+            let xh_top = xh + dx_hdy * dy_top;
+            let xm_top = xm + dx_mdy * dy_top;
+            let xh_mid = xh + dx_hdy * dy_mid;
+            let xm_mid = xm + dx_mdy * dy_mid;
+
+            let (z00, c00, u00) = eval_vert(xh_top, yh);
+            let (z01, c01, u01) = eval_vert(xm_top, yh);
+            let (z10, c10, u10) = eval_vert(xh_mid, ym);
+            let (z11, c11, u11) = eval_vert(xm_mid, ym);
+
+            if (xh_top - xm_top).abs() > 1e-3 {
+                self.push_vertex(xh_top, yh, z00, c00, u00);
+                self.push_vertex(xm_top, yh, z01, c01, u01);
+                self.push_vertex(xh_mid, ym, z10, c10, u10);
+            }
+            if (xh_mid - xm_mid).abs() > 1e-3 {
+                self.push_vertex(xm_top, yh, z01, c01, u01);
+                self.push_vertex(xm_mid, ym, z11, c11, u11);
+                self.push_vertex(xh_mid, ym, z10, c10, u10);
+            }
+        }
+
+        // Lower trapezoid: ym .. yl (major edge xh from yh_floor, lower edge xl from ym).
+        if yl > ym {
+            let dy_mid = ym - yh_floor;
+            let dy_bot = yl - yh_floor;
+            let dy_lo = yl - ym;
+            let xh_mid = xh + dx_hdy * dy_mid;
+            let xl_mid = xl;
+            let xh_bot = xh + dx_hdy * dy_bot;
+            let xl_bot = xl + dx_ldy * dy_lo;
+
+            let (z00, c00, u00) = eval_vert(xh_mid, ym);
+            let (z01, c01, u01) = eval_vert(xl_mid, ym);
+            let (z10, c10, u10) = eval_vert(xh_bot, yl);
+            let (z11, c11, u11) = eval_vert(xl_bot, yl);
+
+            if (xh_mid - xl_mid).abs() > 1e-3 {
+                self.push_vertex(xh_mid, ym, z00, c00, u00);
+                self.push_vertex(xl_mid, ym, z01, c01, u01);
+                self.push_vertex(xh_bot, yl, z10, c10, u10);
+            }
+            if (xh_bot - xl_bot).abs() > 1e-3 {
+                self.push_vertex(xl_mid, ym, z01, c01, u01);
+                self.push_vertex(xl_bot, yl, z11, c11, u11);
+                self.push_vertex(xh_bot, yl, z10, c10, u10);
+            }
+        }
+
+        let vertex_count = (self.verts.len() / 12) as u32 - first_vertex;
+        if vertex_count == 0 {
+            return;
+        }
+
+        let target_addr = self.regs.color_addr & 0x00FF_FFFF;
+        self.note_rdp_drawn(target_addr);
+        let height_est = (self.regs.scissor_yl >> 2).max(240) as u32;
+        let width = u32::from(self.regs.color_width).max(1);
+        let format_size =
+            u32::from(self.regs.color_format) | (u32::from(self.regs.color_size) << 4);
+        let target_idx = self.intern_target(target_addr, width, height_est, format_size);
+        let tmem_slot = if has_tex { self.intern_tmem_slot() } else { u32::MAX };
+
+        let (flags, _) = self.current_draw_flags(has_tex, has_tex);
+        let (sc0, sc1) = self.current_scissor_packed();
+        let tile0 = self.regs.tiles[tile_idx].pack();
+        let tile1 = self.regs.tiles[(tile_idx + 1) & 7].pack();
+
+        let op = DrawOp {
+            op_kind: OP_DRAW_TRIS,
+            target_idx,
+            target_addr,
+            first_vertex,
+            vertex_count,
+            tmem_slot,
+            flags,
+            scissor_xy0: sc0,
+            scissor_xy1: sc1,
+            cc_hi: self.regs.cc_hi,
+            cc_lo: self.regs.cc_lo,
+            env_color: self.regs.env_color,
+            prim_color: self.regs.prim_color,
+            blend_color: self.regs.blend_color,
+            fog_color: self.regs.fog_color,
+            fill_color: self.decode_fill_color_rgba8(),
+            prim_lod_z: u32::from(self.regs.prim_lod_frac) | (u32::from(self.regs.prim_z) << 16),
+            tile0,
+            tile1,
+            om_hi: self.regs.om_hi,
+            om_lo: self.regs.om_lo,
+        };
+
+        // Coalesce consecutive triangles with identical RDP pipeline state & tiles!
+        if let Some(prev) = self.draw_ops.last_mut()
+            && prev.op_kind == op.op_kind
+            && prev.target_idx == op.target_idx
+            && prev.tmem_slot == op.tmem_slot
+            && prev.flags == op.flags
+            && prev.scissor_xy0 == op.scissor_xy0
+            && prev.scissor_xy1 == op.scissor_xy1
+            && prev.cc_hi == op.cc_hi
+            && prev.cc_lo == op.cc_lo
+            && prev.env_color == op.env_color
+            && prev.prim_color == op.prim_color
+            && prev.blend_color == op.blend_color
+            && prev.fog_color == op.fog_color
+            && prev.fill_color == op.fill_color
+            && prev.prim_lod_z == op.prim_lod_z
+            && prev.tile0 == op.tile0
+            && prev.tile1 == op.tile1
+            && prev.om_hi == op.om_hi
+            && prev.om_lo == op.om_lo
+            && prev.first_vertex + prev.vertex_count == op.first_vertex
+        {
+            prev.vertex_count += op.vertex_count;
+            return;
+        }
+        self.draw_ops.push(op);
+    }
+
+    /// Processes a slice of whole 64-bit RDP commands.
+    pub fn commands(&mut self, words: &[u64]) {
+        let mut at = 0usize;
+        while at < words.len() {
+            let w0 = words[at];
+            let len = command_length(w0);
+            if at + len > words.len() {
+                break;
+            }
+            let cmd = ((w0 >> 56) & 0x3F) as u8;
+            match cmd {
+                0x08..=0x0F => self.exec_triangle(&words[at..at + len]),
+                0x24 => self.exec_tex_rect(w0, words[at + 1], false),
+                0x25 => self.exec_tex_rect(w0, words[at + 1], true),
+                0x2D => {
+                    // SetScissor
+                    self.regs.scissor_xh = ((w0 >> 44) & 0xFFF) as u16;
+                    self.regs.scissor_yh = ((w0 >> 32) & 0xFFF) as u16;
+                    self.regs.scissor_xl = ((w0 >> 12) & 0xFFF) as u16;
+                    self.regs.scissor_yl = (w0 & 0xFFF) as u16;
+                }
+                0x2E => {
+                    // SetPrimDepth
+                    self.regs.prim_z = ((w0 >> 16) & 0xFFFF) as u16;
+                    self.regs.prim_dz = (w0 & 0xFFFF) as u16;
+                }
+                0x2F => {
+                    // SetOtherModes
+                    self.regs.om_hi = (w0 >> 32) as u32 & 0x00FF_FFFF;
+                    self.regs.om_lo = w0 as u32;
+                }
+                0x30 => self.exec_load_tlut(w0),
+                0x32 => {
+                    // SetTileSize
+                    let idx = ((w0 >> 24) & 7) as usize;
+                    let t = &mut self.regs.tiles[idx];
+                    t.uls = ((w0 >> 44) & 0xFFF) as u16;
+                    t.ult = ((w0 >> 32) & 0xFFF) as u16;
+                    t.lrs = ((w0 >> 12) & 0xFFF) as u16;
+                    t.lrt = (w0 & 0xFFF) as u16;
+                }
+                0x33 => self.exec_load_block(w0),
+                0x34 => self.exec_load_tile(w0),
+                0x35 => {
+                    // SetTile
+                    let idx = ((w0 >> 24) & 7) as usize;
+                    let t = &mut self.regs.tiles[idx];
+                    t.format = ((w0 >> 53) & 7) as u8;
+                    t.size = ((w0 >> 51) & 3) as u8;
+                    t.line = ((w0 >> 41) & 0x1FF) as u16;
+                    t.tmem = ((w0 >> 32) & 0x1FF) as u16;
+                    t.palette = ((w0 >> 20) & 0xF) as u8;
+                    t.cm_t = ((w0 >> 18) & 3) as u8;
+                    t.mask_t = ((w0 >> 14) & 0xF) as u8;
+                    t.shift_t = ((w0 >> 10) & 0xF) as u8;
+                    t.cm_s = ((w0 >> 8) & 3) as u8;
+                    t.mask_s = ((w0 >> 4) & 0xF) as u8;
+                    t.shift_s = (w0 & 0xF) as u8;
+                }
+                0x36 => self.exec_fill_rect(w0),
+                0x37 => self.regs.fill_color = w0 as u32,
+                0x38 => self.regs.fog_color = w0 as u32,
+                0x39 => self.regs.blend_color = w0 as u32,
+                0x3A => {
+                    self.regs.prim_min_level = ((w0 >> 40) & 0x1F) as u8;
+                    self.regs.prim_lod_frac = ((w0 >> 32) & 0xFF) as u8;
+                    self.regs.prim_color = w0 as u32;
+                }
+                0x3B => self.regs.env_color = w0 as u32,
+                0x3C => {
+                    self.regs.cc_hi = (w0 >> 32) as u32 & 0x00FF_FFFF;
+                    self.regs.cc_lo = w0 as u32;
+                }
+                0x3D => {
+                    // SetTextureImage
+                    self.regs.tex_format = ((w0 >> 53) & 7) as u8;
+                    self.regs.tex_size = ((w0 >> 51) & 3) as u8;
+                    self.regs.tex_width = (((w0 >> 32) & 0x3FF) as u16) + 1;
+                    self.regs.tex_addr = (w0 as u32) & 0x00FF_FFFF;
+                }
+                0x3E => {
+                    // SetZImage
+                    let addr = (w0 as u32) & 0x00FF_FFFF;
+                    self.regs.z_addr = addr;
+                    self.note_z_addr(addr);
+                }
+                0x3F => {
+                    // SetColorImage
+                    self.regs.color_format = ((w0 >> 53) & 7) as u8;
+                    self.regs.color_size = ((w0 >> 51) & 3) as u8;
+                    self.regs.color_width = (((w0 >> 32) & 0x3FF) as u16) + 1;
+                    self.regs.color_addr = (w0 as u32) & 0x00FF_FFFF;
+                }
+                _ => {}
+            }
+            at += len;
+        }
+    }
+
+    /// Reads 1x RGBA8 pixels directly from RDRAM at `vi` (CPU software fallback / CPU-drawn frames).
+    pub fn scanout_rdram_rgba(&self, registers: &[u32; 14], rgba: &mut Vec<u8>) -> ViScanout {
+        let vi = ViScanout::from_registers(registers);
+        rgba.clear();
+        if vi.blank {
+            return vi;
+        }
+        let w = vi.width as usize;
+        let h = vi.height as usize;
+        let stride = vi.stride as usize;
+        let origin = vi.origin as usize;
+        let rdram = &self.bytes;
+        let rdram_len = rdram.len();
+        rgba.resize(w * h * 4, 0);
+
+        if vi.bpp32 {
+            for y in 0..h {
+                let row = origin + y * stride * 4;
+                for x in 0..w {
+                    let src = row + x * 4;
+                    let dst = (y * w + x) * 4;
+                    if src + 3 < rdram_len {
+                        rgba[dst] = rdram[src];
+                        rgba[dst + 1] = rdram[src + 1];
+                        rgba[dst + 2] = rdram[src + 2];
+                        rgba[dst + 3] = 0xFF;
+                    }
+                }
+            }
+        } else {
+            for y in 0..h {
+                let row = origin + y * stride * 2;
+                for x in 0..w {
+                    let src = row + x * 2;
+                    let dst = (y * w + x) * 4;
+                    if src + 1 < rdram_len {
+                        let px = u16::from_be_bytes([rdram[src], rdram[src + 1]]);
+                        let r5 = ((px >> 11) & 31) as u8;
+                        let g5 = ((px >> 6) & 31) as u8;
+                        let b5 = ((px >> 1) & 31) as u8;
+                        rgba[dst] = (r5 << 3) | (r5 >> 2);
+                        rgba[dst + 1] = (g5 << 3) | (g5 >> 2);
+                        rgba[dst + 2] = (b5 << 3) | (b5 >> 2);
+                        rgba[dst + 3] = 0xFF;
+                    }
+                }
+            }
+        }
+        vi
+    }
+
+    /// Returns the output `(width, height)` that [`Self::write_packet`] will produce for the
+    /// current VI registers and render scale.
+    #[must_use]
+    pub fn packet_output_size(&self, registers: &[u32; 14]) -> (u32, u32) {
+        let vi = ViScanout::from_registers(registers);
+        let scale = self.scale.clamp(1, 8);
+        if vi.blank { (320 * scale, 240 * scale) } else { (vi.width * scale, vi.height * scale) }
+    }
+
+    /// Serializes all recorded RDP commands and VI scanout metadata into an `"N64R"` packet, then
+    /// clears the per-frame command queues.
+    pub fn write_packet(&mut self, registers: &[u32; 14], out: &mut Vec<u8>) -> (u32, u32) {
+        let vi = ViScanout::from_registers(registers);
+        let scale = self.scale.clamp(1, 8);
+        let out_w = if vi.blank { 320 * scale } else { vi.width * scale };
+        let out_h = if vi.blank { 240 * scale } else { vi.height * scale };
+
+        // Retroactively reclassify any FillRect targeting `last_frame_z_addr` as OP_CLEAR_DEPTH
+        // in case `SetZImage` arrived after the Z-clear FillRect on frame 1.
+        let z_addr = self.last_frame_z_addr;
+        if z_addr != u32::MAX {
+            for op in &mut self.draw_ops {
+                if op.target_addr == z_addr && (op.flags & 3) == 3 {
+                    op.op_kind = OP_CLEAR_DEPTH;
+                    op.target_idx = u32::MAX;
+                }
+            }
+        }
+
+        // Check whether the displayed `vi.origin` framebuffer was drawn by the RDP or by the CPU.
+        let rdp_owns_vi = !vi.blank
+            && self
+                .rdp_drawn_addrs
+                .iter()
+                .any(|&a| a == vi.origin || (vi.origin >= a && vi.origin - a <= vi.stride * 8));
+        let vi_from_rdram = !vi.blank && !rdp_owns_vi;
+
+        let rdram_fb_bytes = if vi_from_rdram {
+            let bpp = if vi.bpp32 { 4usize } else { 2usize };
+            let raw = (vi.stride as usize) * (vi.height as usize) * bpp;
+            (raw + 3) & !3
+        } else {
+            0
+        };
+
+        let mut flags = 0u32;
+        if vi.blank {
+            flags |= N64R_FLAG_VI_BLANK;
+        }
+        if vi_from_rdram {
+            flags |= N64R_FLAG_VI_FROM_RDRAM;
+        }
+        if vi.bpp32 {
+            flags |= N64R_FLAG_VI_32BPP;
+        }
+        if vi.interlaced {
+            flags |= N64R_FLAG_VI_INTERLACED;
+        }
+        if self.reset_targets_flag {
+            flags |= N64R_FLAG_RESET_TARGETS;
+            self.reset_targets_flag = false;
+        }
+        if self.fxaa {
+            flags |= N64R_FLAG_FXAA;
+        }
+
+        let vert_count = (self.verts.len() / 12) as u32;
+        let total = N64R_HEADER_BYTES
+            + self.tmem_uploads.len() * (4 + 4096)
+            + self.targets.len() * N64R_TARGET_BYTES
+            + self.draw_ops.len() * N64R_DRAW_OP_BYTES
+            + self.verts.len() * 4
+            + rdram_fb_bytes;
+
+        out.clear();
+        out.reserve(total);
+
+        out.extend_from_slice(&N64R_FORMAT);
+        for w in [
+            N64R_VERSION,
+            flags,
+            scale,
+            vi.origin,
+            vi.width,
+            vi.height,
+            vi.stride,
+            out_w,
+            out_h,
+            self.tmem_uploads.len() as u32,
+            self.targets.len() as u32,
+            self.draw_ops.len() as u32,
+            vert_count,
+            rdram_fb_bytes as u32,
+            z_addr,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+
+        for up in &self.tmem_uploads {
+            out.extend_from_slice(&up.slot.to_le_bytes());
+            out.extend_from_slice(&up.data[..]);
+        }
+
+        for t in &self.targets {
+            for w in [t.dram_addr, t.width, t.height, t.format_size] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+
+        for op in &self.draw_ops {
+            let words: [u32; 28] = [
+                op.op_kind,
+                op.target_idx,
+                op.first_vertex,
+                op.vertex_count,
+                op.tmem_slot,
+                op.flags,
+                op.scissor_xy0,
+                op.scissor_xy1,
+                op.cc_hi,
+                op.cc_lo,
+                op.env_color,
+                op.prim_color,
+                op.blend_color,
+                op.fog_color,
+                op.fill_color,
+                op.prim_lod_z,
+                op.tile0[0],
+                op.tile0[1],
+                op.tile0[2],
+                op.tile0[3],
+                op.tile1[0],
+                op.tile1[1],
+                op.tile1[2],
+                op.tile1[3],
+                op.om_hi,
+                op.om_lo,
+                0,
+                0,
+            ];
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+
+        for &f in &self.verts {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+
+        if rdram_fb_bytes > 0 {
+            let start = vi.origin as usize;
+            let avail = self.bytes.len().saturating_sub(start).min(rdram_fb_bytes);
+            if avail > 0 {
+                out.extend_from_slice(&self.bytes[start..start + avail]);
+            }
+            out.resize(out.len() + (rdram_fb_bytes - avail), 0);
+        }
+
+        self.clear_frame_queues();
+        (out_w, out_h)
+    }
+}
+
+/// Returns true if the 64-bit `SetCombineMode` word references `TEXEL1` in any RGB or alpha input.
+fn combiner_uses_tex1(cc_hi: u32, cc_lo: u32) -> bool {
+    let w = (u64::from(cc_hi) << 32) | u64::from(cc_lo);
+    let sub_a_r0 = (w >> 52) & 0xF;
+    let mul_r0 = (w >> 47) & 0x1F;
+    let sub_a_a0 = (w >> 44) & 0x7;
+    let mul_a0 = (w >> 41) & 0x7;
+    let sub_a_r1 = (w >> 37) & 0xF;
+    let mul_r1 = (w >> 32) & 0x1F;
+    let sub_b_r0 = (w >> 28) & 0xF;
+    let sub_b_r1 = (w >> 24) & 0xF;
+    let sub_a_a1 = (w >> 21) & 0x7;
+    let mul_a1 = (w >> 18) & 0x7;
+    let add_r0 = (w >> 15) & 0x7;
+    let sub_b_a0 = (w >> 12) & 0x7;
+    let add_a0 = (w >> 9) & 0x7;
+    let add_r1 = (w >> 6) & 0x7;
+    let sub_b_a1 = (w >> 3) & 0x7;
+    let add_a1 = w & 0x7;
+    [sub_a_r0, sub_b_r0, sub_a_r1, sub_b_r1, add_r0, add_r1].contains(&2)
+        || [mul_r0, mul_r1].iter().any(|&v| v == 2 || v == 9)
+        || [sub_a_a0, sub_b_a0, mul_a0, add_a0, sub_a_a1, sub_b_a1, mul_a1, add_a1].contains(&2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vi_320x240_16bpp(origin: u32) -> [u32; 14] {
+        let mut regs = [0u32; 14];
+        regs[0] = 2; // 16-bit RGBA5551
+        regs[1] = origin;
+        regs[2] = 320;
+        regs[9] = (108 << 16) | (108 + 640);
+        regs[10] = (37 << 16) | (37 + 480);
+        regs[12] = 0x200; // 0.5x -> 640 * 0.5 = 320
+        regs[13] = 0x400; // 1.0x -> 240 * 1.0 = 240
+        regs
+    }
+
+    #[test]
+    fn packet_rdp_decodes_tmem_fill_texrect_and_triangle_into_valid_n64r_packet() {
+        let mut rdp = PacketRdp::new(4 << 20);
+        rdp.set_render_scale(4);
+
+        // Seed 4x4 16-bit texture at RDRAM 0x0001_0000.
+        for px in rdp.write(0x0001_0000..0x0001_0020).as_chunks_mut::<2>().0 {
+            *px = 0xF801u16.to_be_bytes(); // opaque red
+        }
+
+        // SetColorImage (RGBA16, w=320, addr=0x0010_0000) + SetZImage (0x0014_0000)
+        // + FillRect Z-clear + FillRect Color-clear + SetTextureImage + SetTile + LoadTile + TexRect
+        let cmds: [u64; 12] = [
+            (0x3Eu64 << 56) | 0x0014_0000,
+            (0x3Fu64 << 56) | (2 << 51) | (319 << 32) | 0x0014_0000,
+            (0x2Fu64 << 56) | (3 << 52), // CYCLE_FILL
+            (0x37u64 << 56) | 0xFFFC_FFFC,
+            (0x36u64 << 56) | ((319 << 2) << 44) | ((239 << 2) << 32), // Z clear
+            (0x3Fu64 << 56) | (2 << 51) | (319 << 32) | 0x0010_0000,
+            (0x37u64 << 56) | 0x001F_001F,
+            (0x36u64 << 56) | ((319 << 2) << 44) | ((239 << 2) << 32), // Color clear
+            (0x3Du64 << 56) | (2 << 51) | (3 << 32) | 0x0001_0000,     // SetTextureImage
+            (0x35u64 << 56) | (2 << 51) | (1 << 41),                   // SetTile 0: RGBA16, line=1
+            (0x34u64 << 56) | ((3 << 2) << 12) | (3 << 2),             // LoadTile 0: 4x4
+            (0x2Fu64 << 56),                                           // CYCLE_1
+        ];
+        rdp.commands(&cmds);
+        // TexRect 16x16 at (10, 10)
+        rdp.commands(&[
+            (0x24u64 << 56) | ((26 << 2) << 44) | ((26 << 2) << 32) | ((10 << 2) << 12) | (10 << 2),
+            (1024u64 << 16) | 1024u64,
+        ]);
+
+        let mut pkt = Vec::new();
+        let (out_w, out_h) = rdp.write_packet(&vi_320x240_16bpp(0x0010_0000), &mut pkt);
+        assert_eq!((out_w, out_h), (1280, 960));
+        assert_eq!(&pkt[0..4], b"N64R");
+        let version = u32::from_le_bytes(pkt[4..8].try_into().unwrap());
+        let flags = u32::from_le_bytes(pkt[8..12].try_into().unwrap());
+        let tmem_ups = u32::from_le_bytes(pkt[40..44].try_into().unwrap());
+        let targets = u32::from_le_bytes(pkt[44..48].try_into().unwrap());
+        let draws = u32::from_le_bytes(pkt[48..52].try_into().unwrap());
+        let verts = u32::from_le_bytes(pkt[52..56].try_into().unwrap());
+        assert_eq!(version, N64R_VERSION);
+        assert_eq!(flags & N64R_FLAG_VI_BLANK, 0);
+        assert_eq!(flags & N64R_FLAG_VI_FROM_RDRAM, 0);
+        assert_eq!(tmem_ups, 1);
+        assert_eq!(targets, 1);
+        assert_eq!(draws, 3); // Z-clear + Color-clear + TexRect
+        assert_eq!(verts, 18);
+        assert_eq!(pkt.len() % 4, 0);
+    }
+}

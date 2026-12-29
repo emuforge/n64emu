@@ -235,6 +235,7 @@ pub struct Console {
     rumble_on: bool,
     /// **The lists of hot code that the front end gave** ([`Console::use_hot_code`]), kept to be given back: the RSP's recompiler, when it
     /// is on, replaces its own list with that of this run ([`Console::hot_code`]). It is in no state.
+    #[cfg(not(target_arch = "wasm32"))]
     hot: Vec<n64_jit::HotList>,
 }
 
@@ -259,6 +260,7 @@ impl Console {
             own_start: own,
             pak_on: options.value(PAK) == 1,
             rumble_on: true,
+            #[cfg(not(target_arch = "wasm32"))]
             hot: Vec::new(),
         };
         // Where Cranelift cannot compile for the host, the interpreters run alone
@@ -511,6 +513,23 @@ impl Console {
     /// VI frame, `3`/`4` = slower). Not stored in savestates.
     pub fn set_count_per_op(&mut self, factor: u32) {
         self.machine.set_count_per_op(factor);
+        self.machine.processor.count_per_op = factor.max(1);
+    }
+
+    /// Output `(width, height)` for an `"N64R"` GPU command packet when backed by `PacketRdp`.
+    #[must_use]
+    pub fn gpu_packet_size(&self) -> Option<(u32, u32)> {
+        self.machine.gpu_packet_size()
+    }
+
+    /// Writes this frame's `"N64R"` GPU command packet into `out`, returning `(width, height)`.
+    pub fn write_gpu_packet(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        self.machine.write_gpu_packet(out)
+    }
+
+    /// Enables or disables FXAA in GPU command-packet presentation when backed by `PacketRdp`.
+    pub fn set_packet_fxaa(&mut self, on: bool) {
+        self.machine.set_packet_fxaa(on);
     }
 
     /// **The app's Rumble setting:** on, every controller without a Controller Pak has a Rumble Pak; off, it has nothing. It is on
@@ -662,15 +681,23 @@ impl Console {
     /// # Errors
     /// The recompiler cannot run on this host.
     pub fn use_rsp_recompiler(&mut self, lockstep: bool) -> Result<(), String> {
-        let check = if lockstep { n64_jit::Check::Lockstep } else { n64_jit::Check::Off };
-        let jit = n64_rsp_jit::RspJit::new(n64_rsp_jit::Options { check, verify: lockstep })
-            .map_err(|why| why.to_string())?;
-        self.machine.bus.rsp.set_recompiler(Some(Box::new(jit)));
-        // Its list of hot code, from `use_hot_code`, is compiled now, before the next frame.
-        if let Some(list) = self.hot.iter().find(|list| list.front_end == *b"RSP ") {
-            self.machine.bus.rsp.prepare_recompiler(&list.to_bytes())?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = lockstep;
+            Err("RSP recompiler is not available on wasm32".into())
         }
-        Ok(())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let check = if lockstep { n64_jit::Check::Lockstep } else { n64_jit::Check::Off };
+            let jit = n64_rsp_jit::RspJit::new(n64_rsp_jit::Options { check, verify: lockstep })
+                .map_err(|why| why.to_string())?;
+            self.machine.bus.rsp.set_recompiler(Some(Box::new(jit)));
+            // Its list of hot code, from `use_hot_code`, is compiled now, before the next frame.
+            if let Some(list) = self.hot.iter().find(|list| list.front_end == *b"RSP ") {
+                self.machine.bus.rsp.prepare_recompiler(&list.to_bytes())?;
+            }
+            Ok(())
+        }
     }
 
     /// **For developers:** what the RSP's recompiler did, and what the RSP's program accessed, as lines that start with `rsp_jit` and
@@ -680,22 +707,35 @@ impl Console {
         self.machine.bus.rsp.recompiler_report()
     }
 
-    /// Enables fast HLE CPU mode: direct-RDRAM x86_64 dynarec, inline SSE2 FPU, and coarse RCP synchronization
-    /// (`quantum = 4096`), trading away cycle-exact cache timing for much lower CPU use.
+    /// Enables fast HLE CPU mode: direct-RDRAM dynarec on native hosts (or the portable direct-RDRAM
+    /// fast HLE interpreter on `wasm32`) and coarse RCP synchronization (`quantum = 4096`), trading
+    /// away cycle-exact cache timing for much lower CPU use.
     ///
     /// # Errors
     /// The fast HLE dynarec cannot run on this host.
     pub fn use_cpu_hle(&mut self) -> Result<(), String> {
-        if self.machine.processor.fastmem.is_some() {
-            return Ok(());
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.machine.bus.rcp.memory.hle = true;
+            self.machine.bus.quantum = 4096;
+            self.machine.bus.rcp.look_at(crate::time::Event::Line);
+            self.machine.bus.look_at_rsp();
+            self.machine.processor.fast_hle = true;
+            Ok(())
         }
-        let fastmem = n64_vr4300_jit::FastmemJit::new().map_err(|why| why.to_string())?;
-        self.machine.bus.rcp.memory.hle = true;
-        self.machine.bus.quantum = 4096;
-        self.machine.bus.rcp.look_at(crate::time::Event::Line);
-        self.machine.bus.look_at_rsp();
-        self.machine.processor.fastmem = Some(fastmem);
-        Ok(())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.machine.processor.fastmem.is_some() {
+                return Ok(());
+            }
+            let fastmem = n64_vr4300_jit::FastmemJit::new().map_err(|why| why.to_string())?;
+            self.machine.bus.rcp.memory.hle = true;
+            self.machine.bus.quantum = 4096;
+            self.machine.bus.rcp.look_at(crate::time::Event::Line);
+            self.machine.bus.look_at_rsp();
+            self.machine.processor.fastmem = Some(fastmem);
+            Ok(())
+        }
     }
 
     /// Enables fast HLE CPU mode in block-by-block lockstep verification against the LLE VR4300 interpreter.
@@ -703,19 +743,34 @@ impl Console {
     /// # Errors
     /// The fast HLE dynarec cannot run on this host.
     pub fn use_cpu_hle_lockstep(&mut self) -> Result<(), String> {
-        let fastmem = n64_vr4300_jit::FastmemJit::new_lockstep().map_err(|why| why.to_string())?;
-        self.machine.bus.rcp.memory.hle = true;
-        self.machine.bus.quantum = 4096;
-        self.machine.bus.rcp.look_at(crate::time::Event::Line);
-        self.machine.bus.look_at_rsp();
-        self.machine.processor.fastmem = Some(fastmem);
-        Ok(())
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err("CPU HLE lockstep is not available on wasm32".into())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let fastmem =
+                n64_vr4300_jit::FastmemJit::new_lockstep().map_err(|why| why.to_string())?;
+            self.machine.bus.rcp.memory.hle = true;
+            self.machine.bus.quantum = 4096;
+            self.machine.bus.rcp.look_at(crate::time::Event::Line);
+            self.machine.bus.look_at_rsp();
+            self.machine.processor.fastmem = Some(fastmem);
+            Ok(())
+        }
     }
 
     /// **For developers:** first CPU HLE lockstep divergence observed, if any.
     #[must_use]
     pub fn cpu_hle_lockstep_error(&self) -> Option<&str> {
-        self.machine.processor.fastmem.as_ref()?.lockstep_error()
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.machine.processor.fastmem.as_ref()?.lockstep_error()
+        }
     }
 
     /// Toggles fast HLE CPU mode live at runtime.
@@ -727,7 +782,11 @@ impl Console {
             self.use_cpu_hle()
         } else {
             self.machine.bus.catch_up();
-            self.machine.processor.fastmem = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.machine.processor.fastmem = None;
+            }
+            self.machine.processor.fast_hle = false;
             self.machine.bus.rcp.memory.hle = false;
             self.machine.bus.quantum = 0;
             self.machine.bus.rcp.look_at(crate::time::Event::Line);
@@ -802,31 +861,38 @@ impl Console {
     /// **For developers:** counters for the VR4300 fast HLE dynarec, if enabled.
     #[must_use]
     pub fn cpu_recompiler_report(&self) -> Option<String> {
-        let fm = self.machine.processor.fastmem.as_ref()?;
-        let c = fm.counts();
-        let mut out = format!(
-            "cpu_hle runs {} entries {} compiled_insns {} passed_insns {} interp_steps {} blocks_compiled {} page_invals {} limit_hits {} mem_slow {} tlb_changes {} compile_ms {:.1} code_bytes {}\n",
-            c.runs,
-            c.entries,
-            c.compiled_instructions,
-            c.passed_instructions,
-            c.interp_steps,
-            c.blocks_compiled,
-            c.page_invalidations,
-            c.limit_hits,
-            c.mem_slow_calls,
-            c.tlb_changes,
-            c.compile_nanos as f64 / 1e6,
-            c.code_bytes,
-        );
-        if fm.lockstep_checked_blocks() > 0 || fm.lockstep_error().is_some() {
-            out.push_str(&format!(
-                "cpu_hle_lockstep checked {} error {}\n",
-                fm.lockstep_checked_blocks(),
-                fm.lockstep_error().unwrap_or("none"),
-            ));
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
         }
-        Some(out)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let fm = self.machine.processor.fastmem.as_ref()?;
+            let c = fm.counts();
+            let mut out = format!(
+                "cpu_hle runs {} entries {} compiled_insns {} passed_insns {} interp_steps {} blocks_compiled {} page_invals {} limit_hits {} mem_slow {} tlb_changes {} compile_ms {:.1} code_bytes {}\n",
+                c.runs,
+                c.entries,
+                c.compiled_instructions,
+                c.passed_instructions,
+                c.interp_steps,
+                c.blocks_compiled,
+                c.page_invalidations,
+                c.limit_hits,
+                c.mem_slow_calls,
+                c.tlb_changes,
+                c.compile_nanos as f64 / 1e6,
+                c.code_bytes,
+            );
+            if fm.lockstep_checked_blocks() > 0 || fm.lockstep_error().is_some() {
+                out.push_str(&format!(
+                    "cpu_hle_lockstep checked {} error {}\n",
+                    fm.lockstep_checked_blocks(),
+                    fm.lockstep_error().unwrap_or("none"),
+                ));
+            }
+            Some(out)
+        }
     }
 
     /// **For developers:** counts how often the RSP would stop the processor with each of its bounds, from now on. It makes the console slower,
@@ -989,39 +1055,54 @@ impl Console {
     /// **The code that was hot in this game, as bytes for the front end to keep for it** (one file per game), and to give to
     /// [`Console::use_hot_code`] at the next start, so that the recompilers compile it before the first frame (a load of
     /// some seconds is fine, and nothing should be compiled during play). It has a list for each recompiler
-    /// ([`n64_jit::HotList::join`]). The RSP's recompiler, when it is on, gives its own list of this run; the other lists are given back as
+    /// (`n64_jit::HotList::join`). The RSP's recompiler, when it is on, gives its own list of this run; the other lists are given back as
     /// they were given.
     #[must_use]
     pub fn hot_code(&self) -> Vec<u8> {
-        let mut lists = self.hot.clone();
-        // The RSP's recompiler, if it is on, has its own list of this run.
-        if let Some(list) = self
-            .machine
-            .bus
-            .rsp
-            .recompiler_hot_code()
-            .and_then(|bytes| n64_jit::HotList::from_bytes(&bytes))
+        #[cfg(target_arch = "wasm32")]
         {
-            lists.retain(|other| other.front_end != list.front_end);
-            lists.push(list);
+            Vec::new()
         }
-        n64_jit::HotList::join(&lists)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut lists = self.hot.clone();
+            // The RSP's recompiler, if it is on, has its own list of this run.
+            if let Some(list) = self
+                .machine
+                .bus
+                .rsp
+                .recompiler_hot_code()
+                .and_then(|bytes| n64_jit::HotList::from_bytes(&bytes))
+            {
+                lists.retain(|other| other.front_end != list.front_end);
+                lists.push(list);
+            }
+            n64_jit::HotList::join(&lists)
+        }
     }
 
     /// **Takes the bytes that [`Console::hot_code`] gave in an earlier run,** before the first frame: each recompiler that is on compiles its
     /// list then. It changes no result, only how soon code runs compiled. Lists of recompilers that are off, or of front ends that this build
     /// does not know, are kept and given back. `false`: the bytes are no such lists, and nothing was taken.
     pub fn use_hot_code(&mut self, bytes: &[u8]) -> bool {
-        match n64_jit::HotList::split(bytes) {
-            Some(lists) => {
-                self.hot = lists;
-                // The RSP's recompiler, if it is on already, compiles its list now.
-                if let Some(list) = self.hot.iter().find(|list| list.front_end == *b"RSP ") {
-                    let _ = self.machine.bus.rsp.prepare_recompiler(&list.to_bytes());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = bytes;
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match n64_jit::HotList::split(bytes) {
+                Some(lists) => {
+                    self.hot = lists;
+                    // The RSP's recompiler, if it is on already, compiles its list now.
+                    if let Some(list) = self.hot.iter().find(|list| list.front_end == *b"RSP ") {
+                        let _ = self.machine.bus.rsp.prepare_recompiler(&list.to_bytes());
+                    }
+                    true
                 }
-                true
+                None => false,
             }
-            None => false,
         }
     }
 

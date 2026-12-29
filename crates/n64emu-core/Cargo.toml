@@ -15,15 +15,18 @@ workspace = true
 [dependencies]
 forge-state.workspace = true
 n64-cart.workspace = true
-# The scheduler's counters (`CallStats`), and the recompilers' lists of hot code.
-n64-jit.workspace = true
 n64-pif.workspace = true
-n64-rdp.workspace = true
-n64-rdp-raster.workspace = true
+n64-rdp-packet.workspace = true
 n64-rsp.workspace = true
 n64-rsp-hle.workspace = true
-n64-rsp-jit.workspace = true
 n64-vr4300.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The scheduler's counters (`CallStats`), and the recompilers' lists of hot code.
+n64-jit.workspace = true
+n64-rdp.workspace = true
+n64-rdp-raster.workspace = true
+n64-rsp-jit.workspace = true
 n64-vr4300-jit.workspace = true
 
 [target.'cfg(any(target_os = "android", target_os = "macos"))'.dependencies]

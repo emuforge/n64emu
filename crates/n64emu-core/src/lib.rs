@@ -28,12 +28,15 @@ mod machine;
 mod memory;
 mod mi;
 mod no_rdp;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod packet_rdp;
 mod parts;
 mod pi;
 #[doc(hidden)]
 pub mod programs;
 mod rcp;
 mod rdram;
+#[cfg(not(target_arch = "wasm32"))]
 mod real_rdp;
 mod settings;
 mod si;
@@ -49,6 +52,8 @@ use forge_state::state_enum;
 
 pub use ai::SOUND_RATE;
 pub use bus::{Access, Chip, Probe, Stops};
+#[cfg(target_arch = "wasm32")]
+pub use calls::CallStats;
 pub use calls::{CallsEnded, PartCalls};
 pub use console::{
     ChosenBy, Cic, Console, GENERAL, Graphics, Guesses, Loaded, NinthBits, OddRegisterWrites,
@@ -56,10 +61,14 @@ pub use console::{
 };
 pub use joined::{Exception, Unknown};
 pub use memory::{RdpCounts, USERS, User};
+#[cfg(not(target_arch = "wasm32"))]
 pub use n64_jit::CallStats;
 pub use n64_vr4300::WaitCounts;
+#[cfg(target_arch = "wasm32")]
+pub use packet_rdp::{GraphicsDevice, graphics_devices};
 pub use parts::RspCounts;
 pub use rdram::ChipState;
+#[cfg(not(target_arch = "wasm32"))]
 pub use real_rdp::{GraphicsDevice, graphics_devices};
 pub use settings::{BUTTONS, Button, PLAYER_SETTINGS, SETTINGS, STICK, Setting};
 pub use weaver::Weaver;

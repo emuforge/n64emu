@@ -675,4 +675,24 @@ impl<P: Parts> Machine<P> {
     pub(crate) fn set_count_per_op(&mut self, factor: u32) {
         self.bus.rcp.devices.vi.set_count_per_op(factor);
     }
+
+    /// Output `(width, height)` for an `"N64R"` GPU command packet, when backed by `PacketRdp`.
+    pub(crate) fn gpu_packet_size(&self) -> Option<(u32, u32)> {
+        let (mut registers, _) = self.bus.rcp.devices.vi.for_picture();
+        filter_vi(&mut registers, self.vi_filter);
+        self.bus.rcp.memory.rdp.gpu_packet_size(&registers)
+    }
+
+    /// Flushes queued RDP commands and writes this frame's `"N64R"` GPU command packet into `out`.
+    pub(crate) fn write_gpu_packet(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        self.bus.rcp.memory.hand_over();
+        let (mut registers, _) = self.bus.rcp.devices.vi.for_picture();
+        filter_vi(&mut registers, self.vi_filter);
+        self.bus.rcp.memory.rdp.write_gpu_packet(&registers, out)
+    }
+
+    /// Enables or disables FXAA in GPU command-packet presentation, when supported.
+    pub(crate) fn set_packet_fxaa(&mut self, on: bool) {
+        self.bus.rcp.memory.rdp.set_fxaa(on);
+    }
 }
