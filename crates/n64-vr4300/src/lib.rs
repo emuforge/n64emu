@@ -37,6 +37,7 @@ mod cache;
 mod cop0;
 mod cop1;
 mod execute;
+mod fast_hle;
 mod instruction;
 mod memory;
 mod processor;
@@ -177,6 +178,11 @@ pub trait Bus {
 
     /// Direct contiguous RDRAM pointer and size in bytes for fast HLE mode, if straight plain RDRAM is active.
     fn fastmem_rdram(&mut self) -> Option<(*mut u8, u32)> {
+        None
+    }
+
+    /// Safe direct contiguous RDRAM slice for portable fast HLE interpretation, if straight plain RDRAM is active.
+    fn fastmem_rdram_slice(&mut self) -> Option<&mut [u8]> {
         None
     }
 
