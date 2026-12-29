@@ -149,11 +149,19 @@ const AUTOMATIC: &str = "Automatic";
 /// What it has second: a device of the CPU type (llvmpipe). It is slow, and for machines without a GPU.
 const CPU: &str = "CPU (slow)";
 
+/// Whether this host should default `CPU mode`, `RSP mode`, and `RDP mode` to `Fast (HLE)`.
+///
+/// Mobile devices (Android, iOS) and low-powered systems (hosts without a discrete Vulkan GPU, or
+/// with at most four hardware threads) lack headroom for cycle-exact accurate emulation by default.
+const fn prefer_hle(mobile: bool, has_discrete_gpu: bool, threads: usize) -> bool {
+    mobile || !has_discrete_gpu || threads <= 4
+}
+
 /// **All app and core settings, as forge-app has them,** in a single flat list ordered from
 /// most-used player options down to obscure cartridge/boot options. The devices are known only
 /// when the app runs, so the list is made once at the start and kept for the whole run, as
 /// forge-app says.
-fn settings(devices: &[String]) -> Vec<Setting> {
+fn settings(devices: &[String], default_hle: bool) -> Vec<Setting> {
     let leak = |names: Vec<&'static str>| -> &'static [&'static str] { names.leak() };
     let from_core = |at: usize| -> Setting {
         let setting = &SETTINGS[at];
@@ -167,6 +175,12 @@ fn settings(devices: &[String]) -> Vec<Setting> {
             excludes: "",
             per_game: false,
         }
+    };
+    let hle_default = i32::from(default_hle);
+    let from_core_default = |at: usize, default: i32| -> Setting {
+        let mut setting = from_core(at);
+        setting.default = default;
+        setting
     };
     let names = devices.iter().map(|name| &*name.clone().leak());
     let mut all = Vec::with_capacity(OWN_START_IDX + 1);
@@ -192,9 +206,9 @@ fn settings(devices: &[String]) -> Vec<Setting> {
         excludes: "",
         per_game: false,
     });
-    all.push(from_core(CORE_CPU_HLE));
-    all.push(from_core(CORE_RSP_HLE));
-    all.push(from_core(CORE_RDP_HLE));
+    all.push(from_core_default(CORE_CPU_HLE, hle_default));
+    all.push(from_core_default(CORE_RSP_HLE, hle_default));
+    all.push(from_core_default(CORE_RDP_HLE, hle_default));
     all.push(from_core(CORE_MEMORY));
     all.push(from_core(CORE_REGION));
 
@@ -349,6 +363,13 @@ pub fn core() -> Core {
             eprintln!("n64emu: no Vulkan devices are listed: {why}");
             Vec::new()
         });
+        let has_discrete_gpu = all.iter().any(|device| device.kind == 2);
+        let threads = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+        let default_hle = prefer_hle(
+            cfg!(any(target_os = "android", target_os = "ios")),
+            has_discrete_gpu,
+            threads,
+        );
         let best = [2, 1]
             .iter()
             .find_map(|&kind| all.iter().find(|device| device.kind == kind))
@@ -364,7 +385,7 @@ pub fn core() -> Core {
             commit: option_env!("EMUFORGE_BUILD_COMMIT"),
             files: &["z64", "n64", "v64"],
             buttons: &BUTTONS,
-            settings: settings(&devices).leak(),
+            settings: settings(&devices, default_hle).leak(),
             own_screen: false,
             help: HELP,
             load: |game, start| Ok(game::Game::load(game, start)?),
@@ -407,7 +428,7 @@ mod tests {
 
     #[test]
     fn the_settings_match_their_indices_and_defaults() {
-        let all = settings(&["A GPU".into()]);
+        let all = settings(&["A GPU".into()], false);
         assert_eq!(all.len(), OWN_START_IDX + 1);
 
         let Values::Choice(gpus) = all[GPU].values else { panic!("gpu") };
@@ -469,6 +490,23 @@ mod tests {
         assert_eq!((all[COUNT_PER_OP].name, all[COUNT_PER_OP].default), ("count_per_op", 0));
         #[cfg(feature = "hd_textures")]
         assert_eq!((all[HD_TEXTURES].name, all[HD_TEXTURES].default), ("hd_textures", 0));
+
+        let hle = settings(&["A GPU".into()], true);
+        assert_eq!(hle[CPU_HLE_IDX].default, 1);
+        assert_eq!(hle[RSP_HLE_IDX].default, 1);
+        assert_eq!(hle[RDP_HLE_IDX].default, 1);
+        assert_eq!(hle[MEMORY_IDX].default, SETTINGS[CORE_MEMORY].default as i32);
+    }
+
+    #[test]
+    fn mobile_and_low_powered_hosts_default_to_fast_hle() {
+        assert!(prefer_hle(true, true, 8), "mobile devices always default to HLE");
+        assert!(prefer_hle(false, false, 16), "hosts without a discrete GPU default to HLE");
+        assert!(prefer_hle(false, true, 4), "hosts with <= 4 threads default to HLE");
+        assert!(
+            !prefer_hle(false, true, 8),
+            "desktops with a discrete GPU and > 4 threads stay on Accurate by default"
+        );
     }
 
     #[test]

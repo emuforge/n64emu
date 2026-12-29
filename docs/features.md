@@ -25,7 +25,7 @@ and emulates Nintendo 64 hardware. **State** is *done*, *started*, *planned*, *t
 | Rumble | done: Rumble Pak with `forge-app` rumble setting (pauses while menu is open) |
 | CPU and RSP execution mode selection | done: independent live `CPU mode` (`Accurate` / `Fast (HLE)` via `n64-vr4300-jit` on x86-64 Unix) and `RSP mode` (`Accurate` / `Fast (HLE)` via `n64-rsp-hle` with automatic LLE fallback) |
 | RDP mode selection | done: `Accurate` (`n64-rdp`) and `Fast (HLE)` (`n64-rdp-raster`), which changes while a game runs |
-| Host performance profile | to be surveyed |
+| Host performance profile | started: mobile (Android, iOS) and low-powered systems (no discrete Vulkan GPU or <= 4 hardware threads) default `CPU mode`, `RSP mode`, and `RDP mode` to `Fast (HLE)` |
 | Streaming from a server | done: `n64-rdp` hands a streaming host (`emuserver-session`) each frame as a Linux dmabuf (`forge-c` 0.4 `show_dmabuf`), at any render scale, which it encodes without reading pixels back |
 
 ## The console's hardware
