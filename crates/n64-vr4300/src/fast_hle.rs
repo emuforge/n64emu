@@ -53,25 +53,17 @@ impl Vr4300 {
         let mut dirty_pages = [0u64; 32];
         let mut any_dirty = false;
         let mut dcache_clean = false;
+        let mut pipe_synced = true;
 
         loop {
-            let stop = until.min(bus.stop_at());
-            if self.now >= stop {
-                if any_dirty {
-                    bus.fastmem_commit_dirty(&mut dirty_pages);
-                    any_dirty = false;
-                }
-                let ok = self.attend(bus, until);
-                if !ok {
-                    return;
-                }
-                continue;
-            }
-
             if !self.hle_can_enter() {
                 if any_dirty {
                     bus.fastmem_commit_dirty(&mut dirty_pages);
                     any_dirty = false;
+                }
+                if !pipe_synced {
+                    self.sync_pipe_for_interp_from_bus(bus);
+                    pipe_synced = true;
                 }
                 let (keep, touched) = self.hle_step_interp(bus, until);
                 if touched {
@@ -83,40 +75,64 @@ impl Vr4300 {
                 continue;
             }
 
+            let stop = until.min(bus.stop_at());
+            let mut limit = self.scratch.limit.min(stop);
+            if self.now >= limit {
+                if any_dirty {
+                    bus.fastmem_commit_dirty(&mut dirty_pages);
+                    any_dirty = false;
+                }
+                if !pipe_synced {
+                    self.sync_pipe_for_interp_from_bus(bus);
+                    pipe_synced = true;
+                }
+                if !self.attend(bus, until) {
+                    return;
+                }
+                // `attend()` sets `scratch.limit = 0` whenever `must_look` is active (such as a
+                // delayed `MTC0` write in `cop0.waiting`, wait-loop watching, or pending fault).
+                // Step once with the exact interpreter so `instructions` advances and clears
+                // `must_look`, guaranteeing forward progress and preventing a zero-limit spin.
+                let stop_after = until.min(bus.stop_at());
+                limit = self.scratch.limit.min(stop_after);
+                if !self.hle_can_enter() || self.now >= limit {
+                    let (keep, touched) = self.hle_step_interp(bus, until);
+                    if touched {
+                        dcache_clean = false;
+                    }
+                    if !keep {
+                        return;
+                    }
+                    continue;
+                }
+            }
+
             if !dcache_clean {
                 self.flush_and_clear_dcache(bus);
                 dcache_clean = true;
             }
 
             let rdp_mask = bus.fastmem_rdp_write_mask();
-            let stop = until.min(bus.stop_at());
-            let limit = self.scratch.limit.min(stop);
-            if self.now >= limit {
-                if any_dirty {
-                    bus.fastmem_commit_dirty(&mut dirty_pages);
-                    any_dirty = false;
-                }
-                let ok = self.attend(bus, until);
-                if !ok {
-                    return;
-                }
-                continue;
-            }
 
             // Borrow RDRAM directly for the tight inner loop, then release before any bus calls.
             let yielded = if let Some(rdram) = bus.fastmem_rdram_slice() {
-                self.run_fast_hle_inner(
+                let y = self.run_fast_hle_inner(
                     rdram,
                     limit,
                     cpo,
                     rdp_mask,
                     &mut dirty_pages,
                     &mut any_dirty,
-                )
+                );
+                pipe_synced = false;
+                y
             } else {
                 // Non-plain RDRAM (e.g. MI repeat/fill mode): run exact interpreter.
                 if any_dirty {
                     bus.fastmem_commit_dirty(&mut dirty_pages);
+                }
+                if !pipe_synced {
+                    self.sync_pipe_for_interp_from_bus(bus);
                 }
                 self.run(bus, until);
                 return;
@@ -128,33 +144,14 @@ impl Vr4300 {
             }
 
             match yielded {
-                Yield::Limit => {
-                    // Sync `pipe.word` / `pipe.next_word` for `attend` cleanly via `hle_attend`!
-                    let pc = self.pipe.pc;
-                    let now = self.now;
-                    let stop_now = until.min(bus.stop_at());
-                    if now >= self.scratch.limit.min(stop_now) {
-                        // Refill pipeline words cleanly from RDRAM so `attend` sees exact state.
-                        self.sync_pipe_for_interp_from_bus(bus);
-                        if !self.attend(bus, until) {
-                            return;
-                        }
-                    } else {
-                        self.pipe.pc = pc;
-                    }
-                }
-                Yield::Resync => {
-                    // `MTC0` / `ERET` may have enabled an interrupt or lowered `limit`.
-                    if self.now >= self.scratch.limit.min(until.min(bus.stop_at())) {
-                        self.sync_pipe_for_interp_from_bus(bus);
-                        if !self.attend(bus, until) {
-                            return;
-                        }
-                    }
+                Yield::Limit | Yield::Resync => {
+                    // Handled uniformly at the top of the loop (syncs pipe, attends, and steps
+                    // exact interpreter if `attend()` leaves `limit == 0`).
                 }
                 Yield::Fallback => {
                     // Execute the single slow instruction (or branch + delay slot) with exact interpreter.
                     self.sync_pipe_for_interp_from_bus(bus);
+                    pipe_synced = true;
                     let (keep, touched) = self.hle_step_interp(bus, until);
                     if touched {
                         dcache_clean = false;
@@ -1023,5 +1020,33 @@ mod tests {
         assert_eq!(cpu_fast.get(4), cpu_exact.get(4));
         assert_eq!(cpu_fast.get(5), cpu_exact.get(5));
         assert_eq!(u32::from_be_bytes(bus_fast.ram[0x100..0x104].try_into().unwrap()), 55);
+    }
+
+    #[test]
+    fn fast_hle_does_not_spin_when_attend_sets_zero_limit() {
+        // Trigger `hle_step_interp` on an MTC0 to Status (queues delayed `cop0.waiting`, causing
+        // `attend()` to set `scratch.limit = 0` until instructions advance) and a tight idle loop.
+        //   ADDIU r1, r0, 0x0001   (24010001)
+        //   MTC0  r1, Status(12)   (40816000) ; falls back or triggers resync
+        //   ADDIU r2, r0, 42       (2402002A)
+        //   BEQ   r0, r0, .        (1000FFFF)
+        //   NOP                    (00000000)
+        let prog: [u32; 5] = [0x2401_0001, 0x4081_6000, 0x2402_002A, 0x1000_FFFF, 0x0000_0000];
+        let mut ram = vec![0u8; 4096];
+        for (i, &w) in prog.iter().enumerate() {
+            ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+
+        let mut cpu = Vr4300::new();
+        cpu.set_system(register::STATUS, u64::from(STATUS_CU1));
+        cpu.set_pc(0xFFFF_FFFF_8000_0000);
+        // Simulate entering `run_fast_hle` right after an exact-interpreter MTC0 (limit == 0).
+        let mut bus = FlatRamBus { ram, stop: 400 };
+        cpu.run(&mut bus, 20);
+        bus.stop = 400;
+        cpu.run_fast_hle(&mut bus, 400, 2);
+
+        assert!(cpu.now() >= 400);
+        assert_eq!(cpu.get(2), 42);
     }
 }
