@@ -15,6 +15,7 @@ const TMEM_BYTES: usize = 4096;
 const OP_CLEAR_DEPTH: u32 = 1;
 const DRAW_FLAG_Z_COMPARE: u32 = 1 << 6;
 const DRAW_FLAG_Z_UPDATE: u32 = 1 << 7;
+const DRAW_FLAG_Z_DECAL: u32 = 1 << 8;
 const DRAW_FLAG_ALPHA_BLEND: u32 = 1 << 10;
 const DRAW_FLAG_FB_TEX0: u32 = 1 << 15;
 
@@ -297,7 +298,7 @@ struct TargetEntry {
     ph: u32,
     tex: wgpu::Texture,
     view: wgpu::TextureView,
-    _depth_tex: wgpu::Texture,
+    depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
     cleared: bool,
     depth_cleared: bool,
@@ -310,7 +311,7 @@ pub(crate) struct WgpuN64Runner {
     rdp_bgl: wgpu::BindGroupLayout,
     pres_bgl: wgpu::BindGroupLayout,
     diff_bgl: wgpu::BindGroupLayout,
-    pipelines: [wgpu::RenderPipeline; 8],
+    pipelines: [wgpu::RenderPipeline; 16],
     clear_depth_pipeline: wgpu::RenderPipeline,
     pres_pipeline: wgpu::RenderPipeline,
     diff_pipeline: wgpu::ComputePipeline,
@@ -332,7 +333,9 @@ pub(crate) struct WgpuN64Runner {
     diff_readback_buf: wgpu::Buffer,
     sampler: wgpu::Sampler,
     dummy_view: wgpu::TextureView,
+    dummy_depth_view: wgpu::TextureView,
     fb_copy_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    depth_copy_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
     out_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
     targets: HashMap<u32, TargetEntry>,
     scale: u32,
@@ -427,6 +430,17 @@ impl WgpuN64Runner {
             view_formats: &[],
         });
         let dummy_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dummy-depth"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth24Plus,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let dummy_depth_view = dummy_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let rdp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rdp-bgl"),
@@ -477,6 +491,16 @@ impl WgpuN64Runner {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let rdp_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -512,6 +536,7 @@ impl WgpuN64Runner {
             let z_compare = (key & 1) != 0;
             let z_update = (key & 2) != 0;
             let blend = (key & 4) != 0;
+            let decal = (key & 8) != 0;
             let blend_state = blend.then_some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -551,10 +576,10 @@ impl WgpuN64Runner {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth24Plus,
                     depth_write_enabled: z_update,
-                    depth_compare: if z_compare {
-                        wgpu::CompareFunction::LessEqual
-                    } else {
+                    depth_compare: if decal || !z_compare {
                         wgpu::CompareFunction::Always
+                    } else {
+                        wgpu::CompareFunction::LessEqual
                     },
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
@@ -823,7 +848,9 @@ impl WgpuN64Runner {
             diff_readback_buf,
             sampler,
             dummy_view,
+            dummy_depth_view,
             fb_copy_tex: None,
+            depth_copy_tex: None,
             out_tex: None,
             targets: HashMap::new(),
             scale: 1,
@@ -839,7 +866,11 @@ impl WgpuN64Runner {
         self.scale = 1;
     }
 
-    fn make_rdp_bg(&self, fb_view: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn make_rdp_bg(
+        &self,
+        fb_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rdp-bg"),
             layout: &self.rdp_bgl,
@@ -861,8 +892,33 @@ impl WgpuN64Runner {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
             ],
         })
+    }
+
+    fn ensure_depth_copy(&mut self, pw: u32, ph: u32) {
+        if let Some((w, h, _, _)) = &self.depth_copy_tex
+            && *w == pw
+            && *h == ph
+        {
+            return;
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("n64-depth-copy"),
+            size: wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth24Plus,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.depth_copy_tex = Some((pw, ph, tex, view));
     }
 
     fn ensure_target(&mut self, addr: u32, w1x: u32, h1x: u32, scale: u32) {
@@ -894,7 +950,9 @@ impl WgpuN64Runner {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth24Plus,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -908,7 +966,7 @@ impl WgpuN64Runner {
                 ph,
                 tex,
                 view,
-                _depth_tex: depth_tex,
+                depth_tex,
                 depth_view,
                 cleared: false,
                 depth_cleared: false,
@@ -1068,13 +1126,14 @@ impl WgpuN64Runner {
                 (te.w1x, te.h1x, te.pw, te.ph)
             };
 
-            // Determine consecutive run of ops targeting the same `target_addr` & same FB-tex mode.
+            // Determine consecutive run of ops targeting the same `target_addr` & same FB-tex/decal mode.
             let mut enc = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rdp") });
             let use_fb = op_kind != OP_CLEAR_DEPTH && (flags & DRAW_FLAG_FB_TEX0) != 0;
+            let use_decal = op_kind != OP_CLEAR_DEPTH && (flags & DRAW_FLAG_Z_DECAL) != 0;
             let mut run_end = i + 1;
-            if !use_fb {
+            if !use_fb && !use_decal {
                 while run_end < p.draw_op_count as usize {
                     let nb = run_end * 28;
                     let nk = ops[nb];
@@ -1082,7 +1141,7 @@ impl WgpuN64Runner {
                     if nk == OP_CLEAR_DEPTH {
                         break;
                     }
-                    if (nf & DRAW_FLAG_FB_TEX0) != 0 {
+                    if (nf & (DRAW_FLAG_FB_TEX0 | DRAW_FLAG_Z_DECAL)) != 0 {
                         break;
                     }
                     if target_addrs.get(ops[nb + 1] as usize).copied() != Some(target_addr) {
@@ -1092,37 +1151,102 @@ impl WgpuN64Runner {
                 }
             }
 
-            let bg = if use_fb {
-                if let Some(&src_addr) = target_addrs.get(fb_tex_idx) {
-                    if src_addr == target_addr {
-                        self.ensure_fb_copy(tpw, tph);
-                        let src_tex = &self.targets[&src_addr].tex;
-                        let dst_tex = &self.fb_copy_tex.as_ref().unwrap().2;
-                        enc.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: src_tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: dst_tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::Extent3d { width: tpw, height: tph, depth_or_array_layers: 1 },
-                        );
-                        self.make_rdp_bg(&self.fb_copy_tex.as_ref().unwrap().3)
-                    } else {
-                        self.make_rdp_bg(&self.targets[&src_addr].view)
-                    }
+            if use_decal {
+                let need_clear = !self.targets[&target_addr].depth_cleared;
+                if need_clear {
+                    let (cl, dl) = {
+                        let te = self.targets.get_mut(&target_addr).unwrap();
+                        let cl = if te.cleared {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+                        };
+                        te.cleared = true;
+                        te.depth_cleared = true;
+                        (cl, wgpu::LoadOp::Clear(1.0))
+                    };
+                    let te = &self.targets[&target_addr];
+                    let _clr = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("n64-decal-clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &te.view,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: cl, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &te.depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: dl,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                }
+                self.ensure_depth_copy(tpw, tph);
+                let src_d = &self.targets[&target_addr].depth_tex;
+                let dst_d = &self.depth_copy_tex.as_ref().unwrap().2;
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: src_d,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::DepthOnly,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: dst_d,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::DepthOnly,
+                    },
+                    wgpu::Extent3d { width: tpw, height: tph, depth_or_array_layers: 1 },
+                );
+            }
+
+            let mut fb_self_copied = false;
+            if use_fb
+                && let Some(&src_addr) = target_addrs.get(fb_tex_idx)
+                && src_addr == target_addr
+            {
+                self.ensure_fb_copy(tpw, tph);
+                let src_tex = &self.targets[&src_addr].tex;
+                let dst_tex = &self.fb_copy_tex.as_ref().unwrap().2;
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: src_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: dst_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d { width: tpw, height: tph, depth_or_array_layers: 1 },
+                );
+                fb_self_copied = true;
+            }
+            let fb_view = if use_fb {
+                if fb_self_copied {
+                    &self.fb_copy_tex.as_ref().unwrap().3
+                } else if let Some(&src_addr) = target_addrs.get(fb_tex_idx) {
+                    &self.targets[&src_addr].view
                 } else {
-                    self.make_rdp_bg(&self.dummy_view)
+                    &self.dummy_view
                 }
             } else {
-                self.make_rdp_bg(&self.dummy_view)
+                &self.dummy_view
             };
+            let depth_view_bind = if use_decal {
+                &self.depth_copy_tex.as_ref().unwrap().3
+            } else {
+                &self.dummy_depth_view
+            };
+            let bg = self.make_rdp_bg(fb_view, depth_view_bind);
 
             let u_data: [f32; 4] = [tw1x as f32, th1x as f32, p.scale as f32, 0.0];
             let mut u_bytes = [0u8; 16];
@@ -1190,7 +1314,8 @@ impl WgpuN64Runner {
                     } else {
                         let key = usize::from((fl & DRAW_FLAG_Z_COMPARE) != 0)
                             | (usize::from((fl & DRAW_FLAG_Z_UPDATE) != 0) << 1)
-                            | (usize::from((fl & DRAW_FLAG_ALPHA_BLEND) != 0) << 2);
+                            | (usize::from((fl & DRAW_FLAG_ALPHA_BLEND) != 0) << 2)
+                            | (usize::from((fl & DRAW_FLAG_Z_DECAL) != 0) << 3);
                         pass.set_pipeline(&self.pipelines[key]);
                     }
                     pass.draw(fv..fv + vc, idx as u32..idx as u32 + 1);

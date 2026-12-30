@@ -27,6 +27,7 @@ const OP_CLEAR_DEPTH = 1;
 
 const DRAW_FLAG_Z_COMPARE = 1 << 6;
 const DRAW_FLAG_Z_UPDATE = 1 << 7;
+const DRAW_FLAG_Z_DECAL = 1 << 8;
 const DRAW_FLAG_ALPHA_BLEND = 1 << 10;
 const DRAW_FLAG_FB_TEX0 = 1 << 15;
 
@@ -177,6 +178,7 @@ struct DrawOp {
 @group(0) @binding(2) var<storage, read> draw_ops: array<DrawOp>;
 @group(0) @binding(3) var fb_tex: texture_2d<f32>;
 @group(0) @binding(4) var fb_samp: sampler;
+@group(0) @binding(5) var depth_tex: texture_depth_2d;
 
 struct VsIn {
   @location(0) pos_z: vec4<f32>,
@@ -200,9 +202,6 @@ fn vs_main(v: VsIn, @builtin(instance_index) op_idx: u32) -> VsOut {
   var z = v.pos_z.z;
   if ((op.flags & (1u << 12u)) != 0u) {
     z = f32((op.prim_lod_z >> 16u) & 0x7FFFu) / 32768.0;
-  }
-  if ((op.flags & (1u << 8u)) != 0u) {
-    z = max(0.0, z - 0.00025);
   }
   if (op.op_kind == 1u) {
     z = 1.0;
@@ -246,9 +245,9 @@ fn decode_tlut(slot: u32, idx: u32, ia16: bool) -> vec4<f32> {
   return vec4<f32>(r, g, b, a);
 }
 
-fn wrap_coord(c_in: i32, cm: u32, mask: u32, max_c: i32) -> u32 {
+fn wrap_coord(c_in: i32, cm: u32, mask: u32, max_c: i32, is_copy: bool) -> u32 {
   var c = c_in;
-  if (((cm & 2u) != 0u) || mask == 0u) {
+  if (((cm & 2u) != 0u) || (mask == 0u && !is_copy)) {
     c = clamp(c, 0, max(max_c, 0));
   }
   if (mask > 0u) {
@@ -269,7 +268,7 @@ fn wrap_coord(c_in: i32, cm: u32, mask: u32, max_c: i32) -> u32 {
   return u32(c);
 }
 
-fn fetch_texel(slot: u32, t0: u32, t1: u32, t2: u32, t3: u32, iu_raw: i32, iv_raw: i32, tlut_en: bool, tlut_ia16: bool) -> vec4<f32> {
+fn fetch_texel(slot: u32, t0: u32, t1: u32, t2: u32, t3: u32, iu_raw: i32, iv_raw: i32, tlut_en: bool, tlut_ia16: bool, is_copy: bool) -> vec4<f32> {
   let fmt = t0 & 7u;
   let sz = (t0 >> 3u) & 3u;
   let line = (t0 >> 5u) & 0x1FFu;
@@ -288,8 +287,8 @@ fn fetch_texel(slot: u32, t0: u32, t1: u32, t2: u32, t3: u32, iu_raw: i32, iv_ra
   let max_s = max(0i, (lrs - uls) >> 2);
   let max_t = max(0i, (lrt - ult) >> 2);
 
-  let iu = wrap_coord(iu_raw, cm_s, mask_s, max_s);
-  let iv = wrap_coord(iv_raw, cm_t, mask_t, max_t);
+  let iu = wrap_coord(iu_raw, cm_s, mask_s, max_s, is_copy);
+  let iv = wrap_coord(iv_raw, cm_t, mask_t, max_t, is_copy);
 
   let tmem_row = tmem * 8u + iv * line * 8u;
   let xor_odd = (iv & 1u) << 2u;
@@ -357,7 +356,7 @@ fn shift_st(coord: f32, shift: u32) -> f32 {
   }
 }
 
-fn sample_tile(slot: u32, t0: u32, t1: u32, t2: u32, t3: u32, s_in: f32, t_in: f32, bilerp: bool, tlut_en: bool, tlut_ia16: bool) -> vec4<f32> {
+fn sample_tile(slot: u32, t0: u32, t1: u32, t2: u32, t3: u32, s_in: f32, t_in: f32, bilerp: bool, tlut_en: bool, tlut_ia16: bool, is_copy: bool) -> vec4<f32> {
   if (slot >= 1024u) {
     return vec4<f32>(1.0);
   }
@@ -365,11 +364,11 @@ fn sample_tile(slot: u32, t0: u32, t1: u32, t2: u32, t3: u32, s_in: f32, t_in: f
   let shift_t = (t1 >> 16u) & 0xFu;
   let uls = f32(t2 & 0xFFFu) * 0.25;
   let ult = f32((t2 >> 16u) & 0xFFFu) * 0.25;
-  let u = shift_st(s_in, shift_s) - uls;
-  let v = shift_st(t_in, shift_t) - ult;
+  let u = round((shift_st(s_in, shift_s) - uls) * 128.0) / 128.0;
+  let v = round((shift_st(t_in, shift_t) - ult) * 128.0) / 128.0;
 
   if (!bilerp) {
-    return fetch_texel(slot, t0, t1, t2, t3, i32(floor(u)), i32(floor(v)), tlut_en, tlut_ia16);
+    return fetch_texel(slot, t0, t1, t2, t3, i32(floor(u)), i32(floor(v)), tlut_en, tlut_ia16, is_copy);
   }
 
   let iu = i32(floor(u));
@@ -377,13 +376,13 @@ fn sample_tile(slot: u32, t0: u32, t1: u32, t2: u32, t3: u32, s_in: f32, t_in: f
   let fx = fract(u);
   let fy = fract(v);
   // N64 3-point bilinear filter.
-  let c10 = fetch_texel(slot, t0, t1, t2, t3, iu + 1i, iv, tlut_en, tlut_ia16);
-  let c01 = fetch_texel(slot, t0, t1, t2, t3, iu, iv + 1i, tlut_en, tlut_ia16);
+  let c10 = fetch_texel(slot, t0, t1, t2, t3, iu + 1i, iv, tlut_en, tlut_ia16, is_copy);
+  let c01 = fetch_texel(slot, t0, t1, t2, t3, iu, iv + 1i, tlut_en, tlut_ia16, is_copy);
   if (fx + fy <= 1.0) {
-    let c00 = fetch_texel(slot, t0, t1, t2, t3, iu, iv, tlut_en, tlut_ia16);
+    let c00 = fetch_texel(slot, t0, t1, t2, t3, iu, iv, tlut_en, tlut_ia16, is_copy);
     return c00 + fx * (c10 - c00) + fy * (c01 - c00);
   } else {
-    let c11 = fetch_texel(slot, t0, t1, t2, t3, iu + 1i, iv + 1i, tlut_en, tlut_ia16);
+    let c11 = fetch_texel(slot, t0, t1, t2, t3, iu + 1i, iv + 1i, tlut_en, tlut_ia16, is_copy);
     return c11 + (1.0 - fx) * (c01 - c11) + (1.0 - fy) * (c10 - c11);
   }
 }
@@ -438,7 +437,7 @@ fn cc_rgb_b(sel: u32, comb: vec4<f32>, t0: vec4<f32>, t1: vec4<f32>, prim: vec4<
   }
 }
 
-fn cc_rgb_c(sel: u32, comb: vec4<f32>, t0: vec4<f32>, t1: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, prim_lod: f32) -> vec3<f32> {
+fn cc_rgb_c(sel: u32, comb: vec4<f32>, t0: vec4<f32>, t1: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, prim_lod: f32, lod_frac: f32) -> vec3<f32> {
   switch (sel) {
     case 0u: { return comb.rgb; }
     case 1u: { return t0.rgb; }
@@ -452,6 +451,7 @@ fn cc_rgb_c(sel: u32, comb: vec4<f32>, t0: vec4<f32>, t1: vec4<f32>, prim: vec4<
     case 10u: { return vec3<f32>(prim.a); }
     case 11u: { return vec3<f32>(shade.a); }
     case 12u: { return vec3<f32>(env.a); }
+    case 13u: { return vec3<f32>(lod_frac); }
     case 14u: { return vec3<f32>(prim_lod); }
     default: { return vec3<f32>(0.0); }
   }
@@ -483,8 +483,9 @@ fn cc_a_abd(sel: u32, comb: vec4<f32>, t0: vec4<f32>, t1: vec4<f32>, prim: vec4<
   }
 }
 
-fn cc_a_c(sel: u32, t0: vec4<f32>, t1: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, prim_lod: f32) -> f32 {
+fn cc_a_c(sel: u32, t0: vec4<f32>, t1: vec4<f32>, prim: vec4<f32>, shade: vec4<f32>, env: vec4<f32>, prim_lod: f32, lod_frac: f32) -> f32 {
   switch (sel) {
+    case 0u: { return lod_frac; }
     case 1u: { return t0.a; }
     case 2u: { return t1.a; }
     case 3u: { return prim.a; }
@@ -495,8 +496,48 @@ fn cc_a_c(sel: u32, t0: vec4<f32>, t1: vec4<f32>, prim: vec4<f32>, shade: vec4<f
   }
 }
 
+fn cc_wrap(v: vec4<f32>, lo: vec4<f32>, hi: vec4<f32>) -> vec4<f32> {
+  let rng = hi - lo;
+  var r = v + rng * step(v, lo);
+  r = r - rng * step(hi, r);
+  return r;
+}
+
+fn bl_pm(sel: u32, cur: vec3<f32>, bl_rgb: vec3<f32>, fog_rgb: vec3<f32>) -> vec3<f32> {
+  switch (sel) {
+    case 0u: { return cur; }
+    case 2u: { return bl_rgb; }
+    case 3u: { return fog_rgb; }
+    default: { return vec3<f32>(1.0); }
+  }
+}
+
+fn bl_a(sel: u32, comb_a: f32, fog_a: f32, shade_a: f32) -> f32 {
+  switch (sel) {
+    case 0u: { return comb_a; }
+    case 1u: { return fog_a; }
+    case 2u: { return shade_a; }
+    default: { return 0.0; }
+  }
+}
+
+fn bl_b(sel: u32, a: f32) -> f32 {
+  if (sel == 0u) { return 1.0 - a; }
+  if (sel == 3u) { return 0.0; }
+  return 1.0;
+}
+
 @fragment
 fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
+  // Compute derivatives in guaranteed uniform control flow before any branches or discards.
+  let z_step = (abs(dpdx(inp.clip_pos.z)) + abs(dpdy(inp.clip_pos.z))) * u_frame.scale;
+  let w_safe = select(inp.stw.z, 1.0, abs(inp.stw.z) < 1e-6);
+  let st_p = inp.stw.xy / w_safe;
+  let dst_dx_p = abs(dpdx(st_p));
+  let dst_dy_p = abs(dpdy(st_p));
+  let dst_dx_l = abs(dpdx(inp.stw.xy));
+  let dst_dy_l = abs(dpdy(inp.stw.xy));
+
   let op = draw_ops[inp.op_idx];
   if (op.op_kind == 1u) {
     return vec4<f32>(0.0);
@@ -506,19 +547,50 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     return unpack_rgba8(op.fill_color);
   }
 
+  // Exact N64 Z_MODE_DEC coplanar depth test against the snapshot of the surface depth buffer.
+  if ((op.flags & (1u << 8u)) != 0u) {
+    let surf_z = textureLoad(depth_tex, vec2<i32>(inp.clip_pos.xy), 0);
+    let coplanar_tol = max(z_step * 1.5, max(1.0 - surf_z, 1.0 / 128.0) / 256.0);
+    if (abs(inp.clip_pos.z - surf_z) > coplanar_tol) {
+      discard;
+    }
+  }
+
   let textured = (op.flags & (1u << 13u)) != 0u;
   let persp = (op.flags & (1u << 2u)) != 0u;
   let tlut_en = (op.flags & (1u << 3u)) != 0u;
   let tlut_ia16 = (op.flags & (1u << 4u)) != 0u;
   let bilerp = ((op.flags & (1u << 5u)) != 0u) && (cycle_type < 2u);
   let use_tile1 = (op.flags & (1u << 14u)) != 0u;
+  let is_copy = cycle_type == 2u;
 
   var s = inp.stw.x;
   var t = inp.stw.y;
   if (persp) {
-    let w = select(inp.stw.z, 1.0, abs(inp.stw.z) < 1e-6);
-    s = s / w;
-    t = t / w;
+    s = st_p.x;
+    t = st_p.y;
+  }
+
+  var lod_frac = 1.0;
+  if ((op.om_hi & (1u << 16u)) != 0u) {
+    let step_v = max(select(dst_dx_l, dst_dx_p, persp), select(dst_dy_l, dst_dy_p, persp)) * u_frame.scale;
+    var dist = max(step_v.x, step_v.y);
+    let sharpen = (op.om_hi & (1u << 17u)) != 0u;
+    let detail = (op.om_hi & (1u << 18u)) != 0u;
+    let min_lod = f32((op.prim_lod_z >> 8u) & 0x1Fu) / 32.0;
+    if (detail || sharpen) {
+      dist = max(dist, min_lod);
+    }
+    let lvl = floor(log2(max(dist, 1.0 / 65536.0)));
+    lod_frac = dist / exp2(max(lvl, 0.0)) - 1.0;
+    if (sharpen && dist < 1.0) {
+      lod_frac = dist - 1.0;
+    } else if (detail && lod_frac < 0.0) {
+      lod_frac = dist;
+    } else {
+      lod_frac = max(lod_frac, 0.0);
+    }
+    lod_frac = clamp(lod_frac, 0.0, 1.0);
   }
 
   var tex0 = vec4<f32>(1.0);
@@ -527,15 +599,15 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     if ((op.flags & (1u << 15u)) != 0u) {
       tex0 = sample_fb_tile(op.tile0_1, op.tile0_2, op.tile0_3, op.fb_tex_origin, s, t, bilerp);
     } else {
-      tex0 = sample_tile(op.tmem_slot, op.tile0_0, op.tile0_1, op.tile0_2, op.tile0_3, s, t, bilerp, tlut_en, tlut_ia16);
+      tex0 = sample_tile(op.tmem_slot, op.tile0_0, op.tile0_1, op.tile0_2, op.tile0_3, s, t, bilerp, tlut_en, tlut_ia16, is_copy);
     }
     if (use_tile1) {
-      tex1 = sample_tile(op.tmem_slot, op.tile1_0, op.tile1_1, op.tile1_2, op.tile1_3, s, t, bilerp, tlut_en, tlut_ia16);
+      tex1 = sample_tile(op.tmem_slot, op.tile1_0, op.tile1_1, op.tile1_2, op.tile1_3, s, t, bilerp, tlut_en, tlut_ia16, is_copy);
     }
   }
 
-  if (cycle_type == 2u) {
-    if (((op.flags & (1u << 9u)) != 0u) && tex0.a < 0.5) {
+  if (is_copy) {
+    if (((op.om_lo & 1u) != 0u) && tex0.a < 0.5) {
       discard;
     }
     return tex0;
@@ -546,22 +618,29 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let shade = clamp(inp.color, vec4<f32>(0.0), vec4<f32>(1.0));
   let prim_lod = f32(op.prim_lod_z & 0xFFu) / 255.0;
   let noise = fract(sin(dot(inp.clip_pos.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+  let cc_step = 1.0 / 255.0;
 
   let hi = op.cc_hi;
   let lo = op.cc_lo;
   var comb = vec4<f32>(0.0);
+  var alpha_tested = 1.0;
 
   if (cycle_type == 1u) {
     // Cycle 0
     let a_r0 = cc_rgb_a((hi >> 20u) & 0xFu, comb, tex0, tex1, prim, shade, env, noise);
     let b_r0 = cc_rgb_b((lo >> 28u) & 0xFu, comb, tex0, tex1, prim, shade, env);
-    let c_r0 = cc_rgb_c((hi >> 15u) & 0x1Fu, comb, tex0, tex1, prim, shade, env, prim_lod);
+    let c_r0 = cc_rgb_c((hi >> 15u) & 0x1Fu, comb, tex0, tex1, prim, shade, env, prim_lod, lod_frac);
     let d_r0 = cc_rgb_d((lo >> 15u) & 0x7u, comb, tex0, tex1, prim, shade, env);
     let a_a0 = cc_a_abd((hi >> 12u) & 0x7u, comb, tex0, tex1, prim, shade, env);
     let b_a0 = cc_a_abd((lo >> 12u) & 0x7u, comb, tex0, tex1, prim, shade, env);
-    let c_a0 = cc_a_c((hi >> 9u) & 0x7u, tex0, tex1, prim, shade, env, prim_lod);
+    let c_a0 = cc_a_c((hi >> 9u) & 0x7u, tex0, tex1, prim, shade, env, prim_lod, lod_frac);
     let d_a0 = cc_a_abd((lo >> 9u) & 0x7u, comb, tex0, tex1, prim, shade, env);
     comb = vec4<f32>((a_r0 - b_r0) * c_r0 + d_r0, (a_a0 - b_a0) * c_a0 + d_a0);
+    alpha_tested = clamp(cc_wrap(comb, vec4<f32>(-0.5 - cc_step), vec4<f32>(1.5 + cc_step)).a, 0.0, 1.0);
+    let c1_mul_comb = (hi & 0x1Fu) == 0u;
+    let c_lo = select(vec4<f32>(-0.5 - cc_step), vec4<f32>(-1.0 - cc_step, -1.0 - cc_step, -1.0 - cc_step, -0.5 - cc_step), c1_mul_comb);
+    let c_hi = select(vec4<f32>(1.5 + cc_step), vec4<f32>(1.0 + cc_step, 1.0 + cc_step, 1.0 + cc_step, 1.5 + cc_step), c1_mul_comb);
+    comb = cc_wrap(comb, c_lo, c_hi);
   }
 
   // Cycle 1 (also active combiner slot in 1-cycle mode; in 2-cycle mode tex0/tex1 swap on cycle 1).
@@ -569,30 +648,43 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let c1_t1 = select(tex1, tex0, cycle_type == 1u);
   let a_r1 = cc_rgb_a((hi >> 5u) & 0xFu, comb, c1_t0, c1_t1, prim, shade, env, noise);
   let b_r1 = cc_rgb_b((lo >> 24u) & 0xFu, comb, c1_t0, c1_t1, prim, shade, env);
-  let c_r1 = cc_rgb_c(hi & 0x1Fu, comb, c1_t0, c1_t1, prim, shade, env, prim_lod);
+  let c_r1 = cc_rgb_c(hi & 0x1Fu, comb, c1_t0, c1_t1, prim, shade, env, prim_lod, lod_frac);
   let d_r1 = cc_rgb_d((lo >> 6u) & 0x7u, comb, c1_t0, c1_t1, prim, shade, env);
   let a_a1 = cc_a_abd((lo >> 21u) & 0x7u, comb, c1_t0, c1_t1, prim, shade, env);
   let b_a1 = cc_a_abd((lo >> 3u) & 0x7u, comb, c1_t0, c1_t1, prim, shade, env);
-  let c_a1 = cc_a_c((lo >> 18u) & 0x7u, c1_t0, c1_t1, prim, shade, env, prim_lod);
+  let c_a1 = cc_a_c((lo >> 18u) & 0x7u, c1_t0, c1_t1, prim, shade, env, prim_lod, lod_frac);
   let d_a1 = cc_a_abd(lo & 0x7u, comb, c1_t0, c1_t1, prim, shade, env);
-  var out_c = clamp(vec4<f32>((a_r1 - b_r1) * c_r1 + d_r1, (a_a1 - b_a1) * c_a1 + d_a1), vec4<f32>(0.0), vec4<f32>(1.0));
+  let c1_raw = vec4<f32>((a_r1 - b_r1) * c_r1 + d_r1, (a_a1 - b_a1) * c_a1 + d_a1);
+  let out_comb = clamp(cc_wrap(c1_raw, vec4<f32>(-0.5 - cc_step), vec4<f32>(1.5 + cc_step)), vec4<f32>(0.0), vec4<f32>(1.0));
+  if (cycle_type == 0u) {
+    alpha_tested = out_comb.a;
+  }
 
-  // Alpha compare & alpha-coverage cutout.
-  if ((op.flags & (1u << 9u)) != 0u) {
-    let blend_a = unpack_rgba8(op.blend_color).a;
-    if (out_c.a < max(blend_a, 1.0 / 255.0)) {
+  // Alpha compare (threshold & dither) and CVG_X_ALPHA zero-coverage cutout.
+  // When ALPHA_CVG_SEL is set without CVG_X_ALPHA, pixel alpha is full interior coverage (1.0).
+  let alpha_cvg_sel = (op.om_lo & 0x2000u) != 0u;
+  let cvg_x_alpha = (op.om_lo & 0x1000u) != 0u;
+  let acmp_alpha = select(alpha_tested, 1.0, alpha_cvg_sel && !cvg_x_alpha);
+  let acmp = op.om_lo & 3u;
+  if (acmp == 1u) {
+    if (floor(acmp_alpha * 255.0 + 0.5) < f32(op.blend_color & 0xFFu)) {
       discard;
     }
-  } else if (((op.om_lo & 0x1000u) != 0u) && ((op.flags & (1u << 10u)) == 0u)) {
-    // CVG_X_ALPHA cutout without translucency.
-    if (out_c.a < 0.125) {
+  } else if (acmp == 3u) {
+    if (acmp_alpha < noise) {
+      discard;
+    }
+  }
+  if (cvg_x_alpha) {
+    if (out_comb.a < 0.125) {
       discard;
     }
   }
 
-  // Hardware fog (Cycle 0 blender fog mix).
+  // Full 1-cycle / 2-cycle N64 hardware blender (US Patent 6,331,856 SetOtherModes).
   let fog = unpack_rgba8(op.fog_color);
   let bl_c = unpack_rgba8(op.blend_color);
+  let force_blend = (op.om_lo & 0x4000u) != 0u;
   let p0 = (op.om_lo >> 30u) & 3u;
   let p1 = (op.om_lo >> 28u) & 3u;
   let a0 = (op.om_lo >> 26u) & 3u;
@@ -602,50 +694,70 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   let b0 = (op.om_lo >> 18u) & 3u;
   let b1 = (op.om_lo >> 16u) & 3u;
 
-  if ((op.flags & (1u << 11u)) != 0u) {
-    var f_a = shade.a;
-    if (a0 == 0u) { f_a = out_c.a; }
-    else if (a0 == 1u) { f_a = fog.a; }
-    else if (a0 == 3u) { f_a = 0.0; }
-    let f = clamp(f_a, 0.0, 1.0);
-    let mix_c = select(fog.rgb, bl_c.rgb, p0 == 2u || m0 == 2u);
-    if (m0 == 0u) {
-      out_c = vec4<f32>(mix(out_c.rgb, mix_c, f), out_c.a);
-    } else {
-      out_c = vec4<f32>(mix(mix_c, out_c.rgb, f), out_c.a);
+  var out_rgb = out_comb.rgb;
+  var out_a = 1.0;
+
+  let dbl_mem = (cycle_type == 1u)
+    && force_blend
+    && (m0 == 1u && b0 == 0u && p0 != 1u && a0 != 3u)
+    && (m1 == 1u && b1 == 0u && p1 == 0u && a1 != 3u);
+  if (dbl_mem) {
+    out_rgb = bl_pm(p0, out_comb.rgb, bl_c.rgb, fog.rgb);
+    out_a = bl_a(a0, out_comb.a, fog.a, shade.a) * bl_a(a1, out_comb.a, fog.a, shade.a);
+  } else {
+    var passed = false;
+    var passed_sel = 0u;
+    let cycles = select(1u, 2u, cycle_type == 1u);
+    for (var ci = 0u; ci < cycles; ci++) {
+      let is_last = (ci + 1u) == cycles;
+      var cp = select(p0, p1, ci == 1u);
+      let ca = select(a0, a1, ci == 1u);
+      var cm = select(m0, m1, ci == 1u);
+      let cb = select(b0, b1, ci == 1u);
+      let in_rgb = select(out_comb.rgb, out_rgb, ci == 1u && !passed);
+      if (is_last && !force_blend) {
+        if (passed && cp == 0u) { cp = passed_sel; }
+        if (cp == 1u) {
+          out_a = 0.0;
+        } else {
+          out_rgb = bl_pm(cp, in_rgb, bl_c.rgb, fog.rgb);
+          out_a = 1.0;
+        }
+      } else {
+        if (passed) {
+          if (cp == 0u) { cp = passed_sel; }
+          else if (cm == 0u) { cm = passed_sel; }
+        }
+        let is_pass = (ca == 3u) || (cb == 3u) || (cp == cm && cb == 0u);
+        if (is_pass) {
+          let kept = select(cp, cm, ca == 3u);
+          if (!is_last) {
+            passed = true;
+            passed_sel = kept;
+          } else if (kept == 1u) {
+            out_a = 0.0;
+          } else {
+            out_rgb = bl_pm(kept, in_rgb, bl_c.rgb, fog.rgb);
+            out_a = 1.0;
+          }
+        } else if (cp == 1u || cm == 1u) {
+          let av = bl_a(ca, out_comb.a, fog.a, shade.a);
+          out_rgb = bl_pm(select(cp, cm, cp == 1u), in_rgb, bl_c.rgb, fog.rgb);
+          out_a = select(av, 1.0 - av, cp == 1u);
+          passed = false;
+        } else {
+          let av = bl_a(ca, out_comb.a, fog.a, shade.a);
+          let bv = bl_b(cb, av);
+          let sum = (bl_pm(cp, in_rgb, bl_c.rgb, fog.rgb) * av + bl_pm(cm, in_rgb, bl_c.rgb, fog.rgb) * bv) % (1.0 + 8.0 / 255.0);
+          out_rgb = sum / max(av + bv, 1.0 / 255.0);
+          out_a = 1.0;
+          passed = false;
+        }
+      }
     }
   }
 
-  // Blender source/alpha selection when framebuffer blending is active.
-  if ((op.flags & (1u << 10u)) != 0u) {
-    let c1_pass = (p1 == 0u) && (m1 == 0u) && (b1 == 0u);
-    let use_c1 = (cycle_type == 1u) && !c1_pass;
-    let ap = select(p0, p1, use_c1);
-    let aa = select(a0, a1, use_c1);
-    let am = select(m0, m1, use_c1);
-    let ab = select(b0, b1, use_c1);
-    var ba = out_c.a;
-    if (aa == 1u) { ba = fog.a; }
-    else if (aa == 2u) { ba = shade.a; }
-    else if (aa == 3u) { ba = 0.0; }
-
-    if (ap == 1u && am == 1u) {
-      // MEM-only coverage/no-op blender: keep destination RGB unchanged.
-      out_c.a = 0.0;
-    } else if (ap == 1u && am != 1u) {
-      if (am == 2u) { out_c = vec4<f32>(bl_c.rgb, out_c.a); }
-      else if (am == 3u) { out_c = vec4<f32>(fog.rgb, out_c.a); }
-      if (ab == 0u) { out_c.a = 1.0 - ba; }
-      else if (ab == 2u) { out_c.a = 1.0; }
-      else { out_c.a = 0.0; }
-    } else {
-      if (ap == 2u) { out_c = vec4<f32>(bl_c.rgb, out_c.a); }
-      else if (ap == 3u) { out_c = vec4<f32>(fog.rgb, out_c.a); }
-      out_c.a = ba;
-    }
-  }
-
-  return out_c;
+  return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(out_a, 0.0, 1.0));
 }
 `;
 
@@ -876,10 +988,20 @@ class WebGpuN64Renderer {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
     });
     this._dummyView = this._dummyTex.createView();
+    this._dummyDepthTex = dev.createTexture({
+      size: [1, 1],
+      format: "depth24plus",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this._dummyDepthView = this._dummyDepthTex.createView();
     this._fbCopyTex = null;
     this._fbCopyView = null;
     this._fbCopyW = 0;
     this._fbCopyH = 0;
+    this._depthCopyTex = null;
+    this._depthCopyView = null;
+    this._depthCopyW = 0;
+    this._depthCopyH = 0;
     this._fbBgCache = new Map();
 
     this._rdpBgl = dev.createBindGroupLayout({
@@ -889,6 +1011,7 @@ class WebGpuN64Renderer {
         { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
       ],
     });
     this._rdpLayout = dev.createPipelineLayout({ bindGroupLayouts: [this._rdpBgl] });
@@ -964,8 +1087,8 @@ class WebGpuN64Renderer {
       primitive: { topology: "triangle-list", cullMode: "none" },
     });
 
-    // Pre-warm all 8 RDP pipeline variants asynchronously so gameplay never hitches.
-    for (let key = 0; key < 8; key++) {
+    // Pre-warm all 16 RDP pipeline variants asynchronously so gameplay never hitches.
+    for (let key = 0; key < 16; key++) {
       this._createPipelineAsync(key);
     }
   }
@@ -985,6 +1108,7 @@ class WebGpuN64Renderer {
     const zCompare = (key & 1) !== 0;
     const zUpdate = (key & 2) !== 0;
     const blend = (key & 4) !== 0;
+    const decal = (key & 8) !== 0;
     const target = { format: "rgba8unorm" };
     if (blend) {
       target.blend = {
@@ -1007,7 +1131,7 @@ class WebGpuN64Renderer {
       depthStencil: {
         format: "depth24plus",
         depthWriteEnabled: zUpdate,
-        depthCompare: zCompare ? "less-equal" : "always",
+        depthCompare: decal ? "always" : zCompare ? "less-equal" : "always",
       },
       primitive: { topology: "triangle-list", cullMode: "none" },
     };
@@ -1033,25 +1157,42 @@ class WebGpuN64Renderer {
 
   _rebuildRdpBindGroup() {
     this._fbBgCache.clear();
-    this._rdpBg = this._makeRdpBindGroup(this._dummyView);
+    this._rdpBg = this._makeRdpBindGroup(this._dummyView, this._dummyDepthView);
   }
 
-  _makeRdpBindGroup(fbView) {
-    let bg = this._fbBgCache.get(fbView);
-    if (!bg) {
-      bg = this._device.createBindGroup({
-        layout: this._rdpBgl,
-        entries: [
-          { binding: 0, resource: { buffer: this._frameUniformBuf } },
-          { binding: 1, resource: { buffer: this._tmemBuf } },
-          { binding: 2, resource: { buffer: this._drawOpsBuf } },
-          { binding: 3, resource: fbView },
-          { binding: 4, resource: this._sampler },
-        ],
-      });
-      this._fbBgCache.set(fbView, bg);
-    }
+  _makeRdpBindGroup(fbView, depthView) {
+    const dv = depthView || this._dummyDepthView;
+    const key = fbView === this._dummyView && dv === this._dummyDepthView ? "default" : null;
+    if (key && this._fbBgCache.has(key)) return this._fbBgCache.get(key);
+    const bg = this._device.createBindGroup({
+      layout: this._rdpBgl,
+      entries: [
+        { binding: 0, resource: { buffer: this._frameUniformBuf } },
+        { binding: 1, resource: { buffer: this._tmemBuf } },
+        { binding: 2, resource: { buffer: this._drawOpsBuf } },
+        { binding: 3, resource: fbView },
+        { binding: 4, resource: this._sampler },
+        { binding: 5, resource: dv },
+      ],
+    });
+    if (key) this._fbBgCache.set(key, bg);
     return bg;
+  }
+
+  _ensureDepthCopy(w, h) {
+    if (this._depthCopyTex && this._depthCopyW === w && this._depthCopyH === h) return this._depthCopyTex;
+    if (this._depthCopyTex) {
+      this._depthCopyTex.destroy();
+    }
+    this._depthCopyW = w;
+    this._depthCopyH = h;
+    this._depthCopyTex = this._device.createTexture({
+      size: [w, h],
+      format: "depth24plus",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this._depthCopyView = this._depthCopyTex.createView();
+    return this._depthCopyTex;
   }
 
   _ensureFbCopy(w, h) {
@@ -1235,7 +1376,7 @@ class WebGpuN64Renderer {
         target.depthTex = dev.createTexture({
           size: [target.pw, target.ph],
           format: "depth24plus",
-          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
         });
         target.depthView = target.depthTex.createView();
         target.depthW = target.pw;
@@ -1332,9 +1473,11 @@ class WebGpuN64Renderer {
         activeColorTarget = target;
       }
 
-      // If sampling from a GPU color framebuffer (e.g. MK64 jumbotron), resolve source texture
-      // before opening/continuing the pass (copying to scratch if reading the active target).
-      let wantBg = this._rdpBg;
+      // If sampling from a GPU color framebuffer (e.g. MK64 jumbotron) or executing a coplanar
+      // Z_MODE_DEC decal draw, snapshot the color/depth attachment before opening the pass.
+      let wantFbView = this._dummyView;
+      let wantDepthView = this._dummyDepthView;
+      const isDecal = opKind !== OP_CLEAR_DEPTH && (flags & DRAW_FLAG_Z_DECAL) !== 0;
       if (opKind !== OP_CLEAR_DEPTH && (flags & DRAW_FLAG_FB_TEX0) !== 0) {
         const srcFb = frameTargets[fbTexIdx];
         if (srcFb) {
@@ -1351,12 +1494,53 @@ class WebGpuN64Renderer {
               { texture: dstCopy },
               [srcFb.pw, srcFb.ph, 1],
             );
-            wantBg = this._makeRdpBindGroup(this._fbCopyView);
+            wantFbView = this._fbCopyView;
           } else {
-            wantBg = this._makeRdpBindGroup(srcFb.view);
+            wantFbView = srcFb.view;
           }
         }
       }
+      if (isDecal) {
+        if (pass) {
+          pass.end();
+          pass = null;
+          curPipe = null;
+          curBg = null;
+        }
+        getTargetDepthView(target);
+        if (!target.depthCleared) {
+          const clrPass = activeEnc.beginRenderPass({
+            colorAttachments: [
+              {
+                view: target.view,
+                loadOp: target.cleared ? "load" : "clear",
+                storeOp: "store",
+                clearValue: { r: 0, g: 0, b: 0, a: 1 },
+              },
+            ],
+            depthStencilAttachment: {
+              view: target.depthView,
+              depthLoadOp: "clear",
+              depthStoreOp: "store",
+              depthClearValue: 1.0,
+            },
+          });
+          clrPass.end();
+          target.cleared = true;
+          target.depthCleared = true;
+        }
+        const dstDepth = this._ensureDepthCopy(target.pw, target.ph);
+        activeEnc.copyTextureToTexture(
+          { texture: target.depthTex },
+          { texture: dstDepth },
+          [target.pw, target.ph, 1],
+        );
+        wantDepthView = this._depthCopyView;
+      }
+      const wantBg =
+        wantFbView === this._dummyView && wantDepthView === this._dummyDepthView
+          ? this._rdpBg
+          : this._makeRdpBindGroup(wantFbView, wantDepthView);
 
       flushAndBegin(target);
       if (wantBg !== curBg) {
@@ -1378,7 +1562,8 @@ class WebGpuN64Renderer {
         const key =
           ((flags & DRAW_FLAG_Z_COMPARE) !== 0 ? 1 : 0) |
           ((flags & DRAW_FLAG_Z_UPDATE) !== 0 ? 2 : 0) |
-          ((flags & DRAW_FLAG_ALPHA_BLEND) !== 0 ? 4 : 0);
+          ((flags & DRAW_FLAG_ALPHA_BLEND) !== 0 ? 4 : 0) |
+          ((flags & DRAW_FLAG_Z_DECAL) !== 0 ? 8 : 0);
         pipe = this._getPipeline(key);
       }
       if (pipe !== curPipe) {
@@ -1571,7 +1756,9 @@ class WebGpuN64Renderer {
     }
     if (this._rbTex) this._rbTex.destroy();
     if (this._dummyTex) this._dummyTex.destroy();
+    if (this._dummyDepthTex) this._dummyDepthTex.destroy();
     if (this._fbCopyTex) this._fbCopyTex.destroy();
+    if (this._depthCopyTex) this._depthCopyTex.destroy();
     this._fbBgCache.clear();
   }
 }
@@ -1604,9 +1791,6 @@ void main() {
   float z = a_pos_z.z;
   if ((flags & (1u << 12u)) != 0u) {
     z = float((prim_lod_z >> 16u) & 0x7FFFu) / 32768.0;
-  }
-  if ((flags & (1u << 8u)) != 0u) {
-    z = max(0.0, z - 0.00025);
   }
   if (op_kind == 1u) {
     z = 1.0;
@@ -1664,9 +1848,9 @@ vec4 decode_tlut(uint slot, uint idx, bool ia16) {
   );
 }
 
-uint wrap_coord(int c_in, uint cm, uint mask, int max_c) {
+uint wrap_coord(int c_in, uint cm, uint mask, int max_c, bool is_copy) {
   int c = c_in;
-  if (((cm & 2u) != 0u) || mask == 0u) {
+  if (((cm & 2u) != 0u) || (mask == 0u && !is_copy)) {
     c = clamp(c, 0, max(max_c, 0));
   }
   if (mask > 0u) {
@@ -1684,7 +1868,7 @@ uint wrap_coord(int c_in, uint cm, uint mask, int max_c) {
   return uint(c);
 }
 
-vec4 fetch_texel(uint slot, uvec4 tile, int iu_raw, int iv_raw, bool tlut_en, bool tlut_ia16) {
+vec4 fetch_texel(uint slot, uvec4 tile, int iu_raw, int iv_raw, bool tlut_en, bool tlut_ia16, bool is_copy) {
   uint fmt = tile.x & 7u;
   uint sz = (tile.x >> 3u) & 3u;
   uint line = (tile.x >> 5u) & 0x1FFu;
@@ -1703,8 +1887,8 @@ vec4 fetch_texel(uint slot, uvec4 tile, int iu_raw, int iv_raw, bool tlut_en, bo
   int max_s = max(0, (lrs - uls) >> 2);
   int max_t = max(0, (lrt - ult) >> 2);
 
-  uint iu = wrap_coord(iu_raw, cm_s, mask_s, max_s);
-  uint iv = wrap_coord(iv_raw, cm_t, mask_t, max_t);
+  uint iu = wrap_coord(iu_raw, cm_s, mask_s, max_s, is_copy);
+  uint iv = wrap_coord(iv_raw, cm_t, mask_t, max_t, is_copy);
 
   uint tmem_row = tmem * 8u + iv * line * 8u;
   uint xor_odd = (iv & 1u) << 2u;
@@ -1768,29 +1952,29 @@ float shift_st(float coord, uint shift) {
   return coord * float(1u << (16u - shift));
 }
 
-vec4 sample_tile(uint slot, uvec4 tile, float s_in, float t_in, bool bilerp, bool tlut_en, bool tlut_ia16) {
+vec4 sample_tile(uint slot, uvec4 tile, float s_in, float t_in, bool bilerp, bool tlut_en, bool tlut_ia16, bool is_copy) {
   if (slot >= 1024u) return vec4(1.0);
   uint shift_s = (tile.y >> 6u) & 0xFu;
   uint shift_t = (tile.y >> 16u) & 0xFu;
   float uls = float(tile.z & 0xFFFu) * 0.25;
   float ult = float((tile.z >> 16u) & 0xFFFu) * 0.25;
-  float u = shift_st(s_in, shift_s) - uls;
-  float v = shift_st(t_in, shift_t) - ult;
+  float u = roundEven((shift_st(s_in, shift_s) - uls) * 128.0) / 128.0;
+  float v = roundEven((shift_st(t_in, shift_t) - ult) * 128.0) / 128.0;
 
   if (!bilerp) {
-    return fetch_texel(slot, tile, int(floor(u)), int(floor(v)), tlut_en, tlut_ia16);
+    return fetch_texel(slot, tile, int(floor(u)), int(floor(v)), tlut_en, tlut_ia16, is_copy);
   }
   int iu = int(floor(u));
   int iv = int(floor(v));
   float fx = fract(u);
   float fy = fract(v);
-  vec4 c10 = fetch_texel(slot, tile, iu + 1, iv, tlut_en, tlut_ia16);
-  vec4 c01 = fetch_texel(slot, tile, iu, iv + 1, tlut_en, tlut_ia16);
+  vec4 c10 = fetch_texel(slot, tile, iu + 1, iv, tlut_en, tlut_ia16, is_copy);
+  vec4 c01 = fetch_texel(slot, tile, iu, iv + 1, tlut_en, tlut_ia16, is_copy);
   if (fx + fy <= 1.0) {
-    vec4 c00 = fetch_texel(slot, tile, iu, iv, tlut_en, tlut_ia16);
+    vec4 c00 = fetch_texel(slot, tile, iu, iv, tlut_en, tlut_ia16, is_copy);
     return c00 + fx * (c10 - c00) + fy * (c01 - c00);
   } else {
-    vec4 c11 = fetch_texel(slot, tile, iu + 1, iv + 1, tlut_en, tlut_ia16);
+    vec4 c11 = fetch_texel(slot, tile, iu + 1, iv + 1, tlut_en, tlut_ia16, is_copy);
     return c11 + (1.0 - fx) * (c01 - c11) + (1.0 - fy) * (c10 - c11);
   }
 }
@@ -1838,7 +2022,7 @@ vec3 cc_rgb_b(uint sel, vec4 comb, vec4 t0, vec4 t1, vec4 prim, vec4 shade, vec4
   return vec3(0.0);
 }
 
-vec3 cc_rgb_c(uint sel, vec4 comb, vec4 t0, vec4 t1, vec4 prim, vec4 shade, vec4 env, float prim_lod) {
+vec3 cc_rgb_c(uint sel, vec4 comb, vec4 t0, vec4 t1, vec4 prim, vec4 shade, vec4 env, float prim_lod, float lod_frac) {
   if (sel == 0u) return comb.rgb;
   if (sel == 1u) return t0.rgb;
   if (sel == 2u) return t1.rgb;
@@ -1851,6 +2035,7 @@ vec3 cc_rgb_c(uint sel, vec4 comb, vec4 t0, vec4 t1, vec4 prim, vec4 shade, vec4
   if (sel == 10u) return vec3(prim.a);
   if (sel == 11u) return vec3(shade.a);
   if (sel == 12u) return vec3(env.a);
+  if (sel == 13u) return vec3(lod_frac);
   if (sel == 14u) return vec3(prim_lod);
   return vec3(0.0);
 }
@@ -1877,7 +2062,8 @@ float cc_a_abd(uint sel, vec4 comb, vec4 t0, vec4 t1, vec4 prim, vec4 shade, vec
   return 0.0;
 }
 
-float cc_a_c(uint sel, vec4 t0, vec4 t1, vec4 prim, vec4 shade, vec4 env, float prim_lod) {
+float cc_a_c(uint sel, vec4 t0, vec4 t1, vec4 prim, vec4 shade, vec4 env, float prim_lod, float lod_frac) {
+  if (sel == 0u) return lod_frac;
   if (sel == 1u) return t0.a;
   if (sel == 2u) return t1.a;
   if (sel == 3u) return prim.a;
@@ -1885,6 +2071,32 @@ float cc_a_c(uint sel, vec4 t0, vec4 t1, vec4 prim, vec4 shade, vec4 env, float 
   if (sel == 5u) return env.a;
   if (sel == 6u) return prim_lod;
   return 0.0;
+}
+
+vec4 cc_wrap(vec4 v, vec4 lo, vec4 hi) {
+  vec4 rng = hi - lo;
+  v += rng * step(v, lo);
+  return v - rng * step(hi, v);
+}
+
+vec3 bl_pm(uint sel, vec3 cur, vec3 bl_rgb, vec3 fog_rgb) {
+  if (sel == 0u) return cur;
+  if (sel == 2u) return bl_rgb;
+  if (sel == 3u) return fog_rgb;
+  return vec3(1.0);
+}
+
+float bl_a(uint sel, float comb_a, float fog_a, float shade_a) {
+  if (sel == 0u) return comb_a;
+  if (sel == 1u) return fog_a;
+  if (sel == 2u) return shade_a;
+  return 0.0;
+}
+
+float bl_b(uint sel, float a) {
+  if (sel == 0u) return 1.0 - a;
+  if (sel == 3u) return 0.0;
+  return 1.0;
 }
 
 void main() {
@@ -1907,6 +2119,7 @@ void main() {
   bool tlut_ia16 = (flags & (1u << 4u)) != 0u;
   bool bilerp = ((flags & (1u << 5u)) != 0u) && (cycle_type < 2u);
   bool use_tile1 = (flags & (1u << 14u)) != 0u;
+  bool is_copy = cycle_type == 2u;
 
   float s = v_stw.x;
   float t = v_stw.y;
@@ -1916,21 +2129,40 @@ void main() {
     t /= w;
   }
 
+  uint om_hi = u_op[6].x;
+  uint om_lo = u_op[6].y;
+  float lod_frac = 1.0;
+  if ((om_hi & (1u << 16u)) != 0u) {
+    vec2 st_v = vec2(s, t);
+    vec2 step_v = max(abs(dFdx(st_v)), abs(dFdy(st_v))) * u_scale;
+    float dist = max(step_v.x, step_v.y);
+    bool sharpen = (om_hi & (1u << 17u)) != 0u;
+    bool detail = (om_hi & (1u << 18u)) != 0u;
+    float min_lod = float((u_op[3].w >> 8u) & 0x1Fu) / 32.0;
+    if (detail || sharpen) dist = max(dist, min_lod);
+    float lvl = floor(log2(max(dist, 1.0 / 65536.0)));
+    lod_frac = dist / exp2(max(lvl, 0.0)) - 1.0;
+    if (sharpen && dist < 1.0) lod_frac = dist - 1.0;
+    else if (detail && lod_frac < 0.0) lod_frac = dist;
+    else lod_frac = max(lod_frac, 0.0);
+    lod_frac = clamp(lod_frac, 0.0, 1.0);
+  }
+
   vec4 tex0 = vec4(1.0);
   vec4 tex1 = vec4(1.0);
   if (textured) {
     if ((flags & (1u << 15u)) != 0u) {
       tex0 = sample_fb_tile(u_op[4], u_op[6].w, s, t, bilerp);
     } else {
-      tex0 = sample_tile(tmem_slot, u_op[4], s, t, bilerp, tlut_en, tlut_ia16);
+      tex0 = sample_tile(tmem_slot, u_op[4], s, t, bilerp, tlut_en, tlut_ia16, is_copy);
     }
     if (use_tile1) {
-      tex1 = sample_tile(tmem_slot, u_op[5], s, t, bilerp, tlut_en, tlut_ia16);
+      tex1 = sample_tile(tmem_slot, u_op[5], s, t, bilerp, tlut_en, tlut_ia16, is_copy);
     }
   }
 
-  if (cycle_type == 2u) {
-    if (((flags & (1u << 9u)) != 0u) && tex0.a < 0.5) discard;
+  if (is_copy) {
+    if (((om_lo & 1u) != 0u) && tex0.a < 0.5) discard;
     fragColor = tex0;
     return;
   }
@@ -1942,42 +2174,58 @@ void main() {
   vec4 blend_c = unpack_rgba8(u_op[3].x);
   vec4 fog_c = unpack_rgba8(u_op[3].y);
   float prim_lod = float(u_op[3].w & 0xFFu) / 255.0;
-  uint om_lo = u_op[6].y;
 
   vec4 shade = clamp(v_color, 0.0, 1.0);
   float noise = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+  float cc_step = 1.0 / 255.0;
   vec4 comb = vec4(0.0);
+  float alpha_tested = 1.0;
 
   if (cycle_type == 1u) {
     vec3 a_r0 = cc_rgb_a((hi >> 20u) & 0xFu, comb, tex0, tex1, prim, shade, env, noise);
     vec3 b_r0 = cc_rgb_b((lo >> 28u) & 0xFu, comb, tex0, tex1, prim, shade, env);
-    vec3 c_r0 = cc_rgb_c((hi >> 15u) & 0x1Fu, comb, tex0, tex1, prim, shade, env, prim_lod);
+    vec3 c_r0 = cc_rgb_c((hi >> 15u) & 0x1Fu, comb, tex0, tex1, prim, shade, env, prim_lod, lod_frac);
     vec3 d_r0 = cc_rgb_d((lo >> 15u) & 0x7u, comb, tex0, tex1, prim, shade, env);
     float a_a0 = cc_a_abd((hi >> 12u) & 0x7u, comb, tex0, tex1, prim, shade, env);
     float b_a0 = cc_a_abd((lo >> 12u) & 0x7u, comb, tex0, tex1, prim, shade, env);
-    float c_a0 = cc_a_c((hi >> 9u) & 0x7u, tex0, tex1, prim, shade, env, prim_lod);
+    float c_a0 = cc_a_c((hi >> 9u) & 0x7u, tex0, tex1, prim, shade, env, prim_lod, lod_frac);
     float d_a0 = cc_a_abd((lo >> 9u) & 0x7u, comb, tex0, tex1, prim, shade, env);
     comb = vec4((a_r0 - b_r0) * c_r0 + d_r0, (a_a0 - b_a0) * c_a0 + d_a0);
+    alpha_tested = clamp(cc_wrap(comb, vec4(-0.5 - cc_step), vec4(1.5 + cc_step)).a, 0.0, 1.0);
+    bool c1_mul_comb = (hi & 0x1Fu) == 0u;
+    vec4 c_lo = c1_mul_comb ? vec4(-1.0 - cc_step, -1.0 - cc_step, -1.0 - cc_step, -0.5 - cc_step) : vec4(-0.5 - cc_step);
+    vec4 c_hi = c1_mul_comb ? vec4(1.0 + cc_step, 1.0 + cc_step, 1.0 + cc_step, 1.5 + cc_step) : vec4(1.5 + cc_step);
+    comb = cc_wrap(comb, c_lo, c_hi);
   }
 
   vec4 c1_t0 = (cycle_type == 1u) ? tex1 : tex0;
   vec4 c1_t1 = (cycle_type == 1u) ? tex0 : tex1;
   vec3 a_r1 = cc_rgb_a((hi >> 5u) & 0xFu, comb, c1_t0, c1_t1, prim, shade, env, noise);
   vec3 b_r1 = cc_rgb_b((lo >> 24u) & 0xFu, comb, c1_t0, c1_t1, prim, shade, env);
-  vec3 c_r1 = cc_rgb_c(hi & 0x1Fu, comb, c1_t0, c1_t1, prim, shade, env, prim_lod);
+  vec3 c_r1 = cc_rgb_c(hi & 0x1Fu, comb, c1_t0, c1_t1, prim, shade, env, prim_lod, lod_frac);
   vec3 d_r1 = cc_rgb_d((lo >> 6u) & 0x7u, comb, c1_t0, c1_t1, prim, shade, env);
   float a_a1 = cc_a_abd((lo >> 21u) & 0x7u, comb, c1_t0, c1_t1, prim, shade, env);
   float b_a1 = cc_a_abd((lo >> 3u) & 0x7u, comb, c1_t0, c1_t1, prim, shade, env);
-  float c_a1 = cc_a_c((lo >> 18u) & 0x7u, c1_t0, c1_t1, prim, shade, env, prim_lod);
+  float c_a1 = cc_a_c((lo >> 18u) & 0x7u, c1_t0, c1_t1, prim, shade, env, prim_lod, lod_frac);
   float d_a1 = cc_a_abd(lo & 0x7u, comb, c1_t0, c1_t1, prim, shade, env);
-  vec4 out_c = clamp(vec4((a_r1 - b_r1) * c_r1 + d_r1, (a_a1 - b_a1) * c_a1 + d_a1), 0.0, 1.0);
+  vec4 c1_raw = vec4((a_r1 - b_r1) * c_r1 + d_r1, (a_a1 - b_a1) * c_a1 + d_a1);
+  vec4 out_comb = clamp(cc_wrap(c1_raw, vec4(-0.5 - cc_step), vec4(1.5 + cc_step)), 0.0, 1.0);
+  if (cycle_type == 0u) alpha_tested = out_comb.a;
 
-  if ((flags & (1u << 9u)) != 0u) {
-    if (out_c.a < max(blend_c.a, 1.0 / 255.0)) discard;
-  } else if (((om_lo & 0x1000u) != 0u) && ((flags & (1u << 10u)) == 0u)) {
-    if (out_c.a < 0.125) discard;
+  bool alpha_cvg_sel = (om_lo & 0x2000u) != 0u;
+  bool cvg_x_alpha = (om_lo & 0x1000u) != 0u;
+  float acmp_alpha = (alpha_cvg_sel && !cvg_x_alpha) ? 1.0 : alpha_tested;
+  uint acmp = om_lo & 3u;
+  if (acmp == 1u) {
+    if (floor(acmp_alpha * 255.0 + 0.5) < float(u_op[3].x & 0xFFu)) discard;
+  } else if (acmp == 3u) {
+    if (acmp_alpha < noise) discard;
+  }
+  if (cvg_x_alpha) {
+    if (out_comb.a < 0.125) discard;
   }
 
+  bool force_blend = (om_lo & 0x4000u) != 0u;
   uint p0 = (om_lo >> 30u) & 3u;
   uint p1 = (om_lo >> 28u) & 3u;
   uint a0 = (om_lo >> 26u) & 3u;
@@ -1987,48 +2235,70 @@ void main() {
   uint b0 = (om_lo >> 18u) & 3u;
   uint b1 = (om_lo >> 16u) & 3u;
 
-  if ((flags & (1u << 11u)) != 0u) {
-    float f_a = shade.a;
-    if (a0 == 0u) f_a = out_c.a;
-    else if (a0 == 1u) f_a = fog_c.a;
-    else if (a0 == 3u) f_a = 0.0;
-    float f = clamp(f_a, 0.0, 1.0);
-    vec3 mix_c = (p0 == 2u || m0 == 2u) ? blend_c.rgb : fog_c.rgb;
-    if (m0 == 0u) {
-      out_c.rgb = mix(out_c.rgb, mix_c, f);
-    } else {
-      out_c.rgb = mix(mix_c, out_c.rgb, f);
+  vec3 out_rgb = out_comb.rgb;
+  float out_a = 1.0;
+
+  bool dbl_mem = (cycle_type == 1u)
+    && force_blend
+    && (m0 == 1u && b0 == 0u && p0 != 1u && a0 != 3u)
+    && (m1 == 1u && b1 == 0u && p1 == 0u && a1 != 3u);
+  if (dbl_mem) {
+    out_rgb = bl_pm(p0, out_comb.rgb, blend_c.rgb, fog_c.rgb);
+    out_a = bl_a(a0, out_comb.a, fog_c.a, shade.a) * bl_a(a1, out_comb.a, fog_c.a, shade.a);
+  } else {
+    bool passed = false;
+    uint passed_sel = 0u;
+    uint cycles = (cycle_type == 1u) ? 2u : 1u;
+    for (uint ci = 0u; ci < cycles; ci++) {
+      bool is_last = (ci + 1u) == cycles;
+      uint cp = (ci == 1u) ? p1 : p0;
+      uint ca = (ci == 1u) ? a1 : a0;
+      uint cm = (ci == 1u) ? m1 : m0;
+      uint cb = (ci == 1u) ? b1 : b0;
+      vec3 in_rgb = (ci == 1u && !passed) ? out_rgb : out_comb.rgb;
+      if (is_last && !force_blend) {
+        if (passed && cp == 0u) cp = passed_sel;
+        if (cp == 1u) {
+          out_a = 0.0;
+        } else {
+          out_rgb = bl_pm(cp, in_rgb, blend_c.rgb, fog_c.rgb);
+          out_a = 1.0;
+        }
+      } else {
+        if (passed) {
+          if (cp == 0u) cp = passed_sel;
+          else if (cm == 0u) cm = passed_sel;
+        }
+        bool is_pass = (ca == 3u) || (cb == 3u) || (cp == cm && cb == 0u);
+        if (is_pass) {
+          uint kept = (ca == 3u) ? cm : cp;
+          if (!is_last) {
+            passed = true;
+            passed_sel = kept;
+          } else if (kept == 1u) {
+            out_a = 0.0;
+          } else {
+            out_rgb = bl_pm(kept, in_rgb, blend_c.rgb, fog_c.rgb);
+            out_a = 1.0;
+          }
+        } else if (cp == 1u || cm == 1u) {
+          float av = bl_a(ca, out_comb.a, fog_c.a, shade.a);
+          out_rgb = bl_pm((cp == 1u) ? cm : cp, in_rgb, blend_c.rgb, fog_c.rgb);
+          out_a = (cp == 1u) ? (1.0 - av) : av;
+          passed = false;
+        } else {
+          float av = bl_a(ca, out_comb.a, fog_c.a, shade.a);
+          float bv = bl_b(cb, av);
+          vec3 sum = mod(bl_pm(cp, in_rgb, blend_c.rgb, fog_c.rgb) * av + bl_pm(cm, in_rgb, blend_c.rgb, fog_c.rgb) * bv, 1.0 + 8.0 / 255.0);
+          out_rgb = sum / max(av + bv, 1.0 / 255.0);
+          out_a = 1.0;
+          passed = false;
+        }
+      }
     }
   }
 
-  if ((flags & (1u << 10u)) != 0u) {
-    bool c1_pass = (p1 == 0u) && (m1 == 0u) && (b1 == 0u);
-    bool use_c1 = (cycle_type == 1u) && !c1_pass;
-    uint ap = use_c1 ? p1 : p0;
-    uint aa = use_c1 ? a1 : a0;
-    uint am = use_c1 ? m1 : m0;
-    uint ab = use_c1 ? b1 : b0;
-    float ba = out_c.a;
-    if (aa == 1u) ba = fog_c.a;
-    else if (aa == 2u) ba = shade.a;
-    else if (aa == 3u) ba = 0.0;
-
-    if (ap == 1u && am == 1u) {
-      out_c.a = 0.0;
-    } else if (ap == 1u && am != 1u) {
-      if (am == 2u) out_c.rgb = blend_c.rgb;
-      else if (am == 3u) out_c.rgb = fog_c.rgb;
-      if (ab == 0u) out_c.a = 1.0 - ba;
-      else if (ab == 2u) out_c.a = 1.0;
-      else out_c.a = 0.0;
-    } else {
-      if (ap == 2u) out_c.rgb = blend_c.rgb;
-      else if (ap == 3u) out_c.rgb = fog_c.rgb;
-      out_c.a = ba;
-    }
-  }
-
-  fragColor = out_c;
+  fragColor = vec4(clamp(out_rgb, 0.0, 1.0), clamp(out_a, 0.0, 1.0));
 }
 `;
 
@@ -2437,10 +2707,17 @@ class WebGl2N64Renderer {
           gl.depthMask(true);
           gl.depthFunc(gl.ALWAYS);
           gl.disable(gl.BLEND);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
         } else {
           gl.colorMask(true, true, true, true);
           gl.depthMask((flags & DRAW_FLAG_Z_UPDATE) !== 0);
           gl.depthFunc((flags & DRAW_FLAG_Z_COMPARE) !== 0 ? gl.LEQUAL : gl.ALWAYS);
+          if ((flags & DRAW_FLAG_Z_DECAL) !== 0) {
+            gl.enable(gl.POLYGON_OFFSET_FILL);
+            gl.polygonOffset(-2.0, -2.0);
+          } else {
+            gl.disable(gl.POLYGON_OFFSET_FILL);
+          }
           if ((flags & DRAW_FLAG_ALPHA_BLEND) !== 0) {
             gl.enable(gl.BLEND);
           } else {
@@ -2476,6 +2753,7 @@ class WebGl2N64Renderer {
       gl.disable(gl.SCISSOR_TEST);
       gl.disable(gl.DEPTH_TEST);
       gl.disable(gl.BLEND);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
     }
 
     // 5. VI Present pass to default canvas framebuffer.

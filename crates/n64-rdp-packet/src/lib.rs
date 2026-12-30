@@ -61,7 +61,6 @@ const DRAW_FLAG_Z_UPDATE: u32 = 1 << 7;
 const DRAW_FLAG_Z_DECAL: u32 = 1 << 8;
 const DRAW_FLAG_ALPHA_COMPARE: u32 = 1 << 9;
 const DRAW_FLAG_ALPHA_BLEND: u32 = 1 << 10;
-const DRAW_FLAG_FOG_EN: u32 = 1 << 11;
 const DRAW_FLAG_USE_PRIM_Z: u32 = 1 << 12;
 const DRAW_FLAG_TEXTURED: u32 = 1 << 13;
 const DRAW_FLAG_USE_TILE1: u32 = 1 << 14;
@@ -802,7 +801,6 @@ impl PacketRdp {
         let z_compare = (om_lo & (1 << 4)) != 0;
         let z_update = (om_lo & (1 << 5)) != 0;
         let z_mode = (om_lo >> 10) & 3;
-        let alpha_cvg_sel = (om_lo & (1 << 13)) != 0;
         let force_blend = (om_lo & (1 << 14)) != 0;
 
         // Decode blender inputs for cycle 0 and cycle 1 (US Patent 6,331,856 SetOtherModes).
@@ -815,31 +813,24 @@ impl PacketRdp {
         let b0 = (om_lo >> 18) & 3;
         let b1 = (om_lo >> 16) & 3;
 
-        // Cycle-0 fog/blend mix in 2-cycle mode: BL_CLR_FOG is 3 (e.g. G_RM_FOG_SHADE_A has
-        // p0=3, a0=2, m0=0, b0=0) and BL_CLR_BL is 2, when cycle 1 is not a G_RM_NOOP2 passthrough.
-        let c1_passthrough = p1 == 0 && m1 == 0 && b1 == 0;
-        let fog_en = cycle_type == 1
-            && !c1_passthrough
-            && (((p0 == 3 || p0 == 2) && m0 == 0) || (p0 == 0 && (m0 == 3 || m0 == 2)));
+        // Hardware blender framebuffer-read rule:
+        // On a cycle that executes its blend equation (`force_blend` or cycle 0 of 2-cycle mode),
+        // memory is blended when `P == MEM && A != 0` or `M == MEM && B != 0`.
+        // On the final cycle when `force_blend == false`, full-coverage interior pixels bypass
+        // blending and only keep memory if `P == MEM`.
+        let cycle_blends_mem = |p: u32, a: u32, m: u32, b: u32, all: bool| -> bool {
+            if all { (p == 1 && a != 3) || (m == 1 && b != 3) } else { p == 1 }
+        };
+        let alpha_blend = match cycle_type {
+            0 => cycle_blends_mem(p0, a0, m0, b0, force_blend),
+            1 => {
+                cycle_blends_mem(p0, a0, m0, b0, true)
+                    || cycle_blends_mem(p1, a1, m1, b1, force_blend)
+            }
+            _ => false,
+        };
 
-        // Active framebuffer blend cycle: in 2-cycle mode, if cycle 1 is G_RM_NOOP2 (p1=0, m1=0, b1=0),
-        // cycle 0 performs the framebuffer blend.
-        let (active_p, active_a, active_m, active_b) =
-            if cycle_type == 1 && !c1_passthrough { (p1, a1, m1, b1) } else { (p0, a0, m0, b0) };
-        let keep_mem_only = (active_p == 1 && active_m == 1)
-            || (active_p != 1
-                && active_a == 3
-                && active_m == 1
-                && (active_b == 0 || active_b == 2));
-        let blender_reads_mem = (active_m == 1 && active_p != 1 && active_b == 0)
-            || (active_p == 1 && active_m != 1 && active_b == 0);
-        let alpha_blend = cycle_type < 2
-            && (keep_mem_only
-                || (blender_reads_mem && (force_blend || z_mode == 2 || !alpha_cvg_sel)));
-
-        // Alpha cutout: only enable threshold alpha compare when `alpha_compare_en` (`om_lo & 1`)
-        // is actually set; `cvg_x_alpha` without `alpha_compare_en` is handled separately in the
-        // shader without reading a potentially stale `blend_color.a`.
+        // Alpha compare: bit 0 enables threshold/dither compare (shader inspects `om_lo & 3`).
         let alpha_compare = alpha_compare_en;
 
         // Detect whether the combiner references TEXEL1 in 2-cycle mode.
@@ -864,7 +855,7 @@ impl PacketRdp {
         if z_update && cycle_type < 2 {
             flags |= DRAW_FLAG_Z_UPDATE;
         }
-        if z_mode == 3 && cycle_type < 2 {
+        if z_mode == 3 && z_compare && cycle_type < 2 {
             flags |= DRAW_FLAG_Z_DECAL;
         }
         if alpha_compare {
@@ -872,9 +863,6 @@ impl PacketRdp {
         }
         if alpha_blend {
             flags |= DRAW_FLAG_ALPHA_BLEND;
-        }
-        if fog_en {
-            flags |= DRAW_FLAG_FOG_EN;
         }
         if z_source_sel {
             flags |= DRAW_FLAG_USE_PRIM_Z;
@@ -889,10 +877,19 @@ impl PacketRdp {
     }
 
     fn current_scissor_packed(&self) -> (u32, u32) {
+        let cycle_type = (self.regs.om_hi >> 20) & 3;
         let x0 = u32::from(self.regs.scissor_xh >> 2);
         let y0 = u32::from(self.regs.scissor_yh >> 2);
-        let x1 = u32::from(self.regs.scissor_xl >> 2);
-        let y1 = u32::from(self.regs.scissor_yl >> 2);
+        let (x1, y1) = if cycle_type >= 2 {
+            // FILL and COPY modes ignore the 2 fractional scissor bits and include `xl >> 2`, `yl >> 2`.
+            (u32::from((self.regs.scissor_xl >> 2) + 1), u32::from((self.regs.scissor_yl >> 2) + 1))
+        } else {
+            // Round exclusive integer scissor bounds up so fractional bounds like 319.75 include 319.
+            (
+                u32::from(self.regs.scissor_xl.saturating_add(3) >> 2),
+                u32::from(self.regs.scissor_yl.saturating_add(3) >> 2),
+            )
+        };
         (x0 | (y0 << 16), x1 | (y1 << 16))
     }
 
@@ -1154,9 +1151,9 @@ impl PacketRdp {
         let is_z_clear = cycle_type == 3
             && (target_addr == self.regs.z_addr
                 || self.z_addrs.contains(&target_addr)
-                || (self.regs.color_size == 2
-                    && (self.regs.fill_color == 0xFFFC_FFFC
-                        || self.regs.fill_color == 0xFFFE_FFFE)));
+                || (self.regs.z_addr == u32::MAX
+                    && self.regs.color_size == 2
+                    && self.regs.fill_color == 0xFFFC_FFFC));
 
         let raw_h = ((self.regs.scissor_yl >> 2) as u32).max(1);
         let height_est = if raw_h >= 160 { raw_h.max(240) } else { raw_h };
@@ -1166,6 +1163,27 @@ impl PacketRdp {
 
         let (op_kind, target_idx) = if is_z_clear {
             self.note_z_addr(target_addr);
+            // Mirror 16-bit Z-buffer fills into RDRAM so games that copy/sample the cleared Z
+            // buffer via LoadBlock + COPY TexRect (e.g. Rareware titles) read the exact value.
+            if self.regs.color_size == 2 {
+                let stride = width as usize;
+                let base = target_addr as usize;
+                let x_lo = (x0 as usize).min(stride);
+                let x_hi = (x1 as usize).min(stride);
+                let y_lo = y0 as usize;
+                let y_hi = y1 as usize;
+                let z_be = ((self.regs.fill_color >> 16) as u16).to_be_bytes();
+                let mem_len = self.bytes.len();
+                for row in y_lo..y_hi {
+                    let row_start = base + (row * stride + x_lo) * 2;
+                    let row_end = base + (row * stride + x_hi) * 2;
+                    if row_end <= mem_len {
+                        for px in self.bytes[row_start..row_end].as_chunks_mut::<2>().0 {
+                            *px = z_be;
+                        }
+                    }
+                }
+            }
             (OP_CLEAR_DEPTH, u32::MAX)
         } else {
             self.note_rdp_drawn(target_addr, width, height_est, format_size);
@@ -1205,7 +1223,9 @@ impl PacketRdp {
             blend_color: self.regs.blend_color,
             fog_color: self.regs.fog_color,
             fill_color: self.decode_fill_color_rgba8(),
-            prim_lod_z: u32::from(self.regs.prim_lod_frac) | (u32::from(self.regs.prim_z) << 16),
+            prim_lod_z: u32::from(self.regs.prim_lod_frac)
+                | (u32::from(self.regs.prim_min_level) << 8)
+                | (u32::from(self.regs.prim_z) << 16),
             tile0: [0; 4],
             tile1: [0; 4],
             om_hi: self.regs.om_hi,
@@ -1343,7 +1363,9 @@ impl PacketRdp {
             blend_color: self.regs.blend_color,
             fog_color: self.regs.fog_color,
             fill_color: self.decode_fill_color_rgba8(),
-            prim_lod_z: u32::from(self.regs.prim_lod_frac) | (u32::from(self.regs.prim_z) << 16),
+            prim_lod_z: u32::from(self.regs.prim_lod_frac)
+                | (u32::from(self.regs.prim_min_level) << 8)
+                | (u32::from(self.regs.prim_z) << 16),
             tile0,
             tile1,
             om_hi: self.regs.om_hi,
@@ -1359,33 +1381,34 @@ impl PacketRdp {
         let has_shade = (cmd & 4) != 0;
         let has_tex = (cmd & 2) != 0;
         let has_z = (cmd & 1) != 0;
+        let side: f64 = if (w0 & (1 << 55)) != 0 { 1.0 } else { -1.0 };
 
         let tile_idx = ((w0 >> 48) & 7) as usize;
-        let yl = sign_extend(w0 >> 32, 14) as f32 / 4.0;
-        let ym = sign_extend(w0 >> 16, 14) as f32 / 4.0;
-        let yh = sign_extend(w0, 14) as f32 / 4.0;
+        let yl = f64::from(sign_extend(w0 >> 32, 14)) / 4.0;
+        let ym = f64::from(sign_extend(w0 >> 16, 14)) / 4.0;
+        let yh = f64::from(sign_extend(w0, 14)) / 4.0;
         if yl <= yh {
             return;
         }
 
-        let xl = ((words[1] >> 32) as u32 as i32) as f32 / 65536.0;
-        let dx_ldy = (words[1] as u32 as i32) as f32 / 65536.0;
-        let xh = ((words[2] >> 32) as u32 as i32) as f32 / 65536.0;
-        let dx_hdy = (words[2] as u32 as i32) as f32 / 65536.0;
-        let xm = ((words[3] >> 32) as u32 as i32) as f32 / 65536.0;
-        let dx_mdy = (words[3] as u32 as i32) as f32 / 65536.0;
+        let xl = f64::from((words[1] >> 32) as u32 as i32) / 65536.0;
+        let dx_ldy = f64::from(words[1] as u32 as i32) / 65536.0;
+        let xh = f64::from((words[2] >> 32) as u32 as i32) / 65536.0;
+        let dx_hdy = f64::from(words[2] as u32 as i32) / 65536.0;
+        let xm = f64::from((words[3] >> 32) as u32 as i32) / 65536.0;
+        let dx_mdy = f64::from(words[3] as u32 as i32) / 65536.0;
 
         let mut off = 4usize;
 
         // Shade coefficients (16.16 fixed point split across integer & fractional words).
-        let (mut r0, mut g0, mut b0, mut a0) = (255.0f32, 255.0f32, 255.0f32, 255.0f32);
-        let (mut drdx, mut dgdx, mut dbdx, mut dadx) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let (mut drde, mut dgde, mut dbde, mut dade) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let (mut r0, mut g0, mut b0, mut a0) = (255.0f64, 255.0f64, 255.0f64, 255.0f64);
+        let (mut drdx, mut dgdx, mut dbdx, mut dadx) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut drde, mut dgde, mut dbde, mut dade) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         if has_shade && off + 8 <= words.len() {
-            let combine = |hi: u64, lo: u64, shift: u32| -> f32 {
+            let combine = |hi: u64, lo: u64, shift: u32| -> f64 {
                 let int_p = ((hi >> shift) & 0xFFFF) as u16 as i16 as i32;
                 let frac_p = ((lo >> shift) & 0xFFFF) as u16 as i32;
-                ((int_p << 16) | frac_p) as f32 / 65536.0
+                f64::from((int_p << 16) | frac_p) / 65536.0
             };
             r0 = combine(words[off], words[off + 2], 48);
             g0 = combine(words[off], words[off + 2], 32);
@@ -1403,14 +1426,14 @@ impl PacketRdp {
         }
 
         // Texture (S, T, W) coefficients (16.16 fixed point; S/T are in 10.5 texel units -> / 32.0).
-        let (mut s0, mut t0, mut w_base) = (0.0f32, 0.0f32, 32768.0f32);
-        let (mut dsdx, mut dtdx, mut dwdx) = (0.0f32, 0.0f32, 0.0f32);
-        let (mut dsde, mut dtde, mut dwde) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut s0, mut t0, mut w_base) = (0.0f64, 0.0f64, 32768.0f64);
+        let (mut dsdx, mut dtdx, mut dwdx) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut dsde, mut dtde, mut dwde) = (0.0f64, 0.0f64, 0.0f64);
         if has_tex && off + 8 <= words.len() {
-            let combine = |hi: u64, lo: u64, shift: u32| -> f32 {
+            let combine = |hi: u64, lo: u64, shift: u32| -> f64 {
                 let int_p = ((hi >> shift) & 0xFFFF) as u16 as i16 as i32;
                 let frac_p = ((lo >> shift) & 0xFFFF) as u16 as i32;
-                ((int_p << 16) | frac_p) as f32 / 65536.0
+                f64::from((int_p << 16) | frac_p) / 65536.0
             };
             s0 = combine(words[off], words[off + 2], 48) / 32.0;
             t0 = combine(words[off], words[off + 2], 32) / 32.0;
@@ -1425,157 +1448,116 @@ impl PacketRdp {
         }
 
         // Depth coefficients (15.16 signed fixed point -> normalized / 32768.0).
-        let mut z0 = f32::from(self.regs.prim_z & 0x7FFF) / 32768.0;
-        let (mut dzdx, mut dzde) = (0.0f32, 0.0f32);
+        let mut z0 = f64::from(self.regs.prim_z & 0x7FFF) / 32768.0;
+        let (mut dzdx, mut dzde) = (0.0f64, 0.0f64);
         if has_z && off + 2 <= words.len() {
-            z0 = ((words[off] >> 32) as u32 as i32) as f32 / (65536.0 * 32768.0);
-            dzdx = (words[off] as u32 as i32) as f32 / (65536.0 * 32768.0);
-            dzde = ((words[off + 1] >> 32) as u32 as i32) as f32 / (65536.0 * 32768.0);
+            z0 = f64::from((words[off] >> 32) as u32 as i32) / (65536.0 * 32768.0);
+            dzdx = f64::from(words[off] as u32 as i32) / (65536.0 * 32768.0);
+            dzde = f64::from((words[off + 1] >> 32) as u32 as i32) / (65536.0 * 32768.0);
         }
 
         let yh_floor = yh.floor();
 
-        let eval_vert = |x: f32, y: f32| -> (f32, [f32; 4], [f32; 3]) {
-            let dy = y - yh_floor;
+        // N64 RDP evaluates triangle attribute planes at integer pixel origin `(ix, iy)`, whereas
+        // WebGPU / WebGL2 sample vertex attributes at fragment centers `(ix + 0.5, iy + 0.5)`.
+        // Evaluating the plane at `(x - 0.5, y - 0.5)` aligns GPU pixel-center interpolation to
+        // the exact N64 hardware attribute values at `(ix, iy)`.
+        let eval_vert = |x: f64, y: f64| -> (f32, [f32; 4], [f32; 3]) {
+            let dy = (y - 0.5) - yh_floor;
             let x_maj = xh + dx_hdy * dy;
-            let dx = x - x_maj;
-            let r = (r0 + drde * dy + drdx * dx) / 255.0;
-            let g = (g0 + dgde * dy + dgdx * dx) / 255.0;
-            let b = (b0 + dbde * dy + dbdx * dx) / 255.0;
-            let a = (a0 + dade * dy + dadx * dx) / 255.0;
-            let s = s0 + dsde * dy + dsdx * dx;
-            let t = t0 + dtde * dy + dtdx * dx;
-            let w = (w_base + dwde * dy + dwdx * dx) / 32768.0;
-            let z = (z0 + dzde * dy + dzdx * dx).clamp(0.0, 1.0);
+            let dx = (x - 0.5) - x_maj;
+            let r = ((r0 + drde * dy + drdx * dx) / 255.0) as f32;
+            let g = ((g0 + dgde * dy + dgdx * dx) / 255.0) as f32;
+            let b = ((b0 + dbde * dy + dbdx * dx) / 255.0) as f32;
+            let a = ((a0 + dade * dy + dadx * dx) / 255.0) as f32;
+            let s = (s0 + dsde * dy + dsdx * dx) as f32;
+            let t = (t0 + dtde * dy + dtdx * dx) as f32;
+            let w = ((w_base + dwde * dy + dwdx * dx) / 32768.0) as f32;
+            let z = (z0 + dzde * dy + dzdx * dx) as f32;
             (z, [r, g, b, a], [s, t, w])
         };
 
         let first_vertex = (self.verts.len() / 12) as u32;
 
-        // Reconstruct water-tight quarter-pixel corners so every edge stays strictly on its line
-        // and adjacent triangles share identical vertices without cracks or pinholes.
-        let snap_q = |x: f32| -> f32 { (x * 4.0).round() * 0.25 };
+        // Reconstruct water-tight edge endpoints: snap only within 1/32 px of a quarter-pixel
+        // grid point so steep slopes stay strictly on their exact lines, and clip where the lower
+        // minor edge crosses the major edge so inverted tails never produce stray lines.
+        let snap_near = |x: f64| -> f64 {
+            let q = (x * 4.0).round() * 0.25;
+            if (x - q).abs() <= 0.03125 { q } else { x }
+        };
         let dy_top = yh - yh_floor;
         let dy_mid = ym - yh_floor;
         let dy_bot = yl - yh_floor;
-        let xh_top_raw = xh + dx_hdy * dy_top;
-        let xm_top_raw = xm + dx_mdy * dy_top;
-        let xh_bot_raw = xh + dx_hdy * dy_bot;
-        let xl_bot_raw = xl + dx_ldy * (yl - ym);
-        let xm_mid_raw = xm + dx_mdy * dy_mid;
+        let xh_top = snap_near(xh + dx_hdy * dy_top);
+        let xm_top = snap_near(xm + dx_mdy * dy_top);
+        let xm_mid = snap_near(xm + dx_mdy * dy_mid);
+        let xl_mid = snap_near(xl);
+        let mut xh_bot = snap_near(xh + dx_hdy * dy_bot);
+        let mut xl_bot = snap_near(xl + dx_ldy * (yl - ym));
+        let mut y_bot = yl;
 
         let has_upper = ym > yh;
         let has_lower = yl > ym;
 
+        // Clip lower section if the lower edge crosses the major edge before `yl`.
+        if has_lower {
+            let major_slope = (xh_bot - xh_top) / (yl - yh);
+            let xh_at_mid = xh_top + major_slope * (ym - yh);
+            let gap_mid = (xl_mid - xh_at_mid) * side;
+            let gap_bot = (xl_bot - xh_bot) * side;
+            if gap_bot < 0.0 && gap_mid > 0.0 {
+                let frac = (gap_mid / (gap_mid - gap_bot)).clamp(0.0, 1.0);
+                y_bot = ym + (yl - ym) * frac;
+                let x_cross = xh_top + major_slope * (y_bot - yh);
+                xh_bot = x_cross;
+                xl_bot = x_cross;
+            }
+        }
+
+        let mut emit_tri = |p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)| {
+            let area2 = (p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1);
+            if area2.abs() <= 1e-6 {
+                return;
+            }
+            for (px, py) in [p0, p1, p2] {
+                let (zv, cv, uv) = eval_vert(px, py);
+                self.push_vertex(px as f32, py as f32, zv, cv, uv);
+            }
+        };
+
         if has_upper && has_lower {
-            let top_converges = (xh_top_raw - xm_top_raw).abs() <= 0.5;
-            let mid_converges = (xm_mid_raw - xl).abs() <= 0.5;
-            let bot_converges = (xh_bot_raw - xl_bot_raw).abs() <= 0.5;
-
-            if top_converges && mid_converges && bot_converges {
-                // Standard 3-vertex RSP triangle: emit one single GPU triangle so the major edge
-                // stays strictly straight from top to bottom and never kinks at ym.
-                let x_top =
-                    snap_q(if dx_hdy.abs() <= dx_mdy.abs() { xh_top_raw } else { xm_top_raw });
-                let x_mid = snap_q(xl);
-                let x_bot =
-                    snap_q(if dx_hdy.abs() <= dx_ldy.abs() { xh_bot_raw } else { xl_bot_raw });
-                let (z00, c00, u00) = eval_vert(x_top, yh);
-                let (z10, c10, u10) = eval_vert(x_mid, ym);
-                let (z20, c20, u20) = eval_vert(x_bot, yl);
-                self.push_vertex(x_top, yh, z00, c00, u00);
-                self.push_vertex(x_mid, ym, z10, c10, u10);
-                self.push_vertex(x_bot, yl, z20, c20, u20);
+            let top_same = (xh_top - xm_top).abs() <= 0.125;
+            let mid_same = (xm_mid - xl_mid).abs() <= 0.125;
+            let bot_same = (xh_bot - xl_bot).abs() <= 0.125;
+            if top_same && mid_same && bot_same {
+                let x_top = if dx_hdy.abs() <= dx_mdy.abs() { xh_top } else { xm_top };
+                let x_bot = if dx_hdy.abs() <= dx_ldy.abs() { xh_bot } else { xl_bot };
+                emit_tri((x_top, yh), (xl_mid, ym), (x_bot, y_bot));
             } else {
-                // General two-trapezoid primitive: keep xh_mid strictly collinear on xh_top..xh_bot.
-                let xh_top = snap_q(xh_top_raw);
-                let xm_top = if top_converges { xh_top } else { snap_q(xm_top_raw) };
-                let xh_bot = snap_q(xh_bot_raw);
-                let xl_bot = if bot_converges { xh_bot } else { snap_q(xl_bot_raw) };
-                let t_mid = (ym - yh) / (yl - yh);
-                let xh_mid = xh_top + (xh_bot - xh_top) * t_mid;
-                let xl_mid = snap_q(xl);
-                let xm_mid = if mid_converges { xl_mid } else { snap_q(xm_mid_raw) };
-
-                let (zt0, ct0, ut0) = eval_vert(xh_top, yh);
-                let (zt1, ct1, ut1) = eval_vert(xm_top, yh);
-                let (zm0, cm0, um0) = eval_vert(xh_mid, ym);
-                let (zm1, cm1, um1) = eval_vert(xm_mid, ym);
-                if (xh_top - xm_top).abs() > 1e-3 {
-                    self.push_vertex(xh_top, yh, zt0, ct0, ut0);
-                    self.push_vertex(xm_top, yh, zt1, ct1, ut1);
-                    self.push_vertex(xh_mid, ym, zm0, cm0, um0);
-                }
-                if (xh_mid - xm_mid).abs() > 1e-3 {
-                    self.push_vertex(xm_top, yh, zt1, ct1, ut1);
-                    self.push_vertex(xm_mid, ym, zm1, cm1, um1);
-                    self.push_vertex(xh_mid, ym, zm0, cm0, um0);
-                }
-
-                let (zl1, cl1, ul1) = eval_vert(xl_mid, ym);
-                let (zb0, cb0, ub0) = eval_vert(xh_bot, yl);
-                let (zb1, cb1, ub1) = eval_vert(xl_bot, yl);
-                if (xh_mid - xl_mid).abs() > 1e-3 {
-                    self.push_vertex(xh_mid, ym, zm0, cm0, um0);
-                    self.push_vertex(xl_mid, ym, zl1, cl1, ul1);
-                    self.push_vertex(xh_bot, yl, zb0, cb0, ub0);
-                }
-                if (xh_bot - xl_bot).abs() > 1e-3 {
-                    self.push_vertex(xl_mid, ym, zl1, cl1, ul1);
-                    self.push_vertex(xl_bot, yl, zb1, cb1, ub1);
-                    self.push_vertex(xh_bot, yl, zb0, cb0, ub0);
-                }
+                let xh_mid = xh_top + (xh_bot - xh_top) * ((ym - yh) / (y_bot - yh).max(1e-6));
+                let xm_t = if top_same { xh_top } else { xm_top };
+                let xm_m = if mid_same { xl_mid } else { xm_mid };
+                let xl_b = if bot_same { xh_bot } else { xl_bot };
+                emit_tri((xh_top, yh), (xm_t, yh), (xh_mid, ym));
+                emit_tri((xm_t, yh), (xm_m, ym), (xh_mid, ym));
+                emit_tri((xh_mid, ym), (xl_mid, ym), (xh_bot, y_bot));
+                emit_tri((xl_mid, ym), (xl_b, y_bot), (xh_bot, y_bot));
             }
         } else if has_upper {
-            // Flat-bottom triangle or single upper trapezoid (ym == yl).
-            let top_converges = (xh_top_raw - xm_top_raw).abs() <= 0.5;
-            let xh_top = snap_q(if top_converges && dx_mdy.abs() < dx_hdy.abs() {
-                xm_top_raw
-            } else {
-                xh_top_raw
-            });
-            let xm_top = if top_converges { xh_top } else { snap_q(xm_top_raw) };
-            let xh_mid = snap_q(xh + dx_hdy * dy_mid);
-            let xm_mid = snap_q(xm_mid_raw);
-            let (z00, c00, u00) = eval_vert(xh_top, yh);
-            let (z01, c01, u01) = eval_vert(xm_top, yh);
-            let (z10, c10, u10) = eval_vert(xh_mid, ym);
-            let (z11, c11, u11) = eval_vert(xm_mid, ym);
-            if (xh_top - xm_top).abs() > 1e-3 {
-                self.push_vertex(xh_top, yh, z00, c00, u00);
-                self.push_vertex(xm_top, yh, z01, c01, u01);
-                self.push_vertex(xh_mid, ym, z10, c10, u10);
-            }
-            if (xh_mid - xm_mid).abs() > 1e-3 {
-                self.push_vertex(xm_top, yh, z01, c01, u01);
-                self.push_vertex(xm_mid, ym, z11, c11, u11);
-                self.push_vertex(xh_mid, ym, z10, c10, u10);
-            }
+            let top_same = (xh_top - xm_top).abs() <= 0.125;
+            let xh_t = if top_same && dx_mdy.abs() < dx_hdy.abs() { xm_top } else { xh_top };
+            let xm_t = if top_same { xh_t } else { xm_top };
+            let xh_m = snap_near(xh + dx_hdy * dy_mid);
+            emit_tri((xh_t, yh), (xm_t, yh), (xh_m, ym));
+            emit_tri((xm_t, yh), (xm_mid, ym), (xh_m, ym));
         } else if has_lower {
-            // Flat-top triangle or single lower trapezoid (ym == yh).
-            let bot_converges = (xh_bot_raw - xl_bot_raw).abs() <= 0.5;
-            let xh_mid = snap_q(xh + dx_hdy * dy_mid);
-            let xl_mid = snap_q(xl);
-            let xh_bot = snap_q(if bot_converges && dx_ldy.abs() < dx_hdy.abs() {
-                xl_bot_raw
-            } else {
-                xh_bot_raw
-            });
-            let xl_bot = if bot_converges { xh_bot } else { snap_q(xl_bot_raw) };
-            let (z00, c00, u00) = eval_vert(xh_mid, ym);
-            let (z01, c01, u01) = eval_vert(xl_mid, ym);
-            let (z10, c10, u10) = eval_vert(xh_bot, yl);
-            let (z11, c11, u11) = eval_vert(xl_bot, yl);
-            if (xh_mid - xl_mid).abs() > 1e-3 {
-                self.push_vertex(xh_mid, ym, z00, c00, u00);
-                self.push_vertex(xl_mid, ym, z01, c01, u01);
-                self.push_vertex(xh_bot, yl, z10, c10, u10);
-            }
-            if (xh_bot - xl_bot).abs() > 1e-3 {
-                self.push_vertex(xl_mid, ym, z01, c01, u01);
-                self.push_vertex(xl_bot, yl, z11, c11, u11);
-                self.push_vertex(xh_bot, yl, z10, c10, u10);
-            }
+            let bot_same = (xh_bot - xl_bot).abs() <= 0.125;
+            let xh_m = snap_near(xh + dx_hdy * dy_mid);
+            let xh_b = if bot_same && dx_ldy.abs() < dx_hdy.abs() { xl_bot } else { xh_bot };
+            let xl_b = if bot_same { xh_b } else { xl_bot };
+            emit_tri((xh_m, ym), (xl_mid, ym), (xh_b, y_bot));
+            emit_tri((xl_mid, ym), (xl_b, y_bot), (xh_b, y_bot));
         }
 
         let vertex_count = (self.verts.len() / 12) as u32 - first_vertex;
@@ -1631,7 +1613,9 @@ impl PacketRdp {
             blend_color: self.regs.blend_color,
             fog_color: self.regs.fog_color,
             fill_color: self.decode_fill_color_rgba8(),
-            prim_lod_z: u32::from(self.regs.prim_lod_frac) | (u32::from(self.regs.prim_z) << 16),
+            prim_lod_z: u32::from(self.regs.prim_lod_frac)
+                | (u32::from(self.regs.prim_min_level) << 8)
+                | (u32::from(self.regs.prim_z) << 16),
             tile0,
             tile1,
             om_hi: self.regs.om_hi,
