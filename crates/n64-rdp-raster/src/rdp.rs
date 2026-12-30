@@ -504,6 +504,80 @@ impl Rdp {
                 }
             }
         }
+        // A bilerp texture rectangle drawing a single non-repeating tile strip (such as Mario
+        // Kart 64's scaled map previews, 4 px tall with dtdy=2.0 on an 8-texel wrapped tile)
+        // stays within `[0, mask - 1]` at 1x, but upscaled bottom/right subpixels cross into
+        // `[mask - 1, mask)` and bilerp-wrap the last texel with row 0. Clamp any axis that does
+        // not repeat at 1x so upscaled 2x/4x strips stay seamless while 1x stays identical.
+        if matches!(self.state.modes.cycle(), Cycle::One | Cycle::Two) && (dsdx != 0 || dtdy != 0) {
+            let (span_s, span_t) = if flip { (height, width) } else { (width, height) };
+            let s0_f = s as f32 / 32.0;
+            let t0_f = t as f32 / 32.0 + part;
+            let ds_f = dsdx as f32 / 1024.0;
+            let dt_f = dtdy as f32 / 1024.0;
+            for ct in self.call_tiles() {
+                let tile = ct.tile;
+                let mut changed = false;
+                let clamp_axis = |cm: &mut u8,
+                                  raw_cm: u8,
+                                  mask: u8,
+                                  shift: u8,
+                                  ul: u32,
+                                  lr_f: &mut f32,
+                                  c0: f32,
+                                  dc: f32,
+                                  span: i32|
+                 -> bool {
+                    if raw_cm == 0 && mask > 0 && shift == 0 && span >= 1 {
+                        let size = (1u32 << mask.min(10)) as f32;
+                        let ul_f = ul as f32 / 4.0;
+                        let span_f = span as f32;
+                        let c_end_1x = c0 + (span_f - 1.0) * dc;
+                        let c_min = c0.min(c_end_1x) - ul_f;
+                        let c_max = c0.max(c_end_1x) - ul_f;
+                        if c_min >= -1e-3
+                            && c_max <= size - 1.0 + 1e-3
+                            && span_f * dc.abs() <= size + 1e-3
+                        {
+                            *cm |= TILE_CLAMP;
+                            let max_lr = (ul + ((1u32 << mask.min(10)) - 1) * 4) as f32;
+                            *lr_f = lr_f.min(max_lr);
+                            return true;
+                        }
+                    }
+                    false
+                };
+                if clamp_axis(
+                    &mut ct.gpu.cms,
+                    tile.cms,
+                    tile.masks,
+                    tile.shifts,
+                    tile.uls,
+                    &mut ct.gpu.lower_right[0],
+                    s0_f,
+                    ds_f,
+                    span_s,
+                ) {
+                    changed = true;
+                }
+                if clamp_axis(
+                    &mut ct.gpu.cmt,
+                    tile.cmt,
+                    tile.maskt,
+                    tile.shiftt,
+                    tile.ult,
+                    &mut ct.gpu.lower_right[1],
+                    t0_f,
+                    dt_f,
+                    span_t,
+                ) {
+                    changed = true;
+                }
+                if changed && ct.gpu.sampler != 0 {
+                    ct.gpu.sampler = modes::native_sampler(ct.gpu.cms, ct.gpu.cmt);
+                }
+            }
+        }
         self.add_call(Some((rect, dsdx, dtdy)), &vertices, rect);
     }
 

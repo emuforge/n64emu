@@ -1315,13 +1315,13 @@ impl PacketRdp {
         let w = x1 - x0;
         let h = y1 - y0;
         // On N64 RDP hardware, TexRect S/T step from the integer pixel origin `(x0.floor(), y0.floor())`,
-        // not from fractional `(x0, y0)`. Align GPU pixel centers (`ix + 0.5`) to N64's integer
-        // texel sampling (`s0_raw + (ix - x0.floor()) * dsdx`) with a tiny +1e-4 guard against
-        // negative-zero floor wrap.
+        // not from fractional `(x0, y0)`. Align GPU subpixel centers (`ix + 0.5 / scale`) to N64's
+        // subpixel grid so 1x stays exact and upscaled 2x/4x never step negative into wrapped rows.
         let bilerp_active = (flags & DRAW_FLAG_BILERP) != 0 && cycle_type < 2;
+        let sub_bias = 0.5 / self.scale.clamp(1, 8) as f32;
         let (s0, t0) = if bilerp_active {
-            let x_bias = (x0 - x0.floor()) - 0.5;
-            let y_bias = (y0 - y0.floor()) - 0.5;
+            let x_bias = (x0 - x0.floor()) - sub_bias;
+            let y_bias = (y0 - y0.floor()) - sub_bias;
             (s0_raw + x_bias * dsdx + 1e-4, t0_raw + y_bias * dtdy + 1e-4)
         } else {
             (s0_raw, t0_raw)
@@ -1368,7 +1368,61 @@ impl PacketRdp {
         self.push_vertex(x0, y1, z, rgba, [s_bl, t_bl, 1.0]);
 
         let (sc0, sc1) = self.current_scissor_packed();
-        let tile0 = tile0_desc.pack();
+        // When upscaling (`scale > 1`), a bilerp TexRect drawing a single non-repeating tile strip
+        // (such as Mario Kart 64's scaled map preview thumbnails, 4px tall with dtdy=2.0 on an
+        // 8-texel wrapped tile) never exceeds `tile_size - 1` at 1x, but upscaled bottom/right
+        // subpixels reach `[tile_size - 1, tile_size)` and bilerp-wrap the last texel with row 0.
+        // Clamping the non-repeating axis eliminates horizontal/vertical strip seam lines at 2x/4x
+        // while remaining bit-identical at 1x.
+        let mut tile0_pack = tile0_desc;
+        if bilerp_active && self.scale > 1 {
+            let (span_s, span_t) = if flip { (h, w) } else { (w, h) };
+            let clamp_non_wrapping_axis = |cm: &mut u8,
+                                           mask: u8,
+                                           shift: u8,
+                                           ul: u16,
+                                           lr: &mut u16,
+                                           c0: f32,
+                                           dc: f32,
+                                           span: f32| {
+                if *cm == 0 && mask > 0 && shift == 0 && span >= 1.0 {
+                    let size = (1u32 << mask.min(10)) as f32;
+                    let ul_f = f32::from(ul) * 0.25;
+                    let c_end_1x = c0 + (span - 1.0) * dc;
+                    let c_min = c0.min(c_end_1x) - ul_f;
+                    let c_max = c0.max(c_end_1x) - ul_f;
+                    if c_min >= -1e-3
+                        && c_max <= size - 1.0 + 1e-3
+                        && span * dc.abs() <= size + 1e-3
+                    {
+                        *cm |= 2;
+                        let max_lr = ul.saturating_add(((1u16 << mask.min(10)) - 1) << 2);
+                        *lr = (*lr).min(max_lr);
+                    }
+                }
+            };
+            clamp_non_wrapping_axis(
+                &mut tile0_pack.cm_s,
+                tile0_pack.mask_s,
+                tile0_pack.shift_s,
+                tile0_pack.uls,
+                &mut tile0_pack.lrs,
+                s0_raw,
+                dsdx,
+                span_s,
+            );
+            clamp_non_wrapping_axis(
+                &mut tile0_pack.cm_t,
+                tile0_pack.mask_t,
+                tile0_pack.shift_t,
+                tile0_pack.ult,
+                &mut tile0_pack.lrt,
+                t0_raw,
+                dtdy,
+                span_t,
+            );
+        }
+        let tile0 = tile0_pack.pack();
         let tile1 = self.regs.tiles[(tile_idx + 1) & 7].pack();
         let lod_en = (self.regs.om_hi & (1 << 16)) != 0;
         let fb_tex_origin = if lod_en && (flags & DRAW_FLAG_FB_TEX0) == 0 {
@@ -2417,5 +2471,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn upscaled_non_repeating_bilerp_texrect_clamps_wrapped_strip_and_keeps_uv_nonnegative() {
+        let mut rdp = PacketRdp::new(1 << 20);
+        rdp.set_render_scale(4);
+        // Mario Kart 64 map preview strip: 64x4 TexRect with dsdx=2.0, dtdy=2.0 on a 128x8
+        // wrapped tile (cm_s=0, mask_s=7, cm_t=0, mask_t=3, ul=(0,0), lr=(128,8)) in 1-cycle bilerp.
+        let cmds: [u64; 7] = [
+            (0x3Fu64 << 56) | (2 << 51) | (319 << 32) | 0x0001_0000,
+            (0x3Du64 << 56) | (2 << 51) | (127 << 32) | 0x0002_0000,
+            (0x35u64 << 56) | (2 << 51) | (32 << 41) | (3 << 14) | (7 << 4),
+            (0x32u64 << 56) | ((128 << 2) << 12) | (8 << 2),
+            (0x2Fu64 << 56) | (2u64 << 44), // 1CYC + BILERP
+            (0x24u64 << 56)
+                | ((87u64 << 2) << 44)
+                | ((116u64 << 2) << 32)
+                | ((23u64 << 2) << 12)
+                | (112u64 << 2),
+            (2048u64 << 16) | 2048u64, // dsdx=2.0, dtdy=2.0
+        ];
+        rdp.commands(&cmds);
+        assert_eq!(rdp.draw_ops.len(), 1);
+        let op = &rdp.draw_ops[0];
+        let cm_s = op.tile0[1] & 3;
+        let cm_t = (op.tile0[1] >> 10) & 3;
+        let lrs = op.tile0[3] & 0xFFF;
+        let lrt = (op.tile0[3] >> 16) & 0xFFF;
+        assert_eq!(cm_s, 2);
+        assert_eq!(cm_t, 2);
+        assert_eq!(lrs, 127 << 2);
+        assert_eq!(lrt, 7 << 2);
+        let s_tl = rdp.verts[8];
+        let t_tl = rdp.verts[9];
+        assert!(s_tl + 0.125 * 2.0 >= 0.0, "s at top-left 4x subpixel went negative: {s_tl}");
+        assert!(t_tl + 0.125 * 2.0 >= 0.0, "t at top-left 4x subpixel went negative: {t_tl}");
     }
 }
