@@ -483,14 +483,23 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
                 let h_start = (vi_regs[9] >> 16) & 0x3FF;
                 let h_end = vi_regs[9] & 0x3FF;
                 let h_vis = h_end.saturating_sub(h_start);
+                let v_start = (vi_regs[10] >> 16) & 0x3FF;
+                let v_end = vi_regs[10] & 0x3FF;
+                let v_vis = v_end.saturating_sub(v_start) / 2;
                 let ref_w1x = (pic.width / cfg.scale.max(1)).max(1);
+                let ref_h1x = (pic.height / cfg.scale.max(1)).max(1);
                 let (u0, u1) = if h_vis > 15 && ref_w1x + 8 <= h_vis {
                     (8.0 / h_vis as f32, (8.0 + ref_w1x as f32) / h_vis as f32)
                 } else {
                     (0.0, 1.0)
                 };
+                let v1 = if v_vis > 0 && ref_h1x < v_vis {
+                    (ref_h1x as f32 / v_vis as f32).clamp(0.1, 1.0)
+                } else {
+                    1.0
+                };
                 let ref_norm = resize_rgba(&ref_rgba, pic.width, pic.height, cw, ch);
-                let cand_norm = resample_subrect_rgba(&cand_rgba, cw, ch, u0, u1, 0.0, 1.0, cw, ch);
+                let cand_norm = resample_subrect_rgba(&cand_rgba, cw, ch, u0, u1, 0.0, v1, cw, ch);
                 let (psnr, mae, bad_pct) = compare_rgba(&ref_norm, &cand_norm);
                 samples.push(FrameMetrics {
                     frame,

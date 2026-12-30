@@ -608,10 +608,11 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     else if (a0 == 1u) { f_a = fog.a; }
     else if (a0 == 3u) { f_a = 0.0; }
     let f = clamp(f_a, 0.0, 1.0);
-    if (p0 == 2u && m0 == 0u) {
-      out_c = vec4<f32>(mix(out_c.rgb, fog.rgb, f), out_c.a);
+    let mix_c = select(fog.rgb, bl_c.rgb, p0 == 2u || m0 == 2u);
+    if (m0 == 0u) {
+      out_c = vec4<f32>(mix(out_c.rgb, mix_c, f), out_c.a);
     } else {
-      out_c = vec4<f32>(mix(fog.rgb, out_c.rgb, f), out_c.a);
+      out_c = vec4<f32>(mix(mix_c, out_c.rgb, f), out_c.a);
     }
   }
 
@@ -725,6 +726,26 @@ fn sample_fxaa(uv: vec2<f32>) -> vec3<f32> {
   return select(rgbB, rgbA, lB < lMin || lB > lMax);
 }
 
+fn read_rdram_px(x: u32, y: u32, is_32: bool) -> vec3<f32> {
+  if (!is_32) {
+    let off = (y * u_pres.vi_stride + x) * 2u;
+    let hi = read_rdram_u8(off);
+    let lo = read_rdram_u8(off + 1u);
+    let px = (hi << 8u) | lo;
+    return vec3<f32>(
+      f32((px >> 11u) & 31u) / 31.0,
+      f32((px >> 6u) & 31u) / 31.0,
+      f32((px >> 1u) & 31u) / 31.0,
+    );
+  }
+  let off = (y * u_pres.vi_stride + x) * 4u;
+  return vec3<f32>(
+    f32(read_rdram_u8(off)) / 255.0,
+    f32(read_rdram_u8(off + 1u)) / 255.0,
+    f32(read_rdram_u8(off + 2u)) / 255.0,
+  );
+}
+
 @fragment
 fn fs_present(inp: VsOut) -> @location(0) vec4<f32> {
   if (u_pres.mode == 0u) {
@@ -734,26 +755,22 @@ fn fs_present(inp: VsOut) -> @location(0) vec4<f32> {
   if (u_pres.mode == 1u) {
     rgb = sample_fxaa(inp.uv * u_pres.uv_scale + u_pres.uv_offset);
   } else {
-    let x = min(u32(inp.uv.x * f32(u_pres.vi_w)), max(min(u_pres.vi_w, u_pres.vi_stride), 1u) - 1u);
-    let y = min(u32(inp.uv.y * f32(u_pres.vi_h)), max(u_pres.vi_h, 1u) - 1u);
-    if (u_pres.mode == 2u) {
-      let off = (y * u_pres.vi_stride + x) * 2u;
-      let hi = read_rdram_u8(off);
-      let lo = read_rdram_u8(off + 1u);
-      let px = (hi << 8u) | lo;
-      rgb = vec3<f32>(
-        f32((px >> 11u) & 31u) / 31.0,
-        f32((px >> 6u) & 31u) / 31.0,
-        f32((px >> 1u) & 31u) / 31.0,
-      );
-    } else {
-      let off = (y * u_pres.vi_stride + x) * 4u;
-      rgb = vec3<f32>(
-        f32(read_rdram_u8(off)) / 255.0,
-        f32(read_rdram_u8(off + 1u)) / 255.0,
-        f32(read_rdram_u8(off + 2u)) / 255.0,
-      );
-    }
+    let max_x = max(min(u_pres.vi_w, u_pres.vi_stride), 1u) - 1u;
+    let max_y = max(u_pres.vi_h, 1u) - 1u;
+    let sx = clamp(inp.uv.x * f32(u_pres.vi_w) - 0.5, 0.0, f32(max_x));
+    let sy = clamp(inp.uv.y * f32(u_pres.vi_h) - 0.5, 0.0, f32(max_y));
+    let x0 = u32(floor(sx));
+    let y0 = u32(floor(sy));
+    let x1 = min(x0 + 1u, max_x);
+    let y1 = min(y0 + 1u, max_y);
+    let fx = fract(sx);
+    let fy = fract(sy);
+    let is_32 = u_pres.mode == 3u;
+    let c00 = read_rdram_px(x0, y0, is_32);
+    let c10 = read_rdram_px(x1, y0, is_32);
+    let c01 = read_rdram_px(x0, y1, is_32);
+    let c11 = read_rdram_px(x1, y1, is_32);
+    rgb = mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
   }
   if (u_pres.gamma != 0u) {
     rgb = sqrt(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
@@ -1793,10 +1810,11 @@ void main() {
     else if (a0 == 1u) f_a = fog_c.a;
     else if (a0 == 3u) f_a = 0.0;
     float f = clamp(f_a, 0.0, 1.0);
-    if (p0 == 2u && m0 == 0u) {
-      out_c.rgb = mix(out_c.rgb, fog_c.rgb, f);
+    vec3 mix_c = (p0 == 2u || m0 == 2u) ? blend_c.rgb : fog_c.rgb;
+    if (m0 == 0u) {
+      out_c.rgb = mix(out_c.rgb, mix_c, f);
     } else {
-      out_c.rgb = mix(fog_c.rgb, out_c.rgb, f);
+      out_c.rgb = mix(mix_c, out_c.rgb, f);
     }
   }
 

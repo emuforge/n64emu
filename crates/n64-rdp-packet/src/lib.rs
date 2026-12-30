@@ -739,12 +739,12 @@ impl PacketRdp {
         let b0 = (om_lo >> 18) & 3;
         let b1 = (om_lo >> 16) & 3;
 
-        // Fog is active in 2-cycle mode when cycle 0 blender mixes IN (0) and FOG (2) using
-        // SHADE_ALPHA (2) / FOG_ALPHA (1) / IN_ALPHA (0), and cycle 1 does not simply pass through
-        // cycle 0 as a framebuffer blend.
+        // Cycle-0 fog/blend mix in 2-cycle mode: BL_CLR_FOG is 3 (e.g. G_RM_FOG_SHADE_A has
+        // p0=3, a0=2, m0=0, b0=0) and BL_CLR_BL is 2, when cycle 1 is not a G_RM_NOOP2 passthrough.
         let c1_passthrough = p1 == 0 && m1 == 0 && b1 == 0;
-        let fog_en =
-            cycle_type == 1 && !c1_passthrough && ((p0 == 2 && m0 == 0) || (p0 == 0 && m0 == 2));
+        let fog_en = cycle_type == 1
+            && !c1_passthrough
+            && (((p0 == 3 || p0 == 2) && m0 == 0) || (p0 == 0 && (m0 == 3 || m0 == 2)));
 
         // Active framebuffer blend cycle: in 2-cycle mode, if cycle 1 is G_RM_NOOP2 (p1=0, m1=0, b1=0),
         // cycle 0 performs the framebuffer blend.
@@ -1193,10 +1193,15 @@ impl PacketRdp {
 
         let w = x1 - x0;
         let h = y1 - y0;
-        // For bilinear scaled/flipped TexRects, align GPU pixel center (+0.5) to N64 top-left (s0, t0).
+        // On N64 RDP hardware, TexRect S/T step from the integer pixel origin `(x0.floor(), y0.floor())`,
+        // not from fractional `(x0, y0)`. Align GPU pixel centers (`ix + 0.5`) to N64's integer
+        // texel sampling (`s0_raw + (ix - x0.floor()) * dsdx`) with a tiny +1e-4 guard against
+        // negative-zero floor wrap.
         let bilerp_active = (flags & DRAW_FLAG_BILERP) != 0 && cycle_type < 2;
         let (s0, t0) = if bilerp_active {
-            (s0_raw - 0.5 * dsdx, t0_raw - 0.5 * dtdy)
+            let x_bias = (x0 - x0.floor()) - 0.5;
+            let y_bias = (y0 - y0.floor()) - 0.5;
+            (s0_raw + x_bias * dsdx + 1e-4, t0_raw + y_bias * dtdy + 1e-4)
         } else {
             (s0_raw, t0_raw)
         };
