@@ -7,8 +7,8 @@ use std::path::Path;
 
 use n64_rdp_packet::{
     N64R_DRAW_OP_BYTES, N64R_FLAG_FXAA, N64R_FLAG_RESET_TARGETS, N64R_FLAG_VI_32BPP,
-    N64R_FLAG_VI_BLANK, N64R_FLAG_VI_FROM_RDRAM, N64R_HEADER_BYTES, N64R_TARGET_BYTES,
-    N64R_VERTEX_BYTES, TMEM_CACHE_SLOTS,
+    N64R_FLAG_VI_BLANK, N64R_FLAG_VI_FROM_RDRAM, N64R_FLAG_VI_GAMMA, N64R_HEADER_BYTES,
+    N64R_TARGET_BYTES, N64R_VERTEX_BYTES, TMEM_CACHE_SLOTS,
 };
 
 const TMEM_BYTES: usize = 4096;
@@ -25,6 +25,7 @@ pub(crate) struct ParsedN64r<'a> {
     pub(crate) vi_32bpp: bool,
     pub(crate) reset_targets: bool,
     pub(crate) fxaa: bool,
+    pub(crate) vi_gamma: bool,
     pub(crate) scale: u32,
     pub(crate) vi_origin: u32,
     pub(crate) vi_width: u32,
@@ -104,6 +105,7 @@ pub(crate) fn parse_n64r(src: &[u8]) -> Result<ParsedN64r<'_>, String> {
         vi_32bpp: (flags & N64R_FLAG_VI_32BPP) != 0,
         reset_targets: (flags & N64R_FLAG_RESET_TARGETS) != 0,
         fxaa: (flags & N64R_FLAG_FXAA) != 0,
+        vi_gamma: (flags & N64R_FLAG_VI_GAMMA) != 0,
         scale,
         vi_origin,
         vi_width,
@@ -942,17 +944,27 @@ impl WgpuN64Runner {
                 pres_mode = 1;
                 vi_target_addr = Some(addr);
                 let bpp = if p.vi_32bpp { 4u32 } else { 2u32 };
-                let row_bytes = (p.vi_stride * bpp).max(1);
-                let y_off = p.vi_origin.saturating_sub(te.dram_addr) / row_bytes;
+                let fb_row_bytes = (te.w1x * bpp).max(1);
+                let row_step = ((p.vi_stride as f32 / te.w1x.max(1) as f32).round() as u32).max(1);
+                let y_off = p.vi_origin.saturating_sub(te.dram_addr) / fb_row_bytes;
                 uv_off_y = (y_off as f32 / te.h1x.max(1) as f32).min(0.25);
                 uv_scale_x = (p.vi_width as f32 / te.w1x.max(1) as f32).min(1.0);
-                uv_scale_y = (p.vi_height as f32 / te.h1x.max(1) as f32).min(1.0 - uv_off_y);
+                uv_scale_y =
+                    ((p.vi_height * row_step) as f32 / te.h1x.max(1) as f32).min(1.0 - uv_off_y);
             }
         }
 
         let mut pres_bytes = [0u8; 48];
-        let u32s =
-            [pres_mode, p.vi_width, p.vi_height, p.vi_stride, out_w, out_h, u32::from(p.fxaa), 0];
+        let u32s = [
+            pres_mode,
+            p.vi_width,
+            p.vi_height,
+            p.vi_stride,
+            out_w,
+            out_h,
+            u32::from(p.fxaa),
+            u32::from(p.vi_gamma),
+        ];
         for (k, w) in u32s.iter().enumerate() {
             pres_bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }

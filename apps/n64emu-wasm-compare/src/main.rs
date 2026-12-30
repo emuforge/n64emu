@@ -35,6 +35,7 @@ struct Config {
     cpu_check: bool,
     save_all_diffs: bool,
     psnr_threshold: f64,
+    dump_ops_frame: Option<u64>,
 }
 
 struct FrameMetrics {
@@ -348,12 +349,16 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
 
         let words = console.take_rdp_tap();
         let vi_regs = console.vi_registers();
-        if !words.is_empty() {
+        let want_compare = frame % cfg.sample_every == 0 || frame == cfg.frames;
+        let want_dump =
+            cfg.dump_ops_frame.is_some_and(|df| frame >= df.saturating_sub(2) && frame <= df);
+        if !words.is_empty() || want_compare || want_dump {
             shadow_rdp.copy_rdram_snapshot(console.memory());
+        }
+        if !words.is_empty() {
             shadow_rdp.commands(&words);
         }
 
-        let want_compare = frame % cfg.sample_every == 0 || frame == cfg.frames;
         let _ = shadow_rdp.write_packet(&vi_regs, &mut pkt_buf);
         let parsed = match parse_n64r(&pkt_buf) {
             Ok(p) => p,
@@ -386,6 +391,77 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
             }
         }
         total_fb_tex_ops += u64::from(frame_fb_ops);
+
+        if want_dump {
+            println!(
+                "--- DUMP {display_name} frame={frame} vi_ctrl=0x{:08X} vi_orig=0x{:06X} vi={}x{} stride={} h=({},{}) v=({},{}) xscale=0x{:X} yscale=0x{:X} rdram={} ops={} ---",
+                vi_regs[0],
+                parsed.vi_origin,
+                parsed.vi_width,
+                parsed.vi_height,
+                parsed.vi_stride,
+                (vi_regs[9] >> 16) & 0x3FF,
+                vi_regs[9] & 0x3FF,
+                (vi_regs[10] >> 16) & 0x3FF,
+                vi_regs[10] & 0x3FF,
+                vi_regs[12] & 0xFFF,
+                vi_regs[13] & 0xFFF,
+                parsed.vi_from_rdram,
+                parsed.draw_op_count
+            );
+            for (ti, t) in parsed.targets.iter().enumerate() {
+                println!("  target[{ti}] addr=0x{:06X} {}x{} fmt=0x{:X}", t.0, t.1, t.2, t.3);
+            }
+            for oi in 0..parsed.draw_op_count.min(140) as usize {
+                let b = oi * 28;
+                let u = &parsed.draw_ops_u32[b..b + 28];
+                let fv = u[2] as usize;
+                let vc = u[3] as usize;
+                let (mut minx, mut maxx, mut miny, mut maxy) = (1e9f32, -1e9f32, 1e9f32, -1e9f32);
+                for vi in fv..(fv + vc).min(parsed.vertex_count as usize) {
+                    let x = f32::from_le_bytes(
+                        parsed.verts_bytes[vi * 48..vi * 48 + 4].try_into().unwrap(),
+                    );
+                    let y = f32::from_le_bytes(
+                        parsed.verts_bytes[vi * 48 + 4..vi * 48 + 8].try_into().unwrap(),
+                    );
+                    minx = minx.min(x);
+                    maxx = maxx.max(x);
+                    miny = miny.min(y);
+                    maxy = maxy.max(y);
+                }
+                println!(
+                    "  op[{oi:02}] kind={} tgt={} vc={} slot={} flg=0x{:04X} sc=({},{})-({},{}) box=({:.1},{:.1})-({:.1},{:.1}) om={:08X}_{:08X} cc={:08X}_{:08X} fill={:08X} prim={:08X} env={:08X} bl={:08X} t0={:08X},{:08X},{:08X},{:08X} fb=({},{:08X})",
+                    u[0],
+                    u[1],
+                    vc,
+                    u[4] as i32,
+                    u[5],
+                    u[6] & 0xFFFF,
+                    u[6] >> 16,
+                    u[7] & 0xFFFF,
+                    u[7] >> 16,
+                    minx,
+                    miny,
+                    maxx,
+                    maxy,
+                    u[24],
+                    u[25],
+                    u[8],
+                    u[9],
+                    u[14],
+                    u[11],
+                    u[10],
+                    u[12],
+                    u[16],
+                    u[17],
+                    u[18],
+                    u[19],
+                    u[26] as i32,
+                    u[27],
+                );
+            }
+        }
 
         // Execute every frame on wgpu so persistent GPU framebuffers stay in sync across double-buffering!
         let cand_out = runner.run_packet(&parsed, want_compare && !parsed.vi_blank);
@@ -542,6 +618,7 @@ fn parse_args() -> Result<Config, String> {
     let mut cpu_check = false;
     let mut save_all_diffs = false;
     let mut psnr_threshold = 32.0f64;
+    let mut dump_ops_frame = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -587,6 +664,15 @@ fn parse_args() -> Result<Config, String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?;
             }
+            "--dump-ops" => {
+                i += 1;
+                dump_ops_frame = Some(
+                    args.get(i)
+                        .ok_or("--dump-ops needs frame")?
+                        .parse()
+                        .map_err(|e| format!("{e}"))?,
+                );
+            }
             "--rom" => {
                 i += 1;
                 roms.push(PathBuf::from(args.get(i).ok_or("--rom needs path")?));
@@ -611,6 +697,7 @@ fn parse_args() -> Result<Config, String> {
         cpu_check,
         save_all_diffs,
         psnr_threshold,
+        dump_ops_frame,
     })
 }
 

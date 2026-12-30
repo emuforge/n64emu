@@ -20,6 +20,7 @@ export const N64R_FLAG_VI_32BPP = 1 << 2;
 export const N64R_FLAG_VI_INTERLACED = 1 << 3;
 export const N64R_FLAG_RESET_TARGETS = 1 << 4;
 export const N64R_FLAG_FXAA = 1 << 5;
+export const N64R_FLAG_VI_GAMMA = 1 << 6;
 
 const OP_DRAW_TRIS = 0;
 const OP_CLEAR_DEPTH = 1;
@@ -108,6 +109,7 @@ export function parseN64rPacket(bytes) {
     viInterlaced: (flags & N64R_FLAG_VI_INTERLACED) !== 0,
     resetTargets: (flags & N64R_FLAG_RESET_TARGETS) !== 0,
     fxaa: (flags & N64R_FLAG_FXAA) !== 0,
+    viGamma: (flags & N64R_FLAG_VI_GAMMA) !== 0,
     scale,
     viOrigin,
     viWidth,
@@ -386,7 +388,7 @@ fn sample_tile(slot: u32, t0: u32, t1: u32, t2: u32, t3: u32, s_in: f32, t_in: f
   }
 }
 
-fn sample_fb_tile(t1: u32, t2: u32, t3: u32, fb_origin: u32, s_in: f32, t_in: f32) -> vec4<f32> {
+fn sample_fb_tile(t1: u32, t2: u32, t3: u32, fb_origin: u32, s_in: f32, t_in: f32, bilerp: bool) -> vec4<f32> {
   let shift_s = (t1 >> 6u) & 0xFu;
   let shift_t = (t1 >> 16u) & 0xFu;
   let uls = f32(t2 & 0xFFFu) * 0.25;
@@ -404,7 +406,8 @@ fn sample_fb_tile(t1: u32, t2: u32, t3: u32, fb_origin: u32, s_in: f32, t_in: f3
   let src_x = f32(fb_origin & 0xFFFFu);
   let src_y = f32(fb_origin >> 16u);
   let fb_1x = max(vec2<f32>(textureDimensions(fb_tex, 0)) / max(u_frame.scale, 1.0), vec2<f32>(1.0));
-  let uv = clamp((vec2<f32>(src_x + u + 0.5, src_y + v + 0.5)) / fb_1x, vec2<f32>(0.0), vec2<f32>(1.0));
+  let half_off = select(0.0, 0.5, bilerp);
+  let uv = clamp((vec2<f32>(src_x + u + half_off, src_y + v + half_off)) / fb_1x, vec2<f32>(0.0), vec2<f32>(1.0));
   let c = textureSampleLevel(fb_tex, fb_samp, uv, 0.0);
   return vec4<f32>(c.rgb, 1.0);
 }
@@ -522,7 +525,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   var tex1 = vec4<f32>(1.0);
   if (textured) {
     if ((op.flags & (1u << 15u)) != 0u) {
-      tex0 = sample_fb_tile(op.tile0_1, op.tile0_2, op.tile0_3, op.fb_tex_origin, s, t);
+      tex0 = sample_fb_tile(op.tile0_1, op.tile0_2, op.tile0_3, op.fb_tex_origin, s, t, bilerp);
     } else {
       tex0 = sample_tile(op.tmem_slot, op.tile0_0, op.tile0_1, op.tile0_2, op.tile0_3, s, t, bilerp, tlut_en, tlut_ia16);
     }
@@ -587,10 +590,58 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     }
   }
 
-  // Hardware fog (Cycle 0 blender fog mix using vertex shade.a).
+  // Hardware fog (Cycle 0 blender fog mix).
+  let fog = unpack_rgba8(op.fog_color);
+  let bl_c = unpack_rgba8(op.blend_color);
+  let p0 = (op.om_lo >> 30u) & 3u;
+  let p1 = (op.om_lo >> 28u) & 3u;
+  let a0 = (op.om_lo >> 26u) & 3u;
+  let a1 = (op.om_lo >> 24u) & 3u;
+  let m0 = (op.om_lo >> 22u) & 3u;
+  let m1 = (op.om_lo >> 20u) & 3u;
+  let b0 = (op.om_lo >> 18u) & 3u;
+  let b1 = (op.om_lo >> 16u) & 3u;
+
   if ((op.flags & (1u << 11u)) != 0u) {
-    let fog = unpack_rgba8(op.fog_color);
-    out_c = vec4<f32>(mix(out_c.rgb, fog.rgb, clamp(shade.a, 0.0, 1.0)), out_c.a);
+    var f_a = shade.a;
+    if (a0 == 0u) { f_a = out_c.a; }
+    else if (a0 == 1u) { f_a = fog.a; }
+    else if (a0 == 3u) { f_a = 0.0; }
+    let f = clamp(f_a, 0.0, 1.0);
+    if (p0 == 2u && m0 == 0u) {
+      out_c = vec4<f32>(mix(out_c.rgb, fog.rgb, f), out_c.a);
+    } else {
+      out_c = vec4<f32>(mix(fog.rgb, out_c.rgb, f), out_c.a);
+    }
+  }
+
+  // Blender source/alpha selection when framebuffer blending is active.
+  if ((op.flags & (1u << 10u)) != 0u) {
+    let c1_pass = (p1 == 0u) && (m1 == 0u) && (b1 == 0u);
+    let use_c1 = (cycle_type == 1u) && !c1_pass;
+    let ap = select(p0, p1, use_c1);
+    let aa = select(a0, a1, use_c1);
+    let am = select(m0, m1, use_c1);
+    let ab = select(b0, b1, use_c1);
+    var ba = out_c.a;
+    if (aa == 1u) { ba = fog.a; }
+    else if (aa == 2u) { ba = shade.a; }
+    else if (aa == 3u) { ba = 0.0; }
+
+    if (ap == 1u && am == 1u) {
+      // MEM-only coverage/no-op blender: keep destination RGB unchanged.
+      out_c.a = 0.0;
+    } else if (ap == 1u && am != 1u) {
+      if (am == 2u) { out_c = vec4<f32>(bl_c.rgb, out_c.a); }
+      else if (am == 3u) { out_c = vec4<f32>(fog.rgb, out_c.a); }
+      if (ab == 0u) { out_c.a = 1.0 - ba; }
+      else if (ab == 2u) { out_c.a = 1.0; }
+      else { out_c.a = 0.0; }
+    } else {
+      if (ap == 2u) { out_c = vec4<f32>(bl_c.rgb, out_c.a); }
+      else if (ap == 3u) { out_c = vec4<f32>(fog.rgb, out_c.a); }
+      out_c.a = ba;
+    }
   }
 
   return out_c;
@@ -606,7 +657,7 @@ struct PresentUniforms {
   out_w: u32,
   out_h: u32,
   fxaa: u32,
-  _pad: u32,
+  gamma: u32,
   uv_scale: vec2<f32>,
   uv_offset: vec2<f32>,
 };
@@ -679,28 +730,35 @@ fn fs_present(inp: VsOut) -> @location(0) vec4<f32> {
   if (u_pres.mode == 0u) {
     return vec4<f32>(0.0, 0.0, 0.0, 1.0);
   }
+  var rgb = vec3<f32>(0.0);
   if (u_pres.mode == 1u) {
-    let rgb = sample_fxaa(inp.uv * u_pres.uv_scale + u_pres.uv_offset);
-    return vec4<f32>(rgb, 1.0);
-  }
-  let x = min(u32(inp.uv.x * f32(u_pres.vi_w)), max(u_pres.vi_w, 1u) - 1u);
-  let y = min(u32(inp.uv.y * f32(u_pres.vi_h)), max(u_pres.vi_h, 1u) - 1u);
-  if (u_pres.mode == 2u) {
-    let off = (y * u_pres.vi_stride + x) * 2u;
-    let hi = read_rdram_u8(off);
-    let lo = read_rdram_u8(off + 1u);
-    let px = (hi << 8u) | lo;
-    let r = f32((px >> 11u) & 31u) / 31.0;
-    let g = f32((px >> 6u) & 31u) / 31.0;
-    let b = f32((px >> 1u) & 31u) / 31.0;
-    return vec4<f32>(r, g, b, 1.0);
+    rgb = sample_fxaa(inp.uv * u_pres.uv_scale + u_pres.uv_offset);
   } else {
-    let off = (y * u_pres.vi_stride + x) * 4u;
-    let r = f32(read_rdram_u8(off)) / 255.0;
-    let g = f32(read_rdram_u8(off + 1u)) / 255.0;
-    let b = f32(read_rdram_u8(off + 2u)) / 255.0;
-    return vec4<f32>(r, g, b, 1.0);
+    let x = min(u32(inp.uv.x * f32(u_pres.vi_w)), max(min(u_pres.vi_w, u_pres.vi_stride), 1u) - 1u);
+    let y = min(u32(inp.uv.y * f32(u_pres.vi_h)), max(u_pres.vi_h, 1u) - 1u);
+    if (u_pres.mode == 2u) {
+      let off = (y * u_pres.vi_stride + x) * 2u;
+      let hi = read_rdram_u8(off);
+      let lo = read_rdram_u8(off + 1u);
+      let px = (hi << 8u) | lo;
+      rgb = vec3<f32>(
+        f32((px >> 11u) & 31u) / 31.0,
+        f32((px >> 6u) & 31u) / 31.0,
+        f32((px >> 1u) & 31u) / 31.0,
+      );
+    } else {
+      let off = (y * u_pres.vi_stride + x) * 4u;
+      rgb = vec3<f32>(
+        f32(read_rdram_u8(off)) / 255.0,
+        f32(read_rdram_u8(off + 1u)) / 255.0,
+        f32(read_rdram_u8(off + 2u)) / 255.0,
+      );
+    }
   }
+  if (u_pres.gamma != 0u) {
+    rgb = sqrt(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+  }
+  return vec4<f32>(rgb, 1.0);
 }
 `;
 
@@ -1238,18 +1296,19 @@ class WebGpuN64Renderer {
           presMode = 1;
           srcView = viTarget.view;
           const bpp = p.vi32bpp ? 4 : 2;
-          const rowBytes = Math.max(1, p.viStride * bpp);
-          const yOff = Math.floor(Math.max(0, p.viOrigin - viTarget.dramAddr) / rowBytes);
+          const fbRowBytes = Math.max(1, viTarget.w1x * bpp);
+          const rowStep = Math.max(1, Math.round(p.viStride / Math.max(1, viTarget.w1x)));
+          const yOff = Math.floor(Math.max(0, p.viOrigin - viTarget.dramAddr) / fbRowBytes);
           uvOffY = Math.min(0.25, yOff / Math.max(1, viTarget.h1x));
           uvScaleX = Math.min(1.0, p.viWidth / Math.max(1, viTarget.w1x));
-          uvScaleY = Math.min(1.0 - uvOffY, p.viHeight / Math.max(1, viTarget.h1x));
+          uvScaleY = Math.min(1.0 - uvOffY, (p.viHeight * rowStep) / Math.max(1, viTarget.h1x));
         }
       }
     }
 
     const presData = new ArrayBuffer(48);
     new Uint32Array(presData, 0, 8).set([
-      presMode, p.viWidth, p.viHeight, p.viStride, p.outW, p.outH, p.fxaa ? 1 : 0, 0,
+      presMode, p.viWidth, p.viHeight, p.viStride, p.outW, p.outH, p.fxaa ? 1 : 0, p.viGamma ? 1 : 0,
     ]);
     new Float32Array(presData, 32, 4).set([uvScaleX, uvScaleY, 0, uvOffY]);
     dev.queue.writeBuffer(this._presUniformBuf, 0, presData);
@@ -1536,7 +1595,7 @@ vec4 sample_tile(uint slot, uvec4 tile, float s_in, float t_in, bool bilerp, boo
   }
 }
 
-vec4 sample_fb_tile(uvec4 tile, uint fb_origin, float s_in, float t_in) {
+vec4 sample_fb_tile(uvec4 tile, uint fb_origin, float s_in, float t_in, bool bilerp) {
   uint shift_s = (tile.y >> 6u) & 0xFu;
   uint shift_t = (tile.y >> 16u) & 0xFu;
   float uls = float(tile.z & 0xFFFu) * 0.25;
@@ -1550,7 +1609,8 @@ vec4 sample_fb_tile(uvec4 tile, uint fb_origin, float s_in, float t_in) {
   float src_x = float(fb_origin & 0xFFFFu);
   float src_y = float(fb_origin >> 16u);
   vec2 fb_1x = max(vec2(textureSize(u_fb_tex, 0)) / max(u_scale, 1.0), vec2(1.0));
-  vec2 uv = clamp(vec2(src_x + u + 0.5, src_y + v + 0.5) / fb_1x, vec2(0.0), vec2(1.0));
+  float half_off = bilerp ? 0.5 : 0.0;
+  vec2 uv = clamp(vec2(src_x + u + half_off, src_y + v + half_off) / fb_1x, vec2(0.0), vec2(1.0));
   // WebGL2 FBO textures are bottom-up (y=0 at top of N64 target is v=1.0).
   vec4 c = texture(u_fb_tex, vec2(uv.x, 1.0 - uv.y));
   return vec4(c.rgb, 1.0);
@@ -1660,7 +1720,7 @@ void main() {
   vec4 tex1 = vec4(1.0);
   if (textured) {
     if ((flags & (1u << 15u)) != 0u) {
-      tex0 = sample_fb_tile(u_op[4], u_op[6].w, s, t);
+      tex0 = sample_fb_tile(u_op[4], u_op[6].w, s, t, bilerp);
     } else {
       tex0 = sample_tile(tmem_slot, u_op[4], s, t, bilerp, tlut_en, tlut_ia16);
     }
@@ -1718,8 +1778,53 @@ void main() {
     if (out_c.a < 0.125) discard;
   }
 
+  uint p0 = (om_lo >> 30u) & 3u;
+  uint p1 = (om_lo >> 28u) & 3u;
+  uint a0 = (om_lo >> 26u) & 3u;
+  uint a1 = (om_lo >> 24u) & 3u;
+  uint m0 = (om_lo >> 22u) & 3u;
+  uint m1 = (om_lo >> 20u) & 3u;
+  uint b0 = (om_lo >> 18u) & 3u;
+  uint b1 = (om_lo >> 16u) & 3u;
+
   if ((flags & (1u << 11u)) != 0u) {
-    out_c.rgb = mix(out_c.rgb, fog_c.rgb, clamp(shade.a, 0.0, 1.0));
+    float f_a = shade.a;
+    if (a0 == 0u) f_a = out_c.a;
+    else if (a0 == 1u) f_a = fog_c.a;
+    else if (a0 == 3u) f_a = 0.0;
+    float f = clamp(f_a, 0.0, 1.0);
+    if (p0 == 2u && m0 == 0u) {
+      out_c.rgb = mix(out_c.rgb, fog_c.rgb, f);
+    } else {
+      out_c.rgb = mix(fog_c.rgb, out_c.rgb, f);
+    }
+  }
+
+  if ((flags & (1u << 10u)) != 0u) {
+    bool c1_pass = (p1 == 0u) && (m1 == 0u) && (b1 == 0u);
+    bool use_c1 = (cycle_type == 1u) && !c1_pass;
+    uint ap = use_c1 ? p1 : p0;
+    uint aa = use_c1 ? a1 : a0;
+    uint am = use_c1 ? m1 : m0;
+    uint ab = use_c1 ? b1 : b0;
+    float ba = out_c.a;
+    if (aa == 1u) ba = fog_c.a;
+    else if (aa == 2u) ba = shade.a;
+    else if (aa == 3u) ba = 0.0;
+
+    if (ap == 1u && am == 1u) {
+      out_c.a = 0.0;
+    } else if (ap == 1u && am != 1u) {
+      if (am == 2u) out_c.rgb = blend_c.rgb;
+      else if (am == 3u) out_c.rgb = fog_c.rgb;
+      if (ab == 0u) out_c.a = 1.0 - ba;
+      else if (ab == 2u) out_c.a = 1.0;
+      else out_c.a = 0.0;
+    } else {
+      if (ap == 2u) out_c.rgb = blend_c.rgb;
+      else if (ap == 3u) out_c.rgb = fog_c.rgb;
+      out_c.a = ba;
+    }
   }
 
   fragColor = out_c;
@@ -1744,6 +1849,7 @@ precision highp int;
 uniform sampler2D u_tex;
 uniform int u_mode; // 0 = blank, 1 = GPU target (GL bottom-up matches screen), 2 = RDRAM RGBA8 (top-down)
 uniform int u_fxaa;
+uniform int u_gamma;
 uniform vec2 u_uv_scale;
 uniform vec2 u_uv_offset;
 
@@ -1785,7 +1891,11 @@ void main() {
   vec2 uv = (u_mode == 2)
     ? vec2(v_uv.x, 1.0 - v_uv.y)
     : vec2(v_uv.x * u_uv_scale.x + u_uv_offset.x, 1.0 - ((1.0 - v_uv.y) * u_uv_scale.y + u_uv_offset.y));
-  fragColor = vec4(sample_fxaa(uv), 1.0);
+  vec3 rgb = sample_fxaa(uv);
+  if (u_gamma != 0) {
+    rgb = sqrt(clamp(rgb, vec3(0.0), vec3(1.0)));
+  }
+  fragColor = vec4(rgb, 1.0);
 }
 `;
 
@@ -1836,6 +1946,7 @@ class WebGl2N64Renderer {
     this._locPresTex = gl.getUniformLocation(this._progPres, "u_tex");
     this._locPresMode = gl.getUniformLocation(this._progPres, "u_mode");
     this._locPresFxaa = gl.getUniformLocation(this._progPres, "u_fxaa");
+    this._locPresGamma = gl.getUniformLocation(this._progPres, "u_gamma");
     this._locPresUvScale = gl.getUniformLocation(this._progPres, "u_uv_scale");
     this._locPresUvOffset = gl.getUniformLocation(this._progPres, "u_uv_offset");
 
@@ -2107,10 +2218,11 @@ class WebGl2N64Renderer {
         const fb = p.rdramFb;
         const fbLen = fb.byteLength;
         if (p.vi32bpp) {
+          const maxX = Math.max(1, p.viStride) - 1;
           for (let y = 0; y < p.viHeight; y++) {
             const row = y * p.viStride * 4;
             for (let x = 0; x < p.viWidth; x++) {
-              const s = row + x * 4;
+              const s = row + Math.min(x, maxX) * 4;
               const d = (y * p.viWidth + x) * 4;
               if (s + 3 < fbLen) {
                 rgba[d] = fb[s];
@@ -2121,10 +2233,11 @@ class WebGl2N64Renderer {
             }
           }
         } else {
+          const maxX = Math.max(1, p.viStride) - 1;
           for (let y = 0; y < p.viHeight; y++) {
             const row = y * p.viStride * 2;
             for (let x = 0; x < p.viWidth; x++) {
-              const s = row + x * 2;
+              const s = row + Math.min(x, maxX) * 2;
               const d = (y * p.viWidth + x) * 4;
               if (s + 1 < fbLen) {
                 const px = (fb[s] << 8) | fb[s + 1];
@@ -2158,11 +2271,12 @@ class WebGl2N64Renderer {
           presMode = 1;
           srcTex = viTarget.tex;
           const bpp = p.vi32bpp ? 4 : 2;
-          const rowBytes = Math.max(1, p.viStride * bpp);
-          const yOff = Math.floor(Math.max(0, p.viOrigin - viTarget.dramAddr) / rowBytes);
+          const fbRowBytes = Math.max(1, viTarget.w1x * bpp);
+          const rowStep = Math.max(1, Math.round(p.viStride / Math.max(1, viTarget.w1x)));
+          const yOff = Math.floor(Math.max(0, p.viOrigin - viTarget.dramAddr) / fbRowBytes);
           uvOffY = Math.min(0.25, yOff / Math.max(1, viTarget.h1x));
           uvScaleX = Math.min(1.0, p.viWidth / Math.max(1, viTarget.w1x));
-          uvScaleY = Math.min(1.0 - uvOffY, p.viHeight / Math.max(1, viTarget.h1x));
+          uvScaleY = Math.min(1.0 - uvOffY, (p.viHeight * rowStep) / Math.max(1, viTarget.h1x));
         }
       }
     }
@@ -2172,6 +2286,7 @@ class WebGl2N64Renderer {
     gl.useProgram(this._progPres);
     gl.uniform1i(this._locPresMode, presMode);
     gl.uniform1i(this._locPresFxaa, p.fxaa ? 1 : 0);
+    gl.uniform1i(this._locPresGamma, p.viGamma ? 1 : 0);
     gl.uniform2f(this._locPresUvScale, uvScaleX, uvScaleY);
     gl.uniform2f(this._locPresUvOffset, 0.0, uvOffY);
     gl.activeTexture(gl.TEXTURE0);
