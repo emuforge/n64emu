@@ -13,9 +13,8 @@ publish = false
 workspace = true
 
 [dependencies]
-forge-zip = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-wasm-compare = { path = "../../../forge/crates/forge-wasm-compare" }
 n64-rdp-packet.workspace = true
 n64emu-core = { path = "../../crates/n64emu-core" }
-png = "0.17"
 pollster = "0.4"
 wgpu = "25.0"

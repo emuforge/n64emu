@@ -67,4 +67,5 @@ forge-menu = { path = "../forge/crates/forge-menu" }
 forge-state = { path = "../forge/crates/forge-state" }
 forge-sweep = { path = "../forge/crates/forge-sweep" }
 forge-wasm = { path = "../forge/crates/forge-wasm" }
+forge-wasm-compare = { path = "../forge/crates/forge-wasm-compare" }
 forge-zip = { path = "../forge/crates/forge-zip" }

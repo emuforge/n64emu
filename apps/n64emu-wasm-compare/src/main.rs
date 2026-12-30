@@ -1,27 +1,35 @@
 //! Headless programmatic WASM-path visual & CPU compare lab for `n64emu`.
 //!
 //! Runs a game (or sweeps a directory of ROMs) on exact desktop `n64-rdp` (Vulkan) while feeding
-//! the exact 64-bit RDP command stream into `PacketRdp` -> `"N64R"` -> the literal `WGSL_RDP` and
-//! `WGSL_PRESENT` shaders from `apps/n64emu-wasm/n64emu-gpu.mjs` via native `wgpu`, computing
-//! per-frame PSNR / MAE / divergent pixel ratios and emitting 3-panel visual diff PNGs for the
-//! worst frames. Optionally also verifies the portable `fast_hle` CPU interpreter.
+//! either the tapped 64-bit RDP stream (default shadow mode) or a standalone `PacketConsole`
+//! (`--full-wasm`, with optional `"N64F"` 1x GPU->RDRAM writeback) through `"N64R"` into the
+//! literal `WGSL_RDP` and `WGSL_PRESENT` shaders from `apps/n64emu-wasm/n64emu-gpu.mjs` via native
+//! `wgpu`, computing per-frame PSNR / MAE / divergent pixel ratios and emitting 3-panel visual
+//! diff PNGs via `forge-wasm-compare`.
 
 #![forbid(unsafe_code)]
 
 mod wgpu_n64;
 
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use n64_rdp_packet::PacketRdp;
-use n64emu_core::{Console, Options, Pad};
+use forge_wasm_compare::{
+    GameReport, compare_rgba, is_nearly_black, print_ranked_summary, read_rom_or_zip,
+    resample_subrect_rgba, resize_rgba, sanitize_filename, write_triptych_png,
+};
+use n64_rdp_packet::{N64F_FORMAT, PacketRdp};
+use n64emu_core::{Console, Options, PacketConsole, Pad};
 
 use crate::wgpu_n64::{WgpuN64Runner, parse_n64r};
 
 const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];
+const N64_EXTS: &[&str] = &[".z64", ".v64", ".n64"];
+const MAX_ROM_BYTES: u64 = 128 << 20;
+
+// N64 Pad::buttons bits (matches n64-pif): 3=Start.
+const BTN_START: u16 = 1 << 3;
 
 struct Config {
     gpu: Option<String>,
@@ -32,6 +40,11 @@ struct Config {
     sample_every: u64,
     scale: u32,
     use_hle_console: bool,
+    full_wasm: bool,
+    writeback: bool,
+    clear_fb: bool,
+    roundtrip_state: bool,
+    savestate: Option<PathBuf>,
     cpu_check: bool,
     save_all_diffs: bool,
     psnr_threshold: f64,
@@ -59,220 +72,162 @@ struct WorstSnapshot {
     cand_rgba: Vec<u8>,
 }
 
-struct GameSummary {
+fn unwrap_savestate(raw: &[u8]) -> Result<&[u8], String> {
+    if let Some(rest) = raw.strip_prefix(b"EMUFORG\x01") {
+        if rest.len() < 16 || &rest[0..4] != b"FILE" {
+            return Err("invalid EMUFORG savestate header".into());
+        }
+        let body_len = u64::from_le_bytes(rest[8..16].try_into().unwrap()) as usize;
+        let start = 16usize.saturating_add(body_len);
+        if start >= rest.len() {
+            return Err("truncated EMUFORG savestate".into());
+        }
+        return Ok(&rest[start..]);
+    }
+    Ok(raw)
+}
+
+fn script_pads(frame: u64, has_savestate: bool) -> [Pad; 4] {
+    let mut pads = NO_PADS;
+    if !has_savestate && ((frame >= 420 && frame % 180 < 5) || (frame >= 600 && frame % 240 < 5)) {
+        // Gentle periodic Start press after intro so title screens advance in sweeps.
+        pads[0].buttons = BTN_START;
+    }
+    pads
+}
+
+fn dump_parsed_ops(
+    display_name: &str,
+    frame: u64,
+    vi_regs: &[u32; 14],
+    parsed: &wgpu_n64::ParsedN64r<'_>,
+) {
+    println!(
+        "--- DUMP {display_name} frame={frame} vi_ctrl=0x{:08X} vi_orig=0x{:06X} vi={}x{} stride={} h=({},{}) v=({},{}) xscale=0x{:X} yscale=0x{:X} rdram={} ops={} ---",
+        vi_regs[0],
+        parsed.vi_origin,
+        parsed.vi_width,
+        parsed.vi_height,
+        parsed.vi_stride,
+        (vi_regs[9] >> 16) & 0x3FF,
+        vi_regs[9] & 0x3FF,
+        (vi_regs[10] >> 16) & 0x3FF,
+        vi_regs[10] & 0x3FF,
+        vi_regs[12] & 0xFFF,
+        vi_regs[13] & 0xFFF,
+        parsed.vi_from_rdram,
+        parsed.draw_op_count
+    );
+    for (ti, t) in parsed.targets.iter().enumerate() {
+        println!("  target[{ti}] addr=0x{:06X} {}x{} fmt=0x{:X}", t.0, t.1, t.2, t.3);
+    }
+    for oi in 0..parsed.draw_op_count.min(140) as usize {
+        let b = oi * 28;
+        let u = &parsed.draw_ops_u32[b..b + 28];
+        let fv = u[2] as usize;
+        let vc = u[3] as usize;
+        let (mut minx, mut maxx, mut miny, mut maxy) = (1e9f32, -1e9f32, 1e9f32, -1e9f32);
+        for vi in fv..(fv + vc).min(parsed.vertex_count as usize) {
+            let x =
+                f32::from_le_bytes(parsed.verts_bytes[vi * 48..vi * 48 + 4].try_into().unwrap());
+            let y = f32::from_le_bytes(
+                parsed.verts_bytes[vi * 48 + 4..vi * 48 + 8].try_into().unwrap(),
+            );
+            minx = minx.min(x);
+            maxx = maxx.max(x);
+            miny = miny.min(y);
+            maxy = maxy.max(y);
+        }
+        println!(
+            "  op[{oi:02}] kind={} tgt={} vc={} slot={} flg=0x{:04X} sc=({},{})-({},{}) box=({:.1},{:.1})-({:.1},{:.1}) om={:08X}_{:08X} cc={:08X}_{:08X} fill={:08X} prim={:08X} env={:08X} bl={:08X} t0={:08X},{:08X},{:08X},{:08X} fb=({},{:08X})",
+            u[0],
+            u[1],
+            vc,
+            u[4] as i32,
+            u[5],
+            u[6] & 0xFFFF,
+            u[6] >> 16,
+            u[7] & 0xFFFF,
+            u[7] >> 16,
+            minx,
+            miny,
+            maxx,
+            maxy,
+            u[24],
+            u[25],
+            u[8],
+            u[9],
+            u[14],
+            u[11],
+            u[10],
+            u[12],
+            u[16],
+            u[17],
+            u[18],
+            u[19],
+            u[26] as i32,
+            u[27],
+        );
+    }
+}
+
+fn align_vi_crop(
+    ref_rgba: &[u8],
+    (pic_w, pic_h): (u32, u32),
+    cand_rgba: &[u8],
+    (cw, ch): (u32, u32),
+    vi_regs: &[u32; 14],
+    scale: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    let h_start = (vi_regs[9] >> 16) & 0x3FF;
+    let h_end = vi_regs[9] & 0x3FF;
+    let h_vis = h_end.saturating_sub(h_start);
+    let v_start = (vi_regs[10] >> 16) & 0x3FF;
+    let v_end = vi_regs[10] & 0x3FF;
+    let v_vis = v_end.saturating_sub(v_start) / 2;
+    let ref_w1x = (pic_w / scale.max(1)).max(1);
+    let ref_h1x = (pic_h / scale.max(1)).max(1);
+    let (u0, u1) = if h_vis > 15 && ref_w1x + 8 <= h_vis {
+        (8.0 / h_vis as f32, (8.0 + ref_w1x as f32) / h_vis as f32)
+    } else {
+        (0.0, 1.0)
+    };
+    let v1 = if v_vis > 0 && ref_h1x < v_vis {
+        (ref_h1x as f32 / v_vis as f32).clamp(0.1, 1.0)
+    } else {
+        1.0
+    };
+    let ref_norm = resize_rgba(ref_rgba, pic_w, pic_h, cw, ch);
+    let cand_norm = resample_subrect_rgba(cand_rgba, cw, ch, u0, u1, 0.0, v1, cw, ch);
+    (ref_norm, cand_norm)
+}
+
+fn failed_report(
     name: String,
-    ok: bool,
     note: String,
     frames_compared: usize,
-    min_psnr: f64,
-    avg_psnr: f64,
     worst_frame: u64,
-    worst_mae: f64,
-    worst_bad_pct: f64,
-    total_ops: u64,
-    total_tris: u64,
-    fb_tex_ops: u64,
-    elapsed_s: f64,
-    fast_hle_ms: Option<f64>,
-}
-
-fn read_rom(path: &Path) -> Result<Vec<u8>, String> {
-    let raw = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    if forge_zip::is_zip(&raw) {
-        let archive = forge_zip::Archive::open(&raw)
-            .map_err(|e| format!("zip open {}: {e}", path.display()))?;
-        let idx = archive
-            .entries()
-            .iter()
-            .position(|entry| {
-                let lower = entry.name().to_ascii_lowercase();
-                !entry.is_dir()
-                    && (lower.ends_with(".z64")
-                        || lower.ends_with(".v64")
-                        || lower.ends_with(".n64"))
-            })
-            .ok_or_else(|| format!("no N64 ROM inside {}", path.display()))?;
-        archive
-            .read_entry(idx, 128 << 20)
-            .map_err(|e| format!("zip extract from {}: {e}", path.display()))
-    } else {
-        Ok(raw)
+) -> GameReport {
+    GameReport {
+        name,
+        ok: false,
+        note,
+        frames_compared,
+        min_psnr: 0.0,
+        avg_psnr: 0.0,
+        worst_frame,
+        worst_mae: 0.0,
+        worst_bad_pct: 0.0,
+        extra: String::new(),
     }
 }
 
-/// Resamples the `[u0..u1] x [v0..v1]` normalized sub-rectangle of `src` (`sw x sh` RGBA8) to
-/// `dw x dh` RGBA8 using bilinear filtering.
-#[allow(clippy::too_many_arguments)]
-fn resample_subrect_rgba(
-    src: &[u8],
-    sw: u32,
-    sh: u32,
-    u0: f32,
-    u1: f32,
-    v0: f32,
-    v1: f32,
-    dw: u32,
-    dh: u32,
-) -> Vec<u8> {
-    if sw == dw && sh == dh && u0 == 0.0 && u1 == 1.0 && v0 == 0.0 && v1 == 1.0 {
-        return src.to_vec();
-    }
-    let mut out = vec![0u8; (dw * dh * 4) as usize];
-    for y in 0..dh {
-        let v = v0 + ((y as f32 + 0.5) / dh as f32) * (v1 - v0);
-        let sy = (v * sh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = sy.floor() as u32;
-        let y1 = (y0 + 1).min(sh - 1);
-        let fy = sy - y0 as f32;
-        for x in 0..dw {
-            let u = u0 + ((x as f32 + 0.5) / dw as f32) * (u1 - u0);
-            let sx = (u * sw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = sx.floor() as u32;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = sx - x0 as f32;
-            let i00 = ((y0 * sw + x0) * 4) as usize;
-            let i10 = ((y0 * sw + x1) * 4) as usize;
-            let i01 = ((y1 * sw + x0) * 4) as usize;
-            let i11 = ((y1 * sw + x1) * 4) as usize;
-            let d = ((y * dw + x) * 4) as usize;
-            for c in 0..3 {
-                let top = src[i00 + c] as f32 * (1.0 - fx) + src[i10 + c] as f32 * fx;
-                let bot = src[i01 + c] as f32 * (1.0 - fx) + src[i11 + c] as f32 * fx;
-                out[d + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
-            }
-            out[d + 3] = 255;
-        }
-    }
-    out
-}
-
-/// Resamples `src` (`sw x sh` RGBA8) to `dw x dh` RGBA8 using bilinear filtering.
-fn resize_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    resample_subrect_rgba(src, sw, sh, 0.0, 1.0, 0.0, 1.0, dw, dh)
-}
-
-/// Computes `(psnr_db, mae_0_255, bad_pixel_pct)` between two equal-sized RGB(A) buffers.
-fn compare_rgba(ref_rgba: &[u8], cand_rgba: &[u8]) -> (f64, f64, f64) {
-    let pixels = (ref_rgba.len().min(cand_rgba.len())) / 4;
-    if pixels == 0 {
-        return (99.0, 0.0, 0.0);
-    }
-    let mut mse_sum = 0.0f64;
-    let mut abs_sum = 0.0f64;
-    let mut bad = 0u64;
-    for i in 0..pixels {
-        let o = i * 4;
-        let dr = (ref_rgba[o] as i32 - cand_rgba[o] as i32).abs();
-        let dg = (ref_rgba[o + 1] as i32 - cand_rgba[o + 1] as i32).abs();
-        let db = (ref_rgba[o + 2] as i32 - cand_rgba[o + 2] as i32).abs();
-        mse_sum += (dr * dr + dg * dg + db * db) as f64;
-        abs_sum += (dr + dg + db) as f64;
-        if dr.max(dg).max(db) > 16 {
-            bad += 1;
-        }
-    }
-    let mse = mse_sum / (pixels as f64 * 3.0);
-    let psnr = if mse <= 1e-9 { 99.0 } else { 10.0 * (255.0 * 255.0 / mse).log10() };
-    let mae = abs_sum / (pixels as f64 * 3.0);
-    let bad_pct = (bad as f64 * 100.0) / pixels as f64;
-    (psnr, mae, bad_pct)
-}
-
-fn is_nearly_black(rgba: &[u8]) -> bool {
-    let mut non_dark = 0usize;
-    for px in rgba.as_chunks::<4>().0.iter().step_by(4) {
-        if px[0] > 8 || px[1] > 8 || px[2] > 8 {
-            non_dark += 1;
-            if non_dark > 16 {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Writes a 3-panel PNG: `[Desktop Exact | WASM WGSL | 4x Amplified Diff Heatmap]`.
-fn write_triptych_png(
-    path: &Path,
-    w: u32,
-    h: u32,
-    ref_rgba: &[u8],
-    cand_rgba: &[u8],
-) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
-    }
-    let gap = 4u32;
-    let total_w = w * 3 + gap * 2;
-    let mut img = vec![0u8; (total_w * h * 4) as usize];
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let s = (y * w as usize + x) * 4;
-            let d0 = (y * total_w as usize + x) * 4;
-            let d1 = (y * total_w as usize + (w + gap) as usize + x) * 4;
-            let d2 = (y * total_w as usize + (w * 2 + gap * 2) as usize + x) * 4;
-
-            img[d0..d0 + 4].copy_from_slice(&ref_rgba[s..s + 4]);
-            img[d1..d1 + 4].copy_from_slice(&cand_rgba[s..s + 4]);
-
-            let dr = (ref_rgba[s] as i32 - cand_rgba[s] as i32).abs();
-            let dg = (ref_rgba[s + 1] as i32 - cand_rgba[s + 1] as i32).abs();
-            let db = (ref_rgba[s + 2] as i32 - cand_rgba[s + 2] as i32).abs();
-            let err = dr.max(dg).max(db);
-            img[d2] = (err * 4).min(255) as u8;
-            img[d2 + 1] = ((dr + dg + db) * 2 / 3).min(255) as u8;
-            img[d2 + 2] = if err > 16 { 220 } else { (err * 2).min(255) as u8 };
-            img[d2 + 3] = 255;
-        }
-        // Subtle gray separator bars
-        for g in 0..gap as usize {
-            let s0 = (y * total_w as usize + w as usize + g) * 4;
-            let s1 = (y * total_w as usize + (w * 2 + gap) as usize + g) * 4;
-            img[s0..s0 + 4].copy_from_slice(&[64, 64, 64, 255]);
-            img[s1..s1 + 4].copy_from_slice(&[64, 64, 64, 255]);
-        }
-    }
-
-    let file = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut enc = png::Encoder::new(BufWriter::new(file), total_w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
-    writer.write_image_data(&img).map_err(|e| format!("png write: {e}"))
-}
-
-fn sanitize_name(path: &Path) -> String {
-    path.file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect()
-}
-
-fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSummary {
+fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameReport {
     let t0 = Instant::now();
     let display_name = rom_path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let rom = match read_rom(rom_path) {
+    let rom = match read_rom_or_zip(rom_path, N64_EXTS, MAX_ROM_BYTES) {
         Ok(b) => b,
-        Err(why) => {
-            return GameSummary {
-                name: display_name,
-                ok: false,
-                note: why,
-                frames_compared: 0,
-                min_psnr: 0.0,
-                avg_psnr: 0.0,
-                worst_frame: 0,
-                worst_mae: 0.0,
-                worst_bad_pct: 0.0,
-                total_ops: 0,
-                total_tris: 0,
-                fb_tex_ops: 0,
-                elapsed_s: t0.elapsed().as_secs_f64(),
-                fast_hle_ms: None,
-            };
-        }
+        Err(why) => return failed_report(display_name, why, 0, 0),
     };
 
     let mut opts = Options::default();
@@ -285,102 +240,152 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
     let mut console = match Console::new(&rom, &opts) {
         Ok(c) => c,
         Err(why) => {
-            return GameSummary {
-                name: display_name,
-                ok: false,
-                note: format!("open failed: {why}"),
-                frames_compared: 0,
-                min_psnr: 0.0,
-                avg_psnr: 0.0,
-                worst_frame: 0,
-                worst_mae: 0.0,
-                worst_bad_pct: 0.0,
-                total_ops: 0,
-                total_tris: 0,
-                fb_tex_ops: 0,
-                elapsed_s: t0.elapsed().as_secs_f64(),
-                fast_hle_ms: None,
-            };
+            return failed_report(display_name, format!("Console::new failed: {why}"), 0, 0);
         }
     };
-
     if cfg.scale > 1 {
         let _ = console.set_render_scale(cfg.scale);
     }
-    console.enable_rdp_tap();
 
-    let rdram_size = console.memory().len() as u32;
-    let mut shadow_rdp = PacketRdp::new(rdram_size);
-    shadow_rdp.set_render_scale(cfg.scale);
+    let mut shadow_rdp = if cfg.full_wasm {
+        None
+    } else {
+        console.enable_rdp_tap();
+        let mut rdp = PacketRdp::new(console.memory().len() as u32);
+        rdp.set_render_scale(cfg.scale);
+        Some(rdp)
+    };
+
+    let mut pkt_console = if cfg.full_wasm {
+        match PacketConsole::new(&rom, &opts) {
+            Ok(mut pc) => {
+                let _ = pc.set_render_scale(cfg.scale);
+                Some(pc)
+            }
+            Err(why) => {
+                return failed_report(
+                    display_name,
+                    format!("PacketConsole::new failed: {why}"),
+                    0,
+                    0,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     runner.reset();
 
     let mut pkt_buf = Vec::new();
     let mut ref_rgba = Vec::new();
+    if let Some(state_path) = &cfg.savestate {
+        let raw = match std::fs::read(state_path) {
+            Ok(b) => b,
+            Err(why) => {
+                return failed_report(
+                    display_name,
+                    format!("read savestate {}: {why}", state_path.display()),
+                    0,
+                    0,
+                );
+            }
+        };
+        let state = match unwrap_savestate(&raw) {
+            Ok(s) => s,
+            Err(why) => return failed_report(display_name, why, 0, 0),
+        };
+        if let Err(why) = console.load_state(state) {
+            return failed_report(display_name, format!("Console::load_state: {why}"), 0, 0);
+        }
+        if let Some(pc) = pkt_console.as_mut()
+            && let Err(why) = pc.load_state(state)
+        {
+            return failed_report(display_name, format!("PacketConsole::load_state: {why}"), 0, 0);
+        }
+        if cfg.roundtrip_state
+            && let Some(pc) = pkt_console.as_mut()
+        {
+            // Verify bidirectional WASM (`PRDP`) -> Desktop (`RealRdp`) savestate portability:
+            // save from PacketConsole and immediately load into desktop Vulkan Console.
+            let wasm_state = match pc.save_state() {
+                Ok(b) => b,
+                Err(why) => {
+                    return failed_report(
+                        display_name,
+                        format!("PacketConsole::save_state: {why}"),
+                        0,
+                        0,
+                    );
+                }
+            };
+            if let Err(why) = console.load_state(&wasm_state) {
+                return failed_report(
+                    display_name,
+                    format!("Desktop Console::load_state(WASM PRDP): {why}"),
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
     let mut samples: Vec<FrameMetrics> = Vec::new();
+    let mut cleared_targets: Vec<u32> = Vec::new();
     let mut worst_img: Option<WorstSnapshot> = None;
     let mut total_ops = 0u64;
     let mut total_tris = 0u64;
     let mut total_fb_tex_ops = 0u64;
+    let mut writebacks = 0u64;
 
     for frame in 1..=cfg.frames {
-        // Gentle periodic Start press after intro so title screens advance in sweeps.
-        let mut pads = NO_PADS;
-        if (frame >= 420 && frame % 180 < 5) || (frame >= 600 && frame % 240 < 5) {
-            pads[0].buttons = 1 << 3; // Start
-        }
+        let pads = script_pads(frame, cfg.savestate.is_some());
         if let Err(why) = console.run_frame(pads, false) {
-            return GameSummary {
-                name: display_name,
-                ok: false,
-                note: format!("run_frame {frame} failed: {why}"),
-                frames_compared: samples.len(),
-                min_psnr: 0.0,
-                avg_psnr: 0.0,
-                worst_frame: frame,
-                worst_mae: 0.0,
-                worst_bad_pct: 0.0,
-                total_ops,
-                total_tris,
-                fb_tex_ops: total_fb_tex_ops,
-                elapsed_s: t0.elapsed().as_secs_f64(),
-                fast_hle_ms: None,
-            };
+            return failed_report(
+                display_name,
+                format!("run_frame {frame} failed: {why}"),
+                samples.len(),
+                frame,
+            );
         }
 
-        let words = console.take_rdp_tap();
-        let vi_regs = console.vi_registers();
         let want_compare = frame % cfg.sample_every == 0 || frame == cfg.frames;
         let want_dump =
             cfg.dump_ops_frame.is_some_and(|df| frame >= df.saturating_sub(2) && frame <= df);
-        if !words.is_empty() || want_compare || want_dump {
-            shadow_rdp.copy_rdram_snapshot(console.memory());
-        }
-        if !words.is_empty() {
-            shadow_rdp.commands(&words);
-        }
 
-        let _ = shadow_rdp.write_packet(&vi_regs, &mut pkt_buf);
+        let vi_regs = if let Some(pc) = pkt_console.as_mut() {
+            if let Err(why) = pc.run_frame(pads, true) {
+                return failed_report(
+                    display_name,
+                    format!("PacketConsole run_frame {frame} failed: {why}"),
+                    samples.len(),
+                    frame,
+                );
+            }
+            let _ = pc.write_gpu_packet(&mut pkt_buf);
+            pc.vi_registers()
+        } else {
+            let words = console.take_rdp_tap();
+            let vi = console.vi_registers();
+            let rdp = shadow_rdp.as_mut().unwrap();
+            if !words.is_empty() || want_compare || want_dump {
+                rdp.copy_rdram_snapshot(console.memory());
+            }
+            if !words.is_empty() {
+                rdp.commands(&words);
+            }
+            let _ = rdp.write_packet(&vi, &mut pkt_buf);
+            vi
+        };
+
         let parsed = match parse_n64r(&pkt_buf) {
             Ok(p) => p,
-            Err(why) => {
-                return GameSummary {
-                    name: display_name,
-                    ok: false,
-                    note: why,
-                    frames_compared: samples.len(),
-                    min_psnr: 0.0,
-                    avg_psnr: 0.0,
-                    worst_frame: frame,
-                    worst_mae: 0.0,
-                    worst_bad_pct: 0.0,
-                    total_ops,
-                    total_tris,
-                    fb_tex_ops: total_fb_tex_ops,
-                    elapsed_s: t0.elapsed().as_secs_f64(),
-                    fast_hle_ms: None,
-                };
-            }
+            Err(why) => return failed_report(display_name, why, samples.len(), frame),
         };
+
+        if want_dump {
+            dump_parsed_ops(&display_name, frame, &vi_regs, &parsed);
+        }
 
         total_ops += u64::from(parsed.draw_op_count);
         total_tris += u64::from(parsed.vertex_count / 3);
@@ -392,79 +397,35 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
         }
         total_fb_tex_ops += u64::from(frame_fb_ops);
 
-        if want_dump {
-            println!(
-                "--- DUMP {display_name} frame={frame} vi_ctrl=0x{:08X} vi_orig=0x{:06X} vi={}x{} stride={} h=({},{}) v=({},{}) xscale=0x{:X} yscale=0x{:X} rdram={} ops={} ---",
-                vi_regs[0],
-                parsed.vi_origin,
-                parsed.vi_width,
-                parsed.vi_height,
-                parsed.vi_stride,
-                (vi_regs[9] >> 16) & 0x3FF,
-                vi_regs[9] & 0x3FF,
-                (vi_regs[10] >> 16) & 0x3FF,
-                vi_regs[10] & 0x3FF,
-                vi_regs[12] & 0xFFF,
-                vi_regs[13] & 0xFFF,
-                parsed.vi_from_rdram,
-                parsed.draw_op_count
-            );
-            for (ti, t) in parsed.targets.iter().enumerate() {
-                println!("  target[{ti}] addr=0x{:06X} {}x{} fmt=0x{:X}", t.0, t.1, t.2, t.3);
-            }
-            for oi in 0..parsed.draw_op_count.min(140) as usize {
-                let b = oi * 28;
-                let u = &parsed.draw_ops_u32[b..b + 28];
-                let fv = u[2] as usize;
-                let vc = u[3] as usize;
-                let (mut minx, mut maxx, mut miny, mut maxy) = (1e9f32, -1e9f32, 1e9f32, -1e9f32);
-                for vi in fv..(fv + vc).min(parsed.vertex_count as usize) {
-                    let x = f32::from_le_bytes(
-                        parsed.verts_bytes[vi * 48..vi * 48 + 4].try_into().unwrap(),
-                    );
-                    let y = f32::from_le_bytes(
-                        parsed.verts_bytes[vi * 48 + 4..vi * 48 + 8].try_into().unwrap(),
-                    );
-                    minx = minx.min(x);
-                    maxx = maxx.max(x);
-                    miny = miny.min(y);
-                    maxy = maxy.max(y);
+        let cand_out = runner.run_packet(&parsed, want_compare && !parsed.vi_blank);
+
+        // In --full-wasm mode, optionally deliver the 1x GPU->"N64F" readback into PacketConsole
+        // RDRAM (simulating WebGpuN64Renderer / WebGl2N64Renderer's async feedback channel).
+        if let Some(pc) = pkt_console.as_mut() {
+            if cfg.clear_fb {
+                // Simulate a cold WASM boot where desktop `n64-rdp` never populated RDRAM
+                // framebuffers: zero each color target's RDRAM slice once on first sighting
+                // before any N64F writeback populates it.
+                for &(addr, w1x, h1x, fmt_sz) in &parsed.targets {
+                    let bpp = if (fmt_sz >> 4) == 3 { 4u32 } else { 2u32 };
+                    if w1x >= 160 && h1x >= 120 && !cleared_targets.contains(&addr) {
+                        cleared_targets.push(addr);
+                        let start = (addr & 0x00FF_FFFF) as usize;
+                        let len = (w1x * h1x * bpp) as usize;
+                        let mem = pc.memory_mut();
+                        if start + len <= mem.len() {
+                            mem[start..start + len].fill(0);
+                        }
+                    }
                 }
-                println!(
-                    "  op[{oi:02}] kind={} tgt={} vc={} slot={} flg=0x{:04X} sc=({},{})-({},{}) box=({:.1},{:.1})-({:.1},{:.1}) om={:08X}_{:08X} cc={:08X}_{:08X} fill={:08X} prim={:08X} env={:08X} bl={:08X} t0={:08X},{:08X},{:08X},{:08X} fb=({},{:08X})",
-                    u[0],
-                    u[1],
-                    vc,
-                    u[4] as i32,
-                    u[5],
-                    u[6] & 0xFFFF,
-                    u[6] >> 16,
-                    u[7] & 0xFFFF,
-                    u[7] >> 16,
-                    minx,
-                    miny,
-                    maxx,
-                    maxy,
-                    u[24],
-                    u[25],
-                    u[8],
-                    u[9],
-                    u[14],
-                    u[11],
-                    u[10],
-                    u[12],
-                    u[16],
-                    u[17],
-                    u[18],
-                    u[19],
-                    u[26] as i32,
-                    u[27],
-                );
+            }
+            if cfg.writeback
+                && let Some(payload) = runner.readback_n64f(&parsed)
+            {
+                pc.apply_gpu_feedback(N64F_FORMAT, &payload);
+                writebacks += 1;
             }
         }
-
-        // Execute every frame on wgpu so persistent GPU framebuffers stay in sync across double-buffering!
-        let cand_out = runner.run_packet(&parsed, want_compare && !parsed.vi_blank);
 
         if want_compare && !parsed.vi_blank {
             let ref_pic = if cfg.scale > 1 {
@@ -477,35 +438,20 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
                 && pic.height > 0
                 && (!is_nearly_black(&ref_rgba) || !is_nearly_black(&cand_rgba))
             {
-                // Exact `n64-rdp` strips the first 8 and last 7 active VI dots horizontally (e.g.
-                // 625 out of 640 dots), while `PacketRdp` presents the full active VI span. Crop
-                // `cand_rgba` to the exact same sub-rectangle before pixel comparison.
-                let h_start = (vi_regs[9] >> 16) & 0x3FF;
-                let h_end = vi_regs[9] & 0x3FF;
-                let h_vis = h_end.saturating_sub(h_start);
-                let v_start = (vi_regs[10] >> 16) & 0x3FF;
-                let v_end = vi_regs[10] & 0x3FF;
-                let v_vis = v_end.saturating_sub(v_start) / 2;
-                let ref_w1x = (pic.width / cfg.scale.max(1)).max(1);
-                let ref_h1x = (pic.height / cfg.scale.max(1)).max(1);
-                let (u0, u1) = if h_vis > 15 && ref_w1x + 8 <= h_vis {
-                    (8.0 / h_vis as f32, (8.0 + ref_w1x as f32) / h_vis as f32)
-                } else {
-                    (0.0, 1.0)
-                };
-                let v1 = if v_vis > 0 && ref_h1x < v_vis {
-                    (ref_h1x as f32 / v_vis as f32).clamp(0.1, 1.0)
-                } else {
-                    1.0
-                };
-                let ref_norm = resize_rgba(&ref_rgba, pic.width, pic.height, cw, ch);
-                let cand_norm = resample_subrect_rgba(&cand_rgba, cw, ch, u0, u1, 0.0, v1, cw, ch);
-                let (psnr, mae, bad_pct) = compare_rgba(&ref_norm, &cand_norm);
+                let (ref_norm, cand_norm) = align_vi_crop(
+                    &ref_rgba,
+                    (pic.width, pic.height),
+                    &cand_rgba,
+                    (cw, ch),
+                    &console.vi_registers(),
+                    cfg.scale,
+                );
+                let m = compare_rgba(&ref_norm, &cand_norm);
                 samples.push(FrameMetrics {
                     frame,
-                    psnr,
-                    mae,
-                    bad_pct,
+                    psnr: m.psnr_db,
+                    mae: m.mae,
+                    bad_pct: m.bad_pixel_pct,
                     ops: parsed.draw_op_count,
                     tris: parsed.vertex_count / 3,
                     tmem_ups: parsed.tmem_uploads.len(),
@@ -513,20 +459,23 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
                     vi_from_rdram: parsed.vi_from_rdram,
                 });
 
-                let is_worse = worst_img.as_ref().is_none_or(|w| psnr < w.psnr);
-                if is_worse {
+                if worst_img.as_ref().is_none_or(|w| m.psnr_db < w.psnr) {
                     worst_img = Some(WorstSnapshot {
                         frame,
-                        psnr,
+                        psnr: m.psnr_db,
                         w: cw,
                         h: ch,
                         ref_rgba: ref_norm.clone(),
                         cand_rgba: cand_norm.clone(),
                     });
                 }
-                if cfg.save_all_diffs && psnr < cfg.psnr_threshold {
-                    let fname =
-                        format!("{}_f{:04}_psnr{:.1}.png", sanitize_name(rom_path), frame, psnr);
+                if cfg.save_all_diffs && m.psnr_db < cfg.psnr_threshold {
+                    let fname = format!(
+                        "{}_f{:04}_psnr{:.1}.png",
+                        sanitize_filename(rom_path),
+                        frame,
+                        m.psnr_db
+                    );
                     let _ =
                         write_triptych_png(&cfg.out_dir.join(fname), cw, ch, &ref_norm, &cand_norm);
                 }
@@ -538,16 +487,15 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
         && w.psnr < cfg.psnr_threshold
     {
         let fname =
-            format!("{}_worst_f{:04}_psnr{:.1}.png", sanitize_name(rom_path), w.frame, w.psnr);
+            format!("{}_worst_f{:04}_psnr{:.1}.png", sanitize_filename(rom_path), w.frame, w.psnr);
         let _ = write_triptych_png(&cfg.out_dir.join(fname), w.w, w.h, &w.ref_rgba, &w.cand_rgba);
     }
 
-    // Optional portable `fast_hle.rs` CPU sanity check (verifies no hangs/crashes + native speed).
     let fast_hle_ms = if cfg.cpu_check {
         let mut hle_opts = Options::default();
         hle_opts.graphics.device = cfg.gpu.clone();
-        hle_opts.settings[6] = 0; // start exact then switch to portable fast_hle.rs
-        hle_opts.settings[7] = 1; // rsp_hle
+        hle_opts.settings[6] = 0;
+        hle_opts.settings[7] = 1;
         if let Ok(mut c2) = Console::new(&rom, &hle_opts) {
             c2.use_fast_hle_cpu();
             let ct0 = Instant::now();
@@ -559,11 +507,7 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
                     break;
                 }
             }
-            if ok_cpu {
-                Some(ct0.elapsed().as_secs_f64() * 1000.0 / check_frames as f64)
-            } else {
-                None
-            }
+            ok_cpu.then(|| ct0.elapsed().as_secs_f64() * 1000.0 / check_frames as f64)
         } else {
             None
         }
@@ -571,32 +515,37 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
         None
     };
 
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    let mut extra = format!("{total_ops:>8} {total_tris:>9} {total_fb_tex_ops:>7}");
+    if cfg.full_wasm {
+        extra.push_str(&format!("  wb={writebacks}"));
+    }
+    if let Some(ms) = fast_hle_ms {
+        extra.push_str(&format!("  fast_hle={ms:.2}ms/f"));
+    }
+
     if samples.is_empty() {
-        return GameSummary {
+        return GameReport {
             name: display_name,
             ok: true,
-            note: "no non-blank sampled frames".into(),
+            note: format!("no non-blank sampled frames ({elapsed_s:.1}s)"),
             frames_compared: 0,
             min_psnr: 0.0,
             avg_psnr: 0.0,
             worst_frame: 0,
             worst_mae: 0.0,
             worst_bad_pct: 0.0,
-            total_ops,
-            total_tris,
-            fb_tex_ops: total_fb_tex_ops,
-            elapsed_s: t0.elapsed().as_secs_f64(),
-            fast_hle_ms,
+            extra,
         };
     }
 
     let worst = samples.iter().min_by(|a, b| a.psnr.total_cmp(&b.psnr)).unwrap();
     let avg_psnr = samples.iter().map(|s| s.psnr).sum::<f64>() / samples.len() as f64;
     let note = format!(
-        "worst f{} (ops={} tris={} tmem={} fb={} rdram={})",
+        "{elapsed_s:.1}s | worst f{} (ops={} tris={} tmem={} fb={} rdram={})",
         worst.frame, worst.ops, worst.tris, worst.tmem_ups, worst.fb_tex_ops, worst.vi_from_rdram
     );
-    GameSummary {
+    GameReport {
         name: display_name,
         ok: true,
         note,
@@ -606,11 +555,7 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameSu
         worst_frame: worst.frame,
         worst_mae: worst.mae,
         worst_bad_pct: worst.bad_pct,
-        total_ops,
-        total_tris,
-        fb_tex_ops: total_fb_tex_ops,
-        elapsed_s: t0.elapsed().as_secs_f64(),
-        fast_hle_ms,
+        extra,
     }
 }
 
@@ -624,6 +569,11 @@ fn parse_args() -> Result<Config, String> {
     let mut sample_every = 75u64;
     let mut scale = 1u32;
     let mut use_hle_console = true;
+    let mut full_wasm = false;
+    let mut writeback = true;
+    let mut clear_fb = false;
+    let mut roundtrip_state = false;
+    let mut savestate = None;
     let mut cpu_check = false;
     let mut save_all_diffs = false;
     let mut psnr_threshold = 32.0f64;
@@ -663,6 +613,14 @@ fn parse_args() -> Result<Config, String> {
                     args.get(i).ok_or("--scale needs N")?.parse().map_err(|e| format!("{e}"))?;
             }
             "--exact-console" => use_hle_console = false,
+            "--full-wasm" => full_wasm = true,
+            "--no-writeback" => writeback = false,
+            "--clear-fb" => clear_fb = true,
+            "--roundtrip-state" => roundtrip_state = true,
+            "--savestate" => {
+                i += 1;
+                savestate = Some(PathBuf::from(args.get(i).ok_or("--savestate needs path")?));
+            }
             "--cpu-check" => cpu_check = true,
             "--save-all-diffs" => save_all_diffs = true,
             "--psnr-threshold" => {
@@ -692,7 +650,10 @@ fn parse_args() -> Result<Config, String> {
         i += 1;
     }
     if roms.is_empty() {
-        return Err("usage: n64emu-wasm-compare [--gpu NAME] [--frames 750] [--sample-every 75] [--scale 1] [--out DIR] [--cpu-check] ROM...".into());
+        return Err(
+            "usage: n64emu-wasm-compare [--gpu NAME] [--frames 750] [--sample-every 75] [--scale 1] [--full-wasm] [--no-writeback] [--savestate PATH] [--out DIR] [--cpu-check] ROM..."
+                .into(),
+        );
     }
     Ok(Config {
         gpu,
@@ -703,6 +664,11 @@ fn parse_args() -> Result<Config, String> {
         sample_every: sample_every.max(1),
         scale: scale.clamp(1, 4),
         use_hle_console,
+        full_wasm,
+        writeback,
+        clear_fb,
+        roundtrip_state,
+        savestate,
         cpu_check,
         save_all_diffs,
         psnr_threshold,
@@ -718,28 +684,35 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut runner = match WgpuN64Runner::new(&cfg.mjs_path) {
+
+    let mut runner = match WgpuN64Runner::new(&cfg.mjs_path, cfg.gpu.as_deref()) {
         Ok(r) => r,
         Err(why) => {
             eprintln!("error: {why}");
             return ExitCode::FAILURE;
         }
     };
+
     println!(
-        "n64emu-wasm-compare: wgpu=\"{}\" wgsl=\"{}\" scale={}x frames={} sample_every={} roms={}",
+        "n64emu-wasm-compare: wgpu=\"{}\" wgsl=\"{}\" mode={} scale={}x frames={} sample_every={} roms={}",
         runner.adapter_name(),
         cfg.mjs_path.display(),
+        if cfg.full_wasm {
+            if cfg.writeback { "full-wasm+N64F" } else { "full-wasm(no-wb)" }
+        } else {
+            "shadow-tap"
+        },
         cfg.scale,
         cfg.frames,
         cfg.sample_every,
         cfg.roms.len()
     );
 
-    let mut summaries = Vec::with_capacity(cfg.roms.len());
+    let mut reports = Vec::with_capacity(cfg.roms.len());
     for (idx, rom_path) in cfg.roms.iter().enumerate() {
         let s = run_game(rom_path, &cfg, &mut runner);
         println!(
-            "[{:02}/{:02}] {:38} | cmp={:2} minPSNR={:5.2} avgPSNR={:5.2} MAE={:5.2} bad={:5.1}% | {:.1}s | {}",
+            "[{:02}/{:02}] {:38} | cmp={:2} minPSNR={:5.2} avgPSNR={:5.2} MAE={:5.2} bad={:5.1}% | {}",
             idx + 1,
             cfg.roms.len(),
             &s.name[..s.name.len().min(38)],
@@ -748,42 +721,12 @@ fn main() -> ExitCode {
             s.avg_psnr,
             s.worst_mae,
             s.worst_bad_pct,
-            s.elapsed_s,
             s.note
         );
-        summaries.push(s);
+        reports.push(s);
     }
 
-    summaries.sort_by(|a, b| a.min_psnr.total_cmp(&b.min_psnr));
-    println!("\n=== RANKED SUMMARY (WORST MIN-PSNR FIRST) ===");
-    println!(
-        "{:<40} {:>6} {:>7} {:>7} {:>6} {:>6} {:>6} {:>8} {:>9} {:>7}",
-        "Game", "Frames", "MinPSNR", "AvgPSNR", "MAE", "Bad%", "WrstF", "Ops", "Tris", "FB-Tex"
-    );
-    for s in &summaries {
-        if !s.ok {
-            println!("{:<40} FAILED: {}", &s.name[..s.name.len().min(40)], s.note);
-            continue;
-        }
-        println!(
-            "{:<40} {:>6} {:>7.2} {:>7.2} {:>6.2} {:>5.1}% {:>6} {:>8} {:>9} {:>7}  {}",
-            &s.name[..s.name.len().min(40)],
-            s.frames_compared,
-            s.min_psnr,
-            s.avg_psnr,
-            s.worst_mae,
-            s.worst_bad_pct,
-            s.worst_frame,
-            s.total_ops,
-            s.total_tris,
-            s.fb_tex_ops,
-            if let Some(ms) = s.fast_hle_ms {
-                format!("fast_hle={ms:.2}ms/f")
-            } else {
-                String::new()
-            }
-        );
-    }
+    print_ranked_summary(&mut reports, "     Ops      Tris  FB-Tex");
     println!("Diff PNGs (PSNR < {:.1} dB) saved in: {}", cfg.psnr_threshold, cfg.out_dir.display());
     ExitCode::SUCCESS
 }

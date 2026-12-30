@@ -107,6 +107,30 @@ back costs was measured with `n64emu-dev --gpu Arc --frames 900` on one game, wi
 rounds each, on an Intel Arc A750 while the computer was busy with other work: 0.1 and 2.1 ms more of the CPU in a frame. That is within the
 noise of that computer, so it says only that the cost is small.
 
+## The WebAssembly compare lab
+
+`apps/n64emu-wasm-compare` (built on `forge-wasm-compare`) compares the WebAssembly `"N64R"`
+command-packet + WGSL shader path (`apps/n64emu-wasm/n64emu-gpu.mjs`) directly against exact
+desktop Vulkan `n64-rdp` without launching a browser, computing per-frame PSNR, MAE, and 3-panel
+diff PNGs:
+
+```
+cargo build --release -p n64emu-wasm-compare
+target/release/n64emu-wasm-compare --gpu "RTX 3060" --frames 750 --sample-every 75 ROM_DIR/*.zip
+```
+
+Useful flags:
+
+- `--full-wasm`: runs `PacketConsole` (`fast_hle` CPU + `n64-rsp-hle` + `PacketRdp`) alongside
+  desktop `Console`, feeding 1x linear GPU-to-RDRAM `"N64F"` framebuffer writebacks into RDRAM
+  (disable with `--no-writeback` for A/B testing CPU-readback effects such as Mario Kart 64's
+  Luigi Raceway jumbotron).
+- `--savestate PATH`: loads a desktop `EMUFORG` `.state` file or raw core savestate into both
+  consoles (`--clear-fb` zeroes RDRAM color targets on first sighting to simulate a cold WASM
+  boot; `--roundtrip-state` additionally saves from `PacketConsole` and reloads into desktop
+  `Console` to verify bidirectional savestate portability).
+- `--scale 1..4`: compares upscaled rendering and 1x `"N64F"` downsampled writeback.
+
 ## The developer program
 
 ```

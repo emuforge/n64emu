@@ -989,6 +989,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-wasm-compare"
+version = "0.1.0"
+dependencies = [
+ "forge-zip",
+ "png 0.17.16",
+]
+
+[[package]]
 name = "forge-zip"
 version = "0.1.0"
 dependencies = [
@@ -1888,10 +1896,9 @@ dependencies = [
 name = "n64emu-wasm-compare"
 version = "0.2.1"
 dependencies = [
- "forge-zip",
+ "forge-wasm-compare",
  "n64-rdp-packet",
  "n64emu-core",
- "png 0.17.16",
  "pollster",
  "wgpu",
 ]

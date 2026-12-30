@@ -129,16 +129,10 @@ pub(crate) fn parse_n64r(src: &[u8]) -> Result<ParsedN64r<'_>, String> {
 fn extract_wgsl(mjs_path: &Path) -> Result<(String, String), String> {
     let text = std::fs::read_to_string(mjs_path)
         .map_err(|e| format!("failed to read {}: {e}", mjs_path.display()))?;
-    let extract = |marker: &str| -> Result<String, String> {
-        let start = text
-            .find(marker)
-            .ok_or_else(|| format!("marker {marker} not found in {}", mjs_path.display()))?;
-        let after = &text[start + marker.len()..];
-        let end =
-            after.find("`;").ok_or_else(|| format!("closing backtick missing for {marker}"))?;
-        Ok(after[..end].to_string())
-    };
-    Ok((extract("const WGSL_RDP = /* wgsl */ `")?, extract("const WGSL_PRESENT = /* wgsl */ `")?))
+    Ok((
+        forge_wasm_compare::extract_js_template(&text, "const WGSL_RDP = /* wgsl */ `")?,
+        forge_wasm_compare::extract_js_template(&text, "const WGSL_PRESENT = /* wgsl */ `")?,
+    ))
 }
 
 struct TargetEntry {
@@ -182,15 +176,24 @@ pub(crate) struct WgpuN64Runner {
 }
 
 impl WgpuN64Runner {
-    pub(crate) fn new(mjs_path: &Path) -> Result<Self, String> {
+    pub(crate) fn new(mjs_path: &Path, gpu_filter: Option<&str>) -> Result<Self, String> {
         let (wgsl_rdp, wgsl_pres) = extract_wgsl(mjs_path)?;
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .map_err(|e| format!("wgpu request_adapter failed: {e}"))?;
+        let adapter = if let Some(filter) = gpu_filter {
+            let needle = filter.to_ascii_lowercase();
+            instance
+                .enumerate_adapters(wgpu::Backends::all())
+                .into_iter()
+                .find(|a| a.get_info().name.to_ascii_lowercase().contains(&needle))
+                .ok_or_else(|| format!("no wgpu adapter matching {filter:?}"))?
+        } else {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+            .map_err(|e| format!("wgpu request_adapter failed: {e}"))?
+        };
         let adapter_name = adapter.get_info().name;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
@@ -1067,5 +1070,139 @@ impl WgpuN64Runner {
         drop(mapped);
         readback_buf.unmap();
         Some((out_w, out_h, rgba))
+    }
+
+    /// Reads back the last main GPU color target (`w1x >= 160 && h1x >= 120`) rendered by `p` as a
+    /// linear 1x `"N64F"` feedback payload (16-byte LE header `[dram_addr, w, h, bpp]` + big-endian
+    /// RGBA5551/RGBA8888 pixels), matching `WebGpuN64Renderer`'s async readback in `n64emu-gpu.mjs`.
+    pub(crate) fn readback_n64f(&mut self, p: &ParsedN64r<'_>) -> Option<Vec<u8>> {
+        if p.vi_blank || p.vi_from_rdram {
+            return None;
+        }
+        let mut chosen = None;
+        for &(dram_addr, w1x, h1x, fmt_sz) in &p.targets {
+            if w1x >= 160 && h1x >= 120 && self.targets.contains_key(&dram_addr) {
+                let bpp = if ((fmt_sz >> 4) & 3) == 3 { 4u32 } else { 2u32 };
+                chosen = Some((dram_addr, w1x, h1x, bpp));
+            }
+        }
+        let (dram_addr, rw, rh, bpp) = chosen?;
+        self.ensure_out_tex(rw, rh);
+
+        let mut pres_bytes = [0u8; 48];
+        for (k, w) in [1u32, rw, rh, rw, rw, rh, 0, 0].iter().enumerate() {
+            pres_bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        for (k, f) in [1.0f32, 1.0f32, 0.0f32, 0.0f32].iter().enumerate() {
+            pres_bytes[32 + k * 4..36 + k * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        self.queue.write_buffer(&self.pres_uniform_buf, 0, &pres_bytes);
+
+        let src_view = &self.targets[&dram_addr].view;
+        let pres_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("n64f-rb-bg"),
+            layout: &self.pres_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.pres_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.rdram_fb_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let row_pitch = (rw * 4).div_ceil(256) * 256;
+        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("n64f-rb-buf"),
+            size: u64::from(row_pitch) * u64::from(rh),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("n64f-rb") });
+        {
+            let out_view = &self.out_tex.as_ref().unwrap().3;
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("n64f-rb-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pres_pipeline);
+            pass.set_bind_group(0, &pres_bg, &[]);
+            pass.set_viewport(0.0, 0.0, rw as f32, rh as f32, 0.0, 1.0);
+            pass.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.out_tex.as_ref().unwrap().2,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_pitch),
+                    rows_per_image: Some(rh),
+                },
+            },
+            wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+
+        let slice = readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait);
+        rx.recv().ok()?.ok()?;
+
+        let mapped = slice.get_mapped_range();
+        let mut payload = Vec::with_capacity(16 + (rw * rh * bpp) as usize);
+        for w in [dram_addr, rw, rh, bpp] {
+            payload.extend_from_slice(&w.to_le_bytes());
+        }
+        for y in 0..rh as usize {
+            let src = y * row_pitch as usize;
+            if bpp == 4 {
+                payload.extend_from_slice(&mapped[src..src + rw as usize * 4]);
+            } else {
+                for x in 0..rw as usize {
+                    let s = src + x * 4;
+                    let r5 = u16::from(mapped[s] >> 3);
+                    let g5 = u16::from(mapped[s + 1] >> 3);
+                    let b5 = u16::from(mapped[s + 2] >> 3);
+                    let px = (r5 << 11) | (g5 << 6) | (b5 << 1) | 1;
+                    payload.extend_from_slice(&px.to_be_bytes());
+                }
+            }
+        }
+        drop(mapped);
+        readback_buf.unmap();
+        Some(payload)
     }
 }
