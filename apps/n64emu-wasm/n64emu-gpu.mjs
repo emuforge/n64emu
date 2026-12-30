@@ -64,6 +64,8 @@ export function parseN64rPacket(bytes) {
   const vertexCount = view.getUint32(52, true);
   const rdramFbBytes = view.getUint32(56, true);
   const zAddr = view.getUint32(60, true);
+  const viXOffFp8 = view.getUint32(64, true);
+  const lodTileSetCount = view.getUint32(68, true);
 
   let off = N64R_HEADER_BYTES;
 
@@ -99,6 +101,16 @@ export function parseN64rPacket(bytes) {
   const vertsBytes = src.subarray(off, off + vertsBytesLen);
   off += vertsBytesLen;
 
+  const lodTilesBytesLen = lodTileSetCount * 128;
+  const lodTilesBytes = src.subarray(off, off + lodTilesBytesLen);
+  const lodTilesU32 =
+    lodTileSetCount > 0
+      ? (src.byteOffset + off) % 4 === 0
+        ? new Uint32Array(src.buffer, src.byteOffset + off, lodTileSetCount * 32)
+        : new Uint32Array(lodTilesBytes.slice().buffer)
+      : null;
+  off += lodTilesBytesLen;
+
   const rdramFb = rdramFbBytes > 0 ? src.subarray(off, off + rdramFbBytes) : null;
 
   return {
@@ -119,6 +131,7 @@ export function parseN64rPacket(bytes) {
     outW,
     outH,
     zAddr,
+    viXOff: viXOffFp8 / 256.0,
     tmemUploads,
     targets,
     drawOpCount,
@@ -126,6 +139,9 @@ export function parseN64rPacket(bytes) {
     drawOpsU32,
     vertexCount,
     vertsBytes,
+    lodTileSetCount,
+    lodTilesBytes,
+    lodTilesU32,
     rdramFb,
   };
 }
@@ -179,6 +195,7 @@ struct DrawOp {
 @group(0) @binding(3) var fb_tex: texture_2d<f32>;
 @group(0) @binding(4) var fb_samp: sampler;
 @group(0) @binding(5) var depth_tex: texture_depth_2d;
+@group(0) @binding(6) var<storage, read> lod_tiles: array<vec4<u32>>;
 
 struct VsIn {
   @location(0) pos_z: vec4<f32>,
@@ -571,26 +588,45 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     t = st_p.y;
   }
 
+  let lod_en = (op.om_hi & (1u << 16u)) != 0u;
   var lod_frac = 1.0;
-  if ((op.om_hi & (1u << 16u)) != 0u) {
+  var t0_idx = 0u;
+  var t1_idx = 1u;
+  if (lod_en) {
+    let max_lvl = (op.prim_lod_z >> 13u) & 7u;
     let step_v = max(select(dst_dx_l, dst_dx_p, persp), select(dst_dy_l, dst_dy_p, persp)) * u_frame.scale;
-    var dist = max(step_v.x, step_v.y);
+    let dist = max(step_v.x, step_v.y);
     let sharpen = (op.om_hi & (1u << 17u)) != 0u;
     let detail = (op.om_hi & (1u << 18u)) != 0u;
     let min_lod = f32((op.prim_lod_z >> 8u) & 0x1Fu) / 32.0;
-    if (detail || sharpen) {
-      dist = max(dist, min_lod);
-    }
-    let lvl = floor(log2(max(dist, 1.0 / 65536.0)));
-    lod_frac = dist / exp2(max(lvl, 0.0)) - 1.0;
-    if (sharpen && dist < 1.0) {
-      lod_frac = dist - 1.0;
-    } else if (detail && lod_frac < 0.0) {
-      lod_frac = dist;
+    if (dist < 1.0) {
+      if (detail) {
+        t0_idx = 0u;
+        t1_idx = 1u;
+        lod_frac = clamp(max(dist, min_lod), 0.0, 1.0);
+      } else if (sharpen) {
+        t0_idx = 0u;
+        t1_idx = 0u;
+        lod_frac = clamp(max(dist, min_lod), 0.0, 1.0);
+      } else {
+        t0_idx = 0u;
+        t1_idx = 0u;
+        lod_frac = 0.0;
+      }
     } else {
-      lod_frac = max(lod_frac, 0.0);
+      let lvl_u = u32(floor(log2(dist)));
+      let base_off = select(0u, 1u, detail);
+      if (lvl_u >= max_lvl) {
+        t0_idx = min(base_off + max_lvl, 7u);
+        t1_idx = t0_idx;
+        lod_frac = 1.0;
+      } else {
+        t0_idx = min(base_off + lvl_u, 7u);
+        t1_idx = min(base_off + lvl_u + 1u, 7u);
+        lod_frac = clamp(dist / exp2(f32(lvl_u)) - 1.0, 0.0, 1.0);
+      }
+      lod_frac = max(lod_frac, min_lod);
     }
-    lod_frac = clamp(lod_frac, 0.0, 1.0);
   }
 
   var tex0 = vec4<f32>(1.0);
@@ -598,11 +634,26 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   if (textured) {
     if ((op.flags & (1u << 15u)) != 0u) {
       tex0 = sample_fb_tile(op.tile0_1, op.tile0_2, op.tile0_3, op.fb_tex_origin, s, t, bilerp);
+      if (use_tile1) {
+        tex1 = sample_tile(op.tmem_slot, op.tile1_0, op.tile1_1, op.tile1_2, op.tile1_3, s, t, bilerp, tlut_en, tlut_ia16, is_copy);
+      }
+    } else if (lod_en) {
+      let lbase = op.fb_tex_origin * 8u;
+      let lt0 = lod_tiles[lbase + t0_idx];
+      tex0 = sample_tile(op.tmem_slot, lt0.x, lt0.y, lt0.z, lt0.w, s, t, bilerp, tlut_en, tlut_ia16, is_copy);
+      if (use_tile1) {
+        if (t1_idx == t0_idx) {
+          tex1 = tex0;
+        } else {
+          let lt1 = lod_tiles[lbase + t1_idx];
+          tex1 = sample_tile(op.tmem_slot, lt1.x, lt1.y, lt1.z, lt1.w, s, t, bilerp, tlut_en, tlut_ia16, is_copy);
+        }
+      }
     } else {
       tex0 = sample_tile(op.tmem_slot, op.tile0_0, op.tile0_1, op.tile0_2, op.tile0_3, s, t, bilerp, tlut_en, tlut_ia16, is_copy);
-    }
-    if (use_tile1) {
-      tex1 = sample_tile(op.tmem_slot, op.tile1_0, op.tile1_1, op.tile1_2, op.tile1_3, s, t, bilerp, tlut_en, tlut_ia16, is_copy);
+      if (use_tile1) {
+        tex1 = sample_tile(op.tmem_slot, op.tile1_0, op.tile1_1, op.tile1_2, op.tile1_3, s, t, bilerp, tlut_en, tlut_ia16, is_copy);
+      }
     }
   }
 
@@ -707,6 +758,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   } else {
     var passed = false;
     var passed_sel = 0u;
+    var blended_mem = false;
     let cycles = select(1u, 2u, cycle_type == 1u);
     for (var ci = 0u; ci < cycles; ci++) {
       let is_last = (ci + 1u) == cycles;
@@ -721,7 +773,9 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
           out_a = 0.0;
         } else {
           out_rgb = bl_pm(cp, in_rgb, bl_c.rgb, fog.rgb);
-          out_a = 1.0;
+          if (!(blended_mem && cp == 0u)) {
+            out_a = 1.0;
+          }
         }
       } else {
         if (passed) {
@@ -738,12 +792,15 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
             out_a = 0.0;
           } else {
             out_rgb = bl_pm(kept, in_rgb, bl_c.rgb, fog.rgb);
-            out_a = 1.0;
+            if (!(blended_mem && kept == 0u)) {
+              out_a = 1.0;
+            }
           }
         } else if (cp == 1u || cm == 1u) {
           let av = bl_a(ca, out_comb.a, fog.a, shade.a);
           out_rgb = bl_pm(select(cp, cm, cp == 1u), in_rgb, bl_c.rgb, fog.rgb);
           out_a = select(av, 1.0 - av, cp == 1u);
+          blended_mem = true;
           passed = false;
         } else {
           let av = bl_a(ca, out_comb.a, fog.a, shade.a);
@@ -867,9 +924,9 @@ fn fs_present(inp: VsOut) -> @location(0) vec4<f32> {
   if (u_pres.mode == 1u) {
     rgb = sample_fxaa(inp.uv * u_pres.uv_scale + u_pres.uv_offset);
   } else {
-    let max_x = max(min(u_pres.vi_w, u_pres.vi_stride), 1u) - 1u;
+    let max_x = max(u_pres.vi_stride, 1u) - 1u;
     let max_y = max(u_pres.vi_h, 1u) - 1u;
-    let sx = clamp(inp.uv.x * f32(u_pres.vi_w) - 0.5, 0.0, f32(max_x));
+    let sx = clamp(inp.uv.x * f32(u_pres.vi_w) - 0.5 + u_pres.uv_offset.x, 0.0, f32(max_x));
     let sy = clamp(inp.uv.y * f32(u_pres.vi_h) - 0.5, 0.0, f32(max_y));
     let x0 = u32(floor(sx));
     let y0 = u32(floor(sy));
@@ -980,6 +1037,11 @@ class WebGpuN64Renderer {
       size: this._vertsCap,
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     });
+    this._lodTilesCap = 64 * 128;
+    this._lodTilesBuf = dev.createBuffer({
+      size: this._lodTilesCap,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
 
     this._sampler = dev.createSampler({ magFilter: "linear", minFilter: "linear" });
     this._dummyTex = dev.createTexture({
@@ -1012,6 +1074,7 @@ class WebGpuN64Renderer {
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
         { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
       ],
     });
     this._rdpLayout = dev.createPipelineLayout({ bindGroupLayouts: [this._rdpBgl] });
@@ -1173,6 +1236,7 @@ class WebGpuN64Renderer {
         { binding: 3, resource: fbView },
         { binding: 4, resource: this._sampler },
         { binding: 5, resource: dv },
+        { binding: 6, resource: { buffer: this._lodTilesBuf } },
       ],
     });
     if (key) this._fbBgCache.set(key, bg);
@@ -1345,6 +1409,19 @@ class WebGpuN64Renderer {
     }
     if (p.vertsBytes.byteLength > 0) {
       dev.queue.writeBuffer(this._vertsBuf, 0, p.vertsBytes);
+    }
+
+    if (p.lodTilesBytes.byteLength > this._lodTilesCap) {
+      this._lodTilesBuf.destroy();
+      this._lodTilesCap = Math.max(this._lodTilesCap * 2, p.lodTilesBytes.byteLength);
+      this._lodTilesBuf = dev.createBuffer({
+        size: this._lodTilesCap,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this._rebuildRdpBindGroup();
+    }
+    if (p.lodTilesBytes.byteLength > 0) {
+      dev.queue.writeBuffer(this._lodTilesBuf, 0, p.lodTilesBytes);
     }
 
     // 3. Ensure all referenced targets and a shared depth buffer of matching size exist.
@@ -1588,10 +1665,12 @@ class WebGpuN64Renderer {
     let srcView = this._dummyView;
     let uvScaleX = 1.0;
     let uvScaleY = 1.0;
+    let uvOffX = 0.0;
     let uvOffY = 0.0;
     if (!p.viBlank) {
       if (p.viFromRdram && p.rdramFb && p.rdramFb.byteLength > 0) {
         presMode = p.vi32bpp ? 3 : 2;
+        uvOffX = p.viXOff || 0;
         if (p.rdramFb.byteLength > this._rdramFbCap) {
           this._rdramFbBuf.destroy();
           this._rdramFbCap = Math.max(this._rdramFbCap * 2, p.rdramFb.byteLength);
@@ -1610,8 +1689,9 @@ class WebGpuN64Renderer {
           const fbRowBytes = Math.max(1, viTarget.w1x * bpp);
           const rowStep = Math.max(1, Math.round(p.viStride / Math.max(1, viTarget.w1x)));
           const yOff = Math.floor(Math.max(0, p.viOrigin - viTarget.dramAddr) / fbRowBytes);
+          uvOffX = Math.min(0.25, (p.viXOff || 0) / Math.max(1, viTarget.w1x));
           uvOffY = Math.min(0.25, yOff / Math.max(1, viTarget.h1x));
-          uvScaleX = Math.min(1.0, p.viWidth / Math.max(1, viTarget.w1x));
+          uvScaleX = Math.min(1.0 - uvOffX, p.viWidth / Math.max(1, viTarget.w1x));
           uvScaleY = Math.min(1.0 - uvOffY, (p.viHeight * rowStep) / Math.max(1, viTarget.h1x));
         }
       }
@@ -1621,7 +1701,7 @@ class WebGpuN64Renderer {
     new Uint32Array(presData, 0, 8).set([
       presMode, p.viWidth, p.viHeight, p.viStride, p.outW, p.outH, p.fxaa ? 1 : 0, p.viGamma ? 1 : 0,
     ]);
-    new Float32Array(presData, 32, 4).set([uvScaleX, uvScaleY, 0, uvOffY]);
+    new Float32Array(presData, 32, 4).set([uvScaleX, uvScaleY, uvOffX, uvOffY]);
     dev.queue.writeBuffer(this._presUniformBuf, 0, presData);
     const presBg = dev.createBindGroup({
       layout: this._presBgl,
@@ -1747,6 +1827,7 @@ class WebGpuN64Renderer {
       this._tmemBuf,
       this._drawOpsBuf,
       this._vertsBuf,
+      this._lodTilesBuf,
       this._presUniformBuf,
       this._rbUniformBuf,
       this._rbStagingBuf,
@@ -1810,6 +1891,7 @@ uniform usampler2D u_tmem;
 uniform sampler2D u_fb_tex;
 uniform float u_scale;
 uniform uvec4 u_op[7];
+uniform uvec4 u_lod_tiles[8];
 
 in vec4 v_color;
 in vec3 v_stw;
@@ -2131,21 +2213,46 @@ void main() {
 
   uint om_hi = u_op[6].x;
   uint om_lo = u_op[6].y;
+  bool lod_en = (om_hi & (1u << 16u)) != 0u;
   float lod_frac = 1.0;
-  if ((om_hi & (1u << 16u)) != 0u) {
+  uint t0_idx = 0u;
+  uint t1_idx = 1u;
+  if (lod_en) {
+    uint max_lvl = (u_op[3].w >> 13u) & 7u;
     vec2 st_v = vec2(s, t);
     vec2 step_v = max(abs(dFdx(st_v)), abs(dFdy(st_v))) * u_scale;
     float dist = max(step_v.x, step_v.y);
     bool sharpen = (om_hi & (1u << 17u)) != 0u;
     bool detail = (om_hi & (1u << 18u)) != 0u;
     float min_lod = float((u_op[3].w >> 8u) & 0x1Fu) / 32.0;
-    if (detail || sharpen) dist = max(dist, min_lod);
-    float lvl = floor(log2(max(dist, 1.0 / 65536.0)));
-    lod_frac = dist / exp2(max(lvl, 0.0)) - 1.0;
-    if (sharpen && dist < 1.0) lod_frac = dist - 1.0;
-    else if (detail && lod_frac < 0.0) lod_frac = dist;
-    else lod_frac = max(lod_frac, 0.0);
-    lod_frac = clamp(lod_frac, 0.0, 1.0);
+    if (dist < 1.0) {
+      if (detail) {
+        t0_idx = 0u;
+        t1_idx = 1u;
+        lod_frac = clamp(max(dist, min_lod), 0.0, 1.0);
+      } else if (sharpen) {
+        t0_idx = 0u;
+        t1_idx = 0u;
+        lod_frac = clamp(max(dist, min_lod), 0.0, 1.0);
+      } else {
+        t0_idx = 0u;
+        t1_idx = 0u;
+        lod_frac = 0.0;
+      }
+    } else {
+      uint lvl_u = uint(floor(log2(dist)));
+      uint base_off = detail ? 1u : 0u;
+      if (lvl_u >= max_lvl) {
+        t0_idx = min(base_off + max_lvl, 7u);
+        t1_idx = t0_idx;
+        lod_frac = 1.0;
+      } else {
+        t0_idx = min(base_off + lvl_u, 7u);
+        t1_idx = min(base_off + lvl_u + 1u, 7u);
+        lod_frac = clamp(dist / exp2(float(lvl_u)) - 1.0, 0.0, 1.0);
+      }
+      lod_frac = max(lod_frac, min_lod);
+    }
   }
 
   vec4 tex0 = vec4(1.0);
@@ -2153,11 +2260,25 @@ void main() {
   if (textured) {
     if ((flags & (1u << 15u)) != 0u) {
       tex0 = sample_fb_tile(u_op[4], u_op[6].w, s, t, bilerp);
+      if (use_tile1) {
+        tex1 = sample_tile(tmem_slot, u_op[5], s, t, bilerp, tlut_en, tlut_ia16, is_copy);
+      }
+    } else if (lod_en) {
+      uvec4 lt0 = u_lod_tiles[t0_idx];
+      tex0 = sample_tile(tmem_slot, lt0, s, t, bilerp, tlut_en, tlut_ia16, is_copy);
+      if (use_tile1) {
+        if (t1_idx == t0_idx) {
+          tex1 = tex0;
+        } else {
+          uvec4 lt1 = u_lod_tiles[t1_idx];
+          tex1 = sample_tile(tmem_slot, lt1, s, t, bilerp, tlut_en, tlut_ia16, is_copy);
+        }
+      }
     } else {
       tex0 = sample_tile(tmem_slot, u_op[4], s, t, bilerp, tlut_en, tlut_ia16, is_copy);
-    }
-    if (use_tile1) {
-      tex1 = sample_tile(tmem_slot, u_op[5], s, t, bilerp, tlut_en, tlut_ia16, is_copy);
+      if (use_tile1) {
+        tex1 = sample_tile(tmem_slot, u_op[5], s, t, bilerp, tlut_en, tlut_ia16, is_copy);
+      }
     }
   }
 
@@ -2248,6 +2369,7 @@ void main() {
   } else {
     bool passed = false;
     uint passed_sel = 0u;
+    bool blended_mem = false;
     uint cycles = (cycle_type == 1u) ? 2u : 1u;
     for (uint ci = 0u; ci < cycles; ci++) {
       bool is_last = (ci + 1u) == cycles;
@@ -2262,7 +2384,7 @@ void main() {
           out_a = 0.0;
         } else {
           out_rgb = bl_pm(cp, in_rgb, blend_c.rgb, fog_c.rgb);
-          out_a = 1.0;
+          if (!(blended_mem && cp == 0u)) out_a = 1.0;
         }
       } else {
         if (passed) {
@@ -2279,12 +2401,13 @@ void main() {
             out_a = 0.0;
           } else {
             out_rgb = bl_pm(kept, in_rgb, blend_c.rgb, fog_c.rgb);
-            out_a = 1.0;
+            if (!(blended_mem && kept == 0u)) out_a = 1.0;
           }
         } else if (cp == 1u || cm == 1u) {
           float av = bl_a(ca, out_comb.a, fog_c.a, shade.a);
           out_rgb = bl_pm((cp == 1u) ? cm : cp, in_rgb, blend_c.rgb, fog_c.rgb);
           out_a = (cp == 1u) ? (1.0 - av) : av;
+          blended_mem = true;
           passed = false;
         } else {
           float av = bl_a(ca, out_comb.a, fog_c.a, shade.a);
@@ -2423,6 +2546,7 @@ class WebGl2N64Renderer {
     this._locTmem = gl.getUniformLocation(this._progRdp, "u_tmem");
     this._locFbTex = gl.getUniformLocation(this._progRdp, "u_fb_tex");
     this._locScale = gl.getUniformLocation(this._progRdp, "u_scale");
+    this._locLodTiles = gl.getUniformLocation(this._progRdp, "u_lod_tiles");
 
     this._progPres = compileGlProgram(gl, GLSL_PRES_VS, GLSL_PRES_FS);
     this._locPresTex = gl.getUniformLocation(this._progPres, "u_tex");
@@ -2745,6 +2869,17 @@ class WebGl2N64Renderer {
           }
         }
 
+        if (
+          opKind !== OP_CLEAR_DEPTH &&
+          (flags & DRAW_FLAG_FB_TEX0) === 0 &&
+          (ops[base + 24] & (1 << 16)) !== 0 &&
+          p.lodTilesU32
+        ) {
+          const lOff = ops[base + 27] * 32;
+          if (lOff + 32 <= p.lodTilesU32.length) {
+            gl.uniform4uiv(this._locLodTiles, p.lodTilesU32.subarray(lOff, lOff + 32));
+          }
+        }
         gl.uniform4uiv(this._locOp, ops.subarray(base, base + 28));
         gl.drawArrays(gl.TRIANGLES, firstVertex, vertexCount);
       }
@@ -2766,6 +2901,7 @@ class WebGl2N64Renderer {
     let srcTex = this._rdramTex;
     let uvScaleX = 1.0;
     let uvScaleY = 1.0;
+    let uvOffX = 0.0;
     let uvOffY = 0.0;
     if (!p.viBlank) {
       if (p.viFromRdram && p.rdramFb && p.rdramFb.byteLength > 0 && p.viWidth > 0 && p.viHeight > 0) {
@@ -2777,12 +2913,13 @@ class WebGl2N64Renderer {
         const rgba = this._rdramRgba;
         const fb = p.rdramFb;
         const fbLen = fb.byteLength;
+        const xOff = Math.floor(p.viXOff || 0);
         if (p.vi32bpp) {
           const maxX = Math.max(1, p.viStride) - 1;
           for (let y = 0; y < p.viHeight; y++) {
             const row = y * p.viStride * 4;
             for (let x = 0; x < p.viWidth; x++) {
-              const s = row + Math.min(x, maxX) * 4;
+              const s = row + Math.min(x + xOff, maxX) * 4;
               const d = (y * p.viWidth + x) * 4;
               if (s + 3 < fbLen) {
                 rgba[d] = fb[s];
@@ -2797,7 +2934,7 @@ class WebGl2N64Renderer {
           for (let y = 0; y < p.viHeight; y++) {
             const row = y * p.viStride * 2;
             for (let x = 0; x < p.viWidth; x++) {
-              const s = row + Math.min(x, maxX) * 2;
+              const s = row + Math.min(x + xOff, maxX) * 2;
               const d = (y * p.viWidth + x) * 4;
               if (s + 1 < fbLen) {
                 const px = (fb[s] << 8) | fb[s + 1];
@@ -2834,8 +2971,9 @@ class WebGl2N64Renderer {
           const fbRowBytes = Math.max(1, viTarget.w1x * bpp);
           const rowStep = Math.max(1, Math.round(p.viStride / Math.max(1, viTarget.w1x)));
           const yOff = Math.floor(Math.max(0, p.viOrigin - viTarget.dramAddr) / fbRowBytes);
+          uvOffX = Math.min(0.25, (p.viXOff || 0) / Math.max(1, viTarget.w1x));
           uvOffY = Math.min(0.25, yOff / Math.max(1, viTarget.h1x));
-          uvScaleX = Math.min(1.0, p.viWidth / Math.max(1, viTarget.w1x));
+          uvScaleX = Math.min(1.0 - uvOffX, p.viWidth / Math.max(1, viTarget.w1x));
           uvScaleY = Math.min(1.0 - uvOffY, (p.viHeight * rowStep) / Math.max(1, viTarget.h1x));
         }
       }
@@ -2848,7 +2986,7 @@ class WebGl2N64Renderer {
     gl.uniform1i(this._locPresFxaa, p.fxaa ? 1 : 0);
     gl.uniform1i(this._locPresGamma, p.viGamma ? 1 : 0);
     gl.uniform2f(this._locPresUvScale, uvScaleX, uvScaleY);
-    gl.uniform2f(this._locPresUvOffset, 0.0, uvOffY);
+    gl.uniform2f(this._locPresUvOffset, uvOffX, uvOffY);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, srcTex);
     gl.uniform1i(this._locPresTex, 0);

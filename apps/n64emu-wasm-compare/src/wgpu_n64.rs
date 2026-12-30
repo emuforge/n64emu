@@ -34,6 +34,7 @@ pub(crate) struct ParsedN64r<'a> {
     pub(crate) vi_stride: u32,
     pub(crate) out_w: u32,
     pub(crate) out_h: u32,
+    pub(crate) vi_x_off: f32,
     pub(crate) tmem_uploads: Vec<(u32, &'a [u8])>,
     pub(crate) targets: Vec<(u32, u32, u32, u32)>,
     pub(crate) draw_op_count: u32,
@@ -41,6 +42,7 @@ pub(crate) struct ParsedN64r<'a> {
     pub(crate) draw_ops_u32: Vec<u32>,
     pub(crate) vertex_count: u32,
     pub(crate) verts_bytes: &'a [u8],
+    pub(crate) lod_tiles_bytes: &'a [u8],
     pub(crate) rdram_fb: Option<&'a [u8]>,
 }
 
@@ -65,6 +67,8 @@ pub(crate) fn parse_n64r(src: &[u8]) -> Result<ParsedN64r<'_>, String> {
     let draw_op_count = read_u32(src, 48);
     let vertex_count = read_u32(src, 52);
     let rdram_fb_bytes = read_u32(src, 56) as usize;
+    let vi_x_off = read_u32(src, 64) as f32 / 256.0;
+    let lod_tile_set_count = read_u32(src, 68) as usize;
 
     let mut off = N64R_HEADER_BYTES;
     let mut tmem_uploads = Vec::with_capacity(tmem_upload_count);
@@ -98,6 +102,10 @@ pub(crate) fn parse_n64r(src: &[u8]) -> Result<ParsedN64r<'_>, String> {
     let verts_bytes = &src[off..off + verts_bytes_len];
     off += verts_bytes_len;
 
+    let lod_bytes_len = lod_tile_set_count * 128;
+    let lod_tiles_bytes = &src[off..off + lod_bytes_len];
+    off += lod_bytes_len;
+
     let rdram_fb = if rdram_fb_bytes > 0 { Some(&src[off..off + rdram_fb_bytes]) } else { None };
 
     Ok(ParsedN64r {
@@ -114,6 +122,7 @@ pub(crate) fn parse_n64r(src: &[u8]) -> Result<ParsedN64r<'_>, String> {
         vi_stride,
         out_w,
         out_h,
+        vi_x_off,
         tmem_uploads,
         targets,
         draw_op_count,
@@ -121,6 +130,7 @@ pub(crate) fn parse_n64r(src: &[u8]) -> Result<ParsedN64r<'_>, String> {
         draw_ops_u32,
         vertex_count,
         verts_bytes,
+        lod_tiles_bytes,
         rdram_fb,
     })
 }
@@ -321,6 +331,8 @@ pub(crate) struct WgpuN64Runner {
     draw_ops_cap: usize,
     verts_buf: wgpu::Buffer,
     verts_cap: usize,
+    lod_tiles_buf: wgpu::Buffer,
+    lod_tiles_cap: usize,
     pres_uniform_buf: wgpu::Buffer,
     rdram_fb_buf: wgpu::Buffer,
     rdram_fb_cap: usize,
@@ -398,6 +410,13 @@ impl WgpuN64Runner {
             label: Some("verts"),
             size: verts_cap as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let lod_tiles_cap = 64 * 128;
+        let lod_tiles_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lod-tiles"),
+            size: lod_tiles_cap as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let pres_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -498,6 +517,16 @@ impl WgpuN64Runner {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
                     count: None,
                 },
@@ -836,6 +865,8 @@ impl WgpuN64Runner {
             draw_ops_cap,
             verts_buf,
             verts_cap,
+            lod_tiles_buf,
+            lod_tiles_cap,
             pres_uniform_buf,
             rdram_fb_buf,
             rdram_fb_cap,
@@ -895,6 +926,10 @@ impl WgpuN64Runner {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.lod_tiles_buf.as_entire_binding(),
                 },
             ],
         })
@@ -1073,6 +1108,19 @@ impl WgpuN64Runner {
         }
         if !p.verts_bytes.is_empty() {
             self.queue.write_buffer(&self.verts_buf, 0, p.verts_bytes);
+        }
+
+        if p.lod_tiles_bytes.len() > self.lod_tiles_cap {
+            self.lod_tiles_cap = (self.lod_tiles_cap * 2).max(p.lod_tiles_bytes.len());
+            self.lod_tiles_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lod-tiles"),
+                size: self.lod_tiles_cap as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !p.lod_tiles_bytes.is_empty() {
+            self.queue.write_buffer(&self.lod_tiles_buf, 0, p.lod_tiles_bytes);
         }
 
         let target_addrs: Vec<u32> = p.targets.iter().map(|t| t.0).collect();
@@ -1338,6 +1386,7 @@ impl WgpuN64Runner {
         let mut vi_target_addr = None;
         let mut uv_scale_x = 1.0f32;
         let mut uv_scale_y = 1.0f32;
+        let mut uv_off_x = 0.0f32;
         let mut uv_off_y = 0.0f32;
 
         if !p.vi_blank {
@@ -1346,6 +1395,7 @@ impl WgpuN64Runner {
                 && !fb.is_empty()
             {
                 pres_mode = if p.vi_32bpp { 3 } else { 2 };
+                uv_off_x = p.vi_x_off;
                 if fb.len() > self.rdram_fb_cap {
                     self.rdram_fb_cap = (self.rdram_fb_cap * 2).max(fb.len());
                     self.rdram_fb_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1364,8 +1414,9 @@ impl WgpuN64Runner {
                 let fb_row_bytes = (te.w1x * bpp).max(1);
                 let row_step = ((p.vi_stride as f32 / te.w1x.max(1) as f32).round() as u32).max(1);
                 let y_off = p.vi_origin.saturating_sub(te.dram_addr) / fb_row_bytes;
+                uv_off_x = (p.vi_x_off / te.w1x.max(1) as f32).min(0.25);
                 uv_off_y = (y_off as f32 / te.h1x.max(1) as f32).min(0.25);
-                uv_scale_x = (p.vi_width as f32 / te.w1x.max(1) as f32).min(1.0);
+                uv_scale_x = (p.vi_width as f32 / te.w1x.max(1) as f32).min(1.0 - uv_off_x);
                 uv_scale_y =
                     ((p.vi_height * row_step) as f32 / te.h1x.max(1) as f32).min(1.0 - uv_off_y);
             }
@@ -1385,7 +1436,7 @@ impl WgpuN64Runner {
         for (k, w) in u32s.iter().enumerate() {
             pres_bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
-        for (k, f) in [uv_scale_x, uv_scale_y, 0.0f32, uv_off_y].iter().enumerate() {
+        for (k, f) in [uv_scale_x, uv_scale_y, uv_off_x, uv_off_y].iter().enumerate() {
             pres_bytes[32 + k * 4..36 + k * 4].copy_from_slice(&f.to_le_bytes());
         }
         self.queue.write_buffer(&self.pres_uniform_buf, 0, &pres_bytes);
@@ -1739,10 +1790,7 @@ impl WgpuN64Runner {
                     binding: 3,
                     resource: self.ref_color_buf.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.ref_z_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 4, resource: self.ref_z_buf.as_entire_binding() },
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: self.diff_stats_buf.as_entire_binding(),
@@ -1840,5 +1888,61 @@ impl WgpuN64Runner {
         drop(mapped);
         buf.unmap();
         Some(px)
+    }
+
+    /// Reads the entire 1x RGBA8 target texture back for visual triptych inspection.
+    pub(crate) fn read_target_rgba_1x(&self, target_addr: u32, w: u32, h: u32) -> Option<Vec<u8>> {
+        let te = self.targets.get(&target_addr)?;
+        let rw = w.min(te.pw);
+        let rh = h.min(te.ph);
+        if rw == 0 || rh == 0 {
+            return None;
+        }
+        let bpr = (rw * 4).div_ceil(256) * 256;
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("target-1x-rb"),
+            size: u64::from(bpr) * u64::from(rh),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("t1x-rb") });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &te.tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(rh),
+                },
+            },
+            wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait);
+        rx.recv().ok()?.ok()?;
+        let mapped = slice.get_mapped_range();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..rh as usize {
+            let src = y * bpr as usize;
+            let dst = y * (w as usize) * 4;
+            out[dst..dst + (rw as usize) * 4]
+                .copy_from_slice(&mapped[src..src + (rw as usize) * 4]);
+        }
+        drop(mapped);
+        buf.unmap();
+        Some(out)
     }
 }

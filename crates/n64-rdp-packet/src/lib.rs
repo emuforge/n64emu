@@ -85,6 +85,8 @@ pub struct ViScanout {
     pub width: u32,
     /// Active visible height in 1x pixels.
     pub height: u32,
+    /// Horizontal filter-margin offset in 1x framebuffer pixels (8.8 fixed point).
+    pub x_offset_fp8: u32,
 }
 
 impl ViScanout {
@@ -115,9 +117,14 @@ impl ViScanout {
             return Self { blank: true, ..Self::default() };
         }
 
-        let width = ((h_vis * x_scale) >> 10).clamp(1, 640);
+        // Real N64 VI hardware clips 8 half-clocks on both horizontal edges (the VI filter
+        // margin), matching desktop `n64-rdp` and preventing undrawn right-edge strips (such as
+        // Super Mario 64's x=319.5 intro background border) from appearing on screen.
+        let (h_active, x_offset_fp8) =
+            if h_vis > 16 { (h_vis - 16, (8 * x_scale) >> 2) } else { (h_vis, 0) };
+        let width = ((h_active * x_scale) >> 10).clamp(1, 640);
         let height = ((v_vis * y_scale) >> 10).clamp(1, 480);
-        Self { blank: false, bpp32, interlaced, gamma, origin, stride, width, height }
+        Self { blank: false, bpp32, interlaced, gamma, origin, stride, width, height, x_offset_fp8 }
     }
 }
 
@@ -372,6 +379,7 @@ pub struct PacketRdp {
     targets: Vec<TargetDesc>,
     draw_ops: Vec<DrawOp>,
     verts: Vec<f32>,
+    lod_tile_sets: Vec<[[u32; 4]; 8]>,
 }
 
 /// Savestate payload for [`PacketRdp`] (RDRAM bytes are saved by `n64emu-core`).
@@ -460,6 +468,7 @@ impl PacketRdp {
             targets: Vec::with_capacity(8),
             draw_ops: Vec::with_capacity(512),
             verts: Vec::with_capacity(4096 * 12),
+            lod_tile_sets: Vec::with_capacity(16),
         }
     }
 
@@ -592,6 +601,22 @@ impl PacketRdp {
         self.targets.clear();
         self.draw_ops.clear();
         self.verts.clear();
+        self.lod_tile_sets.clear();
+    }
+
+    fn intern_lod_tiles(&mut self, base_tile: usize) -> u32 {
+        let mut set = [[0u32; 4]; 8];
+        for (k, dst) in set.iter_mut().enumerate() {
+            *dst = self.regs.tiles[(base_tile + k) & 7].pack();
+        }
+        if let Some((idx, _)) =
+            self.lod_tile_sets.iter().enumerate().rev().take(8).find(|(_, s)| **s == set)
+        {
+            return idx as u32;
+        }
+        let idx = self.lod_tile_sets.len() as u32;
+        self.lod_tile_sets.push(set);
+        idx
     }
 
     fn intern_tmem_slot(&mut self) -> u32 {
@@ -1345,6 +1370,12 @@ impl PacketRdp {
         let (sc0, sc1) = self.current_scissor_packed();
         let tile0 = tile0_desc.pack();
         let tile1 = self.regs.tiles[(tile_idx + 1) & 7].pack();
+        let lod_en = (self.regs.om_hi & (1 << 16)) != 0;
+        let fb_tex_origin = if lod_en && (flags & DRAW_FLAG_FB_TEX0) == 0 {
+            self.intern_lod_tiles(tile_idx)
+        } else {
+            fb_tex_origin
+        };
 
         self.draw_ops.push(DrawOp {
             op_kind: OP_DRAW_TRIS,
@@ -1384,6 +1415,7 @@ impl PacketRdp {
         let side: f64 = if (w0 & (1 << 55)) != 0 { 1.0 } else { -1.0 };
 
         let tile_idx = ((w0 >> 48) & 7) as usize;
+        let max_level = ((w0 >> 51) & 7) as u32;
         let yl = f64::from(sign_extend(w0 >> 32, 14)) / 4.0;
         let ym = f64::from(sign_extend(w0 >> 16, 14)) / 4.0;
         let yh = f64::from(sign_extend(w0, 14)) / 4.0;
@@ -1480,8 +1512,8 @@ impl PacketRdp {
         let first_vertex = (self.verts.len() / 12) as u32;
 
         // Reconstruct water-tight edge endpoints: snap only within 1/32 px of a quarter-pixel
-        // grid point so steep slopes stay strictly on their exact lines, and clip where the lower
-        // minor edge crosses the major edge so inverted tails never produce stray lines.
+        // grid point purely as a function of each edge's own coordinate so adjacent triangles
+        // sharing an edge compute bit-identical endpoints with zero diagonal or skybox cracks.
         let snap_near = |x: f64| -> f64 {
             let q = (x * 4.0).round() * 0.25;
             if (x - q).abs() <= 0.03125 { q } else { x }
@@ -1489,29 +1521,28 @@ impl PacketRdp {
         let dy_top = yh - yh_floor;
         let dy_mid = ym - yh_floor;
         let dy_bot = yl - yh_floor;
-        let xh_top = snap_near(xh + dx_hdy * dy_top);
-        let xm_top = snap_near(xm + dx_mdy * dy_top);
-        let xm_mid = snap_near(xm + dx_mdy * dy_mid);
-        let xl_mid = snap_near(xl);
-        let mut xh_bot = snap_near(xh + dx_hdy * dy_bot);
-        let mut xl_bot = snap_near(xl + dx_ldy * (yl - ym));
-        let mut y_bot = yl;
+        let first = (snap_near(xh + dx_hdy * dy_top), yh);
+        let top_u = (snap_near(xm + dx_mdy * dy_top), yh);
+        let mid_u = (snap_near(xm + dx_mdy * dy_mid), ym);
+        let mid_l = (snap_near(xl), ym);
+        let mut end = (snap_near(xh + dx_hdy * dy_bot), yl);
+        let mut bot_l = (snap_near(xl + dx_ldy * (yl - ym)), yl);
 
         let has_upper = ym > yh;
         let has_lower = yl > ym;
 
         // Clip lower section if the lower edge crosses the major edge before `yl`.
         if has_lower {
-            let major_slope = (xh_bot - xh_top) / (yl - yh);
-            let xh_at_mid = xh_top + major_slope * (ym - yh);
-            let gap_mid = (xl_mid - xh_at_mid) * side;
-            let gap_bot = (xl_bot - xh_bot) * side;
+            let major_slope = (end.0 - first.0) / (yl - yh);
+            let xh_at_mid = first.0 + major_slope * (ym - yh);
+            let gap_mid = (mid_l.0 - xh_at_mid) * side;
+            let gap_bot = (bot_l.0 - end.0) * side;
             if gap_bot < 0.0 && gap_mid > 0.0 {
                 let frac = (gap_mid / (gap_mid - gap_bot)).clamp(0.0, 1.0);
-                y_bot = ym + (yl - ym) * frac;
-                let x_cross = xh_top + major_slope * (y_bot - yh);
-                xh_bot = x_cross;
-                xl_bot = x_cross;
+                let y_cross = ym + (yl - ym) * frac;
+                let x_cross = first.0 + major_slope * (y_cross - yh);
+                end = (x_cross, y_cross);
+                bot_l = (x_cross, y_cross);
             }
         }
 
@@ -1526,38 +1557,43 @@ impl PacketRdp {
             }
         };
 
+        const EPS: f64 = 1.0 / 4096.0;
+        let gap = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0) * side;
+        let top_open = has_upper && gap(top_u, first) > EPS;
+        let bot_open = has_lower && gap(bot_l, end) > EPS;
+
         if has_upper && has_lower {
-            let top_same = (xh_top - xm_top).abs() <= 0.125;
-            let mid_same = (xm_mid - xl_mid).abs() <= 0.125;
-            let bot_same = (xh_bot - xl_bot).abs() <= 0.125;
-            if top_same && mid_same && bot_same {
-                let x_top = if dx_hdy.abs() <= dx_mdy.abs() { xh_top } else { xm_top };
-                let x_bot = if dx_hdy.abs() <= dx_ldy.abs() { xh_bot } else { xl_bot };
-                emit_tri((x_top, yh), (xl_mid, ym), (x_bot, y_bot));
+            if gap(mid_u, mid_l) >= -EPS {
+                emit_tri(first, end, mid_l);
+                if gap(mid_u, mid_l) > EPS {
+                    emit_tri(first, mid_l, mid_u);
+                }
+                if top_open {
+                    emit_tri(first, top_u, mid_u);
+                }
+                if bot_open {
+                    emit_tri(mid_l, end, bot_l);
+                }
             } else {
-                let xh_mid = xh_top + (xh_bot - xh_top) * ((ym - yh) / (y_bot - yh).max(1e-6));
-                let xm_t = if top_same { xh_top } else { xm_top };
-                let xm_m = if mid_same { xl_mid } else { xm_mid };
-                let xl_b = if bot_same { xh_bot } else { xl_bot };
-                emit_tri((xh_top, yh), (xm_t, yh), (xh_mid, ym));
-                emit_tri((xm_t, yh), (xm_m, ym), (xh_mid, ym));
-                emit_tri((xh_mid, ym), (xl_mid, ym), (xh_bot, y_bot));
-                emit_tri((xl_mid, ym), (xl_b, y_bot), (xh_bot, y_bot));
+                emit_tri(first, end, mid_u);
+                if top_open {
+                    emit_tri(first, top_u, mid_u);
+                }
+                emit_tri(mid_u, bot_l, mid_l);
+                if bot_open {
+                    emit_tri(mid_u, end, bot_l);
+                }
             }
         } else if has_upper {
-            let top_same = (xh_top - xm_top).abs() <= 0.125;
-            let xh_t = if top_same && dx_mdy.abs() < dx_hdy.abs() { xm_top } else { xh_top };
-            let xm_t = if top_same { xh_t } else { xm_top };
-            let xh_m = snap_near(xh + dx_hdy * dy_mid);
-            emit_tri((xh_t, yh), (xm_t, yh), (xh_m, ym));
-            emit_tri((xm_t, yh), (xm_mid, ym), (xh_m, ym));
+            emit_tri(first, end, mid_u);
+            if top_open {
+                emit_tri(first, top_u, mid_u);
+            }
         } else if has_lower {
-            let bot_same = (xh_bot - xl_bot).abs() <= 0.125;
-            let xh_m = snap_near(xh + dx_hdy * dy_mid);
-            let xh_b = if bot_same && dx_ldy.abs() < dx_hdy.abs() { xl_bot } else { xh_bot };
-            let xl_b = if bot_same { xh_b } else { xl_bot };
-            emit_tri((xh_m, ym), (xl_mid, ym), (xh_b, y_bot));
-            emit_tri((xl_mid, ym), (xl_b, y_bot), (xh_b, y_bot));
+            emit_tri(first, end, bot_l);
+            if gap(mid_l, first) > EPS {
+                emit_tri(first, bot_l, mid_l);
+            }
         }
 
         let vertex_count = (self.verts.len() / 12) as u32 - first_vertex;
@@ -1595,6 +1631,12 @@ impl PacketRdp {
         let (sc0, sc1) = self.current_scissor_packed();
         let tile0 = tile0_desc.pack();
         let tile1 = self.regs.tiles[(tile_idx + 1) & 7].pack();
+        let lod_en = has_tex && (self.regs.om_hi & (1 << 16)) != 0;
+        let fb_tex_origin = if lod_en && (flags & DRAW_FLAG_FB_TEX0) == 0 {
+            self.intern_lod_tiles(tile_idx)
+        } else {
+            fb_tex_origin
+        };
 
         let op = DrawOp {
             op_kind: OP_DRAW_TRIS,
@@ -1615,6 +1657,7 @@ impl PacketRdp {
             fill_color: self.decode_fill_color_rgba8(),
             prim_lod_z: u32::from(self.regs.prim_lod_frac)
                 | (u32::from(self.regs.prim_min_level) << 8)
+                | (max_level << 13)
                 | (u32::from(self.regs.prim_z) << 16),
             tile0,
             tile1,
@@ -1764,6 +1807,8 @@ impl PacketRdp {
         let h = vi.height as usize;
         let stride = vi.stride as usize;
         let origin = vi.origin as usize;
+        let x_off = (vi.x_offset_fp8 >> 8) as usize;
+        let max_x = stride.saturating_sub(1);
         let rdram = &self.bytes;
         let rdram_len = rdram.len();
         rgba.resize(w * h * 4, 0);
@@ -1772,7 +1817,7 @@ impl PacketRdp {
             for y in 0..h {
                 let row = origin + y * stride * 4;
                 for x in 0..w {
-                    let src = row + x * 4;
+                    let src = row + (x + x_off).min(max_x) * 4;
                     let dst = (y * w + x) * 4;
                     if src + 3 < rdram_len {
                         rgba[dst] = rdram[src];
@@ -1786,7 +1831,7 @@ impl PacketRdp {
             for y in 0..h {
                 let row = origin + y * stride * 2;
                 for x in 0..w {
-                    let src = row + x * 2;
+                    let src = row + (x + x_off).min(max_x) * 2;
                     let dst = (y * w + x) * 4;
                     if src + 1 < rdram_len {
                         let px = u16::from_be_bytes([rdram[src], rdram[src + 1]]);
@@ -1874,11 +1919,13 @@ impl PacketRdp {
         }
 
         let vert_count = (self.verts.len() / 12) as u32;
+        let lod_set_bytes = self.lod_tile_sets.len() * 8 * 16;
         let total = N64R_HEADER_BYTES
             + self.tmem_uploads.len() * (4 + 4096)
             + self.targets.len() * N64R_TARGET_BYTES
             + self.draw_ops.len() * N64R_DRAW_OP_BYTES
             + self.verts.len() * 4
+            + lod_set_bytes
             + rdram_fb_bytes;
 
         out.clear();
@@ -1901,8 +1948,8 @@ impl PacketRdp {
             vert_count,
             rdram_fb_bytes as u32,
             z_addr,
-            0,
-            0,
+            vi.x_offset_fp8,
+            self.lod_tile_sets.len() as u32,
             0,
             0,
         ] {
@@ -1958,6 +2005,14 @@ impl PacketRdp {
 
         for &f in &self.verts {
             out.extend_from_slice(&f.to_le_bytes());
+        }
+
+        for set in &self.lod_tile_sets {
+            for tile in set {
+                for &w in tile {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            }
         }
 
         if rdram_fb_bytes > 0 {
@@ -2056,7 +2111,7 @@ mod tests {
 
         let mut pkt = Vec::new();
         let (out_w, out_h) = rdp.write_packet(&vi_320x240_16bpp(0x0010_0000), &mut pkt);
-        assert_eq!((out_w, out_h), (1280, 960));
+        assert_eq!((out_w, out_h), (1248, 960));
         assert_eq!(&pkt[0..4], b"N64R");
         let version = u32::from_le_bytes(pkt[4..8].try_into().unwrap());
         let flags = u32::from_le_bytes(pkt[8..12].try_into().unwrap());
@@ -2135,5 +2190,148 @@ mod tests {
         io.section(*b"RAM ", 1, |io, _| marker.state(io));
         assert_eq!(io.failed(), None);
         assert_eq!(marker, 0xCAFE_BABE);
+    }
+
+    #[test]
+    fn force_blend_false_keeps_opaque_draws_unblended_unless_p_reads_mem() {
+        let mut rdp = PacketRdp::new(1 << 20);
+        // Set color image and 1-cycle mode with force_blend=0, p0=IN(0), a0=IN_A(0), m0=MEM(1), b0=1-A(0).
+        // Real N64 hardware bypasses framebuffer blend on full-coverage interior pixels when force_blend=0.
+        let om_opaque_1cyc: u64 = (0x2Fu64 << 56) | 0x0050_2078;
+        let om_forced_1cyc: u64 = (0x2Fu64 << 56) | 0x0050_6078; // sets FORCE_BL (bit 14)
+        let cmds = [
+            (0x3Fu64 << 56) | (2 << 51) | (319 << 32) | 0x0001_0000,
+            om_opaque_1cyc,
+            (0x36u64 << 56) | ((16 << 2) << 44) | ((16 << 2) << 32),
+            om_forced_1cyc,
+            (0x36u64 << 56) | ((16 << 2) << 44) | ((16 << 2) << 32),
+        ];
+        rdp.commands(&cmds);
+        assert_eq!(rdp.draw_ops.len(), 2);
+        assert_eq!(rdp.draw_ops[0].flags & DRAW_FLAG_ALPHA_BLEND, 0);
+        assert_ne!(rdp.draw_ops[1].flags & DRAW_FLAG_ALPHA_BLEND, 0);
+    }
+
+    #[test]
+    fn vi_scanout_applies_8dot_horizontal_margin_and_serializes_x_offset() {
+        let vi = ViScanout::from_registers(&vi_320x240_16bpp(0x0010_0000));
+        assert!(!vi.blank);
+        assert_eq!(vi.width, 312);
+        assert_eq!(vi.height, 240);
+        assert_eq!(vi.x_offset_fp8, 4 << 8);
+
+        let mut rdp = PacketRdp::new(1 << 20);
+        let mut pkt = Vec::new();
+        let (out_w, out_h) = rdp.write_packet(&vi_320x240_16bpp(0x0010_0000), &mut pkt);
+        assert_eq!((out_w, out_h), (312, 240));
+        let x_off_fp8 = u32::from_le_bytes(pkt[64..68].try_into().unwrap());
+        assert_eq!(x_off_fp8, 4 << 8);
+    }
+
+    #[test]
+    fn fill_rect_white_color_clear_is_not_misclassified_as_z_clear() {
+        let mut rdp = PacketRdp::new(1 << 20);
+        let cmds = [
+            (0x3Fu64 << 56) | (2 << 51) | (319 << 32) | 0x0002_0000,
+            (0x2Fu64 << 56) | (3 << 52), // CYCLE_FILL
+            (0x37u64 << 56) | 0xFFFE_FFFE,
+            (0x36u64 << 56) | ((319 << 2) << 44) | ((239 << 2) << 32),
+        ];
+        rdp.commands(&cmds);
+        assert_eq!(rdp.draw_ops.len(), 1);
+        assert_eq!(rdp.draw_ops[0].op_kind, OP_DRAW_TRIS);
+    }
+
+    #[test]
+    fn lod_enabled_triangle_packs_max_level_and_rotated_tile_set() {
+        let mut rdp = PacketRdp::new(1 << 20);
+        // Configure tiles 2, 3, 4 with distinct TMEM bases and enable 2-cycle H_LOD (om_hi bit 16).
+        let mut cmds: Vec<u64> = vec![
+            (0x3Fu64 << 56) | (2 << 51) | (319 << 32) | 0x0001_0000,
+            (0x35u64 << 56) | (2 << 51) | (10 << 32) | (2 << 24),
+            (0x35u64 << 56) | (2 << 51) | (20 << 32) | (3 << 24),
+            (0x35u64 << 56) | (2 << 51) | (30 << 32) | (4 << 24),
+            (0x2Fu64 << 56) | (1u64 << 52) | (1u64 << 48), // 2CYC + H_LOD
+            (0x3Au64 << 56) | (0x04u64 << 40) | (0x80u64 << 32) | 0xFFFF_FFFF, // min_level=4, lod=0x80
+        ];
+        // Textured triangle (cmd=0x0A) with max_level=5, base_tile=2, covering (0,0)-(16,16).
+        cmds.push(
+            (0x0Au64 << 56)
+                | (1 << 55)
+                | (5 << 51)
+                | (2 << 48)
+                | ((16 << 2) << 32)
+                | ((16 << 2) << 16),
+        );
+        cmds.push(0); // xl, dx_ldy
+        cmds.push(0); // xh, dx_hdy
+        cmds.push(16 << 48); // xm=16, dx_mdy=0
+        cmds.extend_from_slice(&[0u64; 8]); // tex coeffs
+        rdp.commands(&cmds);
+
+        assert_eq!(rdp.draw_ops.len(), 1);
+        let op = &rdp.draw_ops[0];
+        assert_eq!(op.prim_lod_z & 0xFF, 0x80);
+        assert_eq!((op.prim_lod_z >> 8) & 0x1F, 4);
+        assert_eq!((op.prim_lod_z >> 13) & 7, 5);
+        assert_eq!(rdp.lod_tile_sets.len(), 1);
+        assert_eq!(op.fb_tex_origin, 0);
+        // Rotated tile set starts at base_tile=2 -> tmem 10, 20, 30 (bits 14..23 of word 0).
+        assert_eq!((rdp.lod_tile_sets[0][0][0] >> 14) & 0x1FF, 10);
+        assert_eq!((rdp.lod_tile_sets[0][1][0] >> 14) & 0x1FF, 20);
+        assert_eq!((rdp.lod_tile_sets[0][2][0] >> 14) & 0x1FF, 30);
+
+        let mut pkt = Vec::new();
+        let _ = rdp.write_packet(&vi_320x240_16bpp(0x0001_0000), &mut pkt);
+        let lod_count = u32::from_le_bytes(pkt[68..72].try_into().unwrap());
+        assert_eq!(lod_count, 1);
+    }
+
+    #[test]
+    fn adjacent_triangles_preserve_shared_diagonal_edge_endpoints() {
+        let mut rdp = PacketRdp::new(1 << 20);
+        let mut cmds: Vec<u64> = vec![
+            (0x3Fu64 << 56) | (2 << 51) | (319 << 32) | 0x0001_0000,
+            0x2Fu64 << 56, // 1CYC
+        ];
+        // Flat-top / flat-bottom quad (10.25, 20.0) - (50.25, 20.0) - (50.25, 60.0) - (10.25, 60.0)
+        // split along diagonal (10.25, 20.0) -> (50.25, 60.0) with slope +1.0.
+        let x0 = (10.25 * 65536.0) as u32 as u64;
+        let x1 = (50.25 * 65536.0) as u32 as u64;
+        let slope1 = 65536u64;
+        // Lower-left triangle: lft=0, yh=20, ym=60, yl=60, major=(10.25 -> 50.25), upper=(10.25 -> 10.25)
+        cmds.push((0x08u64 << 56) | ((60u64 << 2) << 32) | ((60u64 << 2) << 16) | (20u64 << 2));
+        cmds.push(x0 << 32);
+        cmds.push((x0 << 32) | slope1);
+        cmds.push(x0 << 32);
+        // Upper-right triangle: lft=1, yh=20, ym=20, yl=60, major=(10.25 -> 50.25), lower=(50.25 -> 50.25)
+        cmds.push(
+            (0x08u64 << 56)
+                | (1u64 << 55)
+                | ((60u64 << 2) << 32)
+                | ((20u64 << 2) << 16)
+                | (20u64 << 2),
+        );
+        cmds.push(x1 << 32);
+        cmds.push((x0 << 32) | slope1);
+        cmds.push(x1 << 32);
+        rdp.commands(&cmds);
+
+        // Both triangles share identical state and coalesce into a single 6-vertex DrawOp.
+        assert_eq!(rdp.draw_ops.len(), 1);
+        let op = &rdp.draw_ops[0];
+        assert_eq!(op.vertex_count, 6);
+        let tri_verts = |start: usize| -> Vec<(f32, f32)> {
+            (start..start + 3)
+                .map(|i| {
+                    let b = (op.first_vertex as usize + i) * 12;
+                    (rdp.verts[b], rdp.verts[b + 1])
+                })
+                .collect()
+        };
+        let v0 = tri_verts(0);
+        let v1 = tri_verts(3);
+        assert!(v0.contains(&(10.25, 20.0)) && v0.contains(&(50.25, 60.0)));
+        assert!(v1.contains(&(10.25, 20.0)) && v1.contains(&(50.25, 60.0)));
     }
 }
