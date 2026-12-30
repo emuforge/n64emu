@@ -507,6 +507,7 @@ pub(crate) fn run_mem_compare(
     do_bisect: bool,
     bisect_min_px: u32,
     save_dir: Option<&Path>,
+    dump_scale: u32,
 ) -> Result<(), String> {
     let files = collect_trace_files(trace_inputs);
     if files.is_empty() {
@@ -586,6 +587,41 @@ pub(crate) fn run_mem_compare(
                         frame.frame_num, stats.interior_bad_rgb
                     ));
                     let _ = write_triptych_png(&png, w1x, h1x, &ref_rgba, &cand_rgba);
+                    if dump_scale > 1 {
+                        let mut hi_rdp = PacketRdp::new(RDRAM_BYTES);
+                        hi_rdp.set_render_scale(dump_scale);
+                        for (addr, data) in &frame.pages {
+                            let dst = hi_rdp.write(*addr..(*addr + data.len() as u32));
+                            let n = dst.len().min(data.len());
+                            dst[..n].copy_from_slice(&data[..n]);
+                        }
+                        hi_rdp.commands(&frame.words);
+                        let mut hi_buf = Vec::new();
+                        let _ = hi_rdp.write_packet(&frame.vi_regs, &mut hi_buf);
+                        if let Ok(hi_parsed) = parse_n64r(&hi_buf) {
+                            runner.reset();
+                            let _ = runner.run_packet(&hi_parsed, false);
+                            let hw = w1x * dump_scale;
+                            let hh = h1x * dump_scale;
+                            if let Some(hi_rgba) = runner.read_target_rgba_1x(color_addr, hw, hh) {
+                                let hi_png = dir.join(format!(
+                                    "{stem}_f{:04}_{dump_scale}x.png",
+                                    frame.frame_num
+                                ));
+                                let mut ref_up = vec![0u8; (hw * hh * 4) as usize];
+                                for y in 0..hh {
+                                    let sy = y / dump_scale;
+                                    for x in 0..hw {
+                                        let sx = x / dump_scale;
+                                        let s = ((sy * w1x + sx) * 4) as usize;
+                                        let d = ((y * hw + x) * 4) as usize;
+                                        ref_up[d..d + 4].copy_from_slice(&ref_rgba[s..s + 4]);
+                                    }
+                                }
+                                let _ = write_triptych_png(&hi_png, hw, hh, &ref_up, &hi_rgba);
+                            }
+                        }
+                    }
                 }
             }
             let int_pct = 100.0 * stats.interior_bad_rgb as f64 / stats.total_pixels.max(1) as f64;

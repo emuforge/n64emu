@@ -1490,14 +1490,10 @@ impl PacketRdp {
 
         let yh_floor = yh.floor();
 
-        // N64 RDP evaluates triangle attribute planes at integer pixel origin `(ix, iy)`, whereas
-        // WebGPU / WebGL2 sample vertex attributes at fragment centers `(ix + 0.5, iy + 0.5)`.
-        // Evaluating the plane at `(x - 0.5, y - 0.5)` aligns GPU pixel-center interpolation to
-        // the exact N64 hardware attribute values at `(ix, iy)`.
         let eval_vert = |x: f64, y: f64| -> (f32, [f32; 4], [f32; 3]) {
-            let dy = (y - 0.5) - yh_floor;
+            let dy = y - yh_floor;
             let x_maj = xh + dx_hdy * dy;
-            let dx = (x - 0.5) - x_maj;
+            let dx = x - x_maj;
             let r = ((r0 + drde * dy + drdx * dx) / 255.0) as f32;
             let g = ((g0 + dgde * dy + dgdx * dx) / 255.0) as f32;
             let b = ((b0 + dbde * dy + dbdx * dx) / 255.0) as f32;
@@ -1511,22 +1507,17 @@ impl PacketRdp {
 
         let first_vertex = (self.verts.len() / 12) as u32;
 
-        // Reconstruct water-tight edge endpoints: snap only within 1/32 px of a quarter-pixel
-        // grid point purely as a function of each edge's own coordinate so adjacent triangles
-        // sharing an edge compute bit-identical endpoints with zero diagonal or skybox cracks.
-        let snap_near = |x: f64| -> f64 {
-            let q = (x * 4.0).round() * 0.25;
-            if (x - q).abs() <= 0.03125 { q } else { x }
-        };
+        // Reconstruct exact edge endpoints directly from the RDP edge lines in f64 without
+        // snapping or breaking C0 attribute continuity across shared triangle edges.
         let dy_top = yh - yh_floor;
         let dy_mid = ym - yh_floor;
         let dy_bot = yl - yh_floor;
-        let first = (snap_near(xh + dx_hdy * dy_top), yh);
-        let top_u = (snap_near(xm + dx_mdy * dy_top), yh);
-        let mid_u = (snap_near(xm + dx_mdy * dy_mid), ym);
-        let mid_l = (snap_near(xl), ym);
-        let mut end = (snap_near(xh + dx_hdy * dy_bot), yl);
-        let mut bot_l = (snap_near(xl + dx_ldy * (yl - ym)), yl);
+        let first = (xh + dx_hdy * dy_top, yh);
+        let top_u = (xm + dx_mdy * dy_top, yh);
+        let mid_u = (xm + dx_mdy * dy_mid, ym);
+        let mid_l = (xl, ym);
+        let mut end = (xh + dx_hdy * dy_bot, yl);
+        let mut bot_l = (xl + dx_ldy * (yl - ym), yl);
 
         let has_upper = ym > yh;
         let has_lower = yl > ym;
@@ -1546,6 +1537,15 @@ impl PacketRdp {
             }
         }
 
+        // Co-shift vertex geometry by half a GPU subpixel (`0.5 / scale - 1e-4`) while evaluating
+        // attributes at exact unshifted `(px, py)`:
+        // - Preserves exact C0 attribute continuity (`f_L(v) == f_R(v)`) across every shared
+        //   triangle edge at 1x, 2x, 4x, and 8x (no vertex extrapolation or Gouraud seam creases).
+        // - Aligns GPU fragment centers `(ix + (k + 0.5)/scale)` onto N64's exact subpixel grid
+        //   `(ix + k/scale)` (integer `(ix, iy)` at 1x; `{0.00, 0.25, 0.50, 0.75}` at 4x).
+        // - Avoids top-left tie-breaker ambiguity on horizontal/vertical edges across GPU APIs
+        //   and keeps `[0, 320) x [0, 240)` coverage flush with no top/left border gaps at 2x/4x.
+        let sub_bias = 0.5 / f64::from(self.scale.clamp(1, 8)) - 1e-4;
         let mut emit_tri = |p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)| {
             let area2 = (p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1);
             if area2.abs() <= 1e-6 {
@@ -1553,7 +1553,7 @@ impl PacketRdp {
             }
             for (px, py) in [p0, p1, p2] {
                 let (zv, cv, uv) = eval_vert(px, py);
-                self.push_vertex(px as f32, py as f32, zv, cv, uv);
+                self.push_vertex((px + sub_bias) as f32, (py + sub_bias) as f32, zv, cv, uv);
             }
         };
 
@@ -2331,7 +2331,91 @@ mod tests {
         };
         let v0 = tri_verts(0);
         let v1 = tri_verts(3);
-        assert!(v0.contains(&(10.25, 20.0)) && v0.contains(&(50.25, 60.0)));
-        assert!(v1.contains(&(10.25, 20.0)) && v1.contains(&(50.25, 60.0)));
+        let b = (0.5f64 - 1e-4) as f32;
+        assert!(v0.contains(&(10.25 + b, 20.0 + b)) && v0.contains(&(50.25 + b, 60.0 + b)));
+        assert!(v1.contains(&(10.25 + b, 20.0 + b)) && v1.contains(&(50.25 + b, 60.0 + b)));
+    }
+
+    #[test]
+    fn shared_ridge_edge_preserves_c0_gouraud_color_and_z_continuity_at_all_scales() {
+        for scale in [1u32, 2, 4] {
+            let mut rdp = PacketRdp::new(1 << 20);
+            rdp.set_render_scale(scale);
+            // Two shaded+Z triangles sharing vertical edge x = 20.0 (y = 10..30) with opposing
+            // steep shade slopes (+40/px on left, -40/px on right) meeting at R = 200, Z = 0.5.
+            let pack_s16 =
+                |v: i32| -> (u64, u64) { ((v >> 16) as u16 as u64, (v & 0xFFFF) as u16 as u64) };
+            let mut cmds: Vec<u64> =
+                vec![(0x3Fu64 << 56) | (2 << 51) | (319 << 32) | 0x0001_0000, 0x2Fu64 << 56];
+            let push_shaded_z = |cmds: &mut Vec<u64>,
+                                 lft: u64,
+                                 x_edge: f64,
+                                 x_other: f64,
+                                 r_at_edge: f64,
+                                 drdx: f64| {
+                // Flat-top (lft=1) or flat-bottom (lft=0) triangle spanning y=10..30.
+                let xe = (x_edge * 65536.0) as i32 as u32 as u64;
+                let xo = (x_other * 65536.0) as i32 as u32 as u64;
+                let slope = (((x_other - x_edge) / 20.0) * 65536.0) as i32 as u32 as u64;
+                cmds.push(
+                    (0x0Du64 << 56)
+                        | (lft << 55)
+                        | ((30u64 << 2) << 32)
+                        | ((30u64 << 2) << 16)
+                        | (10u64 << 2),
+                );
+                cmds.push(xo << 32); // xl, dxl
+                cmds.push(xe << 32); // xh=x_edge, dxh=0
+                cmds.push((xe << 32) | slope); // xm=x_edge -> x_other at y=30
+                // Shade: R=r_at_edge at xh=x_edge, dR/dx=drdx, dR/de=0, dR/dy=0
+                let (ri, rf) = pack_s16((r_at_edge * 65536.0) as i32);
+                let (di, df) = pack_s16((drdx * 65536.0) as i32);
+                cmds.push(ri << 48);
+                cmds.push(di << 48);
+                cmds.push(rf << 48);
+                cmds.push(df << 48);
+                cmds.extend_from_slice(&[0u64; 4]); // dRGBA/de, dRGBA/dy
+                // Z = 0.5 at x_edge, dz/dx = +-0.01/px
+                let z0 = (0.5 * 32768.0 * 65536.0) as i32 as u32 as u64;
+                let dz = ((drdx / 4000.0) * 32768.0 * 65536.0) as i32 as u32 as u64;
+                cmds.push((z0 << 32) | dz);
+                cmds.push(0);
+            };
+            push_shaded_z(&mut cmds, 0, 20.0, 10.0, 200.0, 40.0);
+            push_shaded_z(&mut cmds, 1, 20.0, 30.0, 200.0, -40.0);
+            rdp.commands(&cmds);
+
+            assert_eq!(rdp.draw_ops.len(), 1);
+            assert_eq!(rdp.draw_ops[0].vertex_count, 6);
+            let sub_bias = (0.5 / f64::from(scale) - 1e-4) as f32;
+            let seam_x = 20.0 + sub_bias;
+            let seam_verts = |start: usize| -> Vec<(f32, f32, f32)> {
+                (start..start + 3)
+                    .filter_map(|i| {
+                        let b = i * 12;
+                        ((rdp.verts[b] - seam_x).abs() < 1e-4).then_some((
+                            rdp.verts[b + 1],
+                            rdp.verts[b + 2],
+                            rdp.verts[b + 4],
+                        ))
+                    })
+                    .collect()
+            };
+            let lv = seam_verts(0);
+            let rv = seam_verts(3);
+            assert_eq!(lv.len(), 2);
+            assert_eq!(rv.len(), 2);
+            for (l, r) in lv.iter().zip(rv.iter()) {
+                assert!((l.0 - r.0).abs() < 1e-5, "seam y mismatch at scale {scale}");
+                assert!(
+                    (l.1 - r.1).abs() < 1e-5,
+                    "seam Z discontinuity at scale {scale}: {l:?} vs {r:?}"
+                );
+                assert!(
+                    (l.2 - r.2).abs() < 1e-5,
+                    "seam R discontinuity at scale {scale}: {l:?} vs {r:?}"
+                );
+            }
+        }
     }
 }

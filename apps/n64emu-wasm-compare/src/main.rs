@@ -809,6 +809,7 @@ fn main() -> ExitCode {
                 cfg.bisect,
                 cfg.bisect_min_px,
                 if cfg.save_all_diffs { Some(cfg.out_dir.as_path()) } else { None },
+                cfg.scale,
             ) {
                 eprintln!("error: {why}");
                 return ExitCode::FAILURE;
