@@ -458,6 +458,13 @@ impl PacketRdp {
         &self.bytes
     }
 
+    /// Copies a full RDRAM snapshot into the packet backend without clearing tracked GPU color
+    /// framebuffer addresses (used by shadow compare tools).
+    pub fn copy_rdram_snapshot(&mut self, src: &[u8]) {
+        let len = self.bytes.len().min(src.len());
+        self.bytes[..len].copy_from_slice(&src[..len]);
+    }
+
     /// Returns a mutable RDRAM sub-slice and marks overlapping GPU framebuffers as CPU-modified.
     pub fn write(&mut self, range: Range<u32>) -> &mut [u8] {
         // If CPU writes substantially into a tracked RDP color framebuffer (e.g. PI DMA FMV or

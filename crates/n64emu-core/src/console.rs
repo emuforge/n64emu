@@ -532,6 +532,44 @@ impl Console {
         self.machine.set_packet_fxaa(on);
     }
 
+    /// **For developers:** enables recording of all 64-bit RDP commands submitted to the RDP.
+    pub fn enable_rdp_tap(&mut self) {
+        if self.machine.bus.rcp.memory.rdp_tap.is_none() {
+            self.machine.bus.rcp.memory.rdp_tap = Some((Vec::new(), Vec::new()));
+        }
+    }
+
+    /// **For developers:** drains all 64-bit RDP command words captured since the last call.
+    pub fn take_rdp_tap(&mut self) -> Vec<u64> {
+        if let Some((words, lens)) = self.machine.bus.rcp.memory.rdp_tap.as_mut() {
+            lens.clear();
+            std::mem::take(words)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// **For developers:** returns the current 14 VI registers used for picture scanout.
+    #[must_use]
+    pub fn vi_registers(&self) -> [u32; 14] {
+        self.machine.bus.rcp.devices.vi.for_picture().0
+    }
+
+    /// **For developers:** enables the portable direct-RDRAM fast HLE interpreter (`fast_hle.rs`)
+    /// even on hosts that have a native dynarec, for headless parity sweeps.
+    pub fn use_fast_hle_cpu(&mut self) {
+        self.machine.bus.catch_up();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.machine.processor.fastmem = None;
+        }
+        self.machine.bus.rcp.memory.hle = true;
+        self.machine.bus.quantum = 4096;
+        self.machine.bus.rcp.look_at(crate::time::Event::Line);
+        self.machine.bus.look_at_rsp();
+        self.machine.processor.fast_hle = true;
+    }
+
     /// **The app's Rumble setting:** on, every controller without a Controller Pak has a Rumble Pak; off, it has nothing. It is on
     /// until the app says otherwise. The app turns the setting `pak` off when Rumble is turned on, and the other way round.
     pub fn set_rumble(&mut self, on: bool) {

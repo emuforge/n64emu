@@ -1,0 +1,21 @@
+[package]
+name = "n64emu-wasm-compare"
+description = "Headless programmatic WASM-path compare lab: runs the browser WGSL shaders via wgpu and fast_hle CPU against exact desktop n64-rdp."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-zip = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+n64-rdp-packet.workspace = true
+n64emu-core = { path = "../../crates/n64emu-core" }
+png = "0.17"
+pollster = "0.4"
+wgpu = "25.0"
