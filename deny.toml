@@ -27,6 +27,7 @@ allow = [
     "ISC",
     "Zlib",
     "Unlicense",
+    "CC0-1.0",
     "Unicode-3.0",
 ]
 exceptions = [

@@ -14,11 +14,12 @@ publish = false
 
 [workspace.dependencies]
 # How all state is saved.
-forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-state = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "b58bbce235200422c6c87adb711f6ac9e18274c6" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "b58bbce235200422c6c87adb711f6ac9e18274c6" }
 # Memory that the recompilers' code is written to and run from.
-forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
-forge-wasm = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "b58bbce235200422c6c87adb711f6ac9e18274c6" }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "b58bbce235200422c6c87adb711f6ac9e18274c6" }
+forge-wasm-compare = { git = "https://github.com/emuforge/forge", rev = "b58bbce235200422c6c87adb711f6ac9e18274c6" }
 n64-cart = { path = "crates/n64-cart" }
 n64-fpu = { path = "crates/n64-fpu" }
 n64-pif = { path = "crates/n64-pif" }
@@ -52,20 +53,3 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
-
-[patch."https://github.com/emuforge/forge"]
-forge-app = { path = "../forge/crates/forge-app" }
-forge-c = { path = "../forge/crates/forge-c" }
-forge-disc = { path = "../forge/crates/forge-disc" }
-forge-extra-aa = { path = "../forge/crates/forge-extra-aa" }
-forge-extra-overscan = { path = "../forge/crates/forge-extra-overscan" }
-forge-extra-speed = { path = "../forge/crates/forge-extra-speed" }
-forge-gpu-picture = { path = "../forge/crates/forge-gpu-picture" }
-forge-jit-memory = { path = "../forge/crates/forge-jit-memory" }
-forge-libretro = { path = "../forge/crates/forge-libretro" }
-forge-menu = { path = "../forge/crates/forge-menu" }
-forge-state = { path = "../forge/crates/forge-state" }
-forge-sweep = { path = "../forge/crates/forge-sweep" }
-forge-wasm = { path = "../forge/crates/forge-wasm" }
-forge-wasm-compare = { path = "../forge/crates/forge-wasm-compare" }
-forge-zip = { path = "../forge/crates/forge-zip" }

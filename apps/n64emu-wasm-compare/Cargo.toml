@@ -13,7 +13,7 @@ publish = false
 workspace = true
 
 [dependencies]
-forge-wasm-compare = { path = "../../../forge/crates/forge-wasm-compare" }
+forge-wasm-compare.workspace = true
 n64-rdp-packet.workspace = true
 n64emu-core = { path = "../../crates/n64emu-core" }
 pollster = "0.4"
