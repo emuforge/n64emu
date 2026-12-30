@@ -1914,6 +1914,7 @@ name = "n64emu-wasm-compare"
 version = "0.2.1"
 dependencies = [
  "forge-wasm-compare",
+ "n64-rdp",
  "n64-rdp-packet",
  "n64emu-core",
  "pollster",

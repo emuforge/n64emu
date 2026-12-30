@@ -4,9 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use forge_wasm_compare::{sanitize_filename, write_triptych_png};
 use n64_rdp::{Device, Memory as _, Rdp as ExactRdp, Rdram};
 use n64_rdp_packet::{PacketRdp, command_length};
 
@@ -131,7 +132,14 @@ pub(crate) fn format_other_modes(om_hi: u32, om_lo: u32) -> String {
     )
 }
 
-fn read_ref_rgb(rdram: &[u8], color_addr: u32, width: u32, color_size: u32, x: u32, y: u32) -> [u8; 3] {
+fn read_ref_rgb(
+    rdram: &[u8],
+    color_addr: u32,
+    width: u32,
+    color_size: u32,
+    x: u32,
+    y: u32,
+) -> [u8; 3] {
     let base = (color_addr & 0x00FF_FFFF) as usize;
     match color_size {
         3 => {
@@ -306,6 +314,9 @@ struct BisectHit {
     env_color: u32,
     blend_color: u32,
     fog_color: u32,
+    cmd_words: Vec<u64>,
+    tile0: (u64, u64),
+    tile1: (u64, u64),
 }
 
 /// Binary-searches the draw commands of a trace frame in `log2(N)` passes to pinpoint the exact
@@ -402,7 +413,7 @@ fn bisect_frame(
         0
     };
 
-    let (_, end_word, cmd_opcode, ref hit_state) = draw_ends[hi - 1];
+    let (start_word, end_word, cmd_opcode, ref hit_state) = draw_ends[hi - 1];
     let after = eval_words_1x(
         exact_rdp,
         rdram,
@@ -444,6 +455,23 @@ fn bisect_frame(
         env_color: hit_state.env_color,
         blend_color: hit_state.blend_color,
         fog_color: hit_state.fog_color,
+        cmd_words: frame.words[start_word..end_word].to_vec(),
+        tile0: {
+            let tidx = match cmd_opcode {
+                0x08..=0x0F => ((frame.words[start_word] >> 48) & 7) as usize,
+                0x24 | 0x25 => ((frame.words[start_word] >> 24) & 7) as usize,
+                _ => 0,
+            };
+            hit_state.tiles[tidx]
+        },
+        tile1: {
+            let tidx = match cmd_opcode {
+                0x08..=0x0F => (((frame.words[start_word] >> 48) & 7) as usize + 1) & 7,
+                0x24 | 0x25 => (((frame.words[start_word] >> 24) & 7) as usize + 1) & 7,
+                _ => 1,
+            };
+            hit_state.tiles[tidx]
+        },
     }))
 }
 
@@ -478,6 +506,7 @@ pub(crate) fn run_mem_compare(
     z_tol_milli: u32,
     do_bisect: bool,
     bisect_min_px: u32,
+    save_dir: Option<&Path>,
 ) -> Result<(), String> {
     let files = collect_trace_files(trace_inputs);
     if files.is_empty() {
@@ -535,7 +564,30 @@ pub(crate) fn run_mem_compare(
                     continue;
                 }
             };
-            let EvalResult { w1x, h1x, stats, .. } = res;
+            let EvalResult { color_addr, w1x, h1x, color_size, stats } = res;
+            if let Some(dir) = save_dir {
+                let _ = fs::create_dir_all(dir);
+                if let Some(cand_rgba) = runner.read_target_rgba_1x(color_addr, w1x, h1x) {
+                    let mut ref_rgba = vec![0u8; (w1x * h1x * 4) as usize];
+                    let bytes = rdram.bytes();
+                    for y in 0..h1x {
+                        for x in 0..w1x {
+                            let rgb = read_ref_rgb(bytes, color_addr, w1x, color_size, x, y);
+                            let d = ((y * w1x + x) * 4) as usize;
+                            ref_rgba[d] = rgb[0];
+                            ref_rgba[d + 1] = rgb[1];
+                            ref_rgba[d + 2] = rgb[2];
+                            ref_rgba[d + 3] = 255;
+                        }
+                    }
+                    let stem = sanitize_filename(path);
+                    let png = dir.join(format!(
+                        "{stem}_f{:04}_int{}.png",
+                        frame.frame_num, stats.interior_bad_rgb
+                    ));
+                    let _ = write_triptych_png(&png, w1x, h1x, &ref_rgba, &cand_rgba);
+                }
+            }
             let int_pct = 100.0 * stats.interior_bad_rgb as f64 / stats.total_pixels.max(1) as f64;
             let z_pct = 100.0 * stats.interior_bad_z as f64 / stats.total_pixels.max(1) as f64;
             if stats.interior_bad_rgb < bisect_min_px && stats.interior_bad_z < bisect_min_px {
@@ -547,7 +599,15 @@ pub(crate) fn run_mem_compare(
                     || stats.interior_bad_z >= bisect_min_px)
             {
                 let check_z = stats.interior_bad_rgb < bisect_min_px;
-                bisect_frame(&mut exact_rdp, &mut rdram, runner, frame, rgb_tol, z_tol_milli, check_z)?
+                bisect_frame(
+                    &mut exact_rdp,
+                    &mut rdram,
+                    runner,
+                    frame,
+                    rgb_tol,
+                    z_tol_milli,
+                    check_z,
+                )?
             } else {
                 None
             };
@@ -586,7 +646,13 @@ pub(crate) fn run_mem_compare(
                     String::new()
                 }
             );
-            rows.push(Row { game: trace.game_name.clone(), frame: frame.frame_num, dims: (w1x, h1x), stats, bisect });
+            rows.push(Row {
+                game: trace.game_name.clone(),
+                frame: frame.frame_num,
+                dims: (w1x, h1x),
+                stats,
+                bisect,
+            });
         }
     }
 
@@ -615,7 +681,15 @@ pub(crate) fn run_mem_compare(
         if let Some(ref b) = r.bisect {
             println!(
                 "    -> draw {}/{} cmd=0x{:02X} jump {}->{} xy={:?} ref={:?} got={:?} sc={:?}",
-                b.draw_idx, b.total_draws, b.cmd_opcode, b.bad_before, b.bad_after, b.bad_xy, b.ref_rgb, b.cand_rgba, b.scissor
+                b.draw_idx,
+                b.total_draws,
+                b.cmd_opcode,
+                b.bad_before,
+                b.bad_after,
+                b.bad_xy,
+                b.ref_rgb,
+                b.cand_rgba,
+                b.scissor
             );
             println!(
                 "    -> om={:06X}_{:08X} ({})",
@@ -626,6 +700,19 @@ pub(crate) fn run_mem_compare(
             println!(
                 "    -> cc={:06X}_{:08X} prim={:08X} env={:08X} blend={:08X} fog={:08X}",
                 b.cc_hi, b.cc_lo, b.prim_color, b.env_color, b.blend_color, b.fog_color
+            );
+            println!(
+                "    -> tile0=({:016X}, {:016X}) tile1=({:016X}, {:016X}) w0={:016X}{}",
+                b.tile0.0,
+                b.tile0.1,
+                b.tile1.0,
+                b.tile1.1,
+                b.cmd_words.first().copied().unwrap_or(0),
+                if b.cmd_words.len() >= 2 {
+                    format!(" w1={:016X}", b.cmd_words[1])
+                } else {
+                    String::new()
+                }
             );
         }
     }
@@ -727,9 +814,9 @@ pub(crate) fn run_state_audit(
     for y in 0..8usize {
         for x in 0..8usize {
             let px0: u16 = match (x < 4, y < 4) {
-                (true, true) => 0xF801,  // red, a=1
-                (false, true) => 0x07C0, // green, a=0
-                (true, false) => 0x003F, // blue, a=1
+                (true, true) => 0xF801,   // red, a=1
+                (false, true) => 0x07C0,  // green, a=0
+                (true, false) => 0x003F,  // blue, a=1
                 (false, false) => 0xFFE0, // yellow, a=0
             };
             let px1: u16 = if (x + y) % 2 == 0 { 0xC619 } else { 0x6319 };
@@ -786,11 +873,17 @@ pub(crate) fn run_state_audit(
         // Clear Z to 0xFFFC (far = 1.0) so standard Z_COMPARE passes (Z_DECAL tested separately too).
         cmds.push((0x3Fu64 << 56) | (2u64 << 51) | (u64::from(W - 1) << 32) | u64::from(Z_ADDR));
         cmds.push((0x37u64 << 56) | 0xFFFC_FFFC);
-        cmds.push((0x36u64 << 56) | (((u64::from(W) - 1) << 2) << 44) | (((u64::from(H) - 1) << 2) << 32));
+        cmds.push(
+            (0x36u64 << 56) | (((u64::from(W) - 1) << 2) << 44) | (((u64::from(H) - 1) << 2) << 32),
+        );
         // Clear Color to distinct blue-grey (RGBA5551 0x319F -> R=6, G=6, B=15, A=1).
-        cmds.push((0x3Fu64 << 56) | (2u64 << 51) | (u64::from(W - 1) << 32) | u64::from(COLOR_ADDR));
+        cmds.push(
+            (0x3Fu64 << 56) | (2u64 << 51) | (u64::from(W - 1) << 32) | u64::from(COLOR_ADDR),
+        );
         cmds.push((0x37u64 << 56) | 0x319F_319F);
-        cmds.push((0x36u64 << 56) | (((u64::from(W) - 1) << 2) << 44) | (((u64::from(H) - 1) << 2) << 32));
+        cmds.push(
+            (0x36u64 << 56) | (((u64::from(W) - 1) << 2) << 44) | (((u64::from(H) - 1) << 2) << 32),
+        );
         // Load tile 0 (8x8 RGBA16 at tmem=0, mask_s=3, mask_t=3) and tile 1 (8x8 RGBA16 at tmem=16).
         cmds.push((0x3Du64 << 56) | (2u64 << 51) | (7u64 << 32) | u64::from(TEX0_ADDR));
         cmds.push((0x35u64 << 56) | (2u64 << 51) | (2u64 << 41) | (3u64 << 14) | (3u64 << 4));
@@ -821,7 +914,18 @@ pub(crate) fn run_state_audit(
         // Triangle 0x0F (shade + tex + z), lft=1, tile=0: top=(2,2), mid=(2,14), bot=(14,14) -> wait:
         // Use flat-bottom triangle (yh=2, ym=14, yl=14): major=(2,2)->(14,14) slope=+1, upper=(2,2)->(2,14) slope=0, lft=0 (right-major).
         // Even simpler: flat-top/bottom rectangle via two triangles with exact integer corners!
-        let push_tri = |cmds: &mut Vec<u64>, lft: u64, s_init: u64, yh: i32, ym: i32, yl: i32, xl: i32, dx_l: i32, xh: i32, dx_h: i32, xm: i32, dx_m: i32| {
+        let push_tri = |cmds: &mut Vec<u64>,
+                        lft: u64,
+                        s_init: u64,
+                        yh: i32,
+                        ym: i32,
+                        yl: i32,
+                        xl: i32,
+                        dx_l: i32,
+                        xh: i32,
+                        dx_h: i32,
+                        xm: i32,
+                        dx_m: i32| {
             cmds.push(
                 (0x0Fu64 << 56)
                     | (lft << 55)
@@ -841,10 +945,10 @@ pub(crate) fn run_state_audit(
             cmds.push(0); // dRGBA/dy
             cmds.push(0); // dRGBA/de frac
             cmds.push(0); // dRGBA/dy frac
-            // Tex: S=s_init, T=0, W=32768 (1.0), dS/dx = 0.5 texels/px (16 in 10.5), dT/de = 0.5 texels/px
+            // Tex: S=s_init, T=0, W=32767 (0x7FFF, max positive i16 -> 1.0), dS/dx = 0.5 texels/px, dT/de = 0.5 texels/px
             let ds_dx = 16u64;
             let dt_de = 16u64;
-            cmds.push((s_init << 48) | (32768u64 << 16));
+            cmds.push((s_init << 48) | (32767u64 << 16));
             cmds.push(ds_dx << 48); // dS/dx
             cmds.push(0);
             cmds.push(0);

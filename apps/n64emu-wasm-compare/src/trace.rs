@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use forge_wasm_compare::{read_rom_or_zip, sanitize_filename};
 use n64_rdp_packet::command_length;
-use n64emu_core::{Options, PacketConsole, Pad};
+use n64emu_core::{BUTTONS, Options, PacketConsole, Pad};
 
 const RDPT_MAGIC: [u8; 4] = *b"RDPT";
 const RDPT_VERSION: u32 = 1;
@@ -21,9 +21,109 @@ const PAGE_SIZE: usize = 4096;
 const N64_EXTS: &[&str] = &[".z64", ".v64", ".n64"];
 const MAX_ROM_BYTES: u64 = 128 << 20;
 
-// N64 Pad::buttons bits (matches n64-pif): 0=Right..3=Start, 7=A.
-const BTN_START: u16 = 1 << 3;
-const BTN_A: u16 = 1 << 7;
+/// One timed input rule parsed from `tools/play-inputs.txt`.
+#[derive(Clone, Debug)]
+pub(crate) struct PlayInputRule {
+    from: u64,
+    to: u64,
+    every: Option<u64>,
+    buttons: u16,
+    stick: Option<(i8, i8)>,
+}
+
+/// Complete gameplay input script for one game from `tools/play-inputs.txt`.
+#[derive(Clone, Debug)]
+pub(crate) struct PlayScript {
+    pub(crate) title: String,
+    pub(crate) play_frame: u64,
+    pub(crate) rules: Vec<PlayInputRule>,
+}
+
+impl PlayScript {
+    pub(crate) fn pad_at(&self, frame: u64) -> [Pad; 4] {
+        let mut pads = [Pad { buttons: 0, x: 0, y: 0 }; 4];
+        for r in &self.rules {
+            if frame >= r.from && frame <= r.to {
+                let active = match r.every {
+                    Some(ev) => (frame - r.from) % ev < 5,
+                    None => true,
+                };
+                if active {
+                    pads[0].buttons |= r.buttons;
+                    if let Some((x, y)) = r.stick {
+                        pads[0].x = x;
+                        pads[0].y = y;
+                    }
+                }
+            }
+        }
+        pads
+    }
+}
+
+/// Parses `tools/play-inputs.txt` into per-title gameplay input scripts.
+pub(crate) fn load_play_inputs(path: &Path) -> Result<Vec<PlayScript>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut scripts: Vec<PlayScript> = Vec::new();
+    let mut in_then = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some((title, tail)) = rest.split_once(']') else { continue };
+            let play_frame = tail.trim().parse::<u64>().unwrap_or(1800);
+            scripts.push(PlayScript {
+                title: title.trim().to_string(),
+                play_frame,
+                rules: Vec::new(),
+            });
+            in_then = false;
+            continue;
+        }
+        let Some(cur) = scripts.last_mut() else { continue };
+        if line == "then" {
+            in_then = true;
+            continue;
+        }
+        let Some((span_spec, action)) = line.split_once(':') else { continue };
+        let (range_part, every) = if let Some((r, e)) = span_spec.split_once('/') {
+            (r, e.parse::<u64>().ok().filter(|&v| v > 0))
+        } else {
+            (span_spec, None)
+        };
+        let Some((f_s, t_s)) = range_part.split_once('-') else { continue };
+        let (Ok(mut from), Ok(mut to)) = (f_s.parse::<u64>(), t_s.parse::<u64>()) else {
+            continue;
+        };
+        if in_then {
+            from += cur.play_frame;
+            to += cur.play_frame;
+        }
+        let mut buttons = 0u16;
+        let mut stick = None;
+        if let Some((xs, ys)) = action.split_once(',') {
+            if let (Ok(x), Ok(y)) = (xs.trim().parse::<i8>(), ys.trim().parse::<i8>()) {
+                stick = Some((x, y));
+            }
+        } else {
+            for tok in action.split('+') {
+                let id = tok.trim();
+                if let Some(bit) = BUTTONS.iter().position(|b| b.id == id) {
+                    buttons |= 1u16 << bit;
+                }
+            }
+        }
+        cur.rules.push(PlayInputRule { from, to, every, buttons, stick });
+    }
+    Ok(scripts)
+}
+
+fn find_script<'a>(scripts: &'a [PlayScript], game_name: &str) -> Option<&'a PlayScript> {
+    let base = game_name.split('(').next().unwrap_or(game_name).trim().to_ascii_lowercase();
+    scripts.iter().find(|s| s.title.to_ascii_lowercase() == base)
+}
 
 /// One captured frame window inside a `.rdpt` trace.
 #[derive(Clone, Debug)]
@@ -338,22 +438,24 @@ impl RdpTrace {
 /// screens (e.g. SM64 Mario face), then pulses Start + A to enter menus and 3D gameplay.
 fn sweep_pads(frame: u64) -> [Pad; 4] {
     let mut pads = [Pad { buttons: 0, x: 0, y: 0 }; 4];
-    if (260..266).contains(&frame)
-        || (420..426).contains(&frame)
-        || (600..606).contains(&frame)
-        || (780..786).contains(&frame)
-    {
-        pads[0].buttons = BTN_START;
+    let btn_a: u16 = 1 << 0;
+    let btn_start: u16 = 1 << 3;
+    if (260..266).contains(&frame) || (420..426).contains(&frame) || (560..566).contains(&frame) {
+        pads[0].buttons = btn_start;
     } else if (330..336).contains(&frame)
         || (490..496).contains(&frame)
-        || (540..546).contains(&frame)
-        || (670..676).contains(&frame)
-        || (850..856).contains(&frame)
+        || (660..666).contains(&frame)
+        || (740..746).contains(&frame)
+        || (820..826).contains(&frame)
+        || (900..906).contains(&frame)
+        || (980..986).contains(&frame)
+        || (1060..1066).contains(&frame)
+        || (1140..1146).contains(&frame)
     {
-        pads[0].buttons = BTN_A;
-    } else if frame >= 700 {
+        pads[0].buttons = btn_a;
+    } else if frame >= 1250 {
         // Gentle forward stick input during gameplay so characters move / render shadows.
-        pads[0].y = 48;
+        pads[0].y = 56;
     }
     pads
 }
@@ -364,6 +466,7 @@ pub(crate) fn record_rom_trace(
     max_frames: u64,
     target_frames: &[u64],
     savestate: Option<&[u8]>,
+    script: Option<&PlayScript>,
 ) -> Result<RdpTrace, String> {
     let display_name = rom_path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let rom = read_rom_or_zip(rom_path, N64_EXTS, MAX_ROM_BYTES)?;
@@ -377,12 +480,25 @@ pub(crate) fn record_rom_trace(
     let rdram_size = pc.memory().len() as u32;
     let mut shadow = RdpRegShadow::default();
     let mut captured = Vec::new();
+    let effective_targets: Vec<u64> = if let Some(sc) = script {
+        vec![520, sc.play_frame + 60, sc.play_frame + 180, sc.play_frame + 300]
+    } else {
+        target_frames.to_vec()
+    };
+    let effective_max =
+        if let Some(sc) = script { (sc.play_frame + 360).max(max_frames) } else { max_frames };
     let mut next_target_idx = 0usize;
     let mut best_fallback: Option<(u32, TraceFrame)> = None;
     let mut pkt_scratch = Vec::new();
 
-    for frame in 1..=max_frames {
-        let pads = if savestate.is_some() { [Pad { buttons: 0, x: 0, y: 0 }; 4] } else { sweep_pads(frame) };
+    for frame in 1..=effective_max {
+        let pads = if savestate.is_some() {
+            [Pad { buttons: 0, x: 0, y: 0 }; 4]
+        } else if let Some(sc) = script {
+            sc.pad_at(frame)
+        } else {
+            sweep_pads(frame)
+        };
         pc.run_frame(pads, true).map_err(|e| format!("run_frame {frame}: {e}"))?;
         let words = pc.take_rdp_tap();
         // Flush PacketRdp's internal queues every frame so memory stays bounded.
@@ -416,14 +532,14 @@ pub(crate) fn record_rom_trace(
             }
         }
 
-        if next_target_idx < target_frames.len()
-            && frame >= target_frames[next_target_idx]
+        if next_target_idx < effective_targets.len()
+            && frame >= effective_targets[next_target_idx]
             && color_type >= 2
             && draw_total >= 6
         {
             captured.push(build_snapshot(&shadow, &mut pc));
             next_target_idx += 1;
-            if next_target_idx >= target_frames.len() {
+            if next_target_idx >= effective_targets.len() {
                 break;
             }
         }
@@ -498,7 +614,16 @@ pub(crate) fn discover_roms(inputs: &[PathBuf], dedupe_region: bool) -> Vec<Path
             50
         } else {
             40
-        } + if stem.contains("(Rev ") { 5 } else { 0 };
+        } + if stem.contains("(Rev ") { 5 } else { 0 }
+            - if lower.contains("lodgenet")
+                || lower.contains("kiosk")
+                || lower.contains("competition")
+                || lower.contains("not for resale")
+            {
+                30
+            } else {
+                0
+            };
 
         let replace = by_title.get(&base).is_none_or(|(r, _)| rank > *r);
         if replace {
@@ -516,7 +641,22 @@ pub(crate) fn record_library_traces(
     target_frames: &[u64],
     threads: usize,
     savestate: Option<&[u8]>,
+    play_scripts: &[PlayScript],
 ) {
+    let filtered: Vec<PathBuf>;
+    let roms: &[PathBuf] = if !play_scripts.is_empty() {
+        filtered = roms
+            .iter()
+            .filter(|p| {
+                let name = p.file_stem().unwrap_or_default().to_string_lossy();
+                find_script(play_scripts, &name).is_some()
+            })
+            .cloned()
+            .collect();
+        &filtered
+    } else {
+        roms
+    };
     let t0 = Instant::now();
     let total = roms.len();
     let next_idx = AtomicUsize::new(0);
@@ -527,8 +667,9 @@ pub(crate) fn record_library_traces(
     let workers = threads.max(1).min(total.max(1));
 
     println!(
-        "Recording RDP traces for {total} ROM(s) using {workers} CPU thread(s) -> {} (max_frames={max_frames}, targets={target_frames:?})",
-        out_dir.display()
+        "Recording RDP traces for {total} ROM(s) using {workers} CPU thread(s) -> {} (max_frames={max_frames}, targets={target_frames:?}, scripts={})",
+        out_dir.display(),
+        play_scripts.len()
     );
 
     std::thread::scope(|s| {
@@ -542,15 +683,24 @@ pub(crate) fn record_library_traces(
                     let rom_path = &roms[i];
                     let stem = sanitize_filename(rom_path);
                     let out_path = out_dir.join(format!("{stem}.rdpt"));
+                    let game_name = rom_path.file_stem().unwrap_or_default().to_string_lossy();
+                    let script = find_script(play_scripts, &game_name);
                     let t_rom = Instant::now();
-                    match record_rom_trace(rom_path, max_frames, target_frames, savestate) {
+                    match record_rom_trace(rom_path, max_frames, target_frames, savestate, script) {
                         Ok(trace) if !trace.frames.is_empty() => {
                             let nf = trace.frames.len();
-                            let total_words: usize = trace.frames.iter().map(|f| f.words.len()).sum();
-                            let total_pages: usize = trace.frames.iter().map(|f| f.pages.len()).sum();
+                            let total_words: usize =
+                                trace.frames.iter().map(|f| f.words.len()).sum();
+                            let total_pages: usize =
+                                trace.frames.iter().map(|f| f.pages.len()).sum();
                             if let Err(e) = trace.save(&out_path) {
                                 let _g = print_lock.lock().unwrap();
-                                eprintln!("[{:03}/{:03}] ERR save {}: {e}", i + 1, total, trace.game_name);
+                                eprintln!(
+                                    "[{:03}/{:03}] ERR save {}: {e}",
+                                    i + 1,
+                                    total,
+                                    trace.game_name
+                                );
                             } else {
                                 ok_count.fetch_add(1, Ordering::Relaxed);
                                 frame_count.fetch_add(nf, Ordering::Relaxed);

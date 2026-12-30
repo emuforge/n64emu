@@ -30,9 +30,6 @@ const NO_PADS: [Pad; 4] = [Pad { buttons: 0, x: 0, y: 0 }; 4];
 const N64_EXTS: &[&str] = &[".z64", ".v64", ".n64"];
 const MAX_ROM_BYTES: u64 = 128 << 20;
 
-// N64 Pad::buttons bits (matches n64-pif): 3=Start.
-const BTN_START: u16 = 1 << 3;
-
 enum Mode {
     ImageCompare,
     RecordTraces(PathBuf),
@@ -67,6 +64,7 @@ struct Config {
     bisect: bool,
     bisect_min_px: u32,
     limit: Option<usize>,
+    play_inputs: Option<PathBuf>,
 }
 
 struct FrameMetrics {
@@ -108,8 +106,8 @@ fn unwrap_savestate(raw: &[u8]) -> Result<&[u8], String> {
 fn script_pads(frame: u64, has_savestate: bool) -> [Pad; 4] {
     let mut pads = NO_PADS;
     if !has_savestate && ((frame >= 420 && frame % 180 < 5) || (frame >= 600 && frame % 240 < 5)) {
-        // Gentle periodic Start press after intro so title screens advance in sweeps.
-        pads[0].buttons = BTN_START;
+        // Gentle periodic Start press (BUTTONS[3] = "start") after intro so title screens advance.
+        pads[0].buttons = 1 << 3;
     }
     pads
 }
@@ -197,26 +195,17 @@ fn align_vi_crop(
     vi_regs: &[u32; 14],
     scale: u32,
 ) -> (Vec<u8>, Vec<u8>) {
-    let h_start = (vi_regs[9] >> 16) & 0x3FF;
-    let h_end = vi_regs[9] & 0x3FF;
-    let h_vis = h_end.saturating_sub(h_start);
     let v_start = (vi_regs[10] >> 16) & 0x3FF;
     let v_end = vi_regs[10] & 0x3FF;
     let v_vis = v_end.saturating_sub(v_start) / 2;
-    let ref_w1x = (pic_w / scale.max(1)).max(1);
     let ref_h1x = (pic_h / scale.max(1)).max(1);
-    let (u0, u1) = if h_vis > 15 && ref_w1x + 8 <= h_vis {
-        (8.0 / h_vis as f32, (8.0 + ref_w1x as f32) / h_vis as f32)
-    } else {
-        (0.0, 1.0)
-    };
     let v1 = if v_vis > 0 && ref_h1x < v_vis {
         (ref_h1x as f32 / v_vis as f32).clamp(0.1, 1.0)
     } else {
         1.0
     };
     let ref_norm = resize_rgba(ref_rgba, pic_w, pic_h, cw, ch);
-    let cand_norm = resample_subrect_rgba(cand_rgba, cw, ch, u0, u1, 0.0, v1, cw, ch);
+    let cand_norm = resample_subrect_rgba(cand_rgba, cw, ch, 0.0, 1.0, 0.0, v1, cw, ch);
     (ref_norm, cand_norm)
 }
 
@@ -605,6 +594,7 @@ fn parse_args() -> Result<Config, String> {
     let mut bisect = false;
     let mut bisect_min_px = 32u32;
     let mut limit = None;
+    let mut play_inputs = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -649,6 +639,10 @@ fn parse_args() -> Result<Config, String> {
                     .ok_or("--bisect-min needs N")?
                     .parse()
                     .map_err(|e| format!("{e}"))?;
+            }
+            "--play-inputs" => {
+                i += 1;
+                play_inputs = Some(PathBuf::from(args.get(i).ok_or("--play-inputs needs path")?));
             }
             "--limit" => {
                 i += 1;
@@ -756,6 +750,7 @@ fn parse_args() -> Result<Config, String> {
         bisect,
         bisect_min_px,
         limit,
+        play_inputs,
     })
 }
 
@@ -776,6 +771,16 @@ fn main() -> ExitCode {
             }
             let state_raw = cfg.savestate.as_ref().and_then(|p| std::fs::read(p).ok());
             let state_slice = state_raw.as_deref().and_then(|b| unwrap_savestate(b).ok());
+            let scripts = match &cfg.play_inputs {
+                Some(p) => match trace::load_play_inputs(p) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => Vec::new(),
+            };
             trace::record_library_traces(
                 &discovered,
                 trace_dir,
@@ -783,6 +788,7 @@ fn main() -> ExitCode {
                 &cfg.target_frames,
                 cfg.threads,
                 state_slice,
+                &scripts,
             );
             return ExitCode::SUCCESS;
         }
@@ -802,6 +808,7 @@ fn main() -> ExitCode {
                 cfg.z_tol_milli,
                 cfg.bisect,
                 cfg.bisect_min_px,
+                if cfg.save_all_diffs { Some(cfg.out_dir.as_path()) } else { None },
             ) {
                 eprintln!("error: {why}");
                 return ExitCode::FAILURE;

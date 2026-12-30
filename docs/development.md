@@ -130,6 +130,15 @@ Useful flags:
   boot; `--roundtrip-state` additionally saves from `PacketConsole` and reloads into desktop
   `Console` to verify bidirectional savestate portability).
 - `--scale 1..4`: compares upscaled rendering and 1x `"N64F"` downsampled writeback.
+- `--record-traces DIR [--threads N] [--play-inputs FILE]`: multi-threaded CPU-only harvester
+  that records replayable `.rdpt` RDP command + sparse RDRAM texture page traces across a ROM
+  library (`--play-inputs tools/play-inputs.txt` drives games into 3D gameplay).
+- `--mem-compare [--bisect] [--bisect-min N] [--save-all-diffs] TRACES...`: replays `.rdpt` traces
+  through exact `n64-rdp` and `PacketRdp` + literal `WGSL_RDP` at 1x, comparing GPU color and depth
+  attachments directly against RDRAM bytes with a 3x3 interior-pixel filter and automatic `log2(N)`
+  draw-command bisection.
+- `--audit-states TRACES...`: harvests every unique 1/2-cycle `(SetOtherModes, SetCombineMode)`
+  tuple across `.rdpt` traces and validates each against exact `n64-rdp` on a 16x16 probe.
 
 ## The developer program
 
