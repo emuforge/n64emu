@@ -18,6 +18,8 @@ use forge_state::{StateIo, Stateful};
 
 /// FourCC format tag advertised to `forge-app` / `forge-wasm` hosts (`"N64R"`).
 pub const N64R_FORMAT: [u8; 4] = *b"N64R";
+/// FourCC format tag for asynchronous 1x GPU framebuffer writebacks back into RDRAM (`"N64F"`).
+pub const N64F_FORMAT: [u8; 4] = *b"N64F";
 /// Binary wire version of the `N64R` packet layout.
 pub const N64R_VERSION: u32 = 1;
 /// Fixed packet header size in bytes (`20 x u32`).
@@ -168,6 +170,12 @@ struct TargetDesc {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct KnownFb {
+    desc: TargetDesc,
+    last_frame: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct DrawOp {
     op_kind: u32,
     target_idx: u32,
@@ -285,53 +293,51 @@ impl Default for RdpRegs {
 }
 
 impl RdpRegs {
-    fn state_io(&mut self, io: &mut StateIo) {
-        io.section(*b"PRDP", 1, |io, _| {
-            self.color_format.state(io);
-            self.color_size.state(io);
-            self.color_width.state(io);
-            self.color_addr.state(io);
-            self.z_addr.state(io);
-            self.tex_format.state(io);
-            self.tex_size.state(io);
-            self.tex_width.state(io);
-            self.tex_addr.state(io);
-            self.cc_hi.state(io);
-            self.cc_lo.state(io);
-            self.om_hi.state(io);
-            self.om_lo.state(io);
-            self.env_color.state(io);
-            self.prim_color.state(io);
-            self.prim_lod_frac.state(io);
-            self.prim_min_level.state(io);
-            self.blend_color.state(io);
-            self.fog_color.state(io);
-            self.fill_color.state(io);
-            self.prim_z.state(io);
-            self.prim_dz.state(io);
-            self.scissor_xh.state(io);
-            self.scissor_yh.state(io);
-            self.scissor_xl.state(io);
-            self.scissor_yl.state(io);
-            for t in &mut self.tiles {
-                t.format.state(io);
-                t.size.state(io);
-                t.line.state(io);
-                t.tmem.state(io);
-                t.palette.state(io);
-                t.cm_t.state(io);
-                t.mask_t.state(io);
-                t.shift_t.state(io);
-                t.cm_s.state(io);
-                t.mask_s.state(io);
-                t.shift_s.state(io);
-                t.uls.state(io);
-                t.ult.state(io);
-                t.lrs.state(io);
-                t.lrt.state(io);
-            }
-            io.bytes(&mut self.tmem[..]);
-        });
+    fn state_fields(&mut self, io: &mut StateIo) {
+        self.color_format.state(io);
+        self.color_size.state(io);
+        self.color_width.state(io);
+        self.color_addr.state(io);
+        self.z_addr.state(io);
+        self.tex_format.state(io);
+        self.tex_size.state(io);
+        self.tex_width.state(io);
+        self.tex_addr.state(io);
+        self.cc_hi.state(io);
+        self.cc_lo.state(io);
+        self.om_hi.state(io);
+        self.om_lo.state(io);
+        self.env_color.state(io);
+        self.prim_color.state(io);
+        self.prim_lod_frac.state(io);
+        self.prim_min_level.state(io);
+        self.blend_color.state(io);
+        self.fog_color.state(io);
+        self.fill_color.state(io);
+        self.prim_z.state(io);
+        self.prim_dz.state(io);
+        self.scissor_xh.state(io);
+        self.scissor_yh.state(io);
+        self.scissor_xl.state(io);
+        self.scissor_yl.state(io);
+        for t in &mut self.tiles {
+            t.format.state(io);
+            t.size.state(io);
+            t.line.state(io);
+            t.tmem.state(io);
+            t.palette.state(io);
+            t.cm_t.state(io);
+            t.mask_t.state(io);
+            t.shift_t.state(io);
+            t.cm_s.state(io);
+            t.mask_s.state(io);
+            t.shift_s.state(io);
+            t.uls.state(io);
+            t.ult.state(io);
+            t.lrs.state(io);
+            t.lrt.state(io);
+        }
+        io.bytes(&mut self.tmem[..]);
     }
 }
 
@@ -346,8 +352,9 @@ pub struct PacketRdp {
 
     // Track which framebuffer RDRAM addresses received RDP draws vs CPU RDRAM writes.
     rdp_drawn_addrs: Vec<u32>,
-    // Known GPU color framebuffers (for GPU-side framebuffer-as-texture effects like MK64 jumbotron).
-    known_fbs: Vec<TargetDesc>,
+    // Known GPU color framebuffers with last-drawn frame generation (for GPU-side FB-as-texture
+    // effects and bounds-checked async GPU->RDRAM writeback).
+    known_fbs: Vec<KnownFb>,
     // Active TMEM ranges populated from a GPU color framebuffer instead of CPU RDRAM.
     fb_tex_refs: Vec<FbTexRef>,
     // Track known Z-buffer RDRAM addresses so FillRect clears targeting Z become GPU depth clears.
@@ -533,19 +540,38 @@ impl PacketRdp {
         self.tmem_dirty = true;
     }
 
-    /// Serializes RDP register/TMEM/ninth-bit state.
+    /// Serializes RDP register/TMEM/ninth-bit state into a single `PRDP` section so all RDP
+    /// backends (`RDP `, `PRDP`, `NRDP`) occupy one section slot in portable savestates.
     pub fn save_state(&mut self, io: &mut StateIo) {
-        io.section(*b"NR9B", 1, |io, _| io.bytes(&mut self.ninth));
-        self.regs.state_io(io);
+        io.section(*b"PRDP", 2, |io, _| {
+            self.regs.state_fields(io);
+            io.bytes(&mut self.ninth);
+        });
     }
 
-    /// Reads savestate into an isolated [`PacketRdpState`].
+    /// Reads savestate into an isolated [`PacketRdpState`]. Accepts native `PRDP` (v1/v2),
+    /// legacy `NR9B`+`PRDP`, and cross-platform desktop `RDP ` / headless `NRDP` sections.
     #[must_use]
     pub fn read_state(&self, io: &mut StateIo) -> PacketRdpState {
-        let mut ninth = vec![0u8; self.ninth.len()];
-        io.section(*b"NR9B", 1, |io, _| io.bytes(&mut ninth));
+        let mut ninth = vec![0xFu8; self.ninth.len()];
         let mut regs = RdpRegs::default();
-        regs.state_io(io);
+        match io.peek_section() {
+            Some(tag) if tag == *b"RDP " || tag == *b"NRDP" => {
+                io.skip_section();
+            }
+            Some(tag) if tag == *b"NR9B" => {
+                io.section(*b"NR9B", 1, |io, _| io.bytes(&mut ninth));
+                io.section(*b"PRDP", 1, |io, _| regs.state_fields(io));
+            }
+            _ => {
+                io.section(*b"PRDP", 2, |io, ver| {
+                    regs.state_fields(io);
+                    if ver >= 2 {
+                        io.bytes(&mut ninth);
+                    }
+                });
+            }
+        }
         PacketRdpState { ninth, regs }
     }
 
@@ -631,6 +657,51 @@ impl PacketRdp {
         idx
     }
 
+    /// Applies an asynchronous `"N64F"` 1x GPU framebuffer writeback payload into RDRAM so
+    /// CPU-readback effects (such as Mario Kart 64's Luigi Raceway jumbotron, Banjo-Kazooie's
+    /// puzzle pieces, and Pokemon Snap photos) see rendered GPU pixels.
+    ///
+    /// Payload layout: 16-byte little-endian header `[dram_addr, width, height, bpp]` followed by
+    /// `width * height * bpp` big-endian N64 framebuffer bytes (`bpp` = `2` for RGBA5551 or `4`
+    /// for RGBA8888). Only writes into addresses that received an RDP draw within the last 8
+    /// frames so late async readbacks never overwrite CPU code or heap after a scene switch.
+    pub fn apply_fb_writeback(&mut self, data: &[u8]) -> bool {
+        if data.len() < 16 {
+            return false;
+        }
+        let dram_addr = u32::from_le_bytes(data[0..4].try_into().unwrap()) & 0x00FF_FFFF;
+        let width = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let height = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        let bpp = u32::from_le_bytes(data[12..16].try_into().unwrap());
+        if width == 0 || height == 0 || !matches!(bpp, 2 | 4) {
+            return false;
+        }
+        let Some(payload_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(bpp as usize))
+        else {
+            return false;
+        };
+        if data.len() < 16 + payload_len {
+            return false;
+        }
+        let active = self.known_fbs.iter().any(|fb| {
+            fb.desc.dram_addr == dram_addr && self.frame_gen.saturating_sub(fb.last_frame) <= 8
+        });
+        if !active {
+            return false;
+        }
+        let start = dram_addr as usize;
+        let Some(end) = start.checked_add(payload_len) else {
+            return false;
+        };
+        if end > self.bytes.len() {
+            return false;
+        }
+        self.bytes[start..end].copy_from_slice(&data[16..16 + payload_len]);
+        true
+    }
+
     fn note_rdp_drawn(&mut self, addr: u32, width: u32, height: u32, format_size: u32) {
         if !self.rdp_drawn_addrs.contains(&addr) {
             if self.rdp_drawn_addrs.len() >= 16 {
@@ -638,21 +709,26 @@ impl PacketRdp {
             }
             self.rdp_drawn_addrs.push(addr);
         }
-        if let Some(fb) = self.known_fbs.iter_mut().find(|fb| fb.dram_addr == addr) {
-            fb.width = fb.width.max(width);
-            fb.height = fb.height.max(height);
-            fb.format_size = format_size;
+        if let Some(fb) = self.known_fbs.iter_mut().find(|fb| fb.desc.dram_addr == addr) {
+            fb.desc.width = fb.desc.width.max(width);
+            fb.desc.height = fb.desc.height.max(height);
+            fb.desc.format_size = format_size;
+            fb.last_frame = self.frame_gen;
         } else {
             if self.known_fbs.len() >= 16 {
                 self.known_fbs.remove(0);
             }
-            self.known_fbs.push(TargetDesc { dram_addr: addr, width, height, format_size });
+            self.known_fbs.push(KnownFb {
+                desc: TargetDesc { dram_addr: addr, width, height, format_size },
+                last_frame: self.frame_gen,
+            });
         }
     }
 
     /// Finds a previously RDP-drawn GPU color framebuffer containing `tex_addr`.
     fn find_known_fb(&self, tex_addr: u32) -> Option<(TargetDesc, u32, u32)> {
-        for &fb in self.known_fbs.iter().rev() {
+        for &known in self.known_fbs.iter().rev() {
+            let fb = known.desc;
             let bpp = if ((fb.format_size >> 4) & 3) == 3 { 4u32 } else { 2u32 };
             let fb_bytes = fb.width.saturating_mul(fb.height).saturating_mul(bpp);
             if tex_addr >= fb.dram_addr && tex_addr < fb.dram_addr.saturating_add(fb_bytes) {
@@ -690,7 +766,7 @@ impl PacketRdp {
             .rev()
             .find(|r| base >= r.tmem_base && base < r.tmem_end)
             .copied()?;
-        let fb = self.known_fbs.iter().find(|f| f.dram_addr == found.fb_addr).copied()?;
+        let fb = self.known_fbs.iter().find(|f| f.desc.dram_addr == found.fb_addr)?.desc;
         let fb_target_idx = self.intern_target(fb.dram_addr, fb.width, fb.height, fb.format_size);
         let origin = (found.src_x & 0xFFFF) | ((found.src_y & 0xFFFF) << 16);
         Some((fb_target_idx, origin))
@@ -2012,5 +2088,68 @@ mod tests {
         assert_eq!(draws, 3); // Z-clear + Color-clear + TexRect
         assert_eq!(verts, 18);
         assert_eq!(pkt.len() % 4, 0);
+    }
+
+    #[test]
+    fn fb_writeback_updates_active_target_and_rejects_stale_or_unknown_addresses() {
+        let mut rdp = PacketRdp::new(4 << 20);
+        // Draw a 4x4 16bpp clear into target 0x0010_0000.
+        let cmds: [u64; 4] = [
+            (0x3Fu64 << 56) | (2 << 51) | (3 << 32) | 0x0010_0000,
+            (0x2Fu64 << 56) | (3 << 52),
+            (0x37u64 << 56) | 0x001F_001F,
+            (0x36u64 << 56) | ((3 << 2) << 44) | ((3 << 2) << 32),
+        ];
+        rdp.commands(&cmds);
+
+        // Valid N64F payload targeting active 0x0010_0000.
+        let mut payload = Vec::new();
+        for w in [0x0010_0000u32, 4, 4, 2] {
+            payload.extend_from_slice(&w.to_le_bytes());
+        }
+        for _ in 0..16 {
+            payload.extend_from_slice(&0xF801u16.to_be_bytes());
+        }
+        assert!(rdp.apply_fb_writeback(&payload));
+        assert_eq!(&rdp.bytes()[0x0010_0000..0x0010_0004], &[0xF8, 0x01, 0xF8, 0x01]);
+
+        // Unknown address must be rejected without mutating RDRAM.
+        payload[0..4].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+        assert!(!rdp.apply_fb_writeback(&payload));
+        assert_eq!(&rdp.bytes()[0x0020_0000..0x0020_0004], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn savestate_roundtrips_prdp_and_accepts_desktop_rdp_section() {
+        let mut rdp = PacketRdp::new(4096);
+        rdp.set_ninth(0, 0xA);
+        let mut io = StateIo::save();
+        rdp.save_state(&mut io);
+        let bytes = io.into_bytes();
+
+        let mut io = StateIo::load(bytes);
+        assert_eq!(io.peek_section(), Some(*b"PRDP"));
+        let read = rdp.read_state(&mut io);
+        assert_eq!(io.failed(), None);
+        assert_eq!(read.ninth[0], 0xA);
+
+        // Cross-platform desktop `RDP ` section followed by `RAM ` marker.
+        let mut desk = StateIo::save();
+        desk.section(*b"RDP ", 1, |io, _| {
+            let mut dummy = [0x55u8; 64];
+            io.bytes(&mut dummy);
+        });
+        desk.section(*b"RAM ", 1, |io, _| {
+            let mut marker = 0xCAFE_BABEu32;
+            marker.state(io);
+        });
+        let mut io = StateIo::load(desk.into_bytes());
+        let cross = rdp.read_state(&mut io);
+        assert_eq!(io.failed(), None);
+        assert_eq!(cross.ninth[0], 0xF);
+        let mut marker = 0u32;
+        io.section(*b"RAM ", 1, |io, _| marker.state(io));
+        assert_eq!(io.failed(), None);
+        assert_eq!(marker, 0xCAFE_BABE);
     }
 }

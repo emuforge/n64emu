@@ -149,4 +149,10 @@ impl parts::Rdp for PacketRdp {
     fn set_fxaa(&mut self, on: bool) {
         self.inner.set_fxaa(on);
     }
+
+    fn apply_gpu_feedback(&mut self, format: [u8; 4], data: &[u8]) {
+        if format == n64_rdp_packet::N64F_FORMAT {
+            self.inner.apply_fb_writeback(data);
+        }
+    }
 }

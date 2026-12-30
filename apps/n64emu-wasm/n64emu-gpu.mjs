@@ -779,12 +779,57 @@ fn fs_present(inp: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
+/**
+ * Packs a 1x RGBA8 GPU readback image into an `"N64F"` feedback payload:
+ * 16-byte little-endian header `[dramAddr, width, height, bpp]` followed by
+ * `width * height * bpp` big-endian N64 RGBA5551 (`bpp=2`) or RGBA8888 (`bpp=4`) bytes.
+ */
+function packN64FbPayload(dramAddr, w, h, bpp, rgba, srcRowStride, flipY, reuseBuf) {
+  const byteLen = 16 + w * h * bpp;
+  const out = reuseBuf && reuseBuf.byteLength >= byteLen ? reuseBuf : new Uint8Array(byteLen);
+  const dv = new DataView(out.buffer, out.byteOffset, 16);
+  dv.setUint32(0, dramAddr >>> 0, true);
+  dv.setUint32(4, w >>> 0, true);
+  dv.setUint32(8, h >>> 0, true);
+  dv.setUint32(12, bpp >>> 0, true);
+  let d = 16;
+  if (bpp === 4) {
+    for (let y = 0; y < h; y++) {
+      const sy = flipY ? h - 1 - y : y;
+      let s = sy * srcRowStride;
+      for (let x = 0; x < w; x++) {
+        out[d++] = rgba[s++];
+        out[d++] = rgba[s++];
+        out[d++] = rgba[s++];
+        out[d++] = rgba[s++];
+      }
+    }
+  } else {
+    for (let y = 0; y < h; y++) {
+      const sy = flipY ? h - 1 - y : y;
+      let s = sy * srcRowStride;
+      for (let x = 0; x < w; x++) {
+        const r5 = (rgba[s] >>> 3) & 31;
+        const g5 = (rgba[s + 1] >>> 3) & 31;
+        const b5 = (rgba[s + 2] >>> 3) & 31;
+        s += 4;
+        const px = (r5 << 11) | (g5 << 6) | (b5 << 1) | 1;
+        out[d++] = px >>> 8;
+        out[d++] = px & 0xff;
+      }
+    }
+  }
+  return out.subarray(0, byteLen);
+}
+
 class WebGpuN64Renderer {
   constructor(ctx) {
     this._device = ctx.device;
     this._gpuContext = ctx.context;
     this._canvas = ctx.canvas;
     this._format = ctx.format;
+    this._onFeedback = ctx.onFeedback || null;
+    this._destroyed = false;
     this._targets = new Map();
     this._depthTex = null;
     this._depthView = null;
@@ -792,6 +837,14 @@ class WebGpuN64Renderer {
     this._depthH = 0;
     this._pipelines = new Map();
     this._scale = 1;
+    this._rbTex = null;
+    this._rbView = null;
+    this._rbW = 0;
+    this._rbH = 0;
+    this._rbStagingBuf = null;
+    this._rbStagingCap = 0;
+    this._rbInFlight = false;
+    this._rbPayload = null;
 
     const dev = this._device;
     this._rdpModule = dev.createShaderModule({ code: WGSL_RDP });
@@ -866,6 +919,27 @@ class WebGpuN64Renderer {
         module: this._presModule,
         entryPoint: "fs_present",
         targets: [{ format: this._format }],
+      },
+      primitive: { topology: "triangle-list" },
+    });
+
+    // Dedicated linear 1x downsample pipeline targeting rgba8unorm for async RDRAM writeback
+    // (CPU-readback effects such as Mario Kart 64's Luigi Raceway jumbotron).
+    this._rbUniformBuf = dev.createBuffer({
+      size: 48,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const rbInit = new ArrayBuffer(48);
+    new Uint32Array(rbInit, 0, 8).set([1, 320, 240, 320, 320, 240, 0, 0]);
+    new Float32Array(rbInit, 32, 4).set([1.0, 1.0, 0.0, 0.0]);
+    dev.queue.writeBuffer(this._rbUniformBuf, 0, rbInit);
+    this._rbPipeline = dev.createRenderPipeline({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this._presBgl] }),
+      vertex: { module: this._presModule, entryPoint: "vs_present" },
+      fragment: {
+        module: this._presModule,
+        entryPoint: "fs_present",
+        targets: [{ format: "rgba8unorm" }],
       },
       primitive: { topology: "triangle-list" },
     });
@@ -1039,9 +1113,39 @@ class WebGpuN64Renderer {
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.COPY_SRC,
     });
-    entry = { dramAddr, w1x, h1x, pw, ph, tex, view: tex.createView(), cleared: false };
+    entry = { dramAddr, w1x, h1x, pw, ph, bpp: 2, tex, view: tex.createView(), cleared: false };
     this._targets.set(dramAddr, entry);
     return entry;
+  }
+
+  setFeedbackHandler(fn) {
+    this._onFeedback = typeof fn === "function" ? fn : null;
+  }
+
+  _ensureReadback(w, h) {
+    const dev = this._device;
+    const rowStride = (w * 4 + 255) & ~255;
+    const needed = rowStride * h;
+    if (!this._rbTex || this._rbW !== w || this._rbH !== h) {
+      if (this._rbTex) this._rbTex.destroy();
+      this._rbW = w;
+      this._rbH = h;
+      this._rbTex = dev.createTexture({
+        size: [w, h],
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      this._rbView = this._rbTex.createView();
+    }
+    if (!this._rbStagingBuf || this._rbStagingCap < needed) {
+      if (this._rbStagingBuf) this._rbStagingBuf.destroy();
+      this._rbStagingCap = Math.max(needed, 320 * 240 * 4);
+      this._rbStagingBuf = dev.createBuffer({
+        size: this._rbStagingCap,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+    }
+    return rowStride;
   }
 
   _findViTarget(viOrigin, viStride) {
@@ -1106,9 +1210,14 @@ class WebGpuN64Renderer {
     let maxW = p.outW;
     let maxH = p.outH;
     const frameTargets = [];
+    let rbTarget = null;
     for (const td of p.targets) {
       const t = this._getOrCreateTarget(td.dramAddr, td.width, td.height, p.scale);
+      t.bpp = ((td.formatSize >>> 4) & 3) === 3 ? 4 : 2;
       frameTargets.push(t);
+      if (t.w1x >= 160 && t.h1x >= 120) {
+        rbTarget = t;
+      }
       if (t.pw > maxW) maxW = t.pw;
       if (t.ph > maxH) maxH = t.ph;
     }
@@ -1356,7 +1465,77 @@ class WebGpuN64Renderer {
     presPass.draw(3);
     presPass.end();
 
+    // 6. Optional non-blocking 1x linear downsample + async GPU->RDRAM writeback (`"N64F"`) so
+    // CPU-readback effects (e.g. Mario Kart 64's Luigi Raceway jumbotron) receive rendered pixels.
+    let rbJob = null;
+    if (this._onFeedback && !this._rbInFlight && rbTarget && !p.viBlank && !p.viFromRdram) {
+      const rw = rbTarget.w1x;
+      const rh = rbTarget.h1x;
+      const rbStride = this._ensureReadback(rw, rh);
+      const rbBg = dev.createBindGroup({
+        layout: this._presBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this._rbUniformBuf } },
+          { binding: 1, resource: rbTarget.view },
+          { binding: 2, resource: this._sampler },
+          { binding: 3, resource: { buffer: this._rdramFbBuf } },
+        ],
+      });
+      const rbPass = activeEnc.beginRenderPass({
+        colorAttachments: [
+          {
+            view: this._rbView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          },
+        ],
+      });
+      rbPass.setPipeline(this._rbPipeline);
+      rbPass.setBindGroup(0, rbBg);
+      rbPass.setViewport(0, 0, rw, rh, 0, 1);
+      rbPass.draw(3);
+      rbPass.end();
+      activeEnc.copyTextureToBuffer(
+        { texture: this._rbTex },
+        { buffer: this._rbStagingBuf, bytesPerRow: rbStride, rowsPerImage: rh },
+        { width: rw, height: rh },
+      );
+      rbJob = { dramAddr: rbTarget.dramAddr, w: rw, h: rh, bpp: rbTarget.bpp || 2, stride: rbStride };
+    }
+
     dev.queue.submit([activeEnc.finish()]);
+
+    if (rbJob) {
+      this._rbInFlight = true;
+      const buf = this._rbStagingBuf;
+      buf
+        .mapAsync(GPUMapMode.READ, 0, rbJob.stride * rbJob.h)
+        .then(() => {
+          if (this._destroyed) {
+            try { buf.unmap(); } catch {}
+            return;
+          }
+          const mapped = new Uint8Array(buf.getMappedRange(0, rbJob.stride * rbJob.h));
+          const payload = packN64FbPayload(
+            rbJob.dramAddr,
+            rbJob.w,
+            rbJob.h,
+            rbJob.bpp,
+            mapped,
+            rbJob.stride,
+            false,
+            this._rbPayload,
+          );
+          this._rbPayload = payload.buffer === this._rbPayload?.buffer ? this._rbPayload : new Uint8Array(payload.buffer);
+          buf.unmap();
+          this._rbInFlight = false;
+          this._onFeedback?.("N64F", payload);
+        })
+        .catch(() => {
+          this._rbInFlight = false;
+        });
+    }
 
     return {
       outWidth: p.outW,
@@ -1371,6 +1550,7 @@ class WebGpuN64Renderer {
   }
 
   destroy() {
+    this._destroyed = true;
     for (const t of this._targets.values()) {
       t.tex.destroy();
       if (t.depthTex) t.depthTex.destroy();
@@ -1383,10 +1563,13 @@ class WebGpuN64Renderer {
       this._drawOpsBuf,
       this._vertsBuf,
       this._presUniformBuf,
+      this._rbUniformBuf,
+      this._rbStagingBuf,
       this._rdramFbBuf,
     ]) {
       if (b) b.destroy();
     }
+    if (this._rbTex) this._rbTex.destroy();
     if (this._dummyTex) this._dummyTex.destroy();
     if (this._fbCopyTex) this._fbCopyTex.destroy();
     this._fbBgCache.clear();
@@ -1950,8 +2133,19 @@ class WebGl2N64Renderer {
     const gl = ctx.gl;
     this._gl = gl;
     this._canvas = ctx.canvas;
+    this._onFeedback = ctx.onFeedback || null;
     this._targets = new Map();
     this._scale = 1;
+    this._rbTex = null;
+    this._rbFbo = null;
+    this._rbW = 0;
+    this._rbH = 0;
+    this._rbPbo = null;
+    this._rbPboCap = 0;
+    this._rbSync = null;
+    this._rbPending = null;
+    this._rbRgba = null;
+    this._rbPayload = null;
 
     this._progRdp = compileGlProgram(gl, GLSL_RDP_VS, GLSL_RDP_FS);
     this._locTargetSize = gl.getUniformLocation(this._progRdp, "u_target_size");
@@ -2054,9 +2248,70 @@ class WebGl2N64Renderer {
     gl.clearDepth(1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    entry = { dramAddr, w1x, h1x, pw, ph, tex, depthRb, fbo };
+    entry = { dramAddr, w1x, h1x, pw, ph, bpp: 2, tex, depthRb, fbo };
     this._targets.set(dramAddr, entry);
     return entry;
+  }
+
+  setFeedbackHandler(fn) {
+    this._onFeedback = typeof fn === "function" ? fn : null;
+  }
+
+  _ensureReadback(w, h) {
+    const gl = this._gl;
+    if (!this._rbTex || this._rbW !== w || this._rbH !== h) {
+      if (this._rbFbo) gl.deleteFramebuffer(this._rbFbo);
+      if (this._rbTex) gl.deleteTexture(this._rbTex);
+      this._rbW = w;
+      this._rbH = h;
+      this._rbTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, this._rbTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+      this._rbFbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this._rbFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this._rbTex, 0);
+    }
+    const needed = w * h * 4;
+    if (!this._rbPbo || this._rbPboCap < needed) {
+      if (this._rbPbo) gl.deleteBuffer(this._rbPbo);
+      this._rbPboCap = Math.max(needed, 320 * 240 * 4);
+      this._rbPbo = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this._rbPbo);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, this._rbPboCap, gl.STREAM_READ);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    }
+    if (!this._rbRgba || this._rbRgba.byteLength < needed) {
+      this._rbRgba = new Uint8Array(needed);
+    }
+  }
+
+  _pollReadback() {
+    if (!this._rbSync || !this._rbPending) return;
+    const gl = this._gl;
+    if (gl.getSyncParameter(this._rbSync, gl.SYNC_STATUS) !== gl.SIGNALED) return;
+    gl.deleteSync(this._rbSync);
+    this._rbSync = null;
+    const job = this._rbPending;
+    this._rbPending = null;
+    if (!this._onFeedback) return;
+    const len = job.w * job.h * 4;
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this._rbPbo);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this._rbRgba, 0, len);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const payload = packN64FbPayload(
+      job.dramAddr,
+      job.w,
+      job.h,
+      job.bpp,
+      this._rbRgba,
+      job.w * 4,
+      true,
+      this._rbPayload,
+    );
+    this._rbPayload = payload.buffer === this._rbPayload?.buffer ? this._rbPayload : new Uint8Array(payload.buffer);
+    this._onFeedback("N64F", payload);
   }
 
   _findViTarget(viOrigin, viStride) {
@@ -2078,6 +2333,9 @@ class WebGl2N64Renderer {
     const packetBytes = packet?.bytes ?? packet;
     const p = parseN64rPacket(packetBytes);
     const gl = this._gl;
+
+    // Drain any completed non-blocking PBO readback from the previous frame.
+    this._pollReadback();
 
     if (p.resetTargets || p.scale !== this._scale) {
       this._resetTargets();
@@ -2106,8 +2364,14 @@ class WebGl2N64Renderer {
 
     // 3. Ensure targets.
     const frameTargets = [];
+    let rbTarget = null;
     for (const td of p.targets) {
-      frameTargets.push(this._getOrCreateTarget(td.dramAddr, td.width, td.height, p.scale));
+      const t = this._getOrCreateTarget(td.dramAddr, td.width, td.height, p.scale);
+      t.bpp = ((td.formatSize >>> 4) & 3) === 3 ? 4 : 2;
+      frameTargets.push(t);
+      if (t.w1x >= 160 && t.h1x >= 120) {
+        rbTarget = t;
+      }
     }
 
     // 4. Execute RDP draw ops.
@@ -2313,6 +2577,24 @@ class WebGl2N64Renderer {
     gl.bindVertexArray(this._emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
+    // 6. Optional non-blocking 1x PBO readback (`"N64F"`) for CPU-readback effects.
+    if (this._onFeedback && !this._rbSync && rbTarget && !p.viBlank && !p.viFromRdram) {
+      const rw = rbTarget.w1x;
+      const rh = rbTarget.h1x;
+      this._ensureReadback(rw, rh);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rbTarget.fbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._rbFbo);
+      gl.blitFramebuffer(0, 0, rbTarget.pw, rbTarget.ph, 0, 0, rw, rh, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this._rbFbo);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this._rbPbo);
+      gl.readPixels(0, 0, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this._rbSync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      this._rbPending = { dramAddr: rbTarget.dramAddr, w: rw, h: rh, bpp: rbTarget.bpp || 2 };
+    }
+
     return {
       outWidth: p.outW,
       outHeight: p.outH,
@@ -2333,6 +2615,10 @@ class WebGl2N64Renderer {
     if (this._tmemTex) gl.deleteTexture(this._tmemTex);
     if (this._rdramTex) gl.deleteTexture(this._rdramTex);
     if (this._fbCopyTex) gl.deleteTexture(this._fbCopyTex);
+    if (this._rbSync) gl.deleteSync(this._rbSync);
+    if (this._rbFbo) gl.deleteFramebuffer(this._rbFbo);
+    if (this._rbTex) gl.deleteTexture(this._rbTex);
+    if (this._rbPbo) gl.deleteBuffer(this._rbPbo);
     if (this._vbo) gl.deleteBuffer(this._vbo);
     if (this._vao) gl.deleteVertexArray(this._vao);
     if (this._emptyVao) gl.deleteVertexArray(this._emptyVao);

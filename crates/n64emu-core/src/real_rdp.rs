@@ -263,7 +263,21 @@ impl Kept for RealRdp {
 
     fn read_state(&self, io: &mut StateIo) -> RdpState {
         let mut read = self.blank.clone();
-        read.state(io);
+        match io.peek_section() {
+            Some(tag) if tag == *b"PRDP" || tag == *b"NRDP" => {
+                // Cross-platform savestate from WebAssembly (`PacketRdp`) or headless (`NoRdp`):
+                // skip the alternate RDP section and start Vulkan RDP from clean power-on state;
+                // the following `RAM ` section restores full RDRAM for both VI and the next frame.
+                io.skip_section();
+            }
+            Some(tag) if tag == *b"NR9B" => {
+                io.skip_section();
+                if io.peek_section() == Some(*b"PRDP") {
+                    io.skip_section();
+                }
+            }
+            _ => read.state(io),
+        }
         read
     }
 

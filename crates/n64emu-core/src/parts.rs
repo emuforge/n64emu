@@ -449,6 +449,8 @@ pub(crate) trait Rdp: Kept {
     }
     /// Enables or disables FXAA in GPU command-packet presentation, when supported.
     fn set_fxaa(&mut self, _on: bool) {}
+    /// Receives an asynchronous GPU feedback payload (such as `"N64F"` 1x framebuffer writeback).
+    fn apply_gpu_feedback(&mut self, _format: [u8; 4], _data: &[u8]) {}
 }
 
 /// What is on the parallel bus.

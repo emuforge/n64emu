@@ -695,4 +695,9 @@ impl<P: Parts> Machine<P> {
     pub(crate) fn set_packet_fxaa(&mut self, on: bool) {
         self.bus.rcp.memory.rdp.set_fxaa(on);
     }
+
+    /// Delivers an asynchronous GPU feedback payload (such as `"N64F"` 1x framebuffer writeback).
+    pub(crate) fn apply_gpu_feedback(&mut self, format: [u8; 4], data: &[u8]) {
+        self.bus.rcp.memory.rdp.apply_gpu_feedback(format, data);
+    }
 }

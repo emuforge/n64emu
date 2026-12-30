@@ -920,6 +920,10 @@ impl App for Game {
         true
     }
 
+    fn gpu_feedback(&mut self, format: [u8; 4], data: &[u8]) {
+        self.console.apply_gpu_feedback(format, data);
+    }
+
     /// **The picture is one frame late** ([`Console::previous_picture`](n64emu_core::Console::previous_picture)): the GPU had a whole frame
     /// for it, so the console does not wait for it. It is the same picture that the frame before gave.
     /// **It is not copied** where the RDP's GPU is OpenGL's ([`Console::shared_picture`](n64emu_core::Console::shared_picture)).

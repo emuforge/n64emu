@@ -59,6 +59,20 @@ impl Kept for NoRdp {
     }
 
     fn read_state(&self, io: &mut StateIo) -> Self::Read {
+        match io.peek_section() {
+            Some(tag) if tag == *b"RDP " || tag == *b"PRDP" => {
+                io.skip_section();
+                return (vec![0xF; self.ninth.len()], false);
+            }
+            Some(tag) if tag == *b"NR9B" => {
+                io.skip_section();
+                if io.peek_section() == Some(*b"PRDP") {
+                    io.skip_section();
+                }
+                return (vec![0xF; self.ninth.len()], false);
+            }
+            _ => {}
+        }
         let mut rest = Rest { ninth: vec![0; self.ninth.len()], drew: false };
         rest.state(io);
         (rest.ninth, rest.drew)

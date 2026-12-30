@@ -34,8 +34,14 @@ Core sections written by `Machine::save_state`:
 | 12 | `DPC ` | 1 | `n64emu-core` | RDP command interface registers and command buffer pointers |
 | 13 | `CART` | 1 | `n64-cart` | Cartridge parallel/save controller state, SRAM, and FlashRAM contents |
 | 14 | `PIF ` | 1 | `n64-pif` | 64-byte PIF RAM, joybus channels, CIC state, reset/NMI timers, plugged port accessories (including Controller Pak data), EEPROM, and joybus RTC |
-| 15 | `RDP ` | 1 | `n64-rdp` | RDRAM ninth bits (`size / 8` bytes), 4 KiB TMEM, and RDP command/combiner/blender/tile registers (`NRDP` v1 in headless no-RDP test builds) |
+| 15 | `RDP ` | 1 | `n64-rdp` | RDRAM ninth bits (`size / 8` bytes), 4 KiB TMEM, and RDP command/combiner/blender/tile registers (`PRDP` v2 on WebAssembly `PacketRdp`, `NRDP` v1 in headless no-RDP test builds) |
 | 16 | `RAM ` | 1 | `n64emu-core` | Full RDRAM bytes (`4 MiB` or `8 MiB`, matching `CONS`) |
+
+Cross-platform portability: desktop (`RDP `), WebAssembly (`PRDP`), and headless (`NRDP`) backends
+accept each other's section 15 tags cleanly (skipping the alternate RDP section and starting the
+host RDP from power-on defaults while restoring the full CPU, RSP, VI, PIF, cartridge, and `RAM `
+sections), and `forge_app::Library::load` automatically unpacks `EMUFORG` `.state` slot wrappers
+so savestates move freely between desktop, mobile, WebAssembly, and `emuserver`.
 
 Not stored in a savestate: the ROM image, host Vulkan objects/pipelines/caches, RSP JIT compiled
 code or hot-code lists (`hot/`), RDP shader lists (`shaders/`), CPU fastmem translation caches,

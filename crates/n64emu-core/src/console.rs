@@ -532,6 +532,12 @@ impl Console {
         self.machine.set_packet_fxaa(on);
     }
 
+    /// Delivers an asynchronous GPU feedback payload (such as `"N64F"` 1x framebuffer writeback
+    /// into RDRAM for CPU-readback effects like Mario Kart 64's jumbotron).
+    pub fn apply_gpu_feedback(&mut self, format: [u8; 4], data: &[u8]) {
+        self.machine.apply_gpu_feedback(format, data);
+    }
+
     /// **For developers:** enables recording of all 64-bit RDP commands submitted to the RDP.
     pub fn enable_rdp_tap(&mut self) {
         if self.machine.bus.rcp.memory.rdp_tap.is_none() {
@@ -1206,6 +1212,91 @@ impl Console {
     #[must_use]
     pub fn boot_ended(&self) -> bool {
         self.machine.bus.rcp.pif.boot_ended()
+    }
+}
+
+/// **For developers and compare labs:** a native console backed by [`crate::packet_rdp::PacketRdp`]
+/// and the portable `fast_hle` CPU interpreter, mirroring the exact `wasm32` execution path
+/// (RDRAM is never populated by desktop `n64-rdp`, only by CPU/RSP/DMA and optional `"N64F"` GPU
+/// framebuffer writebacks).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PacketConsole {
+    machine: Box<Machine<joined::Real<crate::packet_rdp::PacketRdp>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PacketConsole {
+    /// Starts a `PacketRdp` console using the portable `fast_hle` CPU + `n64-rsp-hle` stack.
+    ///
+    /// # Errors
+    /// Returns [`StartError`] if the ROM cannot be parsed or booted.
+    pub fn new(game: &[u8], options: &Options) -> Result<Self, StartError> {
+        let joined::Start { set, .. } =
+            joined::start_with::<crate::packet_rdp::PacketRdp>(game, options)?;
+        let mut machine = Box::new(Machine::new(set));
+        machine.bus.guesses = options.guesses;
+        machine.bus.rcp.memory.ninth_bits = options.guesses.ninth_bits;
+        machine.bus.rcp.memory.hle = true;
+        machine.bus.quantum = 4096;
+        machine.bus.rcp.look_at(crate::time::Event::Line);
+        machine.bus.look_at_rsp();
+        machine.processor.fast_hle = true;
+        machine.bus.rsp.hle = Some(Box::new(n64_rsp_hle::RspHle::new()));
+        machine.plug(0, true);
+        Ok(Self { machine })
+    }
+
+    /// Runs one video frame with controller inputs `pads`.
+    ///
+    /// # Errors
+    /// Returns an error if the console stops.
+    pub fn run_frame(&mut self, pads: [Pad; 4], mute: bool) -> Result<(), String> {
+        self.machine.run_frame(pads, mute)
+    }
+
+    /// Captures a raw savestate blob compatible with both desktop `Console` and `PacketConsole`.
+    ///
+    /// # Errors
+    /// Returns an error if the savestate cannot be captured.
+    pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        self.machine.save_state()
+    }
+
+    /// Loads a raw savestate blob produced by `Console::save_state` or `PacketConsole::save_state`.
+    ///
+    /// # Errors
+    /// Returns an error if the savestate cannot be loaded.
+    pub fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+        self.machine.load_state(state)
+    }
+
+    /// Sets render scale (`1 | 2 | 4 | 8`) on `PacketRdp`.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported scales.
+    pub fn set_render_scale(&mut self, scale: u32) -> Result<(), String> {
+        crate::parts::Rdp::set_render_scale(&mut self.machine.bus.rcp.memory.rdp, scale)
+    }
+
+    /// Serializes this frame's `"N64R"` GPU command packet into `out`.
+    pub fn write_gpu_packet(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        self.machine.write_gpu_packet(out)
+    }
+
+    /// Delivers an asynchronous GPU feedback payload (`"N64F"` 1x framebuffer writeback) into RDRAM.
+    pub fn apply_gpu_feedback(&mut self, format: [u8; 4], data: &[u8]) {
+        self.machine.apply_gpu_feedback(format, data);
+    }
+
+    /// Mutable access to main RDRAM (for lab tools).
+    pub fn memory_mut(&mut self) -> &mut [u8] {
+        self.machine.memory_mut()
+    }
+
+    /// Returns the current 14 VI registers.
+    #[must_use]
+    pub fn vi_registers(&self) -> [u32; 14] {
+        self.machine.bus.rcp.devices.vi.for_picture().0
     }
 }
 

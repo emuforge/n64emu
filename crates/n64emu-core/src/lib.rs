@@ -55,6 +55,8 @@ pub use bus::{Access, Chip, Probe, Stops};
 #[cfg(target_arch = "wasm32")]
 pub use calls::CallStats;
 pub use calls::{CallsEnded, PartCalls};
+#[cfg(not(target_arch = "wasm32"))]
+pub use console::PacketConsole;
 pub use console::{
     ChosenBy, Cic, Console, GENERAL, Graphics, Guesses, Loaded, NinthBits, OddRegisterWrites,
     Options, Snapshot, StartError,
