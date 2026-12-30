@@ -1293,6 +1293,28 @@ impl PacketConsole {
         self.machine.memory_mut()
     }
 
+    /// Read-only access to main RDRAM (for lab tools).
+    pub fn memory(&mut self) -> &[u8] {
+        self.machine.memory()
+    }
+
+    /// **For developers:** enables recording of all 64-bit RDP commands submitted to `PacketRdp`.
+    pub fn enable_rdp_tap(&mut self) {
+        if self.machine.bus.rcp.memory.rdp_tap.is_none() {
+            self.machine.bus.rcp.memory.rdp_tap = Some((Vec::new(), Vec::new()));
+        }
+    }
+
+    /// **For developers:** drains all 64-bit RDP command words captured since the last call.
+    pub fn take_rdp_tap(&mut self) -> Vec<u64> {
+        if let Some((words, lens)) = self.machine.bus.rcp.memory.rdp_tap.as_mut() {
+            lens.clear();
+            std::mem::take(words)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Returns the current 14 VI registers.
     #[must_use]
     pub fn vi_registers(&self) -> [u32; 14] {

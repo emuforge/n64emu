@@ -135,6 +135,160 @@ fn extract_wgsl(mjs_path: &Path) -> Result<(String, String), String> {
     ))
 }
 
+/// Compact GPU-computed 1x memory + depth comparison summary (32-byte readback, zero image copy).
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)]
+pub(crate) struct MemDiffStats {
+    pub(crate) total_pixels: u32,
+    pub(crate) total_bad_rgb: u32,
+    pub(crate) interior_bad_rgb: u32,
+    pub(crate) sum_rgb_err: u32,
+    pub(crate) max_rgb_err: u32,
+    pub(crate) first_interior_xy: Option<(u32, u32)>,
+    pub(crate) first_any_xy: Option<(u32, u32)>,
+    pub(crate) interior_bad_z: u32,
+    pub(crate) first_bad_z_xy: Option<(u32, u32)>,
+}
+
+const WGSL_MEM_DIFF: &str = r#"
+struct DiffUniforms {
+  width: u32,
+  height: u32,
+  color_size: u32,
+  has_z: u32,
+  rgb_tol: u32,
+  z_stride: u32,
+  z_tol_milli: u32,
+  _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u_diff: DiffUniforms;
+@group(0) @binding(1) var cand_color: texture_2d<f32>;
+@group(0) @binding(2) var cand_depth: texture_depth_2d;
+@group(0) @binding(3) var<storage, read> ref_color_u32: array<u32>;
+@group(0) @binding(4) var<storage, read> ref_z_u32: array<u32>;
+@group(0) @binding(5) var<storage, read_write> stats: array<atomic<u32>, 8>;
+
+fn read_ref_color_u8(byte_off: u32) -> u32 {
+  let w = ref_color_u32[byte_off >> 2u];
+  return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+fn read_ref_z_u8(byte_off: u32) -> u32 {
+  let w = ref_z_u32[byte_off >> 2u];
+  return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+fn ref_rgb(x: u32, y: u32) -> vec3<i32> {
+  if (u_diff.color_size == 3u) {
+    let off = (y * u_diff.width + x) * 4u;
+    return vec3<i32>(
+      i32(read_ref_color_u8(off)),
+      i32(read_ref_color_u8(off + 1u)),
+      i32(read_ref_color_u8(off + 2u)),
+    );
+  } else if (u_diff.color_size == 1u) {
+    let v = i32(read_ref_color_u8(y * u_diff.width + x));
+    return vec3<i32>(v, v, v);
+  }
+  let off = (y * u_diff.width + x) * 2u;
+  let px = (read_ref_color_u8(off) << 8u) | read_ref_color_u8(off + 1u);
+  let r5 = (px >> 11u) & 31u;
+  let g5 = (px >> 6u) & 31u;
+  let b5 = (px >> 1u) & 31u;
+  return vec3<i32>(
+    i32((r5 << 3u) | (r5 >> 2u)),
+    i32((g5 << 3u) | (g5 >> 2u)),
+    i32((b5 << 3u) | (b5 >> 2u)),
+  );
+}
+
+fn ref_z_norm(x: u32, y: u32) -> f32 {
+  let off = (y * u_diff.z_stride + x) * 2u;
+  let zw = (read_ref_z_u8(off) << 8u) | read_ref_z_u8(off + 1u);
+  let exp_v = (zw >> 13u) & 7u;
+  let mant = (zw >> 2u) & 0x7FFu;
+  let base = 0x40000u - (0x40000u >> exp_v);
+  let shift = select(6u - exp_v, 0u, exp_v >= 6u);
+  let z18 = base + (mant << shift);
+  return f32(z18) / 262144.0;
+}
+
+fn rgb_err(a: vec3<i32>, b: vec3<i32>) -> u32 {
+  let d = abs(a - b);
+  return u32(max(d.x, max(d.y, d.z)));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_mem_diff(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let x = gid.x;
+  let y = gid.y;
+  if (x >= u_diff.width || y >= u_diff.height) {
+    return;
+  }
+  let c = textureLoad(cand_color, vec2<i32>(i32(x), i32(y)), 0);
+  let cand_rgb = vec3<i32>(
+    i32(clamp(round(c.r * 255.0), 0.0, 255.0)),
+    i32(clamp(round(c.g * 255.0), 0.0, 255.0)),
+    i32(clamp(round(c.b * 255.0), 0.0, 255.0)),
+  );
+  let r_rgb = ref_rgb(x, y);
+  let err = rgb_err(cand_rgb, r_rgb);
+  let packed_xy = (y << 16u) | x;
+
+  if (err > u_diff.rgb_tol) {
+    atomicAdd(&stats[0], 1u);
+    atomicAdd(&stats[2], err);
+    atomicMax(&stats[3], err);
+    atomicMin(&stats[5], packed_xy);
+
+    // 3x3 neighborhood check: ignore 1px triangle-edge rasterization jitter, count genuine interior mismatches.
+    var min_nb = err;
+    let x0 = select(0u, x - 1u, x > 0u);
+    let y0 = select(0u, y - 1u, y > 0u);
+    let x1 = min(x + 1u, u_diff.width - 1u);
+    let y1 = min(y + 1u, u_diff.height - 1u);
+    for (var ny = y0; ny <= y1; ny++) {
+      for (var nx = x0; nx <= x1; nx++) {
+        let nb_err = rgb_err(cand_rgb, ref_rgb(nx, ny));
+        if (nb_err < min_nb) {
+          min_nb = nb_err;
+        }
+      }
+    }
+    if (min_nb > u_diff.rgb_tol) {
+      atomicAdd(&stats[1], 1u);
+      atomicMin(&stats[4], packed_xy);
+    }
+  }
+
+  if (u_diff.has_z != 0u) {
+    let cand_z = textureLoad(cand_depth, vec2<i32>(i32(x), i32(y)), 0);
+    let z_tol = f32(u_diff.z_tol_milli) / 10000.0;
+    let dz = abs(cand_z - ref_z_norm(x, y));
+    if (dz > z_tol) {
+      var min_dz = dz;
+      let x0 = select(0u, x - 1u, x > 0u);
+      let y0 = select(0u, y - 1u, y > 0u);
+      let x1 = min(x + 1u, u_diff.width - 1u);
+      let y1 = min(y + 1u, u_diff.height - 1u);
+      for (var ny = y0; ny <= y1; ny++) {
+        for (var nx = x0; nx <= x1; nx++) {
+          let ndz = abs(cand_z - ref_z_norm(nx, ny));
+          if (ndz < min_dz) {
+            min_dz = ndz;
+          }
+        }
+      }
+      if (min_dz > z_tol) {
+        atomicAdd(&stats[6], 1u);
+        atomicMin(&stats[7], packed_xy);
+      }
+    }
+  }
+}
+"#;
+
 struct TargetEntry {
     dram_addr: u32,
     w1x: u32,
@@ -155,9 +309,11 @@ pub(crate) struct WgpuN64Runner {
     adapter_name: String,
     rdp_bgl: wgpu::BindGroupLayout,
     pres_bgl: wgpu::BindGroupLayout,
+    diff_bgl: wgpu::BindGroupLayout,
     pipelines: [wgpu::RenderPipeline; 8],
     clear_depth_pipeline: wgpu::RenderPipeline,
     pres_pipeline: wgpu::RenderPipeline,
+    diff_pipeline: wgpu::ComputePipeline,
     frame_uniform_buf: wgpu::Buffer,
     tmem_buf: wgpu::Buffer,
     draw_ops_buf: wgpu::Buffer,
@@ -167,6 +323,13 @@ pub(crate) struct WgpuN64Runner {
     pres_uniform_buf: wgpu::Buffer,
     rdram_fb_buf: wgpu::Buffer,
     rdram_fb_cap: usize,
+    diff_uniform_buf: wgpu::Buffer,
+    ref_color_buf: wgpu::Buffer,
+    ref_color_cap: usize,
+    ref_z_buf: wgpu::Buffer,
+    ref_z_cap: usize,
+    diff_stats_buf: wgpu::Buffer,
+    diff_readback_buf: wgpu::Buffer,
     sampler: wgpu::Sampler,
     dummy_view: wgpu::TextureView,
     fb_copy_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
@@ -514,15 +677,134 @@ impl WgpuN64Runner {
             cache: None,
         });
 
+        let diff_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("n64r-mem-diff"),
+            source: wgpu::ShaderSource::Wgsl(WGSL_MEM_DIFF.into()),
+        });
+        let diff_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("diff-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let diff_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("diff-layout"),
+            bind_group_layouts: &[&diff_bgl],
+            push_constant_ranges: &[],
+        });
+        let diff_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("diff-pipe"),
+            layout: Some(&diff_layout),
+            module: &diff_mod,
+            entry_point: Some("cs_mem_diff"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let diff_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("diff-uniforms"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ref_color_cap = 640 * 480 * 4;
+        let ref_color_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ref-color"),
+            size: ref_color_cap as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ref_z_cap = 640 * 480 * 2;
+        let ref_z_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ref-z"),
+            size: ref_z_cap as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let diff_stats_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("diff-stats"),
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let diff_readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("diff-readback"),
+            size: 32,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
         Ok(Self {
             device,
             queue,
             adapter_name,
             rdp_bgl,
             pres_bgl,
+            diff_bgl,
             pipelines,
             clear_depth_pipeline,
             pres_pipeline,
+            diff_pipeline,
             frame_uniform_buf,
             tmem_buf,
             draw_ops_buf,
@@ -532,6 +814,13 @@ impl WgpuN64Runner {
             pres_uniform_buf,
             rdram_fb_buf,
             rdram_fb_cap,
+            diff_uniform_buf,
+            ref_color_buf,
+            ref_color_cap,
+            ref_z_buf,
+            ref_z_cap,
+            diff_stats_buf,
+            diff_readback_buf,
             sampler,
             dummy_view,
             fb_copy_tex: None,
@@ -605,7 +894,7 @@ impl WgpuN64Runner {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth24Plus,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1204,5 +1493,227 @@ impl WgpuN64Runner {
         drop(mapped);
         readback_buf.unmap();
         Some(payload)
+    }
+
+    /// Runs the 1x GPU-side memory & depth comparator (`WGSL_MEM_DIFF`) against exact `n64-rdp`
+    /// RDRAM color and Z-buffer bytes, reading back only a 32-byte atomic summary.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mem_diff_1x(
+        &mut self,
+        target_addr: u32,
+        ref_rdram: &[u8],
+        color_addr: u32,
+        width: u32,
+        height: u32,
+        color_size: u32,
+        z_addr: Option<u32>,
+        rgb_tol: u32,
+        z_tol_milli: u32,
+    ) -> Option<MemDiffStats> {
+        let te = self.targets.get(&target_addr)?;
+        let cmp_w = width.min(te.pw);
+        let cmp_h = height.min(te.ph);
+        if cmp_w == 0 || cmp_h == 0 {
+            return None;
+        }
+        let bpp = match color_size {
+            3 => 4usize,
+            1 => 1usize,
+            _ => 2usize,
+        };
+        let color_start = (color_addr & 0x00FF_FFFF) as usize;
+        let color_bytes = cmp_w as usize * cmp_h as usize * bpp;
+        if color_start + color_bytes > ref_rdram.len() {
+            return None;
+        }
+        let color_aligned = (color_bytes + 3) & !3;
+        if color_aligned > self.ref_color_cap {
+            self.ref_color_cap = (self.ref_color_cap * 2).max(color_aligned);
+            self.ref_color_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ref-color"),
+                size: self.ref_color_cap as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if color_aligned == color_bytes {
+            self.queue.write_buffer(
+                &self.ref_color_buf,
+                0,
+                &ref_rdram[color_start..color_start + color_bytes],
+            );
+        } else {
+            let mut padded = vec![0u8; color_aligned];
+            padded[..color_bytes]
+                .copy_from_slice(&ref_rdram[color_start..color_start + color_bytes]);
+            self.queue.write_buffer(&self.ref_color_buf, 0, &padded);
+        }
+
+        let mut has_z = 0u32;
+        if let Some(za) = z_addr {
+            let z_start = (za & 0x00FF_FFFF) as usize;
+            let z_bytes = cmp_w as usize * cmp_h as usize * 2;
+            if z_start + z_bytes <= ref_rdram.len() {
+                let z_aligned = (z_bytes + 3) & !3;
+                if z_aligned > self.ref_z_cap {
+                    self.ref_z_cap = (self.ref_z_cap * 2).max(z_aligned);
+                    self.ref_z_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ref-z"),
+                        size: self.ref_z_cap as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                }
+                if z_aligned == z_bytes {
+                    self.queue.write_buffer(
+                        &self.ref_z_buf,
+                        0,
+                        &ref_rdram[z_start..z_start + z_bytes],
+                    );
+                } else {
+                    let mut padded = vec![0u8; z_aligned];
+                    padded[..z_bytes].copy_from_slice(&ref_rdram[z_start..z_start + z_bytes]);
+                    self.queue.write_buffer(&self.ref_z_buf, 0, &padded);
+                }
+                has_z = 1;
+            }
+        }
+
+        let u_words = [cmp_w, cmp_h, color_size, has_z, rgb_tol, cmp_w, z_tol_milli, 0u32];
+        let mut u_bytes = [0u8; 32];
+        for (k, w) in u_words.iter().enumerate() {
+            u_bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        self.queue.write_buffer(&self.diff_uniform_buf, 0, &u_bytes);
+
+        let init_stats = [0u32, 0, 0, 0, u32::MAX, u32::MAX, 0, u32::MAX];
+        let mut init_bytes = [0u8; 32];
+        for (k, w) in init_stats.iter().enumerate() {
+            init_bytes[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        self.queue.write_buffer(&self.diff_stats_buf, 0, &init_bytes);
+
+        let te = &self.targets[&target_addr];
+        let diff_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("diff-bg"),
+            layout: &self.diff_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.diff_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&te.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&te.depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.ref_color_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.ref_z_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.diff_stats_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mem-diff") });
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("mem-diff-pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.diff_pipeline);
+            cpass.set_bind_group(0, &diff_bg, &[]);
+            cpass.dispatch_workgroups(cmp_w.div_ceil(8), cmp_h.div_ceil(8), 1);
+        }
+        enc.copy_buffer_to_buffer(&self.diff_stats_buf, 0, &self.diff_readback_buf, 0, 32);
+        self.queue.submit([enc.finish()]);
+
+        let slice = self.diff_readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait);
+        rx.recv().ok()?.ok()?;
+
+        let mapped = slice.get_mapped_range();
+        let mut out = [0u32; 8];
+        for (k, slot) in out.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes(mapped[k * 4..k * 4 + 4].try_into().unwrap());
+        }
+        drop(mapped);
+        self.diff_readback_buf.unmap();
+
+        let unpack_xy = |v: u32| (v != u32::MAX).then_some((v & 0xFFFF, v >> 16));
+        Some(MemDiffStats {
+            total_pixels: cmp_w * cmp_h,
+            total_bad_rgb: out[0],
+            interior_bad_rgb: out[1],
+            sum_rgb_err: out[2],
+            max_rgb_err: out[3],
+            first_interior_xy: unpack_xy(out[4]),
+            first_any_xy: unpack_xy(out[5]),
+            interior_bad_z: out[6],
+            first_bad_z_xy: unpack_xy(out[7]),
+        })
+    }
+
+    /// Reads back a single RGBA8 pixel `(x, y)` from a rendered 1x GPU target for bisect diagnostics.
+    pub(crate) fn read_pixel_1x(&self, target_addr: u32, x: u32, y: u32) -> Option<[u8; 4]> {
+        let te = self.targets.get(&target_addr)?;
+        if x >= te.pw || y >= te.ph {
+            return None;
+        }
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("px-readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("px-rb") });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &te.tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait);
+        rx.recv().ok()?.ok()?;
+        let mapped = slice.get_mapped_range();
+        let px = [mapped[0], mapped[1], mapped[2], mapped[3]];
+        drop(mapped);
+        buf.unmap();
+        Some(px)
     }
 }

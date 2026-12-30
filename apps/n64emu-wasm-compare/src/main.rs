@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+mod oracle;
+mod trace;
 mod wgpu_n64;
 
 use std::path::{Path, PathBuf};
@@ -31,7 +33,15 @@ const MAX_ROM_BYTES: u64 = 128 << 20;
 // N64 Pad::buttons bits (matches n64-pif): 3=Start.
 const BTN_START: u16 = 1 << 3;
 
+enum Mode {
+    ImageCompare,
+    RecordTraces(PathBuf),
+    MemCompare,
+    AuditStates,
+}
+
 struct Config {
+    mode: Mode,
     gpu: Option<String>,
     mjs_path: PathBuf,
     roms: Vec<PathBuf>,
@@ -49,6 +59,14 @@ struct Config {
     save_all_diffs: bool,
     psnr_threshold: f64,
     dump_ops_frame: Option<u64>,
+    threads: usize,
+    dedupe_region: bool,
+    target_frames: Vec<u64>,
+    rgb_tol: u32,
+    z_tol_milli: u32,
+    bisect: bool,
+    bisect_min_px: u32,
+    limit: Option<usize>,
 }
 
 struct FrameMetrics {
@@ -561,6 +579,7 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameRe
 
 fn parse_args() -> Result<Config, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut mode = Mode::ImageCompare;
     let mut gpu = None;
     let mut mjs_path = PathBuf::from("apps/n64emu-wasm/n64emu-gpu.mjs");
     let mut roms = Vec::new();
@@ -578,10 +597,65 @@ fn parse_args() -> Result<Config, String> {
     let mut save_all_diffs = false;
     let mut psnr_threshold = 32.0f64;
     let mut dump_ops_frame = None;
+    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(24);
+    let mut dedupe_region = true;
+    let mut target_frames = vec![220u64, 460, 720];
+    let mut rgb_tol = 16u32;
+    let mut z_tol_milli = 50u32;
+    let mut bisect = false;
+    let mut bisect_min_px = 32u32;
+    let mut limit = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--record-traces" => {
+                i += 1;
+                mode = Mode::RecordTraces(PathBuf::from(
+                    args.get(i).ok_or("--record-traces needs output dir")?,
+                ));
+            }
+            "--mem-compare" => mode = Mode::MemCompare,
+            "--audit-states" => mode = Mode::AuditStates,
+            "--bisect" => bisect = true,
+            "--all-regions" => dedupe_region = false,
+            "--threads" => {
+                i += 1;
+                threads =
+                    args.get(i).ok_or("--threads needs N")?.parse().map_err(|e| format!("{e}"))?;
+            }
+            "--targets" => {
+                i += 1;
+                let spec = args.get(i).ok_or("--targets needs comma list")?;
+                target_frames = spec
+                    .split(',')
+                    .map(|s| s.trim().parse::<u64>().map_err(|e| format!("{e}")))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            "--rgb-tol" => {
+                i += 1;
+                rgb_tol =
+                    args.get(i).ok_or("--rgb-tol needs N")?.parse().map_err(|e| format!("{e}"))?;
+            }
+            "--z-tol" => {
+                i += 1;
+                z_tol_milli =
+                    args.get(i).ok_or("--z-tol needs N")?.parse().map_err(|e| format!("{e}"))?;
+            }
+            "--bisect-min" => {
+                i += 1;
+                bisect_min_px = args
+                    .get(i)
+                    .ok_or("--bisect-min needs N")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+            }
+            "--limit" => {
+                i += 1;
+                limit = Some(
+                    args.get(i).ok_or("--limit needs N")?.parse().map_err(|e| format!("{e}"))?,
+                );
+            }
             "--gpu" => {
                 i += 1;
                 gpu = Some(args.get(i).ok_or("--gpu needs value")?.clone());
@@ -651,11 +725,12 @@ fn parse_args() -> Result<Config, String> {
     }
     if roms.is_empty() {
         return Err(
-            "usage: n64emu-wasm-compare [--gpu NAME] [--frames 750] [--sample-every 75] [--scale 1] [--full-wasm] [--no-writeback] [--savestate PATH] [--out DIR] [--cpu-check] ROM..."
+            "usage: n64emu-wasm-compare [--record-traces DIR | --mem-compare [--bisect] | --audit-states] [--gpu NAME] [--frames 750] [--targets 220,460,720] [--threads N] [--limit N] INPUT..."
                 .into(),
         );
     }
     Ok(Config {
+        mode,
         gpu,
         mjs_path,
         roms,
@@ -673,6 +748,14 @@ fn parse_args() -> Result<Config, String> {
         save_all_diffs,
         psnr_threshold,
         dump_ops_frame,
+        threads,
+        dedupe_region,
+        target_frames,
+        rgb_tol,
+        z_tol_milli,
+        bisect,
+        bisect_min_px,
+        limit,
     })
 }
 
@@ -684,6 +767,65 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    match &cfg.mode {
+        Mode::RecordTraces(trace_dir) => {
+            let mut discovered = trace::discover_roms(&cfg.roms, cfg.dedupe_region);
+            if let Some(lim) = cfg.limit {
+                discovered.truncate(lim);
+            }
+            let state_raw = cfg.savestate.as_ref().and_then(|p| std::fs::read(p).ok());
+            let state_slice = state_raw.as_deref().and_then(|b| unwrap_savestate(b).ok());
+            trace::record_library_traces(
+                &discovered,
+                trace_dir,
+                cfg.frames,
+                &cfg.target_frames,
+                cfg.threads,
+                state_slice,
+            );
+            return ExitCode::SUCCESS;
+        }
+        Mode::MemCompare => {
+            let mut runner = match WgpuN64Runner::new(&cfg.mjs_path, cfg.gpu.as_deref()) {
+                Ok(r) => r,
+                Err(why) => {
+                    eprintln!("error: {why}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(why) = oracle::run_mem_compare(
+                &cfg.roms,
+                &mut runner,
+                cfg.gpu.as_deref(),
+                cfg.rgb_tol,
+                cfg.z_tol_milli,
+                cfg.bisect,
+                cfg.bisect_min_px,
+            ) {
+                eprintln!("error: {why}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+        Mode::AuditStates => {
+            let mut runner = match WgpuN64Runner::new(&cfg.mjs_path, cfg.gpu.as_deref()) {
+                Ok(r) => r,
+                Err(why) => {
+                    eprintln!("error: {why}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(why) =
+                oracle::run_state_audit(&cfg.roms, &mut runner, cfg.gpu.as_deref(), cfg.rgb_tol)
+            {
+                eprintln!("error: {why}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+        Mode::ImageCompare => {}
+    }
 
     let mut runner = match WgpuN64Runner::new(&cfg.mjs_path, cfg.gpu.as_deref()) {
         Ok(r) => r,
