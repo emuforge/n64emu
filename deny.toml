@@ -14,6 +14,8 @@ ignore = [
     # winit's Wayland title bars use it (sctk-adwaita, ab_glyph), which
     # desktops that draw none themselves need. To go when winit moves on.
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; only winit's Wayland window decorations use it" },
+    # Unmaintained proc-macro helper pulled in by wgpu-hal/metal for the dev-only compare lab.
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; transitive proc-macro dependency of wgpu-hal/metal used only by n64emu-wasm-compare" },
 ]
 
 [licenses]
