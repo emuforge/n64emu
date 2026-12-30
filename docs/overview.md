@@ -6,8 +6,10 @@ Expansion Pak, EEPROM, SRAM, FlashRAM, joybus real-time clock, Controller Paks, 
 with Vulkan-accelerated RDP rendering at `1x`, `2x`, or `4x` scale.
 
 It is early. Builds are published for Linux (x86-64 and arm64, glibc and musl), macOS (Apple
-silicon with bundled MoltenVK), iOS (arm64 with bundled MoltenVK), Windows (x86-64), and Android
-(arm64), both as standalone apps and as dual-exported libretro / `forge-c` core libraries.
+silicon with bundled MoltenVK), iOS (arm64 with bundled MoltenVK), Windows (x86-64), Android
+(arm64), and WebAssembly (`wasm32`, zero host imports, with WebGPU / WebGL2 `"N64R"` acceleration
+and `"N64F"` async GPU-to-RDRAM framebuffer writeback), both as standalone apps and as
+dual-exported libretro / `forge-c` core libraries.
 [Status](status.md) says what is implemented and where the known gaps are.
 
 ## Where it comes from

@@ -38,11 +38,9 @@ followed by the CI report. Published files (shown with `<prefix>` = `n64emu-<com
 | `<prefix>-x86_64-windows-libretro.zip` | standalone Windows x86-64 libretro + `forge-c` core (`n64emu_libretro.dll`, `.info`, and install script) |
 | `<prefix>-arm64-android.apk` | signed Android app for arm64 devices |
 | `<prefix>-arm64-android-libretro.zip` | Android arm64 libretro + `forge-c` core (`n64emu_libretro_android.so` and `.info`) |
+| `<prefix>-wasm32.zip` | zero-import WebAssembly core (`n64emu.wasm`, `n64emu-gpu.mjs` WebGPU / WebGL2 renderer, `emuforge-wasm.mjs`, `emuforge-gpu.mjs`, and manifest) |
 | `SHA256SUMS` | SHA-256 checksums of all release artifacts above |
 | `ci-report.json` | CI job summary and timings (added after publish; not in `SHA256SUMS` and not attested) |
-
-There is no WebAssembly artifact because `n64-rdp` requires Vulkan 1.1 and the recompilers target
-native architectures.
 
 Each artifact carries a GitHub build provenance attestation:
 
