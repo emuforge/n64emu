@@ -3,6 +3,43 @@
 Versioned release notes for n64emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/n64emu/compatibility/).
 
+## 0.2.2
+
+RT64-derived Fast (HLE) Vulkan raster RDP, zero-import WebAssembly core with WebGPU/WebGL2 rendering,
+portable fast HLE CPU interpreter, mobile/low-power defaults, Android/macOS staged picture sharing,
+and the shared `forge` `33bd5a5` 16-language mini-frontend pause menu.
+
+- **`RDP mode` `Fast (HLE)` (`n64-rdp-raster`):** added an RT64-derived Vulkan 1.1 raster renderer
+  alongside exact `paraLLEl-RDP`, drawing at `1x`, `2x`, or `4x` while keeping exact 1x RDRAM state,
+  with VI square-root gamma and color/alpha noise, quarter-pixel edge and corner alignment, copy-mode
+  alpha bit checks, full-size framebuffer-as-texture reads, and clamped non-repeating bilinear
+  `TexRect` strips when upscaling.
+- **Portable Fast (HLE) CPU and mobile/low-power defaults:** added a portable direct-RDRAM fast HLE
+  VR4300 interpreter (`fast_hle` in `n64-vr4300`), fixed a zero-limit attend spin, and defaulted
+  `CPU mode`, `RSP mode`, and `RDP mode` to `Fast (HLE)` on mobile, WebAssembly, and low-powered
+  systems.
+- **WebAssembly core (`n64emu-wasm`) and `wasmemu`:** added a zero-import `wasm32` core with the
+  clean-room `n64-rdp-packet` `"N64R"` WebGPU/WebGL2 renderer (`n64emu-gpu.mjs`), async `"N64F"` 1x
+  GPU-to-RDRAM framebuffer writeback, cross-platform savestates (`PRDP`/`RDP `), 2-cycle blender,
+  coplanar Z decal, hardware fog, watertight co-shifted triangles, VI 8-dot margin, 8-tile `H_LOD`
+  mipmapping, `TexRect` origin/seam fixes, TMEM eviction, GPU framebuffer-as-texture support, shared
+  `emuforge-worker.mjs` runtime, `wasmemu-ui.wasm` overlay, and automatic `stable`/`nightly` channel
+  publishing at `wasmemu.emuforge.org`.
+- **WebAssembly compare lab (`n64emu-wasm-compare`):** added a headless native `wgpu` visual-diff
+  and oracle tool (`forge-wasm-compare`) supporting `--full-wasm` / `"N64F"` / savestate roundtrip
+  verification, `.rdpt` trace recording with gameplay input scripts, 1x memory/depth comparison,
+  state auditing, and `log2(N)` draw-command bisection.
+- **Picture presentation and Android performance:** adopted `forge`'s shared `forge-gpu-picture`
+  ring, staged zero-extra-copy picture presentation on Android and macOS, and Android ADPF
+  performance hints.
+- **Shared `forge` `33bd5a5` mini-frontend and savestates:** standalone builds now use the shared
+  `forge-app` mini-frontend pause menu with 16 languages and automatic OS locale detection, DPI-aware
+  landscape and portrait layouts, ten savestate slot cards with thumbnails, and
+  mouse/keyboard/gamepad/touch navigation, alongside cross-platform `EMUFORG` savestate handling.
+- **Checks and documentation:** added `bins` binary verification to `tools/check.sh`, fixed `--help`
+  exit codes in `n64emu-dev` and `n64emu-wasm-compare`, and updated documentation for the `emuforge`
+  frontend, `emuserver`, and `wasmemu`.
+
 ## 0.2.1
 
 Pipelined zero-copy streaming for emuserver, eliminating per-frame GPU/encoder stalls at high render scales.

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*", "extras/*"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.90"
 license = "MPL-2.0"
@@ -14,12 +14,12 @@ publish = false
 
 [workspace.dependencies]
 # How all state is saved.
-forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "b58bbce235200422c6c87adb711f6ac9e18274c6" }
-forge-state = { git = "https://github.com/emuforge/forge", rev = "b58bbce235200422c6c87adb711f6ac9e18274c6" }
+forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
 # Memory that the recompilers' code is written to and run from.
-forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "b58bbce235200422c6c87adb711f6ac9e18274c6" }
-forge-wasm = { git = "https://github.com/emuforge/forge", rev = "b58bbce235200422c6c87adb711f6ac9e18274c6" }
-forge-wasm-compare = { git = "https://github.com/emuforge/forge", rev = "b58bbce235200422c6c87adb711f6ac9e18274c6" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
+forge-wasm-compare = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
 n64-cart = { path = "crates/n64-cart" }
 n64-fpu = { path = "crates/n64-fpu" }
 n64-pif = { path = "crates/n64-pif" }
