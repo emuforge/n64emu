@@ -18,8 +18,10 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 - Keep `docs/` (including `docs/overview.md`, `docs/using.md`, `docs/status.md`, `docs/features.md`,
   `docs/development.md`, `docs/releasing.md`, `docs/releases.md`, `docs/architecture.md`,
   `docs/performance.md`, `docs/savestates.md`, `docs/how-it-was-made.md`, and `docs/hw/*.md`) and
-  `ROADMAP.md` in sync with code changes in the same piece of work. Always update
-  `docs/releases.md` on `main` before cutting a version tag.
+  `ROADMAP.md` in sync with code changes in the same piece of work (no HTML, no em dashes, no
+  per-game compatibility counts, verified with `forge-docs check .`). Always update
+  `docs/releases.md` on `main` before cutting a version tag
+  ([documentation](https://github.com/emuforge/harness/blob/main/guides/documentation.md)).
 - **n64emu is written from scratch,** from public documentation and tests, and is MPL-2.0. **Four parts are ported,**
   as an owner decided, each in a crate of its own: `n64-rdp` (from paraLLEl-RDP, MIT), `n64-rdp-raster` (from RT64, MIT), `n64-rsp`
   (from ares, ISC) and `n64-cic-6105` (from X-Scale's algorithm for the 6105's answer, BSD-2-Clause).
@@ -94,7 +96,9 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 
 - What knows no console and the next emulator needs is made in forge or the
   harness, in the same piece of work, and not here.
-- `tools/check.sh` MUST pass before every push. Say which checks ran, and which
-  did not.
+- Commit each milestone as it is built once its tests pass. Never squash or
+  bundle unrelated changes into a single commit.
+- `tools/check.sh` (format, clippy, tests, bins, licenses, markdown) MUST pass
+  before every push. Say which checks ran, and which did not.
 - Documentation and comments describe what is there, without diaries.
 - No AI attribution lines in commits. No comparison with another project.

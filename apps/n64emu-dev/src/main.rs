@@ -751,6 +751,10 @@ fn main() -> ExitCode {
         }
     }));
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(arguments.first().map(String::as_str), Some("-h" | "--help" | "help")) {
+        println!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
     let run = match parse(&arguments) {
         Ok(run) => run,
         Err(why) => {

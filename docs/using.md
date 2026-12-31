@@ -82,6 +82,12 @@ of `127`, matching a real N64 controller's octagonal gate).
 
 ## Settings
 
+Press `F1`, `Escape`, or the gamepad Guide button in standalone mode to open the shared
+`forge-app` mini-frontend pause menu. It supports gamepad, keyboard, mouse, and touch navigation
+across 16 languages (matching the OS locale automatically), with DPI-aware landscape and portrait
+layouts, ten savestate slot cards with thumbnails, and categorized display, audio, core, controls,
+and touch settings.
+
 The menu provides shared `forge-app` settings (Fullscreen, Aspect, VSync, Show FPS, Volume,
 Rumble) plus the Nintendo 64 settings below (defined in `apps/n64emu/src/lib.rs` and
 `crates/n64emu-core/src/settings.rs`).
@@ -137,10 +143,10 @@ handled when loading a state.
 - **The picture differs a little** ([the RDP](hw/rdp.md#rdp-mode-fast-hle)). Games, saves and savestates are the same in both modes, and the mode can
   change while a game runs.
 
-## Platform notes
+## Platform notes and the emuforge ecosystem
 
-- **Vulkan 1.1 required:** `n64-rdp` requires a Vulkan 1.1 driver on every platform (or a CPU
-  Vulkan driver such as Mesa `llvmpipe` via `GPU = CPU (slow)`).
+- **Vulkan 1.1 required on native builds:** `n64-rdp` requires a Vulkan 1.1 driver on desktop and
+  mobile (or a CPU Vulkan driver such as Mesa `llvmpipe` via `GPU = CPU (slow)`).
 - **Linux (x86-64 and arm64, glibc and musl):** Published as `.AppImage` and `.tar.gz` standalone
   packages, plus libretro/`forge-c` zips and lab tarballs. When the RDP and OpenGL share the same
   GPU with external-memory/semaphore extensions, frames present with zero CPU copy. `CPU mode =
@@ -154,8 +160,18 @@ handled when loading a state.
 - **Windows (x86-64):** Portable `.zip` with `n64emu.exe` (static MSVC CRT) and companion
   `n64emu_libretro.dll`. Requires a Vulkan 1.1 GPU driver.
 - **Android (arm64):** Install the signed `.apk`. Games are selected via Android's document picker.
-- **No WebAssembly build:** `n64-rdp` requires Vulkan 1.1 and the recompilers target native ISAs,
-  so no browser Wasm package is published.
+- **WebAssembly (`n64emu-wasm`) and [wasmemu](https://emuforge.org/web/):** Zero-import
+  `n64emu.wasm` module with the `"N64R"` WebGPU/WebGL2 renderer (`n64emu-gpu.mjs`), async `"N64F"`
+  GPU-to-RDRAM writeback, cross-platform savestates, and `forge`'s shared `emuforge-worker.mjs`
+  runtime and `wasmemu-ui.wasm` in-game overlay. Published automatically to the `stable` and
+  `nightly` channels at `wasmemu.emuforge.org` for embedding with `<emuforge-player>` or bundling
+  with `wasmemu-pack`.
+- **[emuforge frontend](https://emuforge.org/frontend/):** Multi-system desktop and mobile app
+  that downloads n64emu's SHA-256-verified `forge-c` core on demand and shares cartridge saves,
+  Controller Paks, and savestates with standalone builds.
+- **[emuserver](https://emuforge.org/server/):** Self-hosted library server that plays your games
+  in any browser via WebAssembly or Linux DMA-BUF zero-copy server streaming, pairs with the
+  emuforge app for native playback, and syncs saves and savestates across devices.
 
 ## In a libretro front end
 

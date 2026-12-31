@@ -15,7 +15,7 @@ dual-exported libretro / `forge-c` core libraries.
 ## Where it comes from
 
 n64emu is our own implementation written from scratch in Rust (MPL-2.0) from public documentation,
-the NEC VR4300 user manual, and our own console measurements, with three ported crates:
+the NEC VR4300 user manual, and our own console measurements, with four ported crates:
 
 - **The RDP and VI filters (`crates/n64-rdp`)**: a Rust port of
   [paraLLEl-RDP](https://github.com/Themaister/parallel-rdp-standalone) by Hans-Kristian Arntzen
@@ -43,19 +43,27 @@ and Elitendo for public save-type research. Full credits are in [Attribution](..
   exact 1x buffer so games see hardware-accurate RDRAM readbacks, exports zero-copy OpenGL
   textures where supported, and uses a precompiled general rasterizer while specialized shaders
   compile asynchronously ([The RDP](hw/rdp.md)).
-- **Accurate core by default, with live optional Fast (HLE) modes.** Stock execution runs the
-  cycle-modeled VR4300 interpreter with wait-loop skipping and the LLE RSP with Cranelift JIT
-  lookahead. Players can also toggle live `CPU mode` (`n64-vr4300-jit` direct-RDRAM dynarec on
-  x86-64 Linux) and `RSP mode` (`n64-rsp-hle` audio/graphics microcode HLE with automatic LLE
-  fallback) independently ([Performance](performance.md)). The microcode HLE computes in the RSP's own
-  integer arithmetic, and is compared with the exact RSP task by task
-  ([The RSP](hw/rsp.md#high-level-emulation-n64-rsp-hle)). `RDP mode` (`n64-rdp-raster`) draws the picture
-  with the GPU's triangle hardware, while the exact RDP keeps memory and states
-  ([The RDP](hw/rdp.md#rdp-mode-fast-hle)).
-- **Shared emuforge app, front ends, and default-built extras.** Standalone app on `forge-app`
-  with ten savestate slots, per-port Controller/Rumble Paks, customizable analog deadzone and
-  range, fast forward, dual-exported libretro + `forge-c` v0.2 core with N64 controller assets,
-  and default-built extras (off by default): VI deblur/unfiltered modes, Weave/Bob deinterlacing,
-  FXAA, 16:9 widescreen framing, overscan crop, Counter Factor (`CountPerOp`), and HD texture pack
-  loading ([Features](features.md)). Live per-game test results are published in the
+- **Accurate core by default, with live optional Fast (HLE) modes.** Stock execution on desktop
+  runs the cycle-modeled VR4300 interpreter with wait-loop skipping and the LLE RSP with Cranelift
+  JIT lookahead. Players can also toggle live `CPU mode` (`n64-vr4300-jit` direct-RDRAM dynarec on
+  x86-64 Unix or the portable direct-RDRAM fast HLE interpreter in `n64-vr4300` on WebAssembly),
+  `RSP mode` (`n64-rsp-hle` audio/graphics microcode HLE with automatic LLE fallback), and
+  `RDP mode` (`n64-rdp-raster` on native Vulkan, or clean-room `n64-rdp-packet` `"N64R"` for
+  WebGPU / WebGL2 on WebAssembly) independently ([Performance](performance.md)). Mobile,
+  WebAssembly, and low-powered systems default all three modes to `Fast (HLE)`. The microcode HLE
+  computes in the RSP's own integer arithmetic, and is compared with the exact RSP task by task
+  ([The RSP](hw/rsp.md#high-level-emulation-n64-rsp-hle)). Native `RDP mode` `Fast (HLE)`
+  (`n64-rdp-raster`) draws the picture with the GPU's triangle hardware, while the exact RDP keeps
+  memory and states ([The RDP](hw/rdp.md#rdp-mode-fast-hle)).
+- **Shared emuforge app, ecosystem front ends, and default-built extras.** Standalone app on
+  `forge-app` with the shared mini-frontend pause menu (16 languages with OS locale detection,
+  DPI-aware landscape/portrait layouts, ten savestate slot cards with thumbnails, and
+  mouse/keyboard/gamepad/touch navigation), per-port Controller/Rumble Paks, customizable analog
+  deadzone and range, fast forward, dual-exported libretro + `forge-c` core with N64 controller
+  assets, zero-import WebAssembly core (`n64emu-wasm`) published to
+  [wasmemu](https://emuforge.org/web/), multi-system [emuforge](https://emuforge.org/frontend/)
+  frontend and [emuserver](https://emuforge.org/server/) streaming support, and default-built
+  extras (off by default): VI deblur/unfiltered modes, Weave/Bob deinterlacing, FXAA, 16:9
+  widescreen framing, overscan crop, Counter Factor (`CountPerOp`), and HD texture pack loading
+  ([Features](features.md)). Live per-game test results are published in the
   [compatibility database](https://emuforge.org/emulators/n64emu/compatibility/).

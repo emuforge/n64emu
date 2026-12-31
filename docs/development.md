@@ -1,16 +1,18 @@
 # Development
 
 You need the Rust toolchain pinned in `rust-toolchain.toml`. **n64emu builds for Linux (x86-64 and
-arm64, glibc and musl), macOS (Apple silicon `arm64`), iOS (`arm64`), Windows (`x86_64`), and
-Android (`arm64`).** The recompilers' code heap (`n64-jit`) uses `forge-jit-memory` (Linux/Android
-x86-64 and AArch64, macOS AArch64); on hosts without JIT memory support, the interpreters run
-alone. `CPU mode = Fast (HLE)` (`n64-vr4300-jit`) currently targets x86-64 Unix hosts.
+arm64, glibc and musl), macOS (Apple silicon `arm64`), iOS (`arm64`), Windows (`x86_64`),
+Android (`arm64`), and WebAssembly (`wasm32-unknown-unknown`).** The recompilers' code heap
+(`n64-jit`) uses `forge-jit-memory` (Linux/Android x86-64 and AArch64, macOS AArch64); on hosts
+without JIT memory support, the interpreters run alone. `CPU mode = Fast (HLE)` uses
+`n64-vr4300-jit` on x86-64 Unix hosts and the portable direct-RDRAM `fast_hle` interpreter on
+WebAssembly.
 
 ```
 cargo build --release
 cargo test --workspace
 tools/check.sh          # everything CI runs; before every push
-tools/check.sh clippy   # only one of its parts: format, clippy, tests, licenses or markdown
+tools/check.sh clippy   # only one of its parts: format, clippy, tests, bins, licenses or markdown
 ```
 
 `tools/check.sh` also needs two tools:
@@ -84,7 +86,7 @@ states, screenshots, `settings.txt` and `controls.txt` are in `~/.local/share/n6
 Each game's hot code for the RSP's recompiler (`hot/`) and its list of the RDP's shaders (`shaders/`) are kept there too. They are compiled
 before the first frame.
 
-The app and the lab take forge from its repository, at the commit that `Cargo.toml` pins.
+The app and the lab take forge from its repository, at the commit that the workspace manifests pin.
 
 To run it without a screen, for a test: `xvfb-run -a target/release/n64emu GAME --frames 120 --screenshot-at 100`, with `WAYLAND_DISPLAY` unset so
 that its window opens there.

@@ -2,18 +2,34 @@
 
 n64emu is a Nintendo 64 emulator core written in Rust, part of [emuforge](https://emuforge.org).
 Most of the console is written from scratch from public documentation and hardware measurements,
-with three permissively licensed ported crates for the RDP/VI (`n64-rdp`), the RSP (`n64-rsp`),
-and the CIC-6105 challenge algorithm (`n64-cic-6105`).
+with four permissively licensed ported crates for the exact RDP/VI (`n64-rdp`), the Fast (HLE)
+Vulkan raster RDP (`n64-rdp-raster`), the RSP (`n64-rsp`), and the CIC-6105 challenge algorithm
+(`n64-cic-6105`).
 
 These pages are built from the `docs/` folder of
 [the repository](https://github.com/emuforge/n64emu) at `main`. Per-game test results live in the
 [compatibility database](https://emuforge.org/emulators/n64emu/compatibility/), never in these
 pages.
 
+## Ecosystem
+
+n64emu runs standalone and across the broader [emuforge](https://emuforge.org) ecosystem:
+
+- **[emuforge frontend](https://emuforge.org/frontend/):** one multi-system app for Linux, macOS,
+  Windows, Android, and iOS that downloads SHA-256-verified `forge-c` cores on demand and shares
+  cartridge saves, Controller Paks, and cross-platform savestates with standalone builds.
+- **[emuserver](https://emuforge.org/server/):** self-hosted server for your own game library with
+  browser play via WebAssembly or Linux DMA-BUF zero-copy server streaming, cross-device save and
+  savestate sync, and pairing with the emuforge app.
+- **[wasmemu](https://emuforge.org/web/):** embeddable WebAssembly player (`<emuforge-player>`,
+  `wasmemu-pack`) serving n64emu's `"N64R"` WebGPU/WebGL2 `stable` and `nightly` browser cores at
+  `wasmemu.emuforge.org`.
+
 ## Using and building
 
-- **[Using n64emu](using.md)**: running games, controls, analog stick and pak settings, Vulkan
-  GPU selection, extras, data directory, platform notes, and libretro / `forge-c` usage.
+- **[Using n64emu](using.md)**: running games, controls, pause menu and settings, analog stick and
+  pak options, Vulkan GPU selection, extras, data directory, WebAssembly and ecosystem usage, and
+  libretro / `forge-c` usage.
 - **[Status](status.md)**: implemented console hardware, apps and front ends, commandments
   remaining, and known gaps and guesses.
 - **[Features](features.md)**: emuforge base features, Nintendo 64 hardware coverage, and optional

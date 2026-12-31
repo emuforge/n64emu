@@ -9,9 +9,9 @@ and emulates Nintendo 64 hardware. **State** is *done*, *started*, *planned*, *t
 
 | Feature | State |
 |---|---|
-| Standard wrapping: standalone, `--core`, `--control`, `forge-c` v0.2 C API, libretro, and WebAssembly | done: standalone, `--core`, and `--control` in `apps/n64emu`; dual-exported libretro + `forge-c` v0.2 in `apps/n64emu-libretro` ([Using n64emu](using.md#in-a-libretro-front-end)); zero-import WebAssembly core with WebGPU / WebGL2 `"N64R"` GPU acceleration in `apps/n64emu-wasm` |
+| Standard wrapping: standalone, `--core`, `--control`, `forge-c` C API, libretro, and WebAssembly | done: standalone, `--core`, and `--control` in `apps/n64emu`; dual-exported libretro + `forge-c` in `apps/n64emu-libretro` ([Using n64emu](using.md#in-a-libretro-front-end)); zero-import WebAssembly core with WebGPU / WebGL2 `"N64R"` GPU acceleration and `wasmemu` publishing in `apps/n64emu-wasm` |
 | Game loading from command line, file picker, and ZIP archives | done (via `forge-app`) |
-| Menu overlay: pause, savestates, controls, settings, reset, and quit | done (via `forge-app`) |
+| Menu overlay: pause, savestates, controls, settings, reset, and quit | done (shared `forge-app` 16-language mini-frontend pause menu with thumbnails and landscape/portrait layouts) |
 | Window and fullscreen, aspect ratio, integer scaling, VSync, FPS counter, screenshots | done (via `forge-app`) |
 | Sound and volume | done (via `forge-app`) |
 | Gamepads on every port, hotplug, and keyboard | done (up to four controllers with analog stick, C buttons, deadzone, and range controls) |

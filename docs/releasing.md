@@ -38,7 +38,7 @@ followed by the CI report. Published files (shown with `<prefix>` = `n64emu-<com
 | `<prefix>-x86_64-windows-libretro.zip` | standalone Windows x86-64 libretro + `forge-c` core (`n64emu_libretro.dll`, `.info`, and install script) |
 | `<prefix>-arm64-android.apk` | signed Android app for arm64 devices |
 | `<prefix>-arm64-android-libretro.zip` | Android arm64 libretro + `forge-c` core (`n64emu_libretro_android.so` and `.info`) |
-| `<prefix>-wasm32.zip` | zero-import WebAssembly core (`n64emu.wasm`, `n64emu-gpu.mjs` WebGPU / WebGL2 renderer, `emuforge-wasm.mjs`, `emuforge-gpu.mjs`, and manifest) |
+| `<prefix>-wasm32.zip` | zero-import WebAssembly core (`n64emu.wasm`, `n64emu.json`, `n64emu-gpu.mjs` WebGPU / WebGL2 renderer, `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`, `emuforge-gpu.mjs`, `emuforge-gpu.d.ts`, `emuforge-worker.mjs`, `COPYING`, and `ATTRIBUTION.md`) |
 | `SHA256SUMS` | SHA-256 checksums of all release artifacts above |
 | `ci-report.json` | CI job summary and timings (added after publish; not in `SHA256SUMS` and not attested) |
 
@@ -91,7 +91,15 @@ LIBC=musl ../forge/release/check-linux.sh n64emu target/release-linux-musl/dist 
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags (`[0-9].*`, `v[0-9].*`) | calls `emuforge/forge`'s `emulator.yml` (format, clippy, workspace tests, `forge-docs check`, `cargo-deny`) and `emulator-release.yml` (`linux_arm64: true`, `linux_musl: true`, `macos: true`, `macos_archs: arm64`, `macos_moltenvk: true`, `ios: true`, `ios_moltenvk: true`, `windows: true`, Android arm64, and GitHub release publishing) |
-| `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml` to attach `ci-report.json`, post a Discord notification, and trigger a hub/site refresh |
+| `ci.yml` | pull requests, pushes to `main`, version tags (`[0-9].*`, `v[0-9].*`) | calls `emuforge/forge`'s `emulator.yml` (format, clippy, workspace tests, `bins` binary checks, `forge-docs check`, `cargo-deny`) and `emulator-release.yml` (`linux_arm64: true`, `linux_musl: true`, `macos: true`, `macos_archs: arm64`, `macos_moltenvk: true`, `ios: true`, `ios_moltenvk: true`, `windows: true`, Android arm64, WebAssembly `wasm32`, and GitHub release publishing) |
+| `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml` to attach `ci-report.json`, post a Discord notification, and dispatch refreshes of `hub`, `wasmemu`, and `emuforge.org` |
+
+## What is published besides builds
+
+- **Documentation, `wasmemu`, and release links:** published to `emuforge.org/emulators/n64emu/`,
+  `hub`, and `wasmemu.emuforge.org` (`stable` and `nightly` channels with `wasmemu-ui.wasm`)
+  automatically when `report.yml` dispatches refreshes (and on an hourly fallback timer).
+- **Compatibility results:** published through pull requests to `n64emu-compatibility` after
+  sweeps ([publish results](https://github.com/emuforge/harness/blob/main/guides/playbooks/publish-results.md)).
 
 CI has no game files and no GPU; Vulkan RDP tests requiring a device print a skip notice and pass.

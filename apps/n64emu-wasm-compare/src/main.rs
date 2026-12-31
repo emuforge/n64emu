@@ -718,10 +718,7 @@ fn parse_args() -> Result<Config, String> {
         i += 1;
     }
     if roms.is_empty() {
-        return Err(
-            "usage: n64emu-wasm-compare [--record-traces DIR | --mem-compare [--bisect] | --audit-states] [--gpu NAME] [--frames 750] [--targets 220,460,720] [--threads N] [--limit N] INPUT..."
-                .into(),
-        );
+        return Err(USAGE.into());
     }
     Ok(Config {
         mode,
@@ -754,7 +751,13 @@ fn parse_args() -> Result<Config, String> {
     })
 }
 
+const USAGE: &str = "usage: n64emu-wasm-compare [--record-traces DIR | --mem-compare [--bisect] | --audit-states] [--gpu NAME] [--frames 750] [--targets 220,460,720] [--threads N] [--limit N] INPUT...";
+
 fn main() -> ExitCode {
+    if matches!(std::env::args().nth(1).as_deref(), Some("-h" | "--help" | "help")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(why) => {
