@@ -27,11 +27,29 @@ time and draws nothing (`NoRdp`), so that they need no GPU.
 | `apps/n64emu` | the standalone app: forge's `forge-app`, with a thin layer that turns its input, settings, saves and states into the core's | a game's file, a window, sound and gamepads |
 | `apps/n64emu-libretro` | n64emu as a libretro core: one line, which gives forge's adapter the app's core | a libretro front end |
 | `apps/n64emu-wasm` | zero-import WebAssembly core (`forge-wasm`) plus `n64emu-gpu.mjs` WebGPU (WGSL) and WebGL2 (GLSL ES 3.00) `"N64R"` renderer plugin | a browser or WebAssembly host |
+| `apps/n64emu-wasm-compare` | headless native `wgpu` visual-diff, `.rdpt` trace recorder/oracle, draw-command bisector, and multi-threaded `--sweep-health` library checker | exact desktop Vulkan `n64-rdp` and `n64emu-gpu.mjs` WGSL shaders |
 | `apps/n64emu-lab` | the compatibility lab: forge's `forge-sweep`, with how a game is known and how its buttons are pressed | the games in its list |
 | `apps/n64emu-dev` | runs the core for developers, without a window, and prints numbers: how a game starts, what the RCP does, stops, and hashes of each frame and its picture | a game's file |
 
 No other crate knows of the core. **The core meets each part through a trait of its own** (`parts.rs`), and `joined.rs` puts the real ones
 behind them. Tests use simple parts in their place, so that what is between them can be seen.
+
+## HLE and LLE execution modes
+
+`n64emu` keeps the bus, scheduler, RDRAM, RCP interfaces (MI, PI, SI, AI, VI, RI, DPC), cartridge
+saves, PIF, and 16-section savestate format shared across every execution mode. Three independent
+live settings choose how each processor runs:
+
+| Axis | `Accurate` (LLE) | `Fast (HLE)` | Notes |
+|---|---|---|---|
+| `CPU mode` | Cycle-modeled `n64-vr4300` interpreter with D/I-cache tags and exact wait-loop skipping | `n64-vr4300-jit` (`FastmemJit`) direct-RDRAM x86-64 dynarec on x86-64 Unix; portable direct-RDRAM `fast_hle` interpreter (`n64-vr4300`) on `wasm32` | Both fast paths use coarse RCP sync (`quantum = 4096`), bypass cache-tag timing, and respect `Counter factor` (`CountPerOp`). Native non-x86-64-Unix hosts stay on the exact `n64-vr4300` interpreter ([The processor](hw/cpu.md#fast-hle-dynarec-n64-vr4300-jit)) |
+| `RSP mode` | `n64-rsp` LLE with `n64-rsp-jit` Cranelift recompiler and `Bus::lead` lookahead | `n64-rsp-hle` audio (ABI 1, N-Audio, EAD) and graphics (Fast3D, F3DEX, F3DEX2, S2DEX, studio variants) microcode HLE | Unrecognized microcodes, probes, and unsupported commands fall back transparently to LLE `n64-rsp` per `OSTask`; `DPC_FREEZE` pacing and `SP_INTR`/`DP_INTR` ordering are preserved ([The RSP](hw/rsp.md#high-level-emulation-n64-rsp-hle)) |
+| `RDP mode` | `n64-rdp` (`paraLLEl-RDP` Vulkan compute) at 1x, with optional 2x/4x side-by-side upscaling | Native: `n64-rdp-raster` (RT64-derived Vulkan rasterizer) for presentation while `n64-rdp` keeps 1x RDRAM exact. WebAssembly: `n64-rdp-packet` (`"N64R"` packets + `"N64F"` async GPU-to-RDRAM writeback) | Native `Fast (HLE)` changes only the displayed picture; WebAssembly runs `PacketConsole` (`fast_hle` + `n64-rsp-hle` + `PacketRdp`) without Vulkan ([The RDP](hw/rdp.md#rdp-mode-fast-hle)) |
+
+Discrete desktop GPUs default all three modes to `Accurate`; mobile, WebAssembly, and low-powered
+systems (no discrete Vulkan GPU or 4 or fewer hardware threads) default all three to `Fast (HLE)`.
+Any mode toggle drains pending HLE work (`KeptRsp::drain_hle`) and flushes fastmem state before
+switching so games and savestates move cleanly between LLE and HLE.
 
 ```
                        the processor (n64-vr4300) leads

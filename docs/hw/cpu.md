@@ -226,8 +226,11 @@ commit `bae7f7d`. What it was, and what was learned:
 
 ## Fast HLE dynarec (`n64-vr4300-jit`)
 
-**Off by default** (`CPU mode = Accurate`). Selecting `CPU mode = Fast (HLE)` in settings (or `--cpu-hle` / `--hle` in `n64emu-dev`) enables
-`FastmemJit` on x86-64 Unix hosts and can be toggled live while a game runs. On other host architectures or OSes it falls back to the interpreter.
+**Off by default on discrete desktop GPUs** (`CPU mode = Accurate`; defaults to `Fast (HLE)` on
+low-powered x86-64 Unix systems). Selecting `CPU mode = Fast (HLE)` in settings (or `--cpu-hle` /
+`--hle` in `n64emu-dev`) enables `FastmemJit` on x86-64 Unix hosts and can be toggled live while a
+game runs. On WebAssembly `CPU mode = Fast (HLE)` uses the portable `fast_hle` interpreter below;
+on other native host architectures or OSes it currently falls back to the exact VR4300 interpreter.
 
 - **Direct RDRAM and flat dispatch:** compiles MIPS III basic blocks directly to x86-64 machine code using a contiguous pointer to RDRAM
   (eliminating per-load cache-tag checks), per-`(wide_addr, FR)` demand-paged 16 MiB PC-to-code pointer tables covering all 8 MiB of RDRAM at
@@ -244,11 +247,12 @@ commit `bae7f7d`. What it was, and what was learned:
   to exact `n64-vr4300` rounding, and charges each kind of guest instruction a fixed number of cycles with coarse RCP synchronization. It trades away cycle-exact
   cache-tag and pipeline stall timing in exchange for low host CPU overhead; games that depend on exact CPU timing or D-cache coherency can switch
   `CPU mode` back to `Accurate` at any time.
-- **Mapped addresses:** compiled code finds the RDRAM behind a mapped address in two tables, for loads and for stores, with one entry for each
+- **Mapped addresses and invalidation:** compiled code finds the RDRAM behind a mapped address in two tables, for loads and for stores, with one entry for each
   virtual page of 4 KiB, and mapped code in a third one. The processor's own translation fills them, so an access that raises an exception always
   goes there. All three are emptied when an entry of the TLB is written, or when the ASID or the size of addresses changes. The compiled code of a
   page stays, under its virtual and its physical page, and is found again when they meet again. Blocks are linked directly within a page only, as
-  a page that runs is mapped. A block that begins at the end of a page and has its delay slot in the next one is left to the interpreter.
+  a page that runs is mapped; whenever a compiled page or TLB mapping is invalidated, incoming direct links to invalidated blocks are unpatched so
+  stale targets can never be re-entered. A block that begins at the end of a page and has its delay slot in the next one is left to the interpreter.
 - **System instructions:** MFC0 of Count, Status, Cause and EPC is calculated in place. MTC0, ERET and the TLB's instructions end a block and call
   `Vr4300::hle_system`; in mapped code, those that can take the block's page away are left to the interpreter, as are SYSCALL, BREAK, CTC1, LL and SC.
 - **Loops that wait are passed** up to the next event, unless `--exact-waits` is given. Such a loop is one block that branches to its own start, only
@@ -265,12 +269,12 @@ commit `bae7f7d`. What it was, and what was learned:
   are the same as with `--exact-waits`.
 - **When it stops:** compiled code runs up to the processor's own limit, which is the next event, the timer or the end of the run. Each access to a
   device can bring the next event nearer, also a read. So the limit is looked at again after each one.
-- **Time:** each kind of instruction has a fixed number of cycles (`plan::cycles`), from averages measured in `Accurate`: 1 for most, 2 for a branch,
-  3 for a load, 4 for a store, and more for multiplications, divisions and floating point. A whole block's time is known when it is compiled. The
-  caches are not modelled. So code that misses a lot is faster than on a console, such as a program that clears memory as it starts.
-  **BattleTanx (USA) does not start for that reason:** it comes to a place in its start before Count has reached 500 ms, and hangs there. In
-  `Accurate` it hangs in the same way if Count is 1,000,000 cycles behind there. Tags of the data cache in compiled code would model this, and are
-  not written.
+- **Time and Counter Factor:** each kind of instruction has a fixed number of cycles (`plan::cycles`), from averages measured in `Accurate`: 1 for most, 2 for a branch,
+  3 for a load, 4 for a store, and more for multiplications, divisions and floating point, plus bus-wait accounting when crossing RDRAM/MMIO accesses.
+  A whole block's time is known when it is compiled, and the **Counter factor** (`CountPerOp`) setting scales compiled cycle accounting alongside
+  `Accurate` and `fast_hle`. The caches are not modelled, so code that misses heavily runs faster than on hardware (for example, a memory-clear loop
+  at startup). Timing-sensitive titles such as BattleTanx (USA) can hang at default HLE timing if they reach a check before `Count` passes 500 ms;
+  raising Counter Factor (for example to `3` or `4`) or switching `CPU mode` live to `Accurate` avoids that without modelling D-cache tags in compiled code.
 - **What is not exact:** JR to an address that is not a multiple of 4 goes to the instruction that has it. The sticky flags of FCR31 are not set by
   the inline floating point.
 - **Another host:** `x64.rs` writes the machine code and `FastCompiler` in `fastmem.rs` chooses it; the tables, the links, the helpers and
@@ -279,3 +283,26 @@ commit `bae7f7d`. What it was, and what was learned:
   floats to integers and NaN results are different there and need their own guards. Nothing of it exists.
 - **Lockstep verification:** `n64emu-dev --cpu-hle-lockstep` verifies every compiled block against the LLE VR4300 interpreter on GPRs, HI/LO,
   FPRs, `FCR31.C`, PC, CP0 exception state, MMIO bus events, and dirty 4 KiB RDRAM pages ([verifying HLE](../development.md#verifying-hle-against-lle)).
+
+## Portable fast HLE interpreter (`fast_hle`)
+
+`crates/n64-vr4300/src/fast_hle.rs` (`#![forbid(unsafe_code)]`) is a portable direct-RDRAM fast HLE
+VR4300 interpreter used by `CPU mode = Fast (HLE)` on `wasm32` (and by native `PacketConsole` and
+`n64emu-dev --fast-hle`). It shares the same architectural registers, CP0/CP1 state, and exception
+rules as the exact interpreter while skipping per-instruction pipeline stalls and D-cache / I-cache
+tag lookups:
+
+- **Direct RDRAM and flat TLB tables:** kseg0/kseg1 RDRAM accesses read and write the contiguous
+  RDRAM slice directly. Mapped virtual addresses (`kuseg`, `ksseg`, `kseg3`) resolve through
+  per-4-KiB load, store, and execute translation tables filled by the core's own TLB logic and
+  flushed on TLB writes, ASID changes, or addressing-mode transitions.
+- **Exceptions, addressing, and CP0 parity:** TLB refill and invalid/modified exceptions delegate
+  through the exact CP0 exception path (`XTLB` vs `TLB` vector selection, `BadVAddr`, `EntryHi`,
+  `Context`), 32-bit addresses are properly sign-extended in 32-bit addressing mode, `MFC0 Random`
+  synchronizes against instruction progress, and `CACHE` instructions translate mapped virtual
+  addresses without suppressing TLB exceptions.
+- **Timing and verification:** each instruction charges a fixed cycle count scaled by Counter
+  Factor (`CountPerOp`, default `2`, overrideable with `--cpo N` in `n64emu-dev`) with coarse RCP
+  synchronization (`quantum = 4096`). `n64emu-dev --fast-hle-lockstep` compares every instruction
+  against the exact LLE VR4300 interpreter and stops on the first register, exception, bus-access,
+  or RDRAM divergence ([verifying HLE](../development.md#verifying-hle-against-lle)).

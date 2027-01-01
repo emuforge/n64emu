@@ -2,8 +2,8 @@
 
 n64emu's optimization work falls into two categories: **exact optimizations** that run by default
 and preserve bit-identical memory, audio, picture, and savestate output, and **optional Fast (HLE)
-modes** (`CPU mode` and `RSP mode`) that trade cycle-exact timing for substantially lower CPU use
-while keeping hardware-accurate Vulkan RDP rendering.
+modes** (`CPU mode`, `RSP mode`, and `RDP mode`) that trade cycle-exact timing or exact software
+rasterization for substantially lower CPU and GPU use.
 
 ## Exact optimizations (always on)
 
@@ -27,17 +27,24 @@ against exact execution:
 
 ## Optional Fast (HLE) modes
 
-Players can toggle three independent live settings in the menu (all default to `Accurate`):
+Players can toggle three independent live settings in the menu (all default to `Accurate` on
+discrete desktop GPUs, and default to `Fast (HLE)` on mobile, WebAssembly, and low-powered systems):
 
-- **`CPU mode = Fast (HLE)` (`crates/n64-vr4300-jit`, x86-64 Unix):** direct-RDRAM fastmem dynarec
-  with coarse RCP synchronization. Verified at the instruction/block level via
-  `n64emu-dev --cpu-hle-lockstep` against the LLE VR4300 interpreter ([Verifying HLE against LLE](development.md#verifying-hle-against-lle)).
+- **`CPU mode = Fast (HLE)` (`crates/n64-vr4300-jit` on x86-64 Unix; `fast_hle` in `crates/n64-vr4300`
+  on WebAssembly):** direct-RDRAM fastmem dynarec (or portable `#![forbid(unsafe_code)]` direct-RDRAM
+  fast HLE interpreter on `wasm32`) with coarse RCP synchronization (`quantum = 4096`) and Counter
+  Factor (`CountPerOp`) support. Verified against the LLE VR4300 interpreter via
+  `n64emu-dev --cpu-hle-lockstep` and `--fast-hle-lockstep`
+  ([Verifying HLE against LLE](development.md#verifying-hle-against-lle)).
 - **`RSP mode = Fast (HLE)` (`crates/n64-rsp-hle`):** our own high-level implementation of
   the common audio microcodes and of Fast3D / F3DEX / F3DEX2 / S2DEX graphics microcodes emitting authentic 64-bit
-  commands to `n64-rdp`, with transparent LLE fallback for unrecognized microcodes.
+  commands to `n64-rdp` (or `n64-rdp-packet`), with transparent LLE fallback for unrecognized microcodes.
   Verified per `OSTask` against LLE using `n64emu-dev --rsp-hle-compare`.
-- **`RDP mode = Fast (HLE)` (`crates/n64-rdp-raster`):** the picture comes from the GPU's triangle hardware, and the exact RDP goes on at 1x for
-  memory. The two pictures are not the same ([The RDP](hw/rdp.md#rdp-mode-fast-hle)).
+- **`RDP mode = Fast (HLE)` (`crates/n64-rdp-raster` on native Vulkan; `crates/n64-rdp-packet` on
+  WebAssembly):** on native Vulkan, the displayed picture comes from the GPU's triangle hardware
+  while the exact RDP goes on at 1x for memory ([The RDP](hw/rdp.md#rdp-mode-fast-hle)). On
+  WebAssembly, `PacketRdp` emits `"N64R"` command packets for WebGPU/WebGL2 with async `"N64F"` 1x
+  GPU-to-RDRAM framebuffer writeback ([WebAssembly packet RDP](hw/rdp.md#webassembly-packet-rdp-n64-rdp-packet)).
 
 ## Measured results
 
@@ -102,9 +109,10 @@ n64emu-dev --gpu Arc --frames 600 --hashes --exact-waits --no-lead --no-rsp-jit 
 # Per-frame wall times, GPU pass timestamps, and RDP wait counters
 n64emu-dev --gpu Arc --scale 2 --scaled-pictures --pictures-late --frame-times --gpu-times --rdp-waits --frames 900 GAME.z64
 
-# Lockstep verification of RSP JIT, CPU HLE, and RSP HLE
+# Lockstep verification of RSP JIT, CPU HLE, portable fast HLE, and RSP HLE
 n64emu-dev --gpu Arc --frames 300 --rsp-jit-lockstep GAME.z64
 n64emu-dev --gpu Arc --frames 90 --cpu-hle-lockstep GAME.z64
+n64emu-dev --gpu Arc --frames 90 --fast-hle-lockstep GAME.z64
 n64emu-dev --gpu Arc --frames 300 --rsp-hle-compare GAME.z64
 ```
 

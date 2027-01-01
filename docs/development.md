@@ -126,7 +126,12 @@ Useful flags:
 - `--full-wasm`: runs `PacketConsole` (`fast_hle` CPU + `n64-rsp-hle` + `PacketRdp`) alongside
   desktop `Console`, feeding 1x linear GPU-to-RDRAM `"N64F"` framebuffer writebacks into RDRAM
   (disable with `--no-writeback` for A/B testing CPU-readback effects such as Mario Kart 64's
-  Luigi Raceway jumbotron).
+  Luigi Raceway jumbotron or Perfect Dark's blurred lobby menus). Combine with
+  `--play-inputs FILE` to drive scripted button and stick sequences past menus into gameplay.
+- `--sweep-health [--threads N] [--frames N] DIR...`: multi-threaded headless `PacketConsole`
+  health sweep across a retail ROM directory (automatically skipping non-retail dumps such as
+  betas, prototypes, demos, kiosks, unlicensed, and aftermarket releases and deduplicating
+  regions), flagging titles with stalled frames, missing audio, or zero RDP draw ops.
 - `--savestate PATH`: loads a desktop `EMUFORG` `.state` file or raw core savestate into both
   consoles (`--clear-fb` zeroes RDRAM color targets on first sighting to simulate a cold WASM
   boot; `--roundtrip-state` additionally saves from `PacketConsole` and reloads into desktop
@@ -161,7 +166,7 @@ the core's own test programs, and `-` reads the game from standard input. The op
 | `--hashes`, `--screenshot FRAME:PATH` | comparing two builds frame by frame, and a picture for a person to look at |
 | `--region`, `--memory`, `--save`, `--cic`, `--own_start` | the core's settings for developers, by the ids of their values |
 | `--no-rsp-jit`, `--rsp-jit-lockstep` | the RSP's interpreter alone, or each block of its recompiler compared with the interpreter. Only the speed may differ |
-| `--cpu-hle`, `--rsp-hle`, `--hle`, `--cpu-hle-lockstep` | optional fast HLE CPU dynarec (`n64-vr4300-jit`) and RSP microcode HLE (`n64-rsp-hle`), plus block-by-block CPU HLE lockstep verification against the LLE VR4300 interpreter ([verifying HLE](#verifying-hle-against-lle)) |
+| `--cpu-hle`, `--rsp-hle`, `--hle`, `--cpu-hle-lockstep`, `--fast-hle`, `--fast-hle-lockstep`, `--cpo N` | optional fast HLE CPU dynarec (`n64-vr4300-jit`), portable direct-RDRAM fast HLE interpreter (`fast_hle`), Counter Factor override (`--cpo`), and RSP microcode HLE (`n64-rsp-hle`), plus lockstep verification against the LLE VR4300 interpreter ([verifying HLE](#verifying-hle-against-lle)) |
 | `--rdp-hle` | the pictures of `--scale`, `--scaled-pictures` and `--screenshot-scaled` come from the raster renderer. The hashes of `--hashes` stay the same, which shows that nothing exact depends on it |
 | `--gfx-probe FILE` | gives a game's own graphics microcode display lists of ours, and prints the RDP commands that the exact RSP makes of them beside those of the HLE. The format is in `crates/n64-rsp-hle/src/probe.rs`. The file holds only values that its writer chose, so nothing of the game is shown |
 | `--exact-waits`, `--each-rsp-step`, `--no-lead` | the exact way, without passing the processor's waits, without the RSP's lead, or with a stop at each of the RSP's steps. Only the speed may differ, and a check compares them |

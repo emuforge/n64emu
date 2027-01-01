@@ -176,8 +176,11 @@ compares all of them, and the hashes of Super Mario 64 (900 frames, memory, soun
 
 ## RDP mode, Fast (HLE)
 
-**Off by default.** `crates/n64-rdp-raster`, a port of RT64's renderer, draws the same commands with the GPU's triangle hardware, for GPUs that are too
-slow for the exact RDP at a large render scale.
+**Off by default on discrete desktop GPUs; defaults to `Fast (HLE)` on mobile and low-powered
+systems.** On native Vulkan hosts, `crates/n64-rdp-raster` (a port of RT64's renderer) draws the
+same commands with the GPU's triangle hardware for GPUs that are too slow for the exact RDP at a
+large render scale. On WebAssembly, `crates/n64-rdp-packet` provides the `"N64R"` packet backend
+described [below](#webassembly-packet-rdp-n64-rdp-packet).
 
 - **It only makes pictures.** The exact RDP goes on at 1x, and memory, states, sound and `Console::picture` come from it. With the mode on, the hashes
   of 700 frames of Super Mario 64, Ocarina of Time and Banjo-Kazooie (USA) were those of the mode off.
@@ -189,6 +192,40 @@ slow for the exact RDP at a large render scale.
 - **What a GPU needs** beyond Vulkan 1.1: `dualSrcBlend`, `depthClamp`, `robustBufferAccess`, depth in `D32_SFLOAT` that can be sampled, and
   `VK_EXT_descriptor_indexing` with 256 textures, and 5 storage buffers for each shader stage (Vulkan promises 4). Without one of these the mode
   cannot be turned on.
+
+## WebAssembly packet RDP (`n64-rdp-packet`)
+
+Because browsers cannot run `n64-rdp`'s Vulkan compute shaders, `apps/n64emu-wasm` (and native
+`PacketConsole` in `n64emu-wasm-compare`) replaces `RealRdp` with `crates/n64-rdp-packet`
+(`#![forbid(unsafe_code)]`, clean-room MPL-2.0):
+
+- **`"N64R"` command packets:** `PacketRdp` decodes the 64-bit RDP command stream into compact
+  per-frame `"N64R"` binary packets containing render-target descriptors, content-hashed 4 KiB
+  TMEM uploads (256-slot cache), draw ops, watertight co-shifted triangle/rectangle vertices, 8-tile
+  `H_LOD` mipmap metadata, and VI scanout registers. `apps/n64emu-wasm/n64emu-gpu.mjs` executes the
+  packet in WebGPU (WGSL) or WebGL2 (GLSL ES 3.00) at live `1x`, `2x`, or `4x` scale with 2-cycle
+  color combiner and blender, coplanar Z decal, hardware fog, GPU framebuffer-as-texture sampling,
+  and an optional FXAA present pass.
+- **CPU-drawn VI fallback and `FILL`-mode mirroring:** when the VI points to an RDRAM buffer that
+  the RDP has not drawn (or that the CPU/DMA overwrote afterwards, such as software logos or FMVs),
+  the packet carries the 1x RDRAM scanout slice directly. `FILL`-mode `FillRect` color clears are
+  also mirrored into RDRAM (clipped to the scissor) so games that check or blend cleared
+  framebuffer memory on the CPU see accurate bytes immediately.
+- **Async `"N64F"` 1x GPU-to-RDRAM framebuffer writeback:** for CPU framebuffer-readback effects
+  (such as Mario Kart 64's Luigi Raceway jumbotron, Perfect Dark's blurred Carrington Institute
+  menus, Banjo-Kazooie's puzzle transitions, and Pokemon Snap photos), `n64emu-gpu.mjs` performs a
+  non-blocking 1x linear downsample of the active color target and sends an `"N64F"` RGBA5551 /
+  RGBA8888 payload back to `PacketRdp::apply_fb_writeback`. To prevent GPU readbacks from ever
+  corrupting CPU code or heap in RDRAM, `PacketRdp`:
+  - clamps each target's estimated height to the actual vertical extent of its drawn geometry
+    within `SetScissor`, so 1-row depth/corona probes drawn under a full-screen scissor (such as
+    Perfect Dark's low-RDRAM probes at `0x0AB800`) stay 1 row tall and are ignored by full-screen
+    readback selection;
+  - clamps written rows to `drawn_height`, stops before any adjacent active framebuffer and before
+    the 4 MiB bank boundary, and rejects stale addresses or targets overwritten by CPU/DMA writes.
+- **Cross-platform savestates:** `PacketRdp` writes section 15 as `PRDP` (v2) and accepts desktop
+  `RDP ` sections cleanly (and desktop `n64-rdp` accepts `PRDP`), so savestates move freely
+  between browser, desktop, mobile, and `emuserver` ([Savestates](../savestates.md)).
 
 ## Pictures shared with the front end, without a copy
 
