@@ -1226,7 +1226,8 @@ impl PacketRdp {
                     && self.regs.color_size == 2
                     && self.regs.fill_color == 0xFFFC_FFFC));
 
-        let raw_h = ((self.regs.scissor_yl >> 2) as u32).max(1);
+        let scissor_h = ((self.regs.scissor_yl >> 2) as u32).max(1);
+        let raw_h = (y1.ceil().max(1.0) as u32).min(scissor_h).max(1);
         let height_est = if raw_h >= 160 { raw_h.max(240) } else { raw_h };
         let width = u32::from(self.regs.color_width).max(1);
         let format_size =
@@ -1409,7 +1410,8 @@ impl PacketRdp {
         };
 
         let target_addr = self.regs.color_addr & 0x00FF_FFFF;
-        let raw_h = ((self.regs.scissor_yl >> 2) as u32).max(1);
+        let scissor_h = ((self.regs.scissor_yl >> 2) as u32).max(1);
+        let raw_h = (y1.ceil().max(1.0) as u32).min(scissor_h).max(1);
         let height_est = if raw_h >= 160 { raw_h.max(240) } else { raw_h };
         let width = u32::from(self.regs.color_width).max(1);
         let format_size =
@@ -1728,7 +1730,8 @@ impl PacketRdp {
         }
 
         let target_addr = self.regs.color_addr & 0x00FF_FFFF;
-        let raw_h = ((self.regs.scissor_yl >> 2) as u32).max(1);
+        let scissor_h = ((self.regs.scissor_yl >> 2) as u32).max(1);
+        let raw_h = (yl.ceil().max(1.0) as u32).min(scissor_h).max(1);
         let height_est = if raw_h >= 160 { raw_h.max(240) } else { raw_h };
         let width = u32::from(self.regs.color_width).max(1);
         let format_size =
@@ -2694,5 +2697,43 @@ mod tests {
         assert_eq!(px32(2, 1), 0xDEAD_BEEF);
         assert_eq!(px32(5, 2), 0xDEAD_BEEF);
         assert_eq!(px32(6, 2), 0);
+    }
+
+    #[test]
+    fn small_geometry_under_large_scissor_does_not_inflate_target_height_or_writeback() {
+        // Reproduces Perfect Dark's 1-row corona/depth-visibility probe at low RDRAM 0x0AB800
+        // drawn with `SetColorImage(w=320)` and full-screen `SetScissor(321x241)` but only a
+        // 1-row TexRect `y=0..1`: its target height must stay 1 (not 240) so `"N64F"` readbacks
+        // never mistake it for a full framebuffer and clobber adjacent game memory.
+        let mut rdp = PacketRdp::new(8 << 20);
+        let probe_addr = 0x000A_B800u32;
+        rdp.write(probe_addr + 640..probe_addr + 0x2_6000).fill(0x5C);
+
+        let cmds: [u64; 6] = [
+            (0x2Du64 << 56) | ((321u64 << 2) << 12) | (241u64 << 2), // SetScissor 321x241
+            (0x3Fu64 << 56) | (2 << 51) | (319u64 << 32) | u64::from(probe_addr), // RGBA16 w=320
+            (0x2Fu64 << 56) | (2u64 << 52),                          // CYCLE_COPY
+            (0x35u64 << 56) | (2 << 51) | (1 << 41),                 // SetTile 0
+            (0x24u64 << 56) | ((15u64 << 2) << 44) | ((10u64 << 2) << 12), // TexRect (10,0)-(15,0) -> 1 row!
+            (4096u64 << 16) | 1024u64,
+        ];
+        rdp.commands(&cmds);
+        assert_eq!(rdp.targets.len(), 1);
+        assert_eq!(rdp.targets[0].dram_addr, probe_addr);
+        assert_eq!(rdp.targets[0].height, 1, "1-row TexRect must not inflate target height to 240");
+
+        // Even if a full-screen 320x240 payload is fed for probe_addr, writeback clamps to 1 row.
+        let mut payload = Vec::with_capacity(16 + 320 * 240 * 2);
+        for w in [probe_addr, 320, 240, 2] {
+            payload.extend_from_slice(&w.to_le_bytes());
+        }
+        payload.resize(16 + 320 * 240 * 2, 0xEE);
+        assert!(rdp.apply_fb_writeback(&payload));
+        assert!(
+            rdp.bytes()[(probe_addr as usize) + 640..(probe_addr as usize) + 0x2_6000]
+                .iter()
+                .all(|&b| b == 0x5C),
+            "writeback must not overwrite memory past the 1 drawn row"
+        );
     }
 }

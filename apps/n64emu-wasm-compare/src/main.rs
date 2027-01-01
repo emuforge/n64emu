@@ -231,7 +231,12 @@ fn failed_report(
     }
 }
 
-fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameReport {
+fn run_game(
+    rom_path: &Path,
+    cfg: &Config,
+    runner: &mut WgpuN64Runner,
+    scripts: &[trace::PlayScript],
+) -> GameReport {
     let t0 = Instant::now();
     let display_name = rom_path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let rom = match read_rom_or_zip(rom_path, N64_EXTS, MAX_ROM_BYTES) {
@@ -347,8 +352,14 @@ fn run_game(rom_path: &Path, cfg: &Config, runner: &mut WgpuN64Runner) -> GameRe
     let mut total_fb_tex_ops = 0u64;
     let mut writebacks = 0u64;
 
+    let script = trace::find_script(scripts, &display_name);
+
     for frame in 1..=cfg.frames {
-        let pads = script_pads(frame, cfg.savestate.is_some());
+        let pads = if let Some(sc) = script {
+            sc.pad_at(frame)
+        } else {
+            script_pads(frame, cfg.savestate.is_some())
+        };
         if let Err(why) = console.run_frame(pads, false) {
             return failed_report(
                 display_name,
@@ -872,9 +883,20 @@ fn main() -> ExitCode {
         cfg.roms.len()
     );
 
+    let scripts = match &cfg.play_inputs {
+        Some(p) => match trace::load_play_inputs(p) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => Vec::new(),
+    };
+
     let mut reports = Vec::with_capacity(cfg.roms.len());
     for (idx, rom_path) in cfg.roms.iter().enumerate() {
-        let s = run_game(rom_path, &cfg, &mut runner);
+        let s = run_game(rom_path, &cfg, &mut runner, &scripts);
         println!(
             "[{:02}/{:02}] {:38} | cmp={:2} minPSNR={:5.2} avgPSNR={:5.2} MAE={:5.2} bad={:5.1}% | {}",
             idx + 1,

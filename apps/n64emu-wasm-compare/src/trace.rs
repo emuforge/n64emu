@@ -120,7 +120,10 @@ pub(crate) fn load_play_inputs(path: &Path) -> Result<Vec<PlayScript>, String> {
     Ok(scripts)
 }
 
-fn find_script<'a>(scripts: &'a [PlayScript], game_name: &str) -> Option<&'a PlayScript> {
+pub(crate) fn find_script<'a>(
+    scripts: &'a [PlayScript],
+    game_name: &str,
+) -> Option<&'a PlayScript> {
     let base = game_name.split('(').next().unwrap_or(game_name).trim().to_ascii_lowercase();
     scripts.iter().find(|s| s.title.to_ascii_lowercase() == base)
 }
