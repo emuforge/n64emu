@@ -58,10 +58,43 @@ bins() {
     esac
   done
 }
+targets() {
+  local installed d t
+  local core_pkgs=() wasm_pkgs=()
+  installed=$(rustup target list --installed 2>/dev/null || true)
+  for d in crates/*-core; do
+    [[ -f "$d/Cargo.toml" ]] && core_pkgs+=(-p "$(basename "$d")")
+  done
+  for d in apps/*-wasm; do
+    [[ -f "$d/Cargo.toml" ]] && wasm_pkgs+=(-p "$(basename "$d")")
+  done
+  if [[ -n ${core_pkgs[0]+x} ]]; then
+    for t in aarch64-unknown-linux-gnu aarch64-apple-darwin aarch64-linux-android x86_64-pc-windows-msvc; do
+      if grep -qx "$t" <<<"$installed"; then
+        step cargo check --target "$t" --locked "${core_pkgs[@]}"
+      elif [[ -n ${CI:-} ]]; then
+        echo "check: missing required cross target $t in CI" >&2
+        return 1
+      else
+        echo "check: skipping cross target $t (not installed; rustup target add $t)" >&2
+      fi
+    done
+  fi
+  if [[ -n ${wasm_pkgs[0]+x} ]]; then
+    if grep -qx "wasm32-unknown-unknown" <<<"$installed"; then
+      step cargo check --target wasm32-unknown-unknown --locked "${wasm_pkgs[@]}"
+    elif [[ -n ${CI:-} ]]; then
+      echo "check: missing required cross target wasm32-unknown-unknown in CI" >&2
+      return 1
+    else
+      echo "check: skipping cross target wasm32-unknown-unknown (not installed; rustup target add wasm32-unknown-unknown)" >&2
+    fi
+  fi
+}
 licenses() { step cargo deny check; }
 markdown() { step forge-docs check .; }
 
-parts=(format clippy tests bins licenses markdown)
+parts=(format clippy tests bins targets licenses markdown)
 if (($# == 0)); then set -- "${parts[@]}"; fi
 for part in "$@"; do
   [[ " ${parts[*]} " == *" $part "* ]] || { echo "check: '$part' is not one of: ${parts[*]}" >&2; exit 2; }
