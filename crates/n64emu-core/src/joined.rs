@@ -287,6 +287,10 @@ pub(crate) struct Cpu {
     pub(crate) fastmem: Option<n64_vr4300_jit::FastmemJit>,
     /// Portable direct-RDRAM fast HLE interpreter (used on hosts without a native dynarec, e.g. `wasm32`).
     pub(crate) fast_hle: bool,
+    /// Optional instruction-level lockstep verification for `fast_hle` (dev only; first error stops).
+    pub(crate) fast_hle_lockstep: bool,
+    /// First divergence reported by `fast_hle_lockstep`.
+    pub(crate) fast_hle_lockstep_error: Option<String>,
     /// Counter-factor cycles per instruction for the portable fast HLE interpreter (default `2`).
     pub(crate) count_per_op: u32,
     frozen: bool,
@@ -307,6 +311,8 @@ impl Default for Cpu {
             #[cfg(not(target_arch = "wasm32"))]
             fastmem: None,
             fast_hle: false,
+            fast_hle_lockstep: false,
+            fast_hle_lockstep_error: None,
             count_per_op: 2,
             frozen: false,
             watch: None,
@@ -520,7 +526,16 @@ impl<P: Parts> Processor<P> for Cpu {
             return;
         }
         if self.fast_hle {
-            self.processor.run_fast_hle(bus, u64::MAX, self.count_per_op);
+            if self.fast_hle_lockstep {
+                self.processor.run_fast_hle_lockstep(
+                    bus,
+                    u64::MAX,
+                    self.count_per_op,
+                    &mut self.fast_hle_lockstep_error,
+                );
+            } else {
+                self.processor.run_fast_hle(bus, u64::MAX, self.count_per_op);
+            }
         } else {
             self.processor.run(bus, u64::MAX);
         }

@@ -576,6 +576,20 @@ impl Console {
         self.machine.processor.fast_hle = true;
     }
 
+    /// **For developers:** enables the portable direct-RDRAM fast HLE interpreter in lockstep
+    /// verification mode against the exact LLE `Vr4300` interpreter.
+    pub fn use_fast_hle_lockstep(&mut self) {
+        self.use_fast_hle_cpu();
+        self.machine.processor.fast_hle_lockstep = true;
+        self.machine.processor.fast_hle_lockstep_error = None;
+    }
+
+    /// **For developers:** first `fast_hle` lockstep divergence observed, if any.
+    #[must_use]
+    pub fn fast_hle_lockstep_error(&self) -> Option<&str> {
+        self.machine.processor.fast_hle_lockstep_error.as_deref()
+    }
+
     /// **The app's Rumble setting:** on, every controller without a Controller Pak has a Rumble Pak; off, it has nothing. It is on
     /// until the app says otherwise. The app turns the setting `pak` off when Rumble is turned on, and the other way round.
     pub fn set_rumble(&mut self, on: bool) {
@@ -1319,6 +1333,78 @@ impl PacketConsole {
     #[must_use]
     pub fn vi_registers(&self) -> [u32; 14] {
         self.machine.bus.rcp.devices.vi.for_picture().0
+    }
+
+    /// Returns the processor's next instruction PC.
+    #[must_use]
+    pub fn processor_place(&self) -> u64 {
+        self.machine.processor.processor.pc()
+    }
+
+    /// Returns hardware counters (RDP commands, full syncs, RSP tasks, sound buffers, etc.).
+    #[must_use]
+    pub fn counters(&self) -> Vec<Counter> {
+        self.machine.counters()
+    }
+
+    /// Returns the RSP HLE summary report, if RSP HLE is active.
+    #[must_use]
+    pub fn rsp_hle_report(&self) -> Option<String> {
+        self.machine.bus.rsp.hle.as_ref().map(|h| h.report())
+    }
+
+    /// Switches CPU execution to the native fast HLE dynarec (`FastmemJit`) instead of `fast_hle`.
+    ///
+    /// # Errors
+    /// Returns an error if the dynarec cannot be initialized on this host.
+    pub fn use_fastmem_jit(&mut self) -> Result<(), String> {
+        self.machine.bus.catch_up();
+        self.machine.processor.fast_hle = false;
+        if self.machine.processor.fastmem.is_none() {
+            let fastmem = n64_vr4300_jit::FastmemJit::new().map_err(|why| why.to_string())?;
+            self.machine.processor.fastmem = Some(fastmem);
+        }
+        self.machine.bus.rcp.memory.hle = true;
+        self.machine.bus.quantum = 4096;
+        self.machine.bus.rcp.look_at(crate::time::Event::Line);
+        self.machine.bus.look_at_rsp();
+        Ok(())
+    }
+
+    /// Switches CPU execution to the cycle-accurate LLE VR4300 interpreter.
+    pub fn use_accurate_cpu(&mut self) {
+        self.machine.bus.catch_up();
+        self.machine.processor.fastmem = None;
+        self.machine.processor.fast_hle = false;
+        self.machine.bus.rcp.memory.hle = false;
+        self.machine.bus.quantum = 0;
+        self.machine.bus.rcp.look_at(crate::time::Event::Line);
+        self.machine.bus.look_at_rsp();
+    }
+
+    /// Enables or disables RSP HLE (enabling the RSP recompiler when falling back to LLE RSP).
+    pub fn set_rsp_hle(&mut self, on: bool) {
+        if on {
+            if self.machine.bus.rsp.hle.is_none() {
+                self.machine.bus.rsp.hle = Some(Box::new(n64_rsp_hle::RspHle::new()));
+            }
+        } else {
+            self.machine.bus.catch_up();
+            let cycle = self.machine.bus.rcp.cycle();
+            crate::parts::Rsp::drain_hle(
+                &mut self.machine.bus.rsp,
+                cycle,
+                &mut self.machine.bus.rcp,
+            );
+            self.machine.bus.look_at_rsp();
+            self.machine.bus.rsp.hle = None;
+            if let Ok(jit) = n64_rsp_jit::RspJit::new(n64_rsp_jit::Options {
+                check: n64_jit::Check::Off,
+                verify: false,
+            }) {
+                self.machine.bus.rsp.set_recompiler(Some(Box::new(jit)));
+            }
+        }
     }
 }
 

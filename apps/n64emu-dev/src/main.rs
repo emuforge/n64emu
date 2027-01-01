@@ -165,6 +165,12 @@ struct Run {
     rsp_jit: u8,
     /// `--cpu-hle-lockstep` / `--cpu-jit-lockstep`.
     cpu_hle_lockstep: bool,
+    /// `--fast-hle`: portable direct-RDRAM fast HLE CPU interpreter (the `wasm32` CPU path).
+    fast_hle: bool,
+    /// `--fast-hle-lockstep`: instruction-by-instruction lockstep verification of `fast_hle`.
+    fast_hle_lockstep: bool,
+    /// `--cpo N`: cycles per instruction for `--fast-hle` (0 = default 2).
+    cpo: u32,
     /// `--rsp-hle-compare`.
     rsp_hle_compare: bool,
     /// `--gfx-probe`: the file.
@@ -244,6 +250,9 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
         each_rsp_step: false,
         rsp_jit: 0,
         cpu_hle_lockstep: false,
+        fast_hle: false,
+        fast_hle_lockstep: false,
+        cpo: 0,
         rsp_hle_compare: false,
         gfx_probe: None,
         exact_waits: false,
@@ -321,6 +330,15 @@ fn parse(arguments: &[String]) -> Result<Run, String> {
             }
             "--cpu-hle-lockstep" | "--cpu-jit-lockstep" => {
                 run.cpu_hle_lockstep = true;
+            }
+            "--fast-hle" => {
+                run.fast_hle = true;
+            }
+            "--fast-hle-lockstep" => {
+                run.fast_hle_lockstep = true;
+            }
+            "--cpo" => {
+                run.cpo = number(&value(&mut at, argument)?)? as u32;
             }
             "--rsp-hle" => {
                 if let Some(idx) = SETTINGS.iter().position(|s| s.id == "rsp_hle") {
@@ -870,6 +888,14 @@ fn main() -> ExitCode {
         println!("result cpu-hle {why}");
         return ExitCode::from(1);
     }
+    if run.fast_hle_lockstep {
+        console.use_fast_hle_lockstep();
+    } else if run.fast_hle {
+        console.use_fast_hle_cpu();
+    }
+    if run.cpo > 0 {
+        console.set_count_per_op(run.cpo);
+    }
     if run.rsp_hle_compare {
         console.use_rsp_hle_compare();
     }
@@ -944,6 +970,12 @@ fn main() -> ExitCode {
         if console.cpu_hle_lockstep_error().is_some() {
             frames += 1;
             result = "cpu-hle-differs".into();
+            break;
+        }
+        if let Some(err) = console.fast_hle_lockstep_error() {
+            println!("{err}");
+            frames += 1;
+            result = "fast-hle-differs".into();
             break;
         }
         let run_nanos = frame_start.map_or(0, |t| t.elapsed().as_nanos() as u64);

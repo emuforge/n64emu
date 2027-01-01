@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod oracle;
+mod sweep;
 mod trace;
 mod wgpu_n64;
 
@@ -35,6 +36,7 @@ enum Mode {
     RecordTraces(PathBuf),
     MemCompare,
     AuditStates,
+    SweepHealth,
 }
 
 struct Config {
@@ -607,6 +609,7 @@ fn parse_args() -> Result<Config, String> {
             }
             "--mem-compare" => mode = Mode::MemCompare,
             "--audit-states" => mode = Mode::AuditStates,
+            "--sweep-health" => mode = Mode::SweepHealth,
             "--bisect" => bisect = true,
             "--all-regions" => dedupe_region = false,
             "--threads" => {
@@ -751,7 +754,7 @@ fn parse_args() -> Result<Config, String> {
     })
 }
 
-const USAGE: &str = "usage: n64emu-wasm-compare [--record-traces DIR | --mem-compare [--bisect] | --audit-states] [--gpu NAME] [--frames 750] [--targets 220,460,720] [--threads N] [--limit N] INPUT...";
+const USAGE: &str = "usage: n64emu-wasm-compare [--record-traces DIR | --mem-compare [--bisect] | --audit-states | --sweep-health] [--gpu NAME] [--frames 750] [--targets 220,460,720] [--threads N] [--limit N] INPUT...";
 
 fn main() -> ExitCode {
     if matches!(std::env::args().nth(1).as_deref(), Some("-h" | "--help" | "help")) {
@@ -833,6 +836,14 @@ fn main() -> ExitCode {
                 eprintln!("error: {why}");
                 return ExitCode::FAILURE;
             }
+            return ExitCode::SUCCESS;
+        }
+        Mode::SweepHealth => {
+            let mut discovered = trace::discover_roms(&cfg.roms, cfg.dedupe_region);
+            if let Some(lim) = cfg.limit {
+                discovered.truncate(lim);
+            }
+            sweep::run_sweep_health(&discovered, cfg.frames, cfg.threads, &cfg.out_dir);
             return ExitCode::SUCCESS;
         }
         Mode::ImageCompare => {}
