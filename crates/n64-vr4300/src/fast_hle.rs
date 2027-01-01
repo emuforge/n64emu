@@ -98,7 +98,8 @@ impl Vr4300 {
                 if !self.hle_can_enter() || self.now >= limit {
                     let (keep, touched) = self.hle_step_interp(bus, until);
                     if touched {
-                        dcache_clean = false;
+                        self.flush_and_clear_dcache(bus);
+                        dcache_clean = true;
                     }
                     if !keep {
                         return;
@@ -115,27 +116,29 @@ impl Vr4300 {
             let rdp_mask = bus.fastmem_rdp_write_mask();
 
             // Borrow RDRAM directly for the tight inner loop, then release before any bus calls.
-            let yielded = if let Some(rdram) = bus.fastmem_rdram_slice() {
-                let y = self.run_fast_hle_inner(
-                    rdram,
-                    limit,
-                    cpo,
-                    rdp_mask,
-                    &mut dirty_pages,
-                    &mut any_dirty,
-                );
-                pipe_synced = false;
-                y
+            enum InnerStep {
+                Ran(Yield),
+                NonRdramPc,
+                NonPlainRdram,
+            }
+            let step = if let Some(rdram) = bus.fastmem_rdram_slice() {
+                let len = rdram.len() as u32;
+                if self.fast_code_phys(self.pipe.pc, len).is_none() {
+                    InnerStep::NonRdramPc
+                } else {
+                    let y = self.run_fast_hle_inner(
+                        rdram,
+                        limit,
+                        cpo,
+                        rdp_mask,
+                        &mut dirty_pages,
+                        &mut any_dirty,
+                    );
+                    pipe_synced = false;
+                    InnerStep::Ran(y)
+                }
             } else {
-                // Non-plain RDRAM (e.g. MI repeat/fill mode): run exact interpreter.
-                if any_dirty {
-                    bus.fastmem_commit_dirty(&mut dirty_pages);
-                }
-                if !pipe_synced {
-                    self.sync_pipe_for_interp_from_bus(bus);
-                }
-                self.run(bus, until);
-                return;
+                InnerStep::NonPlainRdram
             };
 
             if any_dirty {
@@ -143,18 +146,61 @@ impl Vr4300 {
                 any_dirty = false;
             }
 
-            match yielded {
-                Yield::Limit | Yield::Resync => {
+            match step {
+                InnerStep::NonPlainRdram => {
+                    // Non-plain RDRAM (e.g. MI repeat/fill mode): run exact interpreter.
+                    if !pipe_synced {
+                        self.sync_pipe_for_interp_from_bus(bus);
+                    }
+                    self.run(bus, until);
+                    return;
+                }
+                InnerStep::NonRdramPc => {
+                    // Unmapped KUSEG TLB page, ROM, SP IMEM/DMEM, or unaligned PC: step the exact
+                    // interpreter WITHOUT resetting `Stage::Refill`/`Stage::Fetch` on subsequent
+                    // iterations so instruction fetch and TLBL exceptions complete cleanly.
+                    if !pipe_synced {
+                        self.sync_pipe_for_interp_from_bus(bus);
+                        pipe_synced = true;
+                    }
+                    let (keep, touched) = self.hle_step_interp(bus, until);
+                    if touched {
+                        self.flush_and_clear_dcache(bus);
+                        dcache_clean = true;
+                    }
+                    if !keep {
+                        return;
+                    }
+                }
+                InnerStep::Ran(Yield::Limit | Yield::Resync) => {
                     // Handled uniformly at the top of the loop (syncs pipe, attends, and steps
                     // exact interpreter if `attend()` leaves `limit == 0`).
                 }
-                Yield::Fallback => {
-                    // Execute the single slow instruction (or branch + delay slot) with exact interpreter.
-                    self.sync_pipe_for_interp_from_bus(bus);
-                    pipe_synced = true;
+                InnerStep::Ran(Yield::Fallback) => {
+                    // Execute the single slow instruction (or branch + delay slot) with exact
+                    // interpreter. If `next` was unmapped and `sync_pipe_for_interp_from_bus` set
+                    // `Stage::Refill`, finish Refill/Fetch before executing the fallback instruction.
+                    if !pipe_synced {
+                        self.sync_pipe_for_interp_from_bus(bus);
+                        pipe_synced = true;
+                    }
+                    while matches!(self.pipe.stage, Stage::Refill | Stage::Fetch) {
+                        let (keep, touched) = self.hle_step_interp(bus, until);
+                        if touched {
+                            self.flush_and_clear_dcache(bus);
+                            dcache_clean = true;
+                        }
+                        if !keep {
+                            return;
+                        }
+                        if !matches!(self.pipe.fault, Fault::None) {
+                            break;
+                        }
+                    }
                     let (keep, touched) = self.hle_step_interp(bus, until);
                     if touched {
-                        dcache_clean = false;
+                        self.flush_and_clear_dcache(bus);
+                        dcache_clean = true;
                     }
                     if !keep {
                         return;
@@ -167,6 +213,7 @@ impl Vr4300 {
     /// Synchronizes minimal pipeline state so `attend` / `hle_step_interp` resumes cleanly at `self.pipe.pc`.
     fn sync_pipe_for_interp_from_bus<B: Bus>(&mut self, bus: &mut B) {
         self.scratch.watch.leave_interpreter();
+        self.hle_clear_icache();
         let pc = self.pipe.pc;
         let next = pc.wrapping_add(4);
         self.pipe.next = next;
@@ -197,6 +244,7 @@ impl Vr4300 {
         self.code.tags.fill(0);
         self.pipe.stage = Stage::Refill;
         self.pipe.fault = Fault::None;
+        self.scratch.limit = 0;
     }
 
     #[inline(always)]
@@ -282,6 +330,7 @@ impl Vr4300 {
         dirty_pages: &mut [u64; 32],
         any_dirty: &mut bool,
         now: u64,
+        insns: u64,
     ) -> Result<bool, ()> {
         if word == 0 {
             return Ok(false); // NOP
@@ -416,18 +465,21 @@ impl Vr4300 {
                     0 => {
                         // MFC0
                         self.now = now;
+                        self.instructions = insns;
                         let val = self.system(rd);
                         self.set(rt, sign_ext32(val as u32));
                     }
                     1 => {
                         // DMFC0
                         self.now = now;
+                        self.instructions = insns;
                         let val = self.system(rd);
                         self.set(rt, val);
                     }
                     4 if rd != register::COMPARE && rd != register::COUNT => {
                         // MTC0 (fast for Status/Cause/EntryLo/EntryHi/etc.; Count/Compare use fallback for exact timer_at)
                         self.now = now;
+                        self.instructions = insns;
                         self.hle_system(word);
                         return Ok(true);
                     }
@@ -470,7 +522,7 @@ impl Vr4300 {
             // Loads & Stores (direct RDRAM fast path; MMIO / unaligned / RDP-overlap -> fallback)
             0x20 | 0x24 => {
                 // LB / LBU
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 0, false, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -480,7 +532,7 @@ impl Vr4300 {
             }
             0x21 | 0x25 => {
                 // LH / LHU
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 1, false, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -491,7 +543,7 @@ impl Vr4300 {
             }
             0x23 | 0x27 => {
                 // LW / LWU
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 3, false, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -502,7 +554,7 @@ impl Vr4300 {
             }
             0x37 => {
                 // LD
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 7, false, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -516,7 +568,7 @@ impl Vr4300 {
                 if (self.cop0.status & STATUS_CU1) == 0 {
                     return Err(());
                 }
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 3, false, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -530,7 +582,7 @@ impl Vr4300 {
                 if (self.cop0.status & STATUS_CU1) == 0 {
                     return Err(());
                 }
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 7, false, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -541,7 +593,7 @@ impl Vr4300 {
             }
             0x28 => {
                 // SB
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 0, true, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -552,7 +604,7 @@ impl Vr4300 {
             }
             0x29 => {
                 // SH
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 1, true, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -564,7 +616,7 @@ impl Vr4300 {
             }
             0x2B => {
                 // SW
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 3, true, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -576,7 +628,7 @@ impl Vr4300 {
             }
             0x3F => {
                 // SD
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 7, true, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -591,7 +643,7 @@ impl Vr4300 {
                 if (self.cop0.status & STATUS_CU1) == 0 {
                     return Err(());
                 }
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 3, true, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -607,7 +659,7 @@ impl Vr4300 {
                 if (self.cop0.status & STATUS_CU1) == 0 {
                     return Err(());
                 }
-                let addr = self.get(rs).wrapping_add(sign_ext16(word));
+                let addr = self.address(self.get(rs), sign_ext16(word));
                 let phys = self.fast_data_phys(addr, 7, true, rdram_len).ok_or(())?;
                 if rdp_mask != 0 && (rdp_mask & (1u64 << ((phys >> 17).min(63)))) != 0 {
                     return Err(());
@@ -618,8 +670,21 @@ impl Vr4300 {
                 mark_dirty(dirty_pages, phys);
                 *any_dirty = true;
             }
-            // CACHE (no-op in direct-RDRAM fast HLE mode)
-            0x2F => {}
+            // CACHE: D-cache ops are no-ops in direct-RDRAM mode; clear the exact interpreter's
+            // I-cache tags on I-cache ops so fallback steps never execute stale overlay code.
+            // Index_Load_Tag writes CP0 TagLo and unmapped/invalid addresses raise TLBL/AdEL.
+            0x2F => {
+                if matches!(rt, 0x04 | 0x05) {
+                    return Err(());
+                }
+                let addr = self.address(self.get(rs), sign_ext16(word));
+                if self.translate(addr, Cause::Load).is_err() {
+                    return Err(());
+                }
+                if (rt & 3) == 0 {
+                    self.hle_clear_icache();
+                }
+            }
             _ => return Err(()),
         }
         Ok(false)
@@ -665,6 +730,7 @@ impl Vr4300 {
                     dirty_pages,
                     any_dirty,
                     now,
+                    insns,
                 ) {
                     Ok(resync) => {
                         pc = pc.wrapping_add(4);
@@ -848,6 +914,7 @@ impl Vr4300 {
                 dirty_pages,
                 any_dirty,
                 now + cpo,
+                insns + 1,
             ) {
                 Ok(resync) => {
                     pc = if taken { target } else { next_pc.wrapping_add(4) };
@@ -877,6 +944,466 @@ impl Vr4300 {
         self.now = now;
         self.instructions = insns;
         Yield::Limit
+    }
+
+    /// **For developers:** runs portable `fast_hle` in instruction-by-instruction lockstep against
+    /// the exact LLE `Vr4300` interpreter, stopping immediately on the first register, FP, PC, or
+    /// RDRAM store divergence (reporting only PC, opcode/funct, register index, and XOR diff bits).
+    pub fn run_fast_hle_lockstep<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        until: u64,
+        count_per_op: u32,
+        error: &mut Option<String>,
+    ) {
+        use crate::Size;
+
+        struct ShadowBus<'a> {
+            rdram: &'a [u8],
+            writes: Vec<(u32, u8)>,
+        }
+        impl ShadowBus<'_> {
+            fn byte_at(&self, addr: u32) -> u8 {
+                for &(a, v) in self.writes.iter().rev() {
+                    if a == addr {
+                        return v;
+                    }
+                }
+                self.rdram.get(addr as usize).copied().unwrap_or(0)
+            }
+            fn put(&mut self, addr: u32, bytes: &[u8]) {
+                for (i, &b) in bytes.iter().enumerate() {
+                    self.writes.push((addr.wrapping_add(i as u32), b));
+                }
+            }
+        }
+        impl Bus for ShadowBus<'_> {
+            fn read(&mut self, _: u64, addr: u32, size: Size) -> (u64, u32) {
+                let v = match size {
+                    Size::Byte => u64::from(self.byte_at(addr)),
+                    Size::Half => {
+                        u64::from(u16::from_be_bytes([self.byte_at(addr), self.byte_at(addr + 1)]))
+                    }
+                    Size::Word => u64::from(u32::from_be_bytes([
+                        self.byte_at(addr),
+                        self.byte_at(addr + 1),
+                        self.byte_at(addr + 2),
+                        self.byte_at(addr + 3),
+                    ])),
+                    Size::Double => u64::from_be_bytes([
+                        self.byte_at(addr),
+                        self.byte_at(addr + 1),
+                        self.byte_at(addr + 2),
+                        self.byte_at(addr + 3),
+                        self.byte_at(addr + 4),
+                        self.byte_at(addr + 5),
+                        self.byte_at(addr + 6),
+                        self.byte_at(addr + 7),
+                    ]),
+                };
+                (v, 1)
+            }
+            fn write(&mut self, _: u64, addr: u32, size: Size, value: u64) -> u32 {
+                match size {
+                    Size::Byte => self.put(addr, &[value as u8]),
+                    Size::Half => self.put(addr, &(value as u16).to_be_bytes()),
+                    Size::Word => self.put(addr, &(value as u32).to_be_bytes()),
+                    Size::Double => self.put(addr, &value.to_be_bytes()),
+                }
+                1
+            }
+            fn write_masked(&mut self, _: u64, addr: u32, value: u64, mask: u8) -> u32 {
+                let base = addr & !7;
+                let b = value.to_be_bytes();
+                for (i, &byte) in b.iter().enumerate() {
+                    if (mask & (1 << (7 - i))) != 0 {
+                        self.writes.push((base + i as u32, byte));
+                    }
+                }
+                1
+            }
+            fn read_line(&mut self, _: u64, addr: u32, line: &mut [u32]) -> u32 {
+                for (i, w) in line.iter_mut().enumerate() {
+                    let a = addr + (i as u32) * 4;
+                    *w = u32::from_be_bytes([
+                        self.byte_at(a),
+                        self.byte_at(a + 1),
+                        self.byte_at(a + 2),
+                        self.byte_at(a + 3),
+                    ]);
+                }
+                1
+            }
+            fn write_line(&mut self, _: u64, addr: u32, line: &[u32; 4]) -> u32 {
+                for (i, &w) in line.iter().enumerate() {
+                    self.put(addr + (i as u32) * 4, &w.to_be_bytes());
+                }
+                1
+            }
+            fn stop_at(&self) -> u64 {
+                u64::MAX
+            }
+            fn interrupts(&self) -> u8 {
+                0
+            }
+        }
+
+        if error.is_some() {
+            self.run(bus, until);
+            return;
+        }
+
+        let cpo = u64::from(count_per_op.clamp(1, 8));
+        let mut dirty_pages = [0u64; 32];
+        let mut any_dirty = false;
+        let mut dcache_clean = false;
+        let mut pipe_synced = true;
+
+        loop {
+            if !self.hle_can_enter() {
+                if any_dirty {
+                    bus.fastmem_commit_dirty(&mut dirty_pages);
+                    any_dirty = false;
+                }
+                if !pipe_synced {
+                    self.sync_pipe_for_interp_from_bus(bus);
+                    pipe_synced = true;
+                }
+                let (keep, touched) = self.hle_step_interp(bus, until);
+                if touched {
+                    dcache_clean = false;
+                }
+                if !keep {
+                    return;
+                }
+                continue;
+            }
+            let stop = until.min(bus.stop_at());
+            let mut limit = self.scratch.limit.min(stop);
+            if self.now >= limit {
+                if any_dirty {
+                    bus.fastmem_commit_dirty(&mut dirty_pages);
+                    any_dirty = false;
+                }
+                if !pipe_synced {
+                    self.sync_pipe_for_interp_from_bus(bus);
+                    pipe_synced = true;
+                }
+                if !self.attend(bus, until) {
+                    return;
+                }
+                let stop_after = until.min(bus.stop_at());
+                limit = self.scratch.limit.min(stop_after);
+                if !self.hle_can_enter() || self.now >= limit {
+                    let (keep, touched) = self.hle_step_interp(bus, until);
+                    if touched {
+                        dcache_clean = false;
+                    }
+                    if !keep {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            if !dcache_clean {
+                self.flush_and_clear_dcache(bus);
+                dcache_clean = true;
+            }
+            let rdp_mask = bus.fastmem_rdp_write_mask();
+
+            // Execute a SINGLE fast_hle step (1 non-branch, or 1 branch+delay slot) and compare
+            // against an exact LLE clone replayed from the same pre-step state.
+            let step_limit = (self.now + 1).min(limit);
+            let mut before_cpu = None;
+            let mut pre_words = (0u32, 0u32);
+            let mut pre_pc = self.pipe.pc;
+            let mut pre_now = self.now;
+            let mut pre_insns = self.instructions;
+            let mut ran_inner = false;
+            let mut non_rdram = false;
+            let mut yielded = Yield::Limit;
+
+            if let Some(rdram) = bus.fastmem_rdram_slice() {
+                let len = rdram.len() as u32;
+                let p0 = self.fast_code_phys(pre_pc, len);
+                let p1 = self.fast_code_phys(pre_pc.wrapping_add(4), len);
+                if p0.is_none() {
+                    non_rdram = true;
+                } else {
+                    if let (Some(i0), Some(i1)) = (p0, p1) {
+                        let a0 = i0 as usize;
+                        let a1 = i1 as usize;
+                        pre_words = (
+                            u32::from_be_bytes([
+                                rdram[a0],
+                                rdram[a0 + 1],
+                                rdram[a0 + 2],
+                                rdram[a0 + 3],
+                            ]),
+                            u32::from_be_bytes([
+                                rdram[a1],
+                                rdram[a1 + 1],
+                                rdram[a1 + 2],
+                                rdram[a1 + 3],
+                            ]),
+                        );
+                        before_cpu = Some(self.clone());
+                    }
+                    // Save a tiny undo snapshot if this is a store instruction (only up to 8 bytes).
+                    let mut undo: Option<(usize, [u8; 8])> = None;
+                    let w_check = if matches!(
+                        pre_words.0 >> 26,
+                        0x01..=0x07 | 0x14..=0x17
+                    ) || (pre_words.0 >> 26 == 0
+                        && matches!(pre_words.0 & 0x3F, 0x08 | 0x09))
+                        || (pre_words.0 >> 26 == 0x11 && ((pre_words.0 >> 21) & 31) == 8)
+                    {
+                        pre_words.1
+                    } else {
+                        pre_words.0
+                    };
+                    if matches!(w_check >> 26, 0x28 | 0x29 | 0x2B | 0x39 | 0x3D | 0x3F) {
+                        let rs = ((w_check >> 21) & 31) as usize;
+                        let addr = self.get(rs).wrapping_add(sign_ext16(w_check));
+                        if let Some(pa) = self.fast_data_phys(addr, 0, true, len) {
+                            let base = (pa as usize) & !7;
+                            if base + 8 <= rdram.len() {
+                                let mut old = [0u8; 8];
+                                old.copy_from_slice(&rdram[base..base + 8]);
+                                undo = Some((base, old));
+                            }
+                        }
+                    }
+
+                    yielded = self.run_fast_hle_inner(
+                        rdram,
+                        step_limit,
+                        cpo,
+                        rdp_mask,
+                        &mut dirty_pages,
+                        &mut any_dirty,
+                    );
+                    pipe_synced = false;
+                    ran_inner = true;
+
+                    if !matches!(yielded, Yield::Fallback)
+                        && let Some(mut ref_cpu) = before_cpu.take()
+                    {
+                        // Skip MFC0/DMFC0 Count/Random/Cause, MTC0 (delayed 1 cycle in exact), and CACHE.
+                        let is_skip = |w: u32| {
+                            let op = w >> 26;
+                            let rs = (w >> 21) & 31;
+                            let rd = ((w >> 11) & 31) as usize;
+                            op == 0x2F
+                                || (op == 0x10
+                                    && (rs == 4
+                                        || (matches!(rs, 0 | 1)
+                                            && matches!(
+                                                rd,
+                                                register::COUNT
+                                                    | register::RANDOM
+                                                    | register::CAUSE
+                                            ))))
+                        };
+                        let skip_cmp = is_skip(pre_words.0) || is_skip(pre_words.1);
+                        if !skip_cmp {
+                            // Restore the 8 pre-store bytes in a scratch view so ref_cpu sees
+                            // pre-step RDRAM, while keeping self's post-step RDRAM intact.
+                            let mut saved_after = None;
+                            if let Some((base, old)) = undo {
+                                let mut after = [0u8; 8];
+                                after.copy_from_slice(&rdram[base..base + 8]);
+                                rdram[base..base + 8].copy_from_slice(&old);
+                                saved_after = Some((base, after));
+                            }
+                            ref_cpu.pipe.pc = pre_pc;
+                            ref_cpu.pipe.next = pre_pc.wrapping_add(4);
+                            ref_cpu.pipe.stage = Stage::Start;
+                            ref_cpu.pipe.delayed = false;
+                            ref_cpu.pipe.fault = Fault::None;
+                            ref_cpu.pipe.word = pre_words.0;
+                            ref_cpu.pipe.next_word = pre_words.1;
+                            ref_cpu.pipe.needed = 0;
+                            ref_cpu.pipe.waited = 0;
+                            ref_cpu.pipe.waited_fetch = 0;
+                            ref_cpu.pipe.after_store = 0;
+                            ref_cpu.pipe.filled_at = 0;
+                            ref_cpu.now = pre_now;
+                            ref_cpu.instructions = pre_insns;
+                            ref_cpu.scratch.limit = u64::MAX;
+                            ref_cpu.scratch.fetch_line = u64::MAX;
+                            let mut sbus = ShadowBus { rdram, writes: Vec::new() };
+                            let steps_expected = self.instructions - pre_insns;
+                            let mut safety = 0;
+                            while (ref_cpu.instructions < pre_insns + steps_expected
+                                || !matches!(ref_cpu.pipe.stage, Stage::Start)
+                                || ref_cpu.pipe.delayed)
+                                && safety < 32
+                            {
+                                ref_cpu.step(&mut sbus);
+                                safety += 1;
+                                if matches!(ref_cpu.pipe.stage, Stage::Refill)
+                                    && ref_cpu.pipe.pc >= 0xFFFF_FFFF_8000_0000
+                                    && ref_cpu.pipe.pc <= 0xFFFF_FFFF_8000_0180
+                                    && pre_pc != ref_cpu.pipe.pc
+                                {
+                                    break;
+                                }
+                            }
+                            ref_cpu.flush_and_clear_dcache(&mut sbus);
+                            let sbus_writes = sbus.writes;
+                            if let Some((base, after)) = saved_after {
+                                rdram[base..base + 8].copy_from_slice(&after);
+                            }
+
+                            let mut diff = None;
+                            if ref_cpu.pipe.pc != self.pipe.pc {
+                                diff = Some(format!(
+                                    "PC fast=0x{:016X} exact=0x{:016X}",
+                                    self.pipe.pc, ref_cpu.pipe.pc
+                                ));
+                            }
+                            if diff.is_none() {
+                                for r in 1..32 {
+                                    let a = self.get(r);
+                                    let b = ref_cpu.get(r);
+                                    if a != b {
+                                        diff = Some(format!("GPR r{r} xor=0x{:016X}", a ^ b));
+                                        break;
+                                    }
+                                }
+                            }
+                            if diff.is_none()
+                                && (self.registers.hi != ref_cpu.registers.hi
+                                    || self.registers.lo != ref_cpu.registers.lo)
+                            {
+                                diff = Some(format!(
+                                    "HILO hi_xor=0x{:016X} lo_xor=0x{:016X}",
+                                    self.registers.hi ^ ref_cpu.registers.hi,
+                                    self.registers.lo ^ ref_cpu.registers.lo
+                                ));
+                            }
+                            if diff.is_none() {
+                                for r in 0..32 {
+                                    let a = self.cop1.registers[r];
+                                    let b = ref_cpu.cop1.registers[r];
+                                    if a != b {
+                                        diff = Some(format!("FPR f{r} xor=0x{:016X}", a ^ b));
+                                        break;
+                                    }
+                                }
+                            }
+                            if diff.is_none() && self.cop1.condition() != ref_cpu.cop1.condition() {
+                                diff = Some("FCR31.C differs".into());
+                            }
+                            if diff.is_none() && self.cop1.control != ref_cpu.cop1.control {
+                                diff = Some(format!(
+                                    "FCR31 xor=0x{:08X}",
+                                    self.cop1.control ^ ref_cpu.cop1.control
+                                ));
+                            }
+                            if diff.is_none() && self.cop0.status != ref_cpu.cop0.status {
+                                diff = Some(format!(
+                                    "COP0.Status xor=0x{:08X}",
+                                    self.cop0.status ^ ref_cpu.cop0.status
+                                ));
+                            }
+                            if diff.is_none() && self.cop0.entry_hi != ref_cpu.cop0.entry_hi {
+                                diff = Some(format!(
+                                    "COP0.EntryHi xor=0x{:016X}",
+                                    self.cop0.entry_hi ^ ref_cpu.cop0.entry_hi
+                                ));
+                            }
+                            if diff.is_none()
+                                && (self.cop0.entry_lo[0] != ref_cpu.cop0.entry_lo[0]
+                                    || self.cop0.entry_lo[1] != ref_cpu.cop0.entry_lo[1])
+                            {
+                                diff = Some("COP0.EntryLo differs".into());
+                            }
+                            if diff.is_none() {
+                                for &(wa, wb) in &sbus_writes {
+                                    if let Some(&actual) = rdram.get(wa as usize)
+                                        && actual != wb
+                                    {
+                                        diff = Some(format!(
+                                            "MEM phys=0x{:08X} xor=0x{:02X}",
+                                            wa,
+                                            actual ^ wb
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(d) = diff {
+                                *error = Some(format!(
+                                    "fast_hle_lockstep DIFF at pc=0x{:016X} op=0x{:02X} funct=0x{:02X} ds_op=0x{:02X}: {d}",
+                                    pre_pc,
+                                    pre_words.0 >> 26,
+                                    pre_words.0 & 0x3F,
+                                    pre_words.1 >> 26,
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else {
+                if any_dirty {
+                    bus.fastmem_commit_dirty(&mut dirty_pages);
+                }
+                if !pipe_synced {
+                    self.sync_pipe_for_interp_from_bus(bus);
+                }
+                self.run(bus, until);
+                return;
+            }
+
+            if any_dirty {
+                bus.fastmem_commit_dirty(&mut dirty_pages);
+                any_dirty = false;
+            }
+
+            if non_rdram {
+                if !pipe_synced {
+                    self.sync_pipe_for_interp_from_bus(bus);
+                    pipe_synced = true;
+                }
+                let (keep, touched) = self.hle_step_interp(bus, until);
+                if touched {
+                    dcache_clean = false;
+                }
+                if !keep {
+                    return;
+                }
+                continue;
+            }
+            if ran_inner && matches!(yielded, Yield::Fallback) {
+                if !pipe_synced {
+                    self.sync_pipe_for_interp_from_bus(bus);
+                    pipe_synced = true;
+                }
+                while matches!(self.pipe.stage, Stage::Refill | Stage::Fetch) {
+                    let (keep, touched) = self.hle_step_interp(bus, until);
+                    if touched {
+                        dcache_clean = false;
+                    }
+                    if !keep {
+                        return;
+                    }
+                    if !matches!(self.pipe.fault, Fault::None) {
+                        break;
+                    }
+                }
+                let (keep, touched) = self.hle_step_interp(bus, until);
+                if touched {
+                    dcache_clean = false;
+                }
+                if !keep {
+                    return;
+                }
+            }
+            let _ = (&mut pre_pc, &mut pre_now, &mut pre_insns);
+        }
     }
 }
 
@@ -1048,5 +1575,146 @@ mod tests {
 
         assert!(cpu.now() >= 400);
         assert_eq!(cpu.get(2), 42);
+    }
+
+    #[test]
+    fn fast_hle_unmapped_kuseg_pc_raises_tlbl_without_spinning_or_executing_stale_word() {
+        // TLB Refill vector at KSEG0 0x8000_0000:
+        //   MFC0  r10, EPC(14)      (400A7000)
+        //   MFC0  r11, BadVAddr(8)  (400B4000)
+        //   ADDIU r13, r13, 1       (25AD0001)
+        //   BEQ   r0, r0, .         (1000FFFF)
+        //   NOP                     (00000000)
+        // Main program at KSEG0 0x8000_1000:
+        //   ADDIU r1, r1, 1         (24210001)
+        //   LUI   r3, 0x1502        (3C031502)
+        //   ORI   r3, r3, 0xB020    (3463B020)
+        //   JALR  r31, r3           (0060F809) ; jump to unmapped KUSEG 0x1502_B020
+        //   ADDIU r2, r0, 7         (24020007) ; delay slot
+        let handler: [u32; 5] = [0x400A_7000, 0x400B_4000, 0x25AD_0001, 0x1000_FFFF, 0x0000_0000];
+        let main: [u32; 5] = [0x2421_0001, 0x3C03_1502, 0x3463_B020, 0x0060_F809, 0x2402_0007];
+        let mut ram = vec![0u8; 8192];
+        for (i, &w) in handler.iter().enumerate() {
+            ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        for (i, &w) in main.iter().enumerate() {
+            ram[0x1000 + i * 4..0x1000 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+
+        let init = || {
+            let mut cpu = Vr4300::new();
+            cpu.set_system(register::STATUS, u64::from(STATUS_CU1));
+            cpu.set_pc(0xFFFF_FFFF_8000_1000);
+            cpu
+        };
+
+        let mut cpu_exact = init();
+        let mut bus_exact = FlatRamBus { ram: ram.clone(), stop: 500 };
+        cpu_exact.run(&mut bus_exact, 500);
+
+        let mut cpu_fast = init();
+        let mut bus_fast = FlatRamBus { ram, stop: 500 };
+        cpu_fast.run_fast_hle(&mut bus_fast, 500, 2);
+
+        assert!(cpu_fast.now() >= 500);
+        assert_eq!(cpu_fast.get(1), 1, "stale instruction before jump must not re-execute");
+        assert_eq!(cpu_fast.get(2), 7);
+        assert_eq!(cpu_fast.get(10), 0x1502_B020, "EPC must point to exact unmapped target");
+        assert_eq!(cpu_fast.get(11), 0x1502_B020, "BadVAddr must point to exact unmapped target");
+        assert_eq!(cpu_fast.get(13), 1);
+        assert_eq!(cpu_fast.get(10), cpu_exact.get(10));
+        assert_eq!(cpu_fast.get(11), cpu_exact.get(11));
+    }
+
+    #[test]
+    fn fast_hle_mfc0_random_advances_with_instructions() {
+        //   ADDIU r3, r0, 4         (24030004)
+        //   MTC0  r3, Wired(6)      (40833000)
+        //   MFC0  r1, Random(1)     (40010800)
+        //   NOP; NOP; NOP
+        //   MFC0  r2, Random(1)     (40020800)
+        //   BEQ   r0, r0, .         (1000FFFF)
+        //   NOP
+        let prog: [u32; 9] = [
+            0x2403_0004,
+            0x4083_3000,
+            0x4001_0800,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x4002_0800,
+            0x1000_FFFF,
+            0x0000_0000,
+        ];
+        let mut ram = vec![0u8; 4096];
+        for (i, &w) in prog.iter().enumerate() {
+            ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let mut cpu = Vr4300::new();
+        cpu.set_system(register::STATUS, u64::from(STATUS_CU1));
+        cpu.set_pc(0xFFFF_FFFF_8000_0000);
+        let mut bus = FlatRamBus { ram, stop: 400 };
+        cpu.run_fast_hle(&mut bus, 400, 2);
+
+        let r1 = cpu.get(1);
+        let r2 = cpu.get(2);
+        assert!((4..=31).contains(&r1), "Random out of Wired..=31 range: {r1}");
+        assert!((4..=31).contains(&r2), "Random out of Wired..=31 range: {r2}");
+        assert_ne!(r1, r2, "MFC0 Random must advance as fast_hle instructions execute");
+    }
+
+    #[test]
+    fn fast_hle_cache_unmapped_kuseg_raises_tlbl() {
+        // TLB Refill vector at 0x8000_0000 records BadVAddr in r11 and spins.
+        let handler: [u32; 4] = [0x400B_4000, 0x25AD_0001, 0x1000_FFFF, 0x0000_0000];
+        // Main at 0x8000_1000: LUI r4, 0x1500; CACHE Hit_Inval_D (0x11), 0(r4); spin
+        let main: [u32; 4] = [0x3C04_1500, 0xBC91_0000, 0x1000_FFFF, 0x0000_0000];
+        let mut ram = vec![0u8; 8192];
+        for (i, &w) in handler.iter().enumerate() {
+            ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        for (i, &w) in main.iter().enumerate() {
+            ram[0x1000 + i * 4..0x1000 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let mut cpu = Vr4300::new();
+        cpu.set_system(register::STATUS, u64::from(STATUS_CU1));
+        cpu.set_pc(0xFFFF_FFFF_8000_1000);
+        let mut bus = FlatRamBus { ram, stop: 400 };
+        cpu.run_fast_hle(&mut bus, 400, 2);
+
+        assert_eq!(cpu.get(11), 0x1500_0000);
+        assert_eq!(cpu.get(13), 1);
+    }
+
+    #[test]
+    fn fast_hle_32bit_mode_sign_extends_load_address() {
+        // Main at 0x8000_0000: LW r2, 0(r1); spin
+        // r1 holds 0x0000_0000_8000_0200 (zero-extended 32-bit KSEG0 address); in 32-bit Kernel
+        // mode, effective address calculation must sign-extend to 0xFFFF_FFFF_8000_0200.
+        let prog: [u32; 3] = [0x8C22_0000, 0x1000_FFFF, 0x0000_0000];
+        let mut ram = vec![0u8; 4096];
+        for (i, &w) in prog.iter().enumerate() {
+            ram[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        ram[0x200..0x204].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+
+        let init = || {
+            let mut cpu = Vr4300::new();
+            cpu.set_system(register::STATUS, u64::from(STATUS_CU1));
+            cpu.set_pc(0xFFFF_FFFF_8000_0000);
+            cpu.set(1, 0x0000_0000_8000_0200);
+            cpu
+        };
+
+        let mut cpu_exact = init();
+        let mut bus_exact = FlatRamBus { ram: ram.clone(), stop: 200 };
+        cpu_exact.run(&mut bus_exact, 200);
+
+        let mut cpu_fast = init();
+        let mut bus_fast = FlatRamBus { ram, stop: 200 };
+        cpu_fast.run_fast_hle(&mut bus_fast, 200, 2);
+
+        assert_eq!(cpu_fast.get(2), 0x1234_5678);
+        assert_eq!(cpu_fast.get(2), cpu_exact.get(2));
     }
 }

@@ -661,6 +661,7 @@ impl Vr4300 {
         let refill_or_fetch = matches!(self.pipe.stage, Stage::Refill | Stage::Fetch);
         if refill_or_fetch {
             self.code.tags.fill(0);
+            self.scratch.limit = 0;
         }
         let op = Instruction(self.pipe.word).opcode();
         let may_touch_dcache =
