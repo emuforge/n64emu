@@ -178,6 +178,9 @@ struct TargetDesc {
 #[derive(Clone, Copy, Debug)]
 struct KnownFb {
     desc: TargetDesc,
+    /// Actual maximum scissored height (`scissor_yl >> 2`) observed for this target, without
+    /// inflating to 240 rows, so async `"N64F"` RDRAM writebacks never overrun adjacent memory.
+    drawn_height: u32,
     last_frame: u64,
 }
 
@@ -487,14 +490,26 @@ impl PacketRdp {
 
     /// Returns a mutable RDRAM sub-slice and marks overlapping GPU framebuffers as CPU-modified.
     pub fn write(&mut self, range: Range<u32>) -> &mut [u8] {
-        // If CPU writes substantially into a tracked RDP color framebuffer (e.g. PI DMA FMV or
-        // CPU splash overwrite), mark it CPU-owned. Ignore whole-RDRAM borrows used by fastmem.
+        // If CPU/DMA writes into a tracked RDP color framebuffer (e.g. PI DMA scene load, FMV,
+        // or heap reallocation), evict it so stale async `"N64F"` writebacks cannot clobber the
+        // new data. Ignore whole-RDRAM borrows used by fastmem.
         let span = range.end.saturating_sub(range.start);
-        if span >= 4096 && (span as usize) < self.bytes.len() && !self.rdp_drawn_addrs.is_empty() {
-            self.rdp_drawn_addrs.retain(|&addr| {
-                let fb_end = addr.saturating_add(320 * 240 * 2);
-                !(range.start < fb_end && range.end > addr)
-            });
+        if span >= 64 && (span as usize) < self.bytes.len() {
+            if span >= 4096 && !self.rdp_drawn_addrs.is_empty() {
+                self.rdp_drawn_addrs.retain(|&addr| {
+                    let fb_end = addr.saturating_add(320 * 240 * 2);
+                    !(range.start < fb_end && range.end > addr)
+                });
+            }
+            if !self.known_fbs.is_empty() {
+                self.known_fbs.retain(|fb| {
+                    let bpp = if ((fb.desc.format_size >> 4) & 3) == 3 { 4u32 } else { 2u32 };
+                    let fb_end = fb.desc.dram_addr.saturating_add(
+                        fb.desc.width.saturating_mul(fb.drawn_height).saturating_mul(bpp),
+                    );
+                    !(range.start < fb_end && range.end > fb.desc.dram_addr)
+                });
+            }
         }
         let start = range.start as usize;
         let end = (range.end as usize).min(self.bytes.len());
@@ -687,8 +702,9 @@ impl PacketRdp {
     ///
     /// Payload layout: 16-byte little-endian header `[dram_addr, width, height, bpp]` followed by
     /// `width * height * bpp` big-endian N64 framebuffer bytes (`bpp` = `2` for RGBA5551 or `4`
-    /// for RGBA8888). Only writes into addresses that received an RDP draw within the last 8
-    /// frames so late async readbacks never overwrite CPU code or heap after a scene switch.
+    /// for RGBA8888). Clamps the written height to the actual scissored height (`drawn_height`),
+    /// never crosses another active framebuffer or the 4 MiB bank boundary, and rejects stale or
+    /// DMA-overwritten addresses so late async readbacks never clobber CPU code or heap.
     pub fn apply_fb_writeback(&mut self, data: &[u8]) -> bool {
         if data.len() < 16 {
             return false;
@@ -709,24 +725,52 @@ impl PacketRdp {
         if data.len() < 16 + payload_len {
             return false;
         }
-        let active = self.known_fbs.iter().any(|fb| {
-            fb.desc.dram_addr == dram_addr && self.frame_gen.saturating_sub(fb.last_frame) <= 8
-        });
-        if !active {
+        let Some(fb) = self.known_fbs.iter().copied().find(|fb| {
+            fb.desc.dram_addr == dram_addr && self.frame_gen.saturating_sub(fb.last_frame) <= 2
+        }) else {
+            return false;
+        };
+        let fb_bpp = if ((fb.desc.format_size >> 4) & 3) == 3 { 4u32 } else { 2u32 };
+        if bpp != fb_bpp || width != fb.desc.width {
             return false;
         }
+        // Never write more rows than were actually drawn (prevents e.g. 304x228 -> 304x240
+        // inflation from overrunning past 0x400000 or into adjacent heap/framebuffers).
+        let mut max_end = self.bytes.len() as u32;
+        if dram_addr < 0x0040_0000 {
+            max_end = max_end.min(0x0040_0000);
+        }
+        for other in &self.known_fbs {
+            if other.desc.dram_addr > dram_addr {
+                max_end = max_end.min(other.desc.dram_addr);
+            }
+        }
+        let row_bytes = width.saturating_mul(bpp);
+        let max_rows_by_addr = max_end.saturating_sub(dram_addr) / row_bytes.max(1);
+        let write_h = height.min(fb.drawn_height).min(max_rows_by_addr);
+        if write_h == 0 {
+            return false;
+        }
+        let write_len = (write_h as usize) * (row_bytes as usize);
         let start = dram_addr as usize;
-        let Some(end) = start.checked_add(payload_len) else {
+        let Some(end) = start.checked_add(write_len) else {
             return false;
         };
         if end > self.bytes.len() {
             return false;
         }
-        self.bytes[start..end].copy_from_slice(&data[16..16 + payload_len]);
+        self.bytes[start..end].copy_from_slice(&data[16..16 + write_len]);
         true
     }
 
-    fn note_rdp_drawn(&mut self, addr: u32, width: u32, height: u32, format_size: u32) {
+    fn note_rdp_drawn(
+        &mut self,
+        addr: u32,
+        width: u32,
+        height: u32,
+        drawn_height: u32,
+        format_size: u32,
+    ) {
         if !self.rdp_drawn_addrs.contains(&addr) {
             if self.rdp_drawn_addrs.len() >= 16 {
                 self.rdp_drawn_addrs.remove(0);
@@ -737,6 +781,7 @@ impl PacketRdp {
             fb.desc.width = fb.desc.width.max(width);
             fb.desc.height = fb.desc.height.max(height);
             fb.desc.format_size = format_size;
+            fb.drawn_height = fb.drawn_height.max(drawn_height);
             fb.last_frame = self.frame_gen;
         } else {
             if self.known_fbs.len() >= 16 {
@@ -744,6 +789,7 @@ impl PacketRdp {
             }
             self.known_fbs.push(KnownFb {
                 desc: TargetDesc { dram_addr: addr, width, height, format_size },
+                drawn_height,
                 last_frame: self.frame_gen,
             });
         }
@@ -1186,32 +1232,58 @@ impl PacketRdp {
         let format_size =
             u32::from(self.regs.color_format) | (u32::from(self.regs.color_size) << 4);
 
-        let (op_kind, target_idx) = if is_z_clear {
-            self.note_z_addr(target_addr);
-            // Mirror 16-bit Z-buffer fills into RDRAM so games that copy/sample the cleared Z
-            // buffer via LoadBlock + COPY TexRect (e.g. Rareware titles) read the exact value.
-            if self.regs.color_size == 2 {
-                let stride = width as usize;
-                let base = target_addr as usize;
-                let x_lo = (x0 as usize).min(stride);
-                let x_hi = (x1 as usize).min(stride);
-                let y_lo = y0 as usize;
-                let y_hi = y1 as usize;
-                let z_be = ((self.regs.fill_color >> 16) as u16).to_be_bytes();
-                let mem_len = self.bytes.len();
-                for row in y_lo..y_hi {
-                    let row_start = base + (row * stride + x_lo) * 2;
-                    let row_end = base + (row * stride + x_hi) * 2;
-                    if row_end <= mem_len {
-                        for px in self.bytes[row_start..row_end].as_chunks_mut::<2>().0 {
-                            *px = z_be;
+        // Mirror FILL-mode FillRects synchronously into RDRAM (clipped to scissor) so CPU/RSP
+        // readbacks of cleared Z-buffers and solid fills (e.g. Rareware titles) match hardware.
+        if cycle_type == 3 && matches!(self.regs.color_size, 2 | 3) {
+            let stride = width as usize;
+            let base = target_addr as usize;
+            let sc_x0 = ((self.regs.scissor_xh >> 2) as usize).min(stride);
+            let sc_x1 = ((self.regs.scissor_xl >> 2) as usize).min(stride);
+            let sc_y0 = (self.regs.scissor_yh >> 2) as usize;
+            let sc_y1 = (self.regs.scissor_yl >> 2) as usize;
+            let x_lo = (x0 as usize).max(sc_x0).min(stride);
+            let x_hi = (x1 as usize).min(sc_x1).min(stride);
+            let y_lo = (y0 as usize).max(sc_y0);
+            let y_hi = (y1 as usize).min(sc_y1);
+            let mem_len = self.bytes.len();
+            if x_lo < x_hi && y_lo < y_hi {
+                if self.regs.color_size == 2 {
+                    let hi_be = ((self.regs.fill_color >> 16) as u16).to_be_bytes();
+                    let lo_be = (self.regs.fill_color as u16).to_be_bytes();
+                    for row in y_lo..y_hi {
+                        let row_start = base + (row * stride + x_lo) * 2;
+                        let row_end = base + (row * stride + x_hi) * 2;
+                        if row_end <= mem_len {
+                            for (i, px) in self.bytes[row_start..row_end]
+                                .as_chunks_mut::<2>()
+                                .0
+                                .iter_mut()
+                                .enumerate()
+                            {
+                                *px = if ((x_lo + i) & 1) == 0 { hi_be } else { lo_be };
+                            }
+                        }
+                    }
+                } else {
+                    let c_be = self.regs.fill_color.to_be_bytes();
+                    for row in y_lo..y_hi {
+                        let row_start = base + (row * stride + x_lo) * 4;
+                        let row_end = base + (row * stride + x_hi) * 4;
+                        if row_end <= mem_len {
+                            for px in self.bytes[row_start..row_end].as_chunks_mut::<4>().0 {
+                                *px = c_be;
+                            }
                         }
                     }
                 }
             }
+        }
+
+        let (op_kind, target_idx) = if is_z_clear {
+            self.note_z_addr(target_addr);
             (OP_CLEAR_DEPTH, u32::MAX)
         } else {
-            self.note_rdp_drawn(target_addr, width, height_est, format_size);
+            self.note_rdp_drawn(target_addr, width, height_est, raw_h, format_size);
             (OP_DRAW_TRIS, self.intern_target(target_addr, width, height_est, format_size))
         };
 
@@ -1342,7 +1414,7 @@ impl PacketRdp {
         let width = u32::from(self.regs.color_width).max(1);
         let format_size =
             u32::from(self.regs.color_format) | (u32::from(self.regs.color_size) << 4);
-        self.note_rdp_drawn(target_addr, width, height_est, format_size);
+        self.note_rdp_drawn(target_addr, width, height_est, raw_h, format_size);
         let target_idx = self.intern_target(target_addr, width, height_est, format_size);
 
         let tile0_desc = self.regs.tiles[tile_idx];
@@ -1661,7 +1733,7 @@ impl PacketRdp {
         let width = u32::from(self.regs.color_width).max(1);
         let format_size =
             u32::from(self.regs.color_format) | (u32::from(self.regs.color_size) << 4);
-        self.note_rdp_drawn(target_addr, width, height_est, format_size);
+        self.note_rdp_drawn(target_addr, width, height_est, raw_h, format_size);
         let target_idx = self.intern_target(target_addr, width, height_est, format_size);
 
         let (mut flags, _) = self.current_draw_flags(has_tex, has_tex);
@@ -2507,5 +2579,120 @@ mod tests {
         let t_tl = rdp.verts[9];
         assert!(s_tl + 0.125 * 2.0 >= 0.0, "s at top-left 4x subpixel went negative: {s_tl}");
         assert!(t_tl + 0.125 * 2.0 >= 0.0, "t at top-left 4x subpixel went negative: {t_tl}");
+    }
+
+    #[test]
+    fn fb_writeback_clamps_to_drawn_height_and_4mib_boundary() {
+        let mut rdp = PacketRdp::new(8 << 20);
+        // Sentinel memory immediately above the 4 MiB bank (Banjo-Tooie 304x228 at 0x3DE240 ends at 0x400000).
+        rdp.write(0x0040_0000..0x0040_2000).fill(0xA5);
+
+        let fb_addr = 0x003D_E240u32;
+        let cmds: [u64; 5] = [
+            (0x2Du64 << 56) | ((304u64 << 2) << 12) | (228u64 << 2), // SetScissor 304x228
+            (0x3Fu64 << 56) | (2 << 51) | (303u64 << 32) | u64::from(fb_addr), // RGBA16 w=304
+            (0x2Fu64 << 56) | (3 << 52),                             // CYCLE_FILL
+            (0x37u64 << 56) | 0x001F_001F,
+            (0x36u64 << 56) | ((303u64 << 2) << 44) | ((227u64 << 2) << 32),
+        ];
+        rdp.commands(&cmds);
+
+        // GPU readback payload inflated to 304x240 must clamp to 228 rows and never cross 0x400000.
+        let mut payload = Vec::with_capacity(16 + 304 * 240 * 2);
+        for w in [fb_addr, 304, 240, 2] {
+            payload.extend_from_slice(&w.to_le_bytes());
+        }
+        payload.resize(16 + 304 * 240 * 2, 0x77);
+        assert!(rdp.apply_fb_writeback(&payload));
+        let expected_end = (fb_addr as usize) + 304 * 228 * 2;
+        assert_eq!(rdp.bytes()[fb_addr as usize], 0x77);
+        assert_eq!(rdp.bytes()[expected_end - 1], 0x77);
+        assert_eq!(
+            rdp.bytes()[expected_end],
+            0x00,
+            "rows past drawn_height=228 must not be written"
+        );
+        assert!(
+            rdp.bytes()[0x0040_0000..0x0040_2000].iter().all(|&b| b == 0xA5),
+            "writeback overran 4 MiB bank boundary"
+        );
+    }
+
+    #[test]
+    fn fb_writeback_evicts_target_after_cpu_or_dma_write_overlap() {
+        let mut rdp = PacketRdp::new(4 << 20);
+        let fb_addr = 0x0010_0000u32;
+        let cmds: [u64; 5] = [
+            (0x2Du64 << 56) | ((64u64 << 2) << 12) | (64u64 << 2),
+            (0x3Fu64 << 56) | (2 << 51) | (63u64 << 32) | u64::from(fb_addr),
+            (0x2Fu64 << 56) | (3 << 52),
+            (0x37u64 << 56) | 0x001F_001F,
+            (0x36u64 << 56) | ((63u64 << 2) << 44) | ((63u64 << 2) << 32),
+        ];
+        rdp.commands(&cmds);
+
+        // Simulate a PI DMA or heap write reusing the framebuffer region.
+        rdp.write(fb_addr..fb_addr + 256).fill(0x5A);
+
+        let mut payload = Vec::with_capacity(16 + 64 * 64 * 2);
+        for w in [fb_addr, 64, 64, 2] {
+            payload.extend_from_slice(&w.to_le_bytes());
+        }
+        payload.resize(16 + 64 * 64 * 2, 0xEE);
+        assert!(!rdp.apply_fb_writeback(&payload));
+        assert!(rdp.bytes()[fb_addr as usize..fb_addr as usize + 256].iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn fill_mode_color_fill_rect_mirrors_into_rdram_clipped_to_scissor() {
+        let mut rdp = PacketRdp::new(1 << 20);
+        let fb16 = 0x0001_0000u32;
+        // 16-bit RGBA5551 FILL-mode FillRect clipped to scissor (4..12, 2..6).
+        let cmds16: [u64; 5] = [
+            (0x2Du64 << 56)
+                | ((4u64 << 2) << 44)
+                | ((2u64 << 2) << 32)
+                | ((12u64 << 2) << 12)
+                | (6u64 << 2),
+            (0x3Fu64 << 56) | (2 << 51) | (15u64 << 32) | u64::from(fb16),
+            (0x2Fu64 << 56) | (3 << 52),
+            (0x37u64 << 56) | 0x1234_5678,
+            (0x36u64 << 56) | ((15u64 << 2) << 44) | ((7u64 << 2) << 32),
+        ];
+        rdp.commands(&cmds16);
+        let px16 = |x: usize, y: usize| {
+            let p = fb16 as usize + (y * 16 + x) * 2;
+            u16::from_be_bytes([rdp.bytes()[p], rdp.bytes()[p + 1]])
+        };
+        assert_eq!(px16(3, 2), 0x0000);
+        assert_eq!(px16(4, 1), 0x0000);
+        assert_eq!(px16(4, 2), 0x1234);
+        assert_eq!(px16(5, 2), 0x5678);
+        assert_eq!(px16(11, 5), 0x5678);
+        assert_eq!(px16(12, 5), 0x0000);
+        assert_eq!(px16(4, 6), 0x0000);
+
+        // 32-bit RGBA8888 FILL-mode FillRect clipped to scissor (2..6, 1..3).
+        let fb32 = 0x0002_0000u32;
+        let cmds32: [u64; 5] = [
+            (0x2Du64 << 56)
+                | ((2u64 << 2) << 44)
+                | ((1u64 << 2) << 32)
+                | ((6u64 << 2) << 12)
+                | (3u64 << 2),
+            (0x3Fu64 << 56) | (3 << 51) | (15u64 << 32) | u64::from(fb32),
+            (0x2Fu64 << 56) | (3 << 52),
+            (0x37u64 << 56) | 0xDEAD_BEEF,
+            (0x36u64 << 56) | ((15u64 << 2) << 44) | ((7u64 << 2) << 32),
+        ];
+        rdp.commands(&cmds32);
+        let px32 = |x: usize, y: usize| {
+            let p = fb32 as usize + (y * 16 + x) * 4;
+            u32::from_be_bytes(rdp.bytes()[p..p + 4].try_into().unwrap())
+        };
+        assert_eq!(px32(1, 1), 0);
+        assert_eq!(px32(2, 1), 0xDEAD_BEEF);
+        assert_eq!(px32(5, 2), 0xDEAD_BEEF);
+        assert_eq!(px32(6, 2), 0);
     }
 }
