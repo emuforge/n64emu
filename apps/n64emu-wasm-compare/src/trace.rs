@@ -586,20 +586,33 @@ pub(crate) fn discover_roms(inputs: &[PathBuf], dedupe_region: bool) -> Vec<Path
         return raw;
     }
 
+    let from_dir = inputs.iter().any(|p| p.is_dir());
     let mut by_title: BTreeMap<String, (i32, PathBuf)> = BTreeMap::new();
     for path in raw {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        // Skip betas, prototypes, demos, test programs, unlicensed/aftermarket unless explicit file.
+        // Skip non-retail dumps (betas, prototypes, demos, kiosks, Wii VC, Switch Online,
+        // LodgeNet, add-on/dev hardware, aftermarket/unlicensed, test programs, cheat carts)
+        // when sweeping a directory.
         let lower = stem.to_ascii_lowercase();
-        if lower.contains("(beta")
-            || lower.contains("(proto")
-            || lower.contains("(demo")
-            || lower.contains("(unl)")
-            || lower.contains("(test program")
-            || lower.contains("(pirate")
-            || lower.contains("(sample")
-            || lower.contains("action replay")
-            || lower.contains("gameshark")
+        if from_dir
+            && (lower.contains("(beta")
+                || lower.contains("(proto")
+                || lower.contains("(demo")
+                || lower.contains("(kiosk")
+                || lower.contains("(unl)")
+                || lower.contains("(aftermarket")
+                || lower.contains("(test program")
+                || lower.contains("(pirate")
+                || lower.contains("(sample")
+                || lower.contains("(wii virtual console")
+                || lower.contains("(switch online")
+                || lower.contains("(lodgenet")
+                || lower.contains("(add-on")
+                || lower.contains("(competition")
+                || lower.contains("(not for resale")
+                || lower.contains("wide-boy64")
+                || lower.contains("action replay")
+                || lower.contains("gameshark"))
         {
             continue;
         }
@@ -752,4 +765,49 @@ pub(crate) fn record_library_traces(
         t0.elapsed().as_secs_f64(),
         out_dir.display()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_roms_filters_non_retail_dumps_from_directories_and_dedupes_regions() {
+        let dir = std::env::temp_dir().join(format!("n64_discover_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let files = [
+            "Mario Tennis (USA).zip",
+            "Mario Tennis (USA) (Wii Virtual Console).zip",
+            "Mario Tennis (USA) (LodgeNet).zip",
+            "GoldenEye 007 (USA).zip",
+            "GoldenEye 007 (USA, Europe) (Switch Online).zip",
+            "Nintendo 64 Modem (Japan) (Add-on).zip",
+            "Wide-Boy64 CGB (World) (v1.02).zip",
+            "EEPROM & SRAM Erase Program (USA) (v1.2) (LodgeNet).zip",
+            "40 Winks (USA) (Aftermarket) (Unl).zip",
+            "Donkey Kong 64 (USA) (Demo) (Kiosk).zip",
+            "Banjo-Tooie (Europe).zip",
+            "Banjo-Tooie (USA).zip",
+        ];
+        for f in files {
+            fs::write(dir.join(f), b"").unwrap();
+        }
+
+        let found = discover_roms(std::slice::from_ref(&dir), true);
+        let names: Vec<String> =
+            found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            names,
+            vec!["Banjo-Tooie (USA).zip", "GoldenEye 007 (USA).zip", "Mario Tennis (USA).zip"]
+        );
+
+        // Explicit single-file path must still be accepted even if it has a non-retail tag.
+        let explicit = dir.join("Wide-Boy64 CGB (World) (v1.02).zip");
+        let single = discover_roms(std::slice::from_ref(&explicit), true);
+        assert_eq!(single, vec![explicit]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
