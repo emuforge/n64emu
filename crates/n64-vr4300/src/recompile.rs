@@ -513,7 +513,10 @@ impl Vr4300 {
             if let Some(log) = bus_log {
                 log.push(HleBusEvent { write: true, phys, size, value: val });
             }
-            let _ = bus.write(at, phys, size, val);
+            let wait = bus.write(at, phys, size, val);
+            if wait != NO_ANSWER {
+                self.now = self.now.saturating_add(u64::from(wait));
+            }
             // Any MMIO write can trigger interrupts, DMA, or move `stop_at()` earlier.
             return 1;
         }
@@ -523,6 +526,7 @@ impl Vr4300 {
             self.pipe.pc = pc;
             return 3;
         }
+        self.now = self.now.saturating_add(u64::from(wait));
         if let Some(log) = bus_log {
             log.push(HleBusEvent { write: false, phys, size, value: raw });
         }
@@ -538,8 +542,8 @@ impl Vr4300 {
             0x35 => self.cop1.registers[fp_dbl_idx(i.rt())] = raw,
             _ => unreachable!(),
         }
-        // Reading certain registers (e.g. SP/DP) can advance RSP or move stop_at; sync if stop moved <= now.
-        if bus.stop_at() <= self.now + 1 { 1 } else { 0 }
+        // Reading certain registers (e.g. SP/DP) can advance RSP or move stop_at; sync if stop or limit reached.
+        if bus.stop_at() <= self.now + 1 || self.now >= self.scratch.limit { 1 } else { 0 }
     }
 
     fn hle_raise_at(
@@ -1294,5 +1298,70 @@ mod tests {
         let (keep, touched_dcache) = cpu.hle_step_interp(&mut bus, 100);
         assert!(keep);
         assert!(!touched_dcache);
+    }
+
+    #[test]
+    fn hle_mem_slow_charges_bus_wait_cycles_on_device_read_and_write() {
+        struct SlowDeviceBus;
+        impl Bus for SlowDeviceBus {
+            fn read(&mut self, _: u64, _: u32, _: Size) -> (u64, u32) {
+                (0x1234_5678, 120)
+            }
+            fn write(&mut self, _: u64, _: u32, _: Size, _: u64) -> u32 {
+                45
+            }
+            fn write_masked(&mut self, _: u64, _: u32, _: u64, _: u8) -> u32 {
+                1
+            }
+            fn read_line(&mut self, _: u64, _: u32, _: &mut [u32]) -> u32 {
+                1
+            }
+            fn write_line(&mut self, _: u64, _: u32, _: &[u32; 4]) -> u32 {
+                1
+            }
+            fn stop_at(&self) -> u64 {
+                1000
+            }
+            fn interrupts(&self) -> u8 {
+                0
+            }
+        }
+        let mut cpu = Vr4300::new();
+        cpu.cop0.status &= !status::ERL;
+        cpu.now = 10;
+        cpu.scratch.limit = 1000;
+        let mut bus = SlowDeviceBus;
+        let mut rdram = vec![0u8; 4096];
+        let mut dirty = [0u64; 32];
+        // LW $2, 0($0) from uncached device 0xA400_0000
+        let status_r = cpu.hle_mem_slow(
+            &mut bus,
+            0x8C02_0000,
+            0xFFFF_FFFF_A400_0000,
+            KSEG0_BASE,
+            KSEG0_BASE + 4,
+            false,
+            &mut rdram,
+            &mut dirty,
+            None,
+        );
+        assert_eq!(status_r, 0);
+        assert_eq!(cpu.get(2), 0x1234_5678);
+        assert_eq!(cpu.now(), 130);
+
+        // SW $2, 0($0) to uncached device 0xA400_0000
+        let status_w = cpu.hle_mem_slow(
+            &mut bus,
+            0xAC02_0000,
+            0xFFFF_FFFF_A400_0000,
+            KSEG0_BASE + 4,
+            KSEG0_BASE + 8,
+            false,
+            &mut rdram,
+            &mut dirty,
+            None,
+        );
+        assert_eq!(status_w, 1);
+        assert_eq!(cpu.now(), 175);
     }
 }

@@ -514,6 +514,10 @@ impl Console {
     pub fn set_count_per_op(&mut self, factor: u32) {
         self.machine.set_count_per_op(factor);
         self.machine.processor.count_per_op = factor.max(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(fastmem) = self.machine.processor.fastmem.as_mut() {
+            fastmem.set_count_per_op(factor);
+        }
     }
 
     /// Output `(width, height)` for an `"N64R"` GPU command packet when backed by `PacketRdp`.
@@ -786,7 +790,8 @@ impl Console {
             if self.machine.processor.fastmem.is_some() {
                 return Ok(());
             }
-            let fastmem = n64_vr4300_jit::FastmemJit::new().map_err(|why| why.to_string())?;
+            let mut fastmem = n64_vr4300_jit::FastmemJit::new().map_err(|why| why.to_string())?;
+            fastmem.set_count_per_op(self.machine.processor.count_per_op);
             self.machine.bus.rcp.memory.hle = true;
             self.machine.bus.quantum = 4096;
             self.machine.bus.rcp.look_at(crate::time::Event::Line);

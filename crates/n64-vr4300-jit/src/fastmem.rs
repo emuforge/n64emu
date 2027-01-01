@@ -795,14 +795,18 @@ pub struct FastmemJit {
     active_mode_idx: usize,
     dcache_flushed: bool,
     /// Bitmap of 4 KiB RDRAM pages that had compiled code and were written by CPU JIT stores since
-    /// the last `Index_Invalidate_I` (`osInvalICache` >=16 KiB overlay flush).
+    /// the last `Index_Invalidate_I` (`osInvalICache` >=16 KiB overlay flush) or run boundary.
     written_code_pages: [u64; 32],
+    /// Fast guard so `run()` and `follow_tlb()` skip scanning `written_code_pages` when empty.
+    written_code_pages_any: bool,
     round: Round,
     /// What [`Bus::fastmem_rdp_changes`] was when `ctx.rdp_spares` began.
     rdp_changes: u64,
     counts: FastCounts,
     /// Whether loops that wait are passed ([`Vr4300::pass_waits`]).
     passes_waits: bool,
+    /// Counter-factor scaling for compiled block cycle counts (`2` = default calibrated timing).
+    count_per_op: u32,
     /// When true, exits after every single basic block and compares all registers & memory against LLE interpreter.
     lockstep: bool,
     /// First lockstep divergence observed, if any.
@@ -1032,6 +1036,7 @@ impl FastmemJit {
             active_mode_idx: 0,
             dcache_flushed: false,
             written_code_pages: [0; 32],
+            written_code_pages_any: false,
             round: Round {
                 pc: 0,
                 values: None,
@@ -1044,6 +1049,7 @@ impl FastmemJit {
             rdp_changes: 0,
             counts: FastCounts::default(),
             passes_waits: true,
+            count_per_op: 2,
             lockstep: false,
             lockstep_error: None,
             lockstep_checked_blocks: 0,
@@ -1087,6 +1093,16 @@ impl FastmemJit {
         self.active_mode = u8::MAX;
     }
 
+    /// Sets the counter-factor scaling for compiled block cycle counts (`2` = default calibrated
+    /// timing, `1` = faster CPU, `3`/`4` = slower CPU). Clears compiled blocks when changed.
+    pub fn set_count_per_op(&mut self, factor: u32) {
+        let cpo = factor.clamp(1, 8);
+        if self.count_per_op != cpo {
+            self.count_per_op = cpo;
+            self.clear_all_blocks();
+        }
+    }
+
     fn clear_all_blocks(&mut self) {
         self.lockstep_blocks.clear();
         for mc in self.modes.iter_mut().flatten() {
@@ -1102,6 +1118,7 @@ impl FastmemJit {
         }
         self.ctx.code_pages = [0; 32];
         self.written_code_pages = [0; 32];
+        self.written_code_pages_any = false;
     }
 
     /// Snapshot of diagnostic counters.
@@ -1156,8 +1173,10 @@ impl FastmemJit {
     }
 
     /// Hash-verifies and invalidates any compiled code pages written by CPU stores since the last
-    /// full I-cache invalidation (e.g. `osInvalICache` looping `CACHE 0x00` for >=16 KiB overlays).
+    /// check (e.g. `osInvalICache` overlays or CPU-decompressed overlays whose old lines would be
+    /// naturally evicted from the VR4300's 16 KiB I-cache).
     fn invalidate_written_code_pages(&mut self) {
+        self.written_code_pages_any = false;
         for chunk_idx in 0..32 {
             let mut bits = (self.written_code_pages[chunk_idx] | self.ctx.dirty_pages[chunk_idx])
                 & self.ctx.code_pages[chunk_idx];
@@ -1179,6 +1198,9 @@ impl FastmemJit {
             self.data_map.epoch = epoch;
             self.data_map.forget_mapped();
             self.counts.tlb_changes += 1;
+            if self.written_code_pages_any {
+                self.invalidate_written_code_pages();
+            }
         }
         if let Some(mc) = self.modes[self.active_mode_idx].as_mut()
             && mc.code_map.epoch != epoch
@@ -1208,7 +1230,11 @@ impl FastmemJit {
             self.round.written[i] |= d;
             if d != 0 {
                 any = true;
-                self.written_code_pages[i] |= d & self.ctx.code_pages[i];
+                let code_hit = d & self.ctx.code_pages[i];
+                if code_hit != 0 {
+                    self.written_code_pages[i] |= code_hit;
+                    self.written_code_pages_any = true;
+                }
             }
         }
         if any {
@@ -1269,6 +1295,9 @@ impl FastmemJit {
             bus.fastmem_prepare_rdp();
         }
         self.sync_dma_dirty(bus);
+        if self.written_code_pages_any {
+            self.invalidate_written_code_pages();
+        }
 
         if self.lockstep {
             if self.lockstep_error.is_some() {
@@ -1669,6 +1698,7 @@ impl FastmemJit {
             ends_with_branch,
             ends_with_system,
             lockstep: self.lockstep,
+            count_per_op: self.count_per_op,
             waits: self.passes_waits
                 && !self.lockstep
                 && ends_with_branch
@@ -1743,10 +1773,10 @@ impl FastmemJit {
 
         // Link outgoing direct jumps from this new block!
         for link in links {
-            // A block only has links to its own page of code that the TLB maps.
             let target_phys = link.target_key as u32;
-            let target = match page {
-                Some(page) => mc.code_map.enter(page as usize, target_phys),
+            let target_page = (link.target_key >> 32).checked_sub(1).map(|p| p as u32);
+            let target = match target_page {
+                Some(tp) => mc.code_map.enter(tp as usize, target_phys),
                 None => mc.pc_table.get(target_phys).unwrap_or(std::ptr::null()),
             };
             if !target.is_null() {
@@ -1942,6 +1972,7 @@ struct FastCompiler<'a> {
     wide_addr: bool,
     fr: bool,
     rdram_size: u32,
+    count_per_op: u32,
     /// The virtual page and the physical address of the page that the block is in, if the TLB maps it.
     page: Option<(u32, u32)>,
     words: &'a [u32],
@@ -2163,7 +2194,8 @@ impl FastCompiler<'_> {
 
     /// The cycles of the block's first `n` instructions.
     fn time(&self, n: usize) -> i32 {
-        self.words[..n].iter().map(|&word| cycles(word)).sum()
+        let base: i32 = self.words[..n].iter().map(|&word| cycles(word)).sum();
+        if self.count_per_op == 2 { base } else { (base * self.count_per_op as i32 + 1) / 2 }
     }
 
     /// The physical address of code in kseg0 or kseg1, or `u32::MAX`.
@@ -4801,5 +4833,122 @@ mod tests {
             assert_eq!(cpu.register(6), 0);
             assert_eq!(jit.counts().mem_slow_calls, calls);
         }
+    }
+
+    #[test]
+    fn cpu_written_code_page_is_invalidated_at_next_run_boundary() {
+        // Simulates a game (e.g. Konami/Hudson overlay decompressor) overwriting compiled code via
+        // CPU stores without issuing `CACHE Index_Invalidate_I` before the next RCP run boundary.
+        let mut bus = RamBus::new(0x10000);
+        let program = [
+            immediate(0x0F, 0, 5, 0x8000), // lui $5, 0x8000
+            immediate(0x0F, 0, 6, 0x2407), // lui $6, 0x2407
+            immediate(0x0D, 6, 6, 2),      // ori $6, $6, 2 (addiu $7, $0, 2)
+            0x0C00_0400,                   // jal 0x1000 -> sets $7 = 1
+            0,
+            immediate(0x2B, 5, 6, 0x1000), // sw $6, 0x1000($5) (no CACHE op!)
+            0x0C00_0400, // jal 0x1000 (on second run after stop -> must see $7 = 2)
+            0,
+            0x1000_FFFF,
+            0,
+        ];
+        for (i, &w) in program.iter().enumerate() {
+            bus.write_word(i * 4, w);
+        }
+        bus.write_word(0x1000, 0x2407_0001); // addiu $7, $0, 1
+        bus.write_word(0x1004, 0x03E0_0008); // jr $31
+
+        let mut cpu = processor();
+        let mut jit = FastmemJit::new().expect("jit");
+        // Stop right after the store (before the second JAL) so the second run starts at a new boundary.
+        bus.stop = 1000;
+        // Put the second JAL after a 50-iteration loop so run 1 ends after the store and before the second JAL.
+        bus.write_word(6 * 4, immediate(0x09, 8, 8, 1)); // addiu $8, $8, 1
+        bus.write_word(7 * 4, immediate(0x09, 0, 9, 50)); // addiu $9, $0, 50
+        bus.write_word(8 * 4, 0x1509_FFFD); // bne $8, $9, -3
+        bus.write_word(9 * 4, 0);
+        bus.write_word(10 * 4, 0x0C00_0400); // jal 0x1000
+        bus.write_word(11 * 4, 0);
+        bus.write_word(12 * 4, 0x1000_FFFF);
+        bus.write_word(13 * 4, 0);
+
+        jit.run(&mut cpu, &mut bus, 80);
+        assert_eq!(cpu.register(7), 1);
+        jit.run(&mut cpu, &mut bus, 1000);
+        assert_eq!(cpu.register(7), 2);
+    }
+
+    #[test]
+    fn tlb_mapped_block_calling_kseg0_preserves_code_map_and_links_correctly() {
+        let mut bus = RamBus::new(0x10000);
+        // Main at KSEG0 0x0000: map TLB page 0x0010_1000 -> phys 0x2000, jump into 0x0010_1000 twice.
+        let main = [
+            0x4200_0002, // tlbwi
+            0,
+            0,
+            immediate(0x0F, 0, 4, 0x0010), // lui $4, 0x0010
+            immediate(0x0D, 4, 4, 0x1000), // ori $4, $4, 0x1000
+            0x0080_F809,                   // jalr $31, $4 -> mapped 0x0010_1000
+            0,
+            0x0080_F809, // jalr $31, $4 again -> must still hit mapped 0x0010_1000
+            0,
+            0x1000_FFFF,
+            0,
+        ];
+        for (i, &w) in main.iter().enumerate() {
+            bus.write_word(i * 4, w);
+        }
+        // Mapped block at VA 0x7FFF_FFE8 -> phys 0x2FE8 branching into KSEG0 0x8000_1000:
+        // has `page = Some(...)` while `target_phys < rdram_size` (KSEG0 key with upper 32 bits == 0).
+        bus.write_word(0x2FE8, 0x03E0_8025); // or $16, $31, $0
+        bus.write_word(0x2FEC, immediate(0x04, 0, 0, 0x0404)); // beq $0, $0, +0x1010 -> 0x8000_1000
+        bus.write_word(0x2FF0, 0x24E7_0001); // delay slot: addiu $7, $7, 1
+        // KSEG0 0x8000_1000: addiu $7, $7, 10; jr $16; nop
+        bus.write_word(0x1000, 0x24E7_000A);
+        bus.write_word(0x1004, 0x0200_0008); // jr $16
+        bus.write_word(0x1008, 0);
+
+        // Update main to jump to VA 0x7FFF_FFE8 (mapped by TLB page 0x7FFF_E000 / 0x7FFF_F000 -> odd page phys 0x2000).
+        bus.write_word(3 * 4, immediate(0x0F, 0, 4, 0x7FFF));
+        bus.write_word(4 * 4, immediate(0x0D, 4, 4, 0xFFE8));
+
+        let mut cpu = processor();
+        for (reg, val) in [(0, 0), (2, 1), (3, 0x2000 >> 6 | 7), (5, 0), (10, 0x7FFF_E000)] {
+            cpu.set_system(reg, val);
+        }
+        let mut jit = FastmemJit::new().expect("jit");
+        jit.run(&mut cpu, &mut bus, 2000);
+        // Each call adds 1 (in mapped delay slot) + 10 (at KSEG0 0x8000_1000) = 11; two calls = 22.
+        assert_eq!(cpu.register(7), 22);
+    }
+
+    #[test]
+    fn set_count_per_op_scales_compiled_block_cycles() {
+        let mut bus = RamBus::new(0x10000);
+        // Tight ALU loop (not a wait loop because $5 increments every iteration).
+        let program = [
+            immediate(0x09, 5, 5, 1), // addiu $5, $5, 1
+            0x14A0_FFFE,              // bne $5, $0, -2
+            0,                        // nop
+        ];
+        for (i, &w) in program.iter().enumerate() {
+            bus.write_word(i * 4, w);
+        }
+
+        let run_with_cpo = |cpo: u32| {
+            let mut b = RamBus::new(0x10000);
+            b.ram.copy_from_slice(&bus.ram);
+            let mut cpu = processor();
+            let mut jit = FastmemJit::new().expect("jit");
+            jit.set_count_per_op(cpo);
+            jit.run(&mut cpu, &mut b, 1000);
+            cpu.register(5)
+        };
+        let iters_cpo2 = run_with_cpo(2);
+        let iters_cpo4 = run_with_cpo(4);
+        assert!(
+            iters_cpo4 * 3 < iters_cpo2 * 2,
+            "cpo=4 ({iters_cpo4} iters) must run roughly half as fast as cpo=2 ({iters_cpo2} iters)"
+        );
     }
 }
