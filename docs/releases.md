@@ -3,6 +3,46 @@
 Versioned release notes for n64emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/n64emu/compatibility/).
 
+## 0.2.3
+
+WebAssembly and Fast (HLE) CPU/RDP stability fixes, cartridge save database additions,
+`n64emu-wasm-compare` health-sweep and input-scripting diagnostics, and expanded HLE/LLE
+documentation.
+
+- **WebAssembly `"N64F"` writeback and framebuffer coherency (`n64-rdp-packet`):**
+  - Clamped each render target's estimated height to the vertical extent of its drawn geometry
+    within `SetScissor` across `FillRect`, `TexRect`, and triangles so small low-RDRAM probes
+    (such as 1-row depth/corona probes drawn under a full-screen scissor) are never inflated to
+    full-screen framebuffers or selected for `"N64F"` GPU-to-RDRAM writeback.
+  - Clamped `"N64F"` writebacks to the target's actual `drawn_height`, stopping before adjacent
+    active framebuffers and the 4 MiB bank boundary so async readbacks never overwrite neighboring
+    game memory.
+  - Mirrored `FILL`-mode `FillRect` color clears into RDRAM (clipped to the active scissor) so
+    CPU-readback paths see accurate cleared pixels without waiting for GPU feedback.
+- **Portable Fast (HLE) CPU interpreter (`fast_hle` in `n64-vr4300`):**
+  - Fixed TLB refill and invalid/modified exception handling (`XTLB` vs `TLB` vector selection and
+    CP0 state), synchronized `MFC0 Random` with instruction progress, translated mapped `CACHE`
+    addresses without suppressing TLB misses, and fixed 32-bit sign-extended address handling.
+- **Native Fast (HLE) CPU dynarec (`n64-vr4300-jit`, `n64emu-core`):**
+  - Fixed `FastmemJit` code and page invalidation across self-modifying writes and TLB updates,
+    unpatched incoming direct links to invalidated blocks, added bus-wait accounting, and wired the
+    Counter Factor (`CountPerOp`) setting into compiled cycle timing.
+- **Cartridge save database (`n64-cart`):** added missing 16 Kbit EEPROM save-type entries for
+  Doraemon 2, Doraemon 3, and Neon Genesis Evangelion.
+- **Developer and compare lab tools (`n64emu-dev`, `n64emu-wasm-compare`):**
+  - Added `--fast-hle`, `--fast-hle-lockstep`, and `--cpo N` to `n64emu-dev` for testing and
+    instruction-level verification of the portable `fast_hle` interpreter against LLE.
+  - Added multi-threaded `--sweep-health` retail library health sweeps, automatic non-retail dump
+    filtering in directory sweeps, and `--play-inputs` scripted controller playback in
+    `n64emu-wasm-compare` image-compare mode.
+- **Documentation:** documented the HLE/LLE execution axes across native and WebAssembly
+  ([Architecture](architecture.md#hle-and-lle-execution-modes)), added dedicated sections for the
+  portable `fast_hle` CPU interpreter ([The processor](hw/cpu.md#portable-fast-hle-interpreter-fast_hle))
+  and the clean-room `"N64R"`/`"N64F"` WebAssembly packet RDP
+  ([The RDP](hw/rdp.md#webassembly-packet-rdp-n64-rdp-packet)), and aligned
+  [Performance](performance.md), [Status](status.md), and [Development](development.md) with
+  current defaults and tools.
+
 ## 0.2.2
 
 RT64-derived Fast (HLE) Vulkan raster RDP, zero-import WebAssembly core with WebGPU/WebGL2 rendering,
