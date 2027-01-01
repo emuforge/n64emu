@@ -9,6 +9,7 @@ CLB	eeprom4k
 CP2	flash
 CPS	sram
 CZL	sram
+N3D	eeprom16k
 NAB	eeprom4k
 NAD	eeprom4k
 NAL	sram
@@ -26,6 +27,7 @@ NCR	eeprom4k
 NCT	eeprom4k
 NCU	eeprom4k
 NCW	eeprom16k
+ND2	eeprom16k
 NDO	eeprom16k
 NDQ	eeprom4k
 NDU	eeprom4k
@@ -33,6 +35,7 @@ NDY	eeprom4k
 NEA	eeprom4k
 NEP	eeprom16k
 NER	eeprom4k
+NEV	eeprom16k
 NF2	eeprom4k
 NFG	eeprom4k
 NFH	eeprom4k

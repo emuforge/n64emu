@@ -502,3 +502,18 @@ fn the_layout_of_the_state_is_the_recorded_one() {
     assert_eq!(io.shape_hash(), LAYOUT);
 }
 const LAYOUT: u64 = 4_041_173_900_487_869_433;
+
+#[test]
+fn listed_japanese_eeprom16k_titles_resolve_to_k16() {
+    for code in [b"N3DJ", b"ND2J", b"NEVJ"] {
+        let mut rom = file(4096);
+        rom[0x3B..0x3F].copy_from_slice(code);
+        let cart = Cart::new(std::sync::Arc::new(Rom::from_file(rom).unwrap()));
+        assert_eq!(
+            setup(&cart, NO_EEPROM).eeprom,
+            EepromSetup::K16,
+            "code {:?} must default to 16 Kbit EEPROM",
+            std::str::from_utf8(code)
+        );
+    }
+}
