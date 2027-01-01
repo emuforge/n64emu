@@ -3,12 +3,20 @@
 Versioned release notes for n64emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/n64emu/compatibility/).
 
-## 0.2.3
+## 0.2.4
 
-WebAssembly and Fast (HLE) CPU/RDP stability fixes, cartridge save database additions,
-`n64emu-wasm-compare` health-sweep and input-scripting diagnostics, and expanded HLE/LLE
-documentation.
+Stable release carrying all WebAssembly and Fast (HLE) CPU/RDP fixes, cartridge save additions,
+compare-lab diagnostics, and expanded HLE/LLE documentation prepared for `0.2.3` (whose tag failed
+non-x86-64-Unix CI builds on a missing `FastmemJit::set_count_per_op` fallback stub and did not
+publish), plus cross-target compile checks in `tools/check.sh`.
 
+- **Cross-target build fix and check guard (`n64-vr4300-jit`, `tools/check.sh`):**
+  - Added the missing `FastmemJit::set_count_per_op` fallback stub for arm64 Linux, macOS, iOS,
+    Android, and Windows builds, backed by a compile-time real-vs-stub API parity test.
+  - Added a `targets` cross-target check step to `tools/check.sh` (`aarch64-unknown-linux-gnu`,
+    `aarch64-apple-darwin`, `aarch64-linux-android`, `x86_64-pc-windows-msvc`, and
+    `wasm32-unknown-unknown`) so non-host `#[cfg]` breakages fail commit and release checks locally
+    and in CI.
 - **WebAssembly `"N64F"` writeback and framebuffer coherency (`n64-rdp-packet`):**
   - Clamped each render target's estimated height to the vertical extent of its drawn geometry
     within `SetScissor` across `FillRect`, `TexRect`, and triangles so small low-RDRAM probes
@@ -42,6 +50,11 @@ documentation.
   ([The RDP](hw/rdp.md#webassembly-packet-rdp-n64-rdp-packet)), and aligned
   [Performance](performance.md), [Status](status.md), and [Development](development.md) with
   current defaults and tools.
+
+## 0.2.3
+
+Tagged on `52a7f72` but did not publish due to a missing `FastmemJit::set_count_per_op` fallback
+stub on non-x86-64-Unix targets; superseded by `0.2.4`.
 
 ## 0.2.2
 
